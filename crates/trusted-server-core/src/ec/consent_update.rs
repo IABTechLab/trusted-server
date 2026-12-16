@@ -10,6 +10,7 @@ use url::Url;
 
 use super::kv::KvIdentityGraph;
 use crate::error::IntoHttpResponse as _;
+use crate::forwarder::{ForwarderOutcome, forwarder_outcome};
 use crate::http_util::{RequestInfo, RequestOriginSource, read_request_body};
 use crate::platform::RuntimeServices;
 use crate::response_privacy::enforce_terminal_private_cache_privacy;
@@ -93,6 +94,8 @@ struct OriginRejection {
     expected: Option<(Url, RequestOriginSource)>,
     /// Scheme and authority comparison, present only for a mismatch.
     comparison: Option<(bool, bool)>,
+    /// Why an authenticated forwarder was accepted or declined.
+    forwarder: ForwarderOutcome,
 }
 
 impl core::fmt::Display for OriginRejection {
@@ -108,10 +111,11 @@ impl core::fmt::Display for OriginRejection {
         }
         match self.comparison {
             Some((scheme, authority)) => {
-                write!(f, " scheme_match={scheme} authority_match={authority}")
+                write!(f, " scheme_match={scheme} authority_match={authority}")?;
             }
-            None => f.write_str(" scheme_match=- authority_match=-"),
+            None => f.write_str(" scheme_match=- authority_match=-")?,
         }
+        write!(f, " forwarder={}", self.forwarder)
     }
 }
 
@@ -130,10 +134,12 @@ fn check_same_origin(
     req: &Request<EdgeBody>,
 ) -> Result<(), OriginRejection> {
     let expected = resolved_request_origin(services, req);
+    let forwarder = forwarder_outcome(req.extensions());
     let reject = |reason, comparison| OriginRejection {
         reason,
         expected: expected.clone(),
         comparison,
+        forwarder,
     };
     let Some(origin) = req.headers().get(header::ORIGIN) else {
         return Err(reject(OriginRejectionReason::MissingOrigin, None));
@@ -177,8 +183,9 @@ fn check_same_origin(
 /// Returns whether the browser `Origin` equals the request's trusted origin.
 ///
 /// A rejection logs one `info` line with the reason, the source and value of
-/// the resolved origin, and which parts differed. It never logs the received
-/// `Origin`, cookies, body or credentials.
+/// the resolved origin, which parts differed, and why an authenticated
+/// forwarder was accepted or declined. It never logs the received `Origin`,
+/// forwarded fields, cookies, body or credentials.
 pub(super) fn same_origin(services: &RuntimeServices, req: &Request<EdgeBody>) -> bool {
     match check_same_origin(services, req) {
         Ok(()) => true,
@@ -529,31 +536,31 @@ mod tests {
         for (origin, expected_line) in [
             (
                 None,
-                "same-origin check rejects request path=/_ts/consent reason=missing_origin source=runtime expected=https://publisher.example scheme_match=- authority_match=-",
+                "same-origin check rejects request path=/_ts/consent reason=missing_origin source=runtime expected=https://publisher.example scheme_match=- authority_match=- forwarder=-",
             ),
             (
                 Some("null"),
-                "same-origin check rejects request path=/_ts/consent reason=invalid_origin source=runtime expected=https://publisher.example scheme_match=- authority_match=-",
+                "same-origin check rejects request path=/_ts/consent reason=invalid_origin source=runtime expected=https://publisher.example scheme_match=- authority_match=- forwarder=-",
             ),
             (
                 Some("https://publisher.example/path"),
-                "same-origin check rejects request path=/_ts/consent reason=non_origin_url source=runtime expected=https://publisher.example scheme_match=- authority_match=-",
+                "same-origin check rejects request path=/_ts/consent reason=non_origin_url source=runtime expected=https://publisher.example scheme_match=- authority_match=- forwarder=-",
             ),
             (
                 Some("http://publisher.example"),
-                "same-origin check rejects request path=/_ts/consent reason=scheme_mismatch source=runtime expected=https://publisher.example scheme_match=false authority_match=true",
+                "same-origin check rejects request path=/_ts/consent reason=scheme_mismatch source=runtime expected=https://publisher.example scheme_match=false authority_match=true forwarder=-",
             ),
             (
                 Some("https://edge.publisher.example"),
-                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=runtime expected=https://publisher.example scheme_match=true authority_match=false",
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=runtime expected=https://publisher.example scheme_match=true authority_match=false forwarder=-",
             ),
             (
                 Some("http://edge.publisher.example"),
-                "same-origin check rejects request path=/_ts/consent reason=scheme_mismatch source=runtime expected=https://publisher.example scheme_match=false authority_match=false",
+                "same-origin check rejects request path=/_ts/consent reason=scheme_mismatch source=runtime expected=https://publisher.example scheme_match=false authority_match=false forwarder=-",
             ),
             (
                 Some("https://publisher.example:8443"),
-                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=runtime expected=https://publisher.example scheme_match=true authority_match=false",
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=runtime expected=https://publisher.example scheme_match=true authority_match=false forwarder=-",
             ),
         ] {
             let capture = crate::test_support::logging::RecordCapture::start();
@@ -595,7 +602,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "should keep 403");
         assert_eq!(
             rejection_log(&records),
-            "same-origin check rejects request path=/_ts/consent reason=unresolved_request_origin source=- expected=- scheme_match=- authority_match=-",
+            "same-origin check rejects request path=/_ts/consent reason=unresolved_request_origin source=- expected=- scheme_match=- authority_match=- forwarder=-",
             "should report that no request origin was resolved"
         );
     }
@@ -610,14 +617,18 @@ mod tests {
                 "fictional-forwarder-secret-0123456789".to_owned(),
             ),
         });
-        for (forwarded, expected_line) in [
+        for (credential, expected_line) in [
             (
-                false,
-                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://edge.publisher.example scheme_match=true authority_match=false",
+                None,
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://edge.publisher.example scheme_match=true authority_match=false forwarder=no_credential",
             ),
             (
-                true,
-                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=forwarder expected=https://www.publisher.example scheme_match=true authority_match=false",
+                Some("fictional-wrong-secret-0123456789"),
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://edge.publisher.example scheme_match=true authority_match=false forwarder=bad_credential",
+            ),
+            (
+                Some("fictional-forwarder-secret-0123456789"),
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=forwarder expected=https://www.publisher.example scheme_match=true authority_match=false forwarder=accepted",
             ),
         ] {
             let mut req = Request::builder()
@@ -629,10 +640,10 @@ mod tests {
                 .header("x-forwarded-proto", "https")
                 .body(EdgeBody::from(snapshot().to_string()))
                 .expect("should construct the consent fixture request");
-            if forwarded {
+            if let Some(credential) = credential {
                 req.headers_mut().insert(
                     crate::forwarder::FORWARDER_AUTH_HEADER,
-                    HeaderValue::from_static("fictional-forwarder-secret-0123456789"),
+                    HeaderValue::from_static(credential),
                 );
             }
             req.extensions_mut().insert(RequestIngress::new(
@@ -661,13 +672,14 @@ mod tests {
             assert_eq!(
                 rejection_log(&records),
                 expected_line,
-                "should name the source that supplied the expected origin"
+                "should name the origin source and why the forwarder was accepted or declined"
             );
             assert!(
-                records
-                    .iter()
-                    .all(|record| !record.message.contains("cross-site.example")
-                        && !record.message.contains("fictional-forwarder-secret")),
+                records.iter().all(|record| {
+                    !record.message.contains("cross-site.example")
+                        && !record.message.contains("fictional-forwarder-secret")
+                        && credential.is_none_or(|credential| !record.message.contains(credential))
+                }),
                 "should never log the received Origin or the forwarder credential"
             );
         }

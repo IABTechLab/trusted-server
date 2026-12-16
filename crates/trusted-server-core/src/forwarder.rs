@@ -4,7 +4,7 @@ use edgezero_core::http::{Extensions, RequestParts};
 use http::{HeaderMap, HeaderName};
 use url::Url;
 
-use crate::settings::Settings;
+use crate::settings::{Settings, TrustedForwarderConfig};
 
 /// The default credential header emitted by the development proxy.
 pub const FORWARDER_AUTH_HEADER: &str = "x-ts-forwarder-auth";
@@ -16,6 +16,40 @@ pub const FORWARDER_AUTH_HEADER: &str = "x-ts-forwarder-auth";
 #[derive(Clone, Debug, Default)]
 pub struct ForwarderPreparation {
     origin: Option<PublicOrigin>,
+    outcome: ForwarderOutcome,
+}
+
+/// Why a forwarding decision was accepted or declined, as a fixed log tag.
+///
+/// It holds no received value, so diagnostics can log it without exposing a
+/// forwarded field or the credential.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, derive_more::Display)]
+pub(crate) enum ForwarderOutcome {
+    /// `[trusted_forwarder]` is not configured, or no decision was captured.
+    #[default]
+    #[display("-")]
+    NoDecision,
+    /// The credential matched and the forwarded origin was accepted.
+    #[display("accepted")]
+    Accepted,
+    /// The request carried no credential field.
+    #[display("no_credential")]
+    NoCredential,
+    /// The credential was wrong, repeated or not text.
+    #[display("bad_credential")]
+    BadCredential,
+    /// `X-Forwarded-Host` or `X-Forwarded-Proto` was absent.
+    #[display("missing_field")]
+    MissingField,
+    /// `X-Forwarded-Host` or `X-Forwarded-Proto` appeared more than once.
+    #[display("repeated_field")]
+    RepeatedField,
+    /// A field was not a single valid scheme or authority, such as a list.
+    #[display("invalid_field")]
+    InvalidField,
+    /// The forwarded hostname is neither `publisher.domain` nor its subdomain.
+    #[display("outside_publisher_domain")]
+    OutsidePublisherDomain,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -33,8 +67,9 @@ impl PublicOrigin {
 impl ForwarderPreparation {
     /// Capture only authenticated, publisher-bounded forwarding metadata.
     ///
-    /// Invalid or missing inputs produce an empty decision. This does not
-    /// change the supplied fields or retain a credential.
+    /// Invalid or missing inputs produce a decision with no origin that
+    /// records only why it declined. This does not change the supplied fields
+    /// or retain a credential.
     ///
     /// # Examples
     ///
@@ -44,8 +79,37 @@ impl ForwarderPreparation {
     /// ```
     #[must_use]
     pub fn capture(headers: &HeaderMap, settings: &Settings) -> Self {
+        let Some(config) = settings.trusted_forwarder.as_ref() else {
+            return Self::default();
+        };
+        match authenticated_public_origin(headers, config, &settings.publisher.domain) {
+            Ok(origin) => Self {
+                origin: Some(origin),
+                outcome: ForwarderOutcome::Accepted,
+            },
+            Err(outcome) => Self {
+                origin: None,
+                outcome,
+            },
+        }
+    }
+
+    /// A declined decision for forwarding fields the runtime could not read
+    /// as header values.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use trusted_server_core::forwarder::ForwarderPreparation;
+    ///
+    /// let prepared = ForwarderPreparation::unreadable_fields();
+    /// # let _ = prepared;
+    /// ```
+    #[must_use]
+    pub fn unreadable_fields() -> Self {
         Self {
-            origin: authenticated_public_origin(headers, settings),
+            origin: None,
+            outcome: ForwarderOutcome::InvalidField,
         }
     }
 }
@@ -76,36 +140,47 @@ pub fn prepare_trusted_forwarder(parts: &mut RequestParts, settings: &Settings) 
     }
 }
 
-fn authenticated_public_origin(headers: &HeaderMap, settings: &Settings) -> Option<PublicOrigin> {
-    let config = settings.trusted_forwarder.as_ref()?;
-    let credential = single_field(headers, &config.auth_header)?;
+fn authenticated_public_origin(
+    headers: &HeaderMap,
+    config: &TrustedForwarderConfig,
+    publisher_domain: &str,
+) -> Result<PublicOrigin, ForwarderOutcome> {
+    let credential = single_field(headers, &config.auth_header).map_err(|outcome| {
+        if outcome == ForwarderOutcome::MissingField {
+            ForwarderOutcome::NoCredential
+        } else {
+            ForwarderOutcome::BadCredential
+        }
+    })?;
     if !config.authenticates(credential) {
-        return None;
+        return Err(ForwarderOutcome::BadCredential);
     }
     let scheme = single_field(headers, "x-forwarded-proto")?;
     let authority = single_field(headers, "x-forwarded-host")?;
-    let origin = parse_public_origin(scheme, authority)?;
-    let url = Url::parse(&origin.serialized()).ok()?;
-    let hostname = url.host_str()?;
-    let publisher = settings.publisher.domain.to_ascii_lowercase();
+    let origin = parse_public_origin(scheme, authority).ok_or(ForwarderOutcome::InvalidField)?;
+    let url = Url::parse(&origin.serialized()).map_err(|_| ForwarderOutcome::InvalidField)?;
+    let hostname = url.host_str().ok_or(ForwarderOutcome::InvalidField)?;
+    let publisher = publisher_domain.to_ascii_lowercase();
     if hostname != publisher
         && !hostname
             .strip_suffix(&publisher)
             .is_some_and(|prefix| prefix.ends_with('.'))
     {
-        return None;
+        return Err(ForwarderOutcome::OutsidePublisherDomain);
     }
-    Some(origin)
+    Ok(origin)
 }
 
-fn single_field<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
+/// Reads exactly one text field, or names why there is not exactly one.
+fn single_field<'a>(headers: &'a HeaderMap, name: &str) -> Result<&'a str, ForwarderOutcome> {
+    let name =
+        HeaderName::from_bytes(name.as_bytes()).map_err(|_| ForwarderOutcome::MissingField)?;
     let mut fields = headers.get_all(name).iter();
-    let field = fields.next()?;
+    let field = fields.next().ok_or(ForwarderOutcome::MissingField)?;
     if fields.next().is_some() {
-        return None;
+        return Err(ForwarderOutcome::RepeatedField);
     }
-    core::str::from_utf8(field.as_bytes()).ok()
+    core::str::from_utf8(field.as_bytes()).map_err(|_| ForwarderOutcome::InvalidField)
 }
 
 fn parse_public_origin(scheme: &str, authority: &str) -> Option<PublicOrigin> {
@@ -164,6 +239,13 @@ pub(crate) fn public_origin(extensions: &Extensions) -> Option<&PublicOrigin> {
     extensions
         .get::<ForwarderPreparation>()
         .and_then(|prepared| prepared.origin.as_ref())
+}
+
+/// The outcome of the captured forwarding decision, if any.
+pub(crate) fn forwarder_outcome(extensions: &Extensions) -> ForwarderOutcome {
+    extensions
+        .get::<ForwarderPreparation>()
+        .map_or(ForwarderOutcome::NoDecision, |prepared| prepared.outcome)
 }
 
 #[cfg(test)]
@@ -281,6 +363,11 @@ mod tests {
                 Some(expected),
                 "should canonicalize an allowed public origin"
             );
+            assert_eq!(
+                prepared.outcome,
+                ForwarderOutcome::Accepted,
+                "should record the accepted decision"
+            );
             assert!(
                 !format!("{prepared:?}").contains(SECRET),
                 "should not retain authentication material"
@@ -290,47 +377,123 @@ mod tests {
 
     #[test]
     fn capture_rejects_unauthenticated_ambiguous_and_malformed_forwarding() {
-        for (name, values) in [
-            (FORWARDER_AUTH_HEADER, vec![]),
+        for (name, values, outcome) in [
+            (
+                FORWARDER_AUTH_HEADER,
+                vec![],
+                ForwarderOutcome::NoCredential,
+            ),
             (
                 FORWARDER_AUTH_HEADER,
                 vec!["fictional-wrong-secret-0123456789"],
+                ForwarderOutcome::BadCredential,
             ),
-            (FORWARDER_AUTH_HEADER, vec![SECRET, SECRET]),
-            ("x-forwarded-host", vec![]),
+            (
+                FORWARDER_AUTH_HEADER,
+                vec![SECRET, SECRET],
+                ForwarderOutcome::BadCredential,
+            ),
+            ("x-forwarded-host", vec![], ForwarderOutcome::MissingField),
             (
                 "x-forwarded-host",
                 vec!["publisher.example.com", "publisher.example.com"],
+                ForwarderOutcome::RepeatedField,
             ),
             (
                 "x-forwarded-host",
                 vec!["publisher.example.com, publisher.example.com"],
+                ForwarderOutcome::InvalidField,
             ),
-            ("x-forwarded-host", vec!["other.example.com"]),
-            ("x-forwarded-host", vec!["evilpublisher.example.com"]),
+            (
+                "x-forwarded-host",
+                vec!["other.example.com"],
+                ForwarderOutcome::OutsidePublisherDomain,
+            ),
+            (
+                "x-forwarded-host",
+                vec!["evilpublisher.example.com"],
+                ForwarderOutcome::OutsidePublisherDomain,
+            ),
             (
                 "x-forwarded-host",
                 vec!["publisher.example.com.evil.example.com"],
+                ForwarderOutcome::OutsidePublisherDomain,
             ),
-            ("x-forwarded-host", vec!["publisher.example.com/"]),
-            ("x-forwarded-host", vec!["publisher.example.com?"]),
-            ("x-forwarded-host", vec!["publisher.example.com#"]),
-            ("x-forwarded-host", vec!["@publisher.example.com"]),
-            ("x-forwarded-host", vec![" publisher.example.com"]),
-            ("x-forwarded-host", vec!["publisher.example.com "]),
-            ("x-forwarded-host", vec!["publisher.example.com:"]),
-            ("x-forwarded-host", vec!["publisher.example.com:0"]),
-            ("x-forwarded-host", vec!["publisher.example.com:65536"]),
-            ("x-forwarded-host", vec!["publisher.example.com:+443"]),
-            ("x-forwarded-proto", vec![]),
-            ("x-forwarded-proto", vec!["https", "https"]),
-            ("x-forwarded-proto", vec!["https, http"]),
-            ("x-forwarded-proto", vec![" https"]),
-            ("x-forwarded-proto", vec!["ftp"]),
+            (
+                "x-forwarded-host",
+                vec!["publisher.example.com/"],
+                ForwarderOutcome::InvalidField,
+            ),
+            (
+                "x-forwarded-host",
+                vec!["publisher.example.com?"],
+                ForwarderOutcome::InvalidField,
+            ),
+            (
+                "x-forwarded-host",
+                vec!["publisher.example.com#"],
+                ForwarderOutcome::InvalidField,
+            ),
+            (
+                "x-forwarded-host",
+                vec!["@publisher.example.com"],
+                ForwarderOutcome::InvalidField,
+            ),
+            (
+                "x-forwarded-host",
+                vec![" publisher.example.com"],
+                ForwarderOutcome::InvalidField,
+            ),
+            (
+                "x-forwarded-host",
+                vec!["publisher.example.com "],
+                ForwarderOutcome::InvalidField,
+            ),
+            (
+                "x-forwarded-host",
+                vec!["publisher.example.com:"],
+                ForwarderOutcome::InvalidField,
+            ),
+            (
+                "x-forwarded-host",
+                vec!["publisher.example.com:0"],
+                ForwarderOutcome::InvalidField,
+            ),
+            (
+                "x-forwarded-host",
+                vec!["publisher.example.com:65536"],
+                ForwarderOutcome::InvalidField,
+            ),
+            (
+                "x-forwarded-host",
+                vec!["publisher.example.com:+443"],
+                ForwarderOutcome::InvalidField,
+            ),
+            ("x-forwarded-proto", vec![], ForwarderOutcome::MissingField),
+            (
+                "x-forwarded-proto",
+                vec!["https", "https"],
+                ForwarderOutcome::RepeatedField,
+            ),
+            (
+                "x-forwarded-proto",
+                vec!["https, http"],
+                ForwarderOutcome::InvalidField,
+            ),
+            (
+                "x-forwarded-proto",
+                vec![" https"],
+                ForwarderOutcome::InvalidField,
+            ),
+            (
+                "x-forwarded-proto",
+                vec!["ftp"],
+                ForwarderOutcome::InvalidField,
+            ),
         ] {
             let mut request = request();
             request.headers_mut().remove(name);
-            for value in values {
+            for value in &values {
                 request
                     .headers_mut()
                     .append(name, HeaderValue::from_static(value));
@@ -341,6 +504,11 @@ mod tests {
             assert!(
                 public_origin(request.extensions()).is_none(),
                 "should reject invalid {name}"
+            );
+            assert_eq!(
+                forwarder_outcome(request.extensions()),
+                outcome,
+                "should name why {name} {values:?} was declined"
             );
             assert!(
                 !request.headers().contains_key(FORWARDER_AUTH_HEADER),
@@ -401,6 +569,11 @@ mod tests {
         assert!(
             public_origin(request.extensions()).is_none(),
             "should require explicit configuration"
+        );
+        assert_eq!(
+            forwarder_outcome(request.extensions()),
+            ForwarderOutcome::NoDecision,
+            "should report no decision without configuration"
         );
         assert!(
             !request.headers().contains_key(FORWARDER_AUTH_HEADER),

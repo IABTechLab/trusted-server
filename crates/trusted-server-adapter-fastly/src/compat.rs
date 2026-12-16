@@ -79,7 +79,7 @@ pub(crate) fn capture_fastly_forwarder(
     if valid {
         ForwarderPreparation::capture(&headers, settings)
     } else {
-        ForwarderPreparation::default()
+        ForwarderPreparation::unreadable_fields()
     }
 }
 

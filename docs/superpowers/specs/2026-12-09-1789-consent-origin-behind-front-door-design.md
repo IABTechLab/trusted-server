@@ -202,7 +202,9 @@ needed for the correction itself.
   to which origins pass. The origin probe already confirmed this incident,
   so the operational fix does not wait for this build. The log line makes
   the next misconfiguration visible, such as a duplicated forwarded header
-  or a wrong credential, which the probe can't explain.
+  or a wrong credential, which the probe can't explain. A forwarder outcome
+  tag, recorded when the forwarding decision is captured, names why the
+  forwarder declined.
 - Tests: Fastly router tests and a Viceroy scenario for the
   fronted-transport shape, with and without the forwarder.
 - Docs: a Fastly front-door section for public-origin forwarding, and a
@@ -284,7 +286,7 @@ selects an origin stays in one place.
 line:
 
 ```text
-same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://edge.publisher.example scheme_match=true authority_match=false
+same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://edge.publisher.example scheme_match=true authority_match=false forwarder=no_credential
 ```
 
 - `target`: `trusted_server::same_origin`; level `info`, which the Fastly
@@ -293,9 +295,15 @@ same-origin check rejects request path=/_ts/consent reason=authority_mismatch so
   `unresolved_request_origin`, `scheme_mismatch` or `authority_mismatch`.
   When both differ, the reason is `scheme_mismatch` and the two booleans
   carry the detail.
+- `forwarder`: why `[trusted_forwarder]` accepted or declined the
+  forwarding, as recorded by `ForwarderPreparation::capture`: `accepted`,
+  `no_credential`, `bad_credential`, `missing_field`, `repeated_field`,
+  `invalid_field` or `outside_publisher_domain`, and `-` without the
+  section. Every failure otherwise logs the same `source=ingress` line as a
+  front door that sends nothing.
 - `expected` comes from validated server-side sources only. The line never
-  includes the received `Origin`, cookies, body, forwarder credential or
-  client IP.
+  includes the received `Origin`, forwarded values, cookies, body, forwarder
+  credential or client IP.
 - `path` comes from the matched fixed route, either `/_ts/consent` or
   `/_ts/api/v1/ec`.
 
@@ -461,3 +469,11 @@ binary keeps the diagnostic, which is inert until a rejection.
     test keeps only the Host and URI fallback.
   - Declined: reusing the new fixture helpers in an existing, unrelated
     Fastly test. That refactor is outside this change.
+- Round 4, pull request review. Accepted and fixed:
+  - A missing, wrong or repeated credential, a missing, repeated or
+    malformed field, and a host outside `publisher.domain` all logged the
+    same `source=ingress` line as a front door that sends nothing. The
+    forwarding decision now records a `forwarder` outcome tag, and the
+    rejection line logs it.
+  - A host-only authority comparison passed every test. A non-default port
+    case now pins the port half.
