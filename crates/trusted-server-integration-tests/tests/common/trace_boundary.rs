@@ -621,19 +621,22 @@ fn check_policy_matrix(
         }
     }
     if matches!(runtime, TraceRuntime::Fastly) {
-        let response = raw_request(&authority, b"GET", "/_ts/trace/../../_ts/debug/ja4", b"");
-        assert_eq!(
-            response.status, 404,
-            "should preserve normalized-out disabled native JA4 behavior before ordinary auth"
-        );
-        assert!(
-            !response.headers.contains_key("content-security-policy"),
-            "should not relabel normalized-out native JA4 as a trace response"
-        );
-        assert!(
-            !response.headers.contains_key("set-cookie"),
-            "should not create diagnostics cookies for ordinary native shortcut"
-        );
+        for path in ["/_ts/debug/ja4", "/_ts/trace/../../_ts/debug/ja4"] {
+            let response = raw_request(&authority, b"GET", path, b"");
+            assert_eq!(
+                response.status,
+                if pattern.is_some() { 401 } else { 404 },
+                "should apply ordinary auth before the disabled JA4 route for {path}"
+            );
+            assert!(
+                !response.headers.contains_key("content-security-policy"),
+                "should not relabel {path} as a trace response"
+            );
+            assert!(
+                !response.headers.contains_key("set-cookie"),
+                "should not create diagnostics cookies for {path}"
+            );
+        }
     }
 }
 
