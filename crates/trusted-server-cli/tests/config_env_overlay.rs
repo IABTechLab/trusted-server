@@ -15,6 +15,7 @@ name = "trusted-server"
 
 [adapters.axum.adapter]
 crate = "crates/trusted-server-adapter-axum"
+manifest = "crates/trusted-server-adapter-axum/axum.toml"
 
 [adapters.axum.commands]
 build = "echo"
