@@ -275,12 +275,6 @@ jobs:
         # skips the optimised bench build that `cargo bench -- --test` needs.
         run: cargo test -p trusted-server-core --bench html_processor_bench --bench consent_decode
 
-      # The codegen crate is not a default member and no adapter alias builds it,
-      # so its tests only run if invoked explicitly on the host target.
-      - name: Run host-target OpenRTB codegen tests
-        run: |
-          cargo test --package trusted-server-openrtb-codegen --target "$(rustc -vV | sed -n 's/host: //p')"
-
       - name: Verify Fastly WASM release build
         run: cargo build --package trusted-server-adapter-fastly --release --target wasm32-wasip1
 

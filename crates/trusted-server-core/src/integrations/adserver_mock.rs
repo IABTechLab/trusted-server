@@ -591,7 +591,10 @@ pub fn register_providers(
 mod tests {
     use super::*;
     use crate::auction::context::ContextValue;
+    use crate::auction::formats::convert_to_openrtb_response;
+    use crate::auction::orchestrator::OrchestrationResult;
     use crate::auction::types::*;
+    use crate::test_support::tests::create_test_settings;
 
     fn create_test_auction_request() -> AuctionRequest {
         AuctionRequest {
@@ -751,6 +754,75 @@ mod tests {
             2
         );
         assert_eq!(mediation_req["ext"]["config"]["price_floor"], 1.00);
+    }
+
+    #[test]
+    fn openrtb_shared_types_preserves_empty_mediator_seat_and_valid_sibling() {
+        let provider = AdServerMockProvider::new(AdServerMockConfig::default());
+        let payload = json!({
+            "seatbid": [
+                {"seat": "", "bid": [{
+                    "id": "empty-seat-bid", "impid": "header-banner", "price": 3.5,
+                    "adm": "<div>Ad</div>", "w": 728, "h": 90
+                }]},
+                {"seat": "fictional-bidder", "bid": [{
+                    "id": "sibling-bid", "impid": "sibling-slot", "price": 2.5,
+                    "adm": "<div>Sibling</div>", "w": 728, "h": 90
+                }]}
+            ]
+        });
+        let admitted = provider.parse_mediation_response(&payload, 1, &BidIndex::new(), None);
+        assert_eq!(admitted.bids.len(), 2, "should retain both admitted bids");
+        assert!(
+            admitted.bids[0].bidder.is_empty(),
+            "should preserve admitted empty seat"
+        );
+        let result = OrchestrationResult {
+            provider_responses: vec![],
+            winning_bids: admitted
+                .bids
+                .iter()
+                .cloned()
+                .map(|bid| (bid.slot_id.clone(), bid))
+                .collect(),
+            mediator_response: Some(admitted),
+            total_time_ms: 1,
+            metadata: HashMap::new(),
+        };
+        let mut settings = create_test_settings();
+        settings.auction.sanitize_creatives = false;
+        settings.auction.rewrite_creatives = false;
+        settings.auction.rewrite_clicks = Some(false);
+        let response =
+            convert_to_openrtb_response(&result, &settings, &create_test_auction_request(), true)
+                .expect("should deliver admitted mediator winners");
+        let bytes = response
+            .into_body()
+            .into_bytes()
+            .expect("should read output");
+        let wire: Json = serde_json::from_slice(&bytes).expect("should decode output");
+        let seats = wire["seatbid"]
+            .as_array()
+            .expect("should retain seat population");
+        assert_eq!(seats.len(), 2, "should deliver both seeded winners");
+        for (bid_id, expected_seat) in [("empty-seat-bid", ""), ("sibling-bid", "fictional-bidder")]
+        {
+            let seat = seats
+                .iter()
+                .find(|seat| seat["bid"][0]["id"] == bid_id)
+                .expect("should retain seeded bid");
+            assert_eq!(
+                seat.get("seat"),
+                Some(&json!(expected_seat)),
+                "should preserve explicit seat presence"
+            );
+        }
+        let encoded = String::from_utf8(bytes.to_vec()).expect("should emit UTF-8 JSON");
+        assert_eq!(
+            encoded.matches("\"seat\":").count(),
+            2,
+            "should emit exactly one seat key per delivered seat"
+        );
     }
 
     #[test]

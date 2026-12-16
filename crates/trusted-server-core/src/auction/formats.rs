@@ -22,7 +22,7 @@ use crate::error::TrustedServerError;
 use crate::geo::GeoInfo;
 use crate::openrtb::{
     BidExt, BidTrustedServerExt, OpenRtbBid, OpenRtbResponse, ResponseExt, SeatBid, ToExt,
-    TraceResponseExt, to_openrtb_i32,
+    TraceResponseExt, bid_extension, to_openrtb_i32,
 };
 use crate::platform::RuntimeServices;
 use crate::response_privacy::enforce_terminal_private_cache_privacy;
@@ -475,26 +475,43 @@ pub(crate) fn convert_to_openrtb_response_with_trace(
             continue;
         };
 
+        let mut other = serde_json::Map::new();
+        if let Some(ad_id) = &bid.ad_id {
+            other.insert("adid".to_owned(), JsonValue::String(ad_id.clone()));
+        }
+        if let Some(domains) = bid.adomain.as_ref().filter(|domains| !domains.is_empty()) {
+            other.insert(
+                "adomain".to_owned(),
+                JsonValue::Array(domains.iter().cloned().map(JsonValue::String).collect()),
+            );
+        }
         let openrtb_bid = OpenRtbBid {
             id: bid
                 .bid_id
                 .clone()
-                .or_else(|| Some(format!("{}-{}", bid.bidder, slot_id))),
-            impid: Some(slot_id.to_string()),
-            price: Some(price),
+                .unwrap_or_else(|| format!("{}-{}", bid.bidder, slot_id)),
+            impid: slot_id.to_string(),
+            price,
             adm,
-            adid: bid.ad_id.clone(),
             crid: bid.creative_id.clone(),
             w: width,
             h: height,
-            adomain: bid.adomain.clone().unwrap_or_default(),
-            ext,
+            ext: ext.map(bid_extension),
+            other,
             ..Default::default()
         };
 
+        // Preserve the explicit empty seat admitted by the mediator. The shared
+        // model omits its typed empty string, so this emits the key once.
+        let seat_fields = if bid.bidder.is_empty() {
+            serde_json::Map::from_iter([("seat".to_owned(), JsonValue::String(String::new()))])
+        } else {
+            serde_json::Map::new()
+        };
         seatbids.push(SeatBid {
-            seat: Some(bid.bidder.clone()),
+            seat: bid.bidder.clone(),
             bid: vec![openrtb_bid],
+            other: seat_fields,
             ..Default::default()
         });
         delivery.delivered_winner_slots.insert(slot_id.clone());
@@ -524,7 +541,7 @@ pub(crate) fn convert_to_openrtb_response_with_trace(
     });
 
     let response_body = OpenRtbResponse {
-        id: Some(auction_request.id.to_string()),
+        id: auction_request.id.to_string(),
         seatbid: seatbids,
         ext: ResponseExt {
             trusted_server,
@@ -538,7 +555,8 @@ pub(crate) fn convert_to_openrtb_response_with_trace(
                 dropped_winner_reasons: delivery.dropped_winner_reasons.clone(),
             },
         }
-        .to_ext(),
+        .to_ext()
+        .map(JsonValue::Object),
         ..Default::default()
     };
 
@@ -1347,6 +1365,61 @@ mod tests {
             }),
             "should preserve full direct output, including omitted currency and existing output ID fallback"
         );
+    }
+
+    #[test]
+    fn openrtb_shared_types_direct_response_preserves_optional_ad_fields_and_notification_policy() {
+        let mut settings = make_settings();
+        settings.auction.sanitize_creatives = false;
+        settings.auction.rewrite_creatives = false;
+        settings.auction.rewrite_clicks = Some(false);
+        let auction_request = make_auction_request();
+        for ad_id in [None, Some(String::new()), Some("ad-1".to_owned())] {
+            for domains in [
+                None,
+                Some(vec![]),
+                Some(vec!["advertiser.example.com".to_owned()]),
+            ] {
+                let mut bid = make_bid("div-gpt-top", "fictional-bidder", Some(2.75));
+                bid.ad_id = ad_id.clone();
+                bid.adomain = domains.clone();
+                bid.nurl = Some("https://notify.example.com/win".to_owned());
+                bid.burl = Some("https://notify.example.com/bill".to_owned());
+                let result = make_result(bid);
+                let response =
+                    convert_to_openrtb_response(&result, &settings, &auction_request, true)
+                        .expect("should convert populated direct response");
+                let wire = response_json(response);
+                let bids = wire["seatbid"][0]["bid"]
+                    .as_array()
+                    .expect("should retain bid population");
+                assert_eq!(bids.len(), 1, "should deliver seeded winner");
+                let delivered = &bids[0];
+                assert_eq!(
+                    delivered.get("adid"),
+                    ad_id
+                        .as_ref()
+                        .map(|value| JsonValue::String(value.clone()))
+                        .as_ref(),
+                    "should preserve absent and explicit ad IDs"
+                );
+                let expected_domains = domains
+                    .as_ref()
+                    .filter(|domains| !domains.is_empty())
+                    .map(|domains| json!(domains));
+                assert_eq!(
+                    delivered.get("adomain"),
+                    expected_domains.as_ref(),
+                    "should omit absent and empty advertiser domains"
+                );
+                for notification in ["nurl", "burl", "lurl"] {
+                    assert!(
+                        delivered.get(notification).is_none(),
+                        "should retain direct-output notification policy"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
