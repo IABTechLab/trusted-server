@@ -297,15 +297,16 @@ pub struct ProxyRequestConfig<'a> {
     /// Domains allowed for the initial request and any redirects.
     ///
     /// **Open mode** (`&[]`): every host is permitted except an IP literal that is not
-    /// publicly routable; see [`is_proxy_host_permitted`]. Most integration proxies pass
+    /// publicly routable; see `is_proxy_host_permitted`. Most integration proxies pass
     /// `&[]` because their target URLs originate from operator-controlled configuration
     /// (e.g. `trusted-server.toml` integration settings) and are therefore trusted at
     /// operator setup time rather than at request time.
     ///
     /// **Restricted mode** (non-empty slice): only hosts matching a listed pattern are
-    /// permitted. First-party creative proxying and managed static-asset proxies pass
-    /// `&settings.proxy.allowed_domains` because they follow redirect chains that must
-    /// stay constrained to operator-approved hosts.
+    /// permitted. First-party creative proxying and the Prebid bundle pass
+    /// `&settings.proxy.allowed_domains`, and Google Tag Manager passes its own fixed
+    /// list, because they follow redirect chains that must stay constrained to approved
+    /// hosts.
     pub allowed_domains: &'a [String],
     /// Require the initial target and every followed redirect hop to use HTTPS.
     pub require_https: bool,
@@ -854,7 +855,7 @@ const MAX_REDIRECTS: usize = 4;
 /// - [`TrustedServerError::Forbidden`] if HTTPS is required and the target or a
 ///   redirect is not HTTPS
 /// - [`TrustedServerError::AllowlistViolation`] if the target or a redirect leaves
-///   `allowed_domains`
+///   `allowed_domains`, or, when it is empty, is a non-public IP literal
 pub async fn proxy_request(
     settings: &Settings,
     req: Request<EdgeBody>,
@@ -1003,7 +1004,7 @@ async fn proxy_request_with_mode(
 /// Returns [`TrustedServerError::Proxy`] for another scheme or a missing host,
 /// [`TrustedServerError::Forbidden`] for a non-HTTPS target that must be HTTPS,
 /// and [`TrustedServerError::AllowlistViolation`] for a host outside
-/// `allowed_domains`.
+/// `allowed_domains`, or, when it is empty, a non-public IP literal.
 fn check_proxy_target(
     target: &url::Url,
     allowed_domains: &[String],
@@ -1574,10 +1575,12 @@ fn upsert_ec_query_param(url: &mut url::Url, ec_id: &str) {
     url.set_query(Some(&serializer.finish()));
 }
 
-/// Returns `true` when `host` is permitted by the proxy host policy.
+/// Returns `true` when `host` matches `allowed_domains`, or the list is empty.
 ///
-/// When `allowed_domains` is empty every host is permitted (open mode).
-/// When non-empty the host must match at least one pattern via the proxy's host matcher.
+/// When `allowed_domains` is empty every host matches. When non-empty the host
+/// must match at least one pattern via the proxy's host matcher. Proxy fetches
+/// and signing use [`is_proxy_host_permitted`], which also refuses a non-public
+/// IP literal when the list is empty.
 ///
 pub(crate) fn is_host_permitted<S: AsRef<str>>(allowed_domains: &[S], host: &str) -> bool {
     allowed_domains.is_empty()
@@ -1833,8 +1836,8 @@ pub async fn handle_first_party_click(
 /// [`read_request_body`]), JSON parsing fails, the URL cannot be parsed, the URL uses an
 /// unsupported scheme, the URL lacks a host, the host is declined by
 /// `rewrite.exclude_domains` or `rewrite.include_domains`, the host violates
-/// `proxy.allowed_domains`, or request metadata needed to determine the scheme
-/// contains a malformed host.
+/// `proxy.allowed_domains` (or, when it is empty, is a non-public IP literal), or
+/// request metadata needed to determine the scheme contains a malformed host.
 pub async fn handle_first_party_proxy_sign(
     settings: &Settings,
     _services: &RuntimeServices,

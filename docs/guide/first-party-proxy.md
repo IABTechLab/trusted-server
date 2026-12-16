@@ -426,8 +426,8 @@ An empty or omitted `proxy.identity_endpoints` grants no EC disclosure. Images,
 CSS, scripts, and iframe HTML receive no automatic EC merely because they are
 proxied. File extensions and pixel detection do not grant identity. Fetch
 permission remains separate: empty `allowed_domains` permits valid hosts other
-than non-public IP literals, while
-empty `identity_endpoints` denies identity everywhere.
+than non-public IP literals, while empty `identity_endpoints` denies identity
+everywhere.
 
 Configure only reviewed HTTPS origin/path destinations:
 

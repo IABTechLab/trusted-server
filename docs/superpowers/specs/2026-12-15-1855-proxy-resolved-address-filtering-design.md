@@ -44,10 +44,10 @@ platform facts behind each adapter row, and the requirement handed to EdgeZero.
 
 ## Problem
 
-`is_proxy_host_permitted` (`crates/trusted-server-core/src/proxy.rs:1596`)
+`is_proxy_host_permitted` (`crates/trusted-server-core/src/proxy.rs:1599`)
 refuses an IP-literal host that is not publicly routable when the host list it
 is given is empty. `is_non_public_ip_literal` and
-`is_non_public_ipv4` (`proxy.rs:1613-1643`) define the refused set:
+`is_non_public_ipv4` (`proxy.rs:1616-1646`) define the refused set:
 
 - IPv4: loopback (`127.0.0.0/8`), private (`10.0.0.0/8`, `172.16.0.0/12`,
   `192.168.0.0/16`), link-local (`169.254.0.0/16`), unspecified, broadcast,
@@ -103,10 +103,10 @@ IP-literal check, through `is_proxy_host_permitted`:
 | Surface                            | Check today                                                                     | Fetch that needs the option      |
 | ---------------------------------- | ------------------------------------------------------------------------------- | -------------------------------- |
 | `/first-party/proxy` initial fetch | `CreativeHops::apply` → `CompiledProxyPolicy::evaluate` (`proxy_policy.rs:280`) | Initial creative-mode request    |
-| `/first-party/proxy` redirect hops | `CreativeHops::apply` from the redirect policy (`proxy.rs:1208`)                | Every followed hop               |
-| `/first-party/sign`                | `proxy.rs:1920`, before minting                                                 | None; signing does not fetch     |
-| Integration proxies, initial fetch | `check_proxy_target` (`proxy.rs:1035`)                                          | Initial integration-mode request |
-| Integration proxies, redirect hops | Redirect policy (`proxy.rs:1174`)                                               | Every followed hop (Testlight)   |
+| `/first-party/proxy` redirect hops | `CreativeHops::apply` from the redirect policy (`proxy.rs:1209`)                | Every followed hop               |
+| `/first-party/sign`                | `proxy.rs:1923`, before minting                                                 | None; signing does not fetch     |
+| Integration proxies, initial fetch | `check_proxy_target` (`proxy.rs:1036`)                                          | Initial integration-mode request |
+| Integration proxies, redirect hops | Redirect policy (`proxy.rs:1175`)                                               | Every followed hop (Testlight)   |
 
 Integration-mode callers of `proxy_request` take their initial target from
 operator configuration. Which of them run in open mode, and so reach the
@@ -146,10 +146,9 @@ list a request passes is non-empty, every fetched host, including each redirect
 hop, is a name the operator chose to trust, and so is whoever controls its DNS:
 the operator for its own hosts, a vendor for a creative CDN, Google for Google
 Tag Manager's fixed hosts. That holds for `/first-party/proxy`, the Prebid
-bundle and Google Tag Manager. Testlight
-passes an empty list, so its hops stay in open mode whatever
-`proxy.allowed_domains` holds, and are covered by the EdgeZero option, not by
-the allowlist.
+bundle and Google Tag Manager. Testlight passes an empty list, so its hops stay
+in open mode whatever `proxy.allowed_domains` holds, and are covered by the
+EdgeZero option, not by the allowlist.
 
 ## Adapter facts
 
@@ -176,8 +175,7 @@ the resolved address, so the EdgeZero Spin adapter cannot filter it. The Spin
 host can: the runtime-config table `[outbound_networking]` accepts
 `block_networks`, a list of CIDRs or the word `private`, checked against the
 resolved socket address before connecting. It was added in Spin v3.3.0 and is
-present at the pinned v4.1.0 (in the Spin repository,
-`spinframework/spin`, at
+present at the pinned v4.1.0 (in the Spin repository, `spinframework/spin`, at
 `crates/factor-outbound-networking/src/runtime_config/spin.rs`). It is a
 host-wide setting, so it also blocks configured private origins, and `private`
 means "not globally routable", a wider set than Trusted Server's. Spin operators
@@ -189,16 +187,14 @@ URL host (`crates/edgezero-adapter-fastly/src/outbound.rs:666-680` at
 `cfcbfd2`) with no address check. Fastly's
 [backend documentation](https://www.fastly.com/documentation/guides/integrations/non-fastly-services/developer-guide-backends/)
 does not say whether a dynamic backend may target a private or loopback
-address. Either way the
-connection leaves Fastly's network, which does not contain the operator's
-internal services. This stays unknown until Fastly confirms it.
+address. Either way the connection leaves Fastly's network, which does not
+contain the operator's internal services. This stays unknown until Fastly confirms it.
 
 **Cloudflare.** Cloudflare's
 [Workers known issues](https://developers.cloudflare.com/workers/platform/known-issues/)
 page says Workers subrequests can only be made to URLs, not to IP addresses
 directly. It does not say what happens to a name that resolves to a private
-address. The connection leaves Cloudflare's network,
-not the operator's. This stays unknown until Cloudflare confirms it.
+address. The connection leaves Cloudflare's network, not the operator's. This stays unknown until Cloudflare confirms it.
 
 The decision therefore asks EdgeZero only for the Axum client, documents the
 Spin host setting, and records Fastly and Cloudflare as platform behavior
