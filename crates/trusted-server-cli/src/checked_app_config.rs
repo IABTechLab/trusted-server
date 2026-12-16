@@ -75,7 +75,8 @@ pub(crate) enum AdapterSupport {
     /// Runs identity providers but presents no client certificates:
     /// [`NoMtlsAppConfig`].
     ProvidersOnly,
-    /// Presents auction client certificates only.
+    /// Presents auction client certificates without running identity providers.
+    /// Uses [`MtlsOnlyAppConfig`].
     MtlsOnly,
     /// Runs neither: [`ProviderlessAppConfig`].
     Neither,

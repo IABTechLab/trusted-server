@@ -374,7 +374,6 @@ fn text_binding(name: &str, value: &str) -> String {
 
 /// Inputs for one workerd config.
 struct WorkerSetup<'a> {
-    port: u16,
     certificates: &'a Certificates,
     config_binding: String,
     protected_origin: String,
@@ -458,13 +457,12 @@ fn worker_config(setup: &WorkerSetup<'_>) -> String {
          (name = \"internet\", network = (allow = [\"local\"], tlsOptions = (trustedCertificates = [{ca}]))),\n\
          {identities}\n\
          ],\n\
-         sockets = [(name = \"http\", address = \"127.0.0.1:{port}\", http = (), service = \"fixture\")]\n\
+         sockets = [(name = \"http\", address = \"127.0.0.1:0\", http = (), service = \"fixture\")]\n\
          );\n",
         date = capnp_text(compatibility_date),
         bindings = bindings.join(",\n"),
         ca = capnp_text(&setup.certificates.ca_pem),
         identities = identities.join(",\n"),
-        port = setup.port,
     )
 }
 
@@ -523,12 +521,11 @@ struct Worker {
     child: Child,
     workspace: tempfile::TempDir,
     stderr: Arc<Mutex<String>>,
-    base_url: String,
 }
 
 impl Worker {
-    /// Writes the workspace and starts workerd on it, returning once `/ready` answers.
-    fn start(setup: &WorkerSetup<'_>) -> Self {
+    /// Starts workerd and returns its URL once `/ready` answers.
+    fn start(setup: &WorkerSetup<'_>) -> (Self, String) {
         watch_interrupts();
         let workspace = tempfile::Builder::new()
             .prefix("ts-worker-mtls-")
@@ -547,11 +544,14 @@ impl Worker {
             .expect("should write the workerd config");
 
         let workerd = workerd_path();
+        let mut running_workers = RUNNING_WORKERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let spawned = Command::new(&workerd)
-            .args(["serve", "worker.capnp"])
+            .args(["serve", "worker.capnp", "--control-fd=1"])
             .current_dir(workspace.path())
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn();
         assert!(
@@ -560,10 +560,8 @@ impl Worker {
             workerd.display()
         );
         let mut child = spawned.expect("should have started workerd");
-        RUNNING_WORKERS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((child.id(), workspace.path().to_path_buf()));
+        running_workers.push((child.id(), workspace.path().to_path_buf()));
+        drop(running_workers);
         let stderr = Arc::new(Mutex::new(String::new()));
         if let Some(pipe) = child.stderr.take() {
             let collected = Arc::clone(&stderr);
@@ -579,10 +577,46 @@ impl Worker {
             child,
             workspace,
             stderr,
-            base_url: format!("http://127.0.0.1:{}", setup.port),
         };
-        worker.wait_until_ready();
-        worker
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let port = worker.listen_port(deadline);
+        let base_url = format!("http://127.0.0.1:{port}");
+        worker.wait_until_ready(&base_url, deadline);
+        (worker, base_url)
+    }
+
+    /// Reads workerd's control message for the socket it bound on port zero.
+    fn listen_port(&mut self, deadline: Instant) -> u16 {
+        let stdout = self
+            .child
+            .stdout
+            .take()
+            .expect("should pipe workerd control output");
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let line = BufReader::new(stdout).lines().next().transpose();
+            let _ = sender.send(line);
+        });
+
+        let message = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        assert!(
+            matches!(message, Ok(Ok(Some(_)))),
+            "should receive the workerd listen event: {message:?}\nworkerd stderr:\n{}",
+            self.stderr()
+        );
+        let line = message
+            .expect("should receive the workerd output reader result")
+            .expect("should read the workerd control output")
+            .expect("should have a workerd control message");
+        let event: serde_json::Value =
+            serde_json::from_str(&line).expect("should parse the workerd listen event");
+        assert_eq!(event["event"], "listen", "should report a listen event");
+        assert_eq!(event["socket"], "http", "should report the HTTP socket");
+        event["port"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port != 0)
+            .expect("should report a nonzero HTTP port")
     }
 
     /// Polls `/ready` until it answers `200`.
@@ -590,9 +624,8 @@ impl Worker {
     /// # Panics
     ///
     /// Panics with workerd's stderr if it exits or is not ready within 30 seconds.
-    fn wait_until_ready(&mut self) {
+    fn wait_until_ready(&mut self, base_url: &str, deadline: Instant) {
         let client = reqwest::blocking::Client::new();
-        let deadline = Instant::now() + Duration::from_secs(30);
         let mut ready = false;
         while !ready && Instant::now() < deadline {
             let exited = self.child.try_wait().ok().flatten();
@@ -602,7 +635,7 @@ impl Worker {
                 self.stderr()
             );
             match client
-                .get(format!("{}/ready", self.base_url))
+                .get(format!("{base_url}/ready"))
                 .timeout(Duration::from_millis(500))
                 .send()
             {
@@ -674,12 +707,7 @@ fn run_case(slot: &str, control: Control) {
         slot,
     )
     .expect("should build the Cloudflare mTLS auction config");
-    let port = TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|listener| listener.local_addr())
-        .expect("should reserve a workerd port")
-        .port();
-    let worker = Worker::start(&WorkerSetup {
-        port,
+    let (worker, base_url) = Worker::start(&WorkerSetup {
         certificates: &certificates,
         config_binding: serde_json::json!({ CONFIG_BLOB_KEY: envelope }).to_string(),
         protected_origin: protected.origin(),
@@ -688,7 +716,7 @@ fn run_case(slot: &str, control: Control) {
         control,
     });
 
-    let response = post_auction(&worker.base_url);
+    let response = post_auction(&base_url);
 
     let expected_winner = if control == Control::Present {
         PROTECTED_SEAT

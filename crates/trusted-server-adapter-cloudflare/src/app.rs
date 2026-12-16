@@ -866,6 +866,22 @@ mod tests {
     }
 
     #[test]
+    fn assembled_app_declares_both_auction_client_identity_slots() {
+        let app = App::build::<TrustedServerApp>(edgezero_adapter_cloudflare::CLOUDFLARE_PLATFORM)
+            .expect("should assemble the Cloudflare app");
+
+        for slot in trusted_server_core::auction::plan::MtlsSlot::ALL {
+            let name = edgezero_core::outbound::ClientIdentityName::new(slot.identity_name())
+                .expect("should accept the identity name");
+            assert!(
+                app.client_identity_policy().identity(&name).is_some(),
+                "should attach the manifest's {} identity to the assembled app",
+                slot.identity_name()
+            );
+        }
+    }
+
+    #[test]
     fn http_mtls_auction_provider_fails_startup() {
         let mut settings = aps_profile_settings();
         let (id, mut provider) =
