@@ -7326,6 +7326,7 @@ dependencies = [
  "derive_more",
  "ed25519-dalek",
  "edgezero-core",
+ "encoding_rs",
  "error-stack",
  "flate2",
  "futures",

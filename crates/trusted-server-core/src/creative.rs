@@ -77,7 +77,9 @@ use crate::http_util::compute_encrypted_sha256_token;
 use crate::settings::Settings;
 use crate::streaming_processor::StreamProcessor;
 use crate::tsjs;
+use encoding_rs::{Encoding, WINDOWS_1252};
 use lol_html::{HtmlRewriter, Settings as HtmlSettings, element, html_content::ContentType, text};
+use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::io;
 
@@ -1589,6 +1591,19 @@ fn rewrite_creative_html_impl(
     rewritten
 }
 
+/// Honor a recognized declaration even when the bytes also form valid UTF-8.
+/// Without one, keep UTF-8 intact and fall back to Windows-1252 for legacy bodies.
+fn decode_proxied_body<'a>(bytes: &'a [u8], encoding: Option<&'static Encoding>) -> Cow<'a, str> {
+    if let Some(encoding) = encoding {
+        return encoding.decode_with_bom_removal(bytes).0;
+    }
+
+    match str::from_utf8(bytes) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => WINDOWS_1252.decode_without_bom_handling(bytes).0,
+    }
+}
+
 /// Buffering processor for HTML that a proxy request without streaming fetches,
 /// such as `/first-party/proxy`, that rewrites asset and click-through URLs to
 /// first-party endpoints.
@@ -1601,6 +1616,7 @@ fn rewrite_creative_html_impl(
 /// callers, such as the Google Tag Manager integration.
 pub struct CreativeHtmlProcessor<'a> {
     settings: &'a Settings,
+    encoding: Option<&'static Encoding>,
     buffer: Vec<u8>,
 }
 
@@ -1608,8 +1624,16 @@ impl<'a> CreativeHtmlProcessor<'a> {
     /// Create a new HTML processor with the given settings.
     #[must_use]
     pub fn new(settings: &'a Settings) -> Self {
+        Self::with_encoding(settings, None)
+    }
+
+    pub(crate) fn with_encoding(
+        settings: &'a Settings,
+        encoding: Option<&'static Encoding>,
+    ) -> Self {
         Self {
             settings,
+            encoding,
             buffer: Vec::new(),
         }
     }
@@ -1625,8 +1649,8 @@ impl StreamProcessor for CreativeHtmlProcessor<'_> {
         self.buffer.extend_from_slice(chunk);
 
         if is_last {
-            let markup = String::from_utf8(std::mem::take(&mut self.buffer))
-                .map_err(|e| io::Error::other(format!("Invalid UTF-8 in HTML: {e}")))?;
+            let bytes = std::mem::take(&mut self.buffer);
+            let markup = decode_proxied_body(&bytes, self.encoding);
 
             let rewritten = rewrite_proxied_html(self.settings, &markup);
             Ok(rewritten.into_bytes())
@@ -1649,6 +1673,7 @@ impl StreamProcessor for CreativeHtmlProcessor<'_> {
 /// Google Tag Manager integration.
 pub struct CreativeCssProcessor<'a> {
     settings: &'a Settings,
+    encoding: Option<&'static Encoding>,
     buffer: Vec<u8>,
 }
 
@@ -1656,8 +1681,16 @@ impl<'a> CreativeCssProcessor<'a> {
     /// Create a new CSS processor with the given settings.
     #[must_use]
     pub fn new(settings: &'a Settings) -> Self {
+        Self::with_encoding(settings, None)
+    }
+
+    pub(crate) fn with_encoding(
+        settings: &'a Settings,
+        encoding: Option<&'static Encoding>,
+    ) -> Self {
         Self {
             settings,
+            encoding,
             buffer: Vec::new(),
         }
     }
@@ -1673,8 +1706,8 @@ impl StreamProcessor for CreativeCssProcessor<'_> {
         self.buffer.extend_from_slice(chunk);
 
         if is_last {
-            let css = String::from_utf8(std::mem::take(&mut self.buffer))
-                .map_err(|e| io::Error::other(format!("Invalid UTF-8 in CSS: {e}")))?;
+            let bytes = std::mem::take(&mut self.buffer);
+            let css = decode_proxied_body(&bytes, self.encoding);
 
             let rewritten = rewrite_css_body(self.settings, &css).map_err(io::Error::other)?;
             Ok(rewritten.into_bytes())
