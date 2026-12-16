@@ -502,6 +502,8 @@ fn all_explicit_routes_are_registered() {
     let expected: &[(&str, &str)] = &[
         ("GET", "/.well-known/trusted-server.json"),
         ("POST", "/verify-signature"),
+        ("GET", "/_ts/set-tester"),
+        ("GET", "/_ts/clear-tester"),
         ("POST", "/_ts/admin/keys/rotate"),
         ("POST", "/_ts/admin/keys/deactivate"),
         ("GET", "/_ts/admin/ec"),

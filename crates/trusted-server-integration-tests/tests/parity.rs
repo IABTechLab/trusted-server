@@ -808,6 +808,98 @@ async fn spin_auction_ignores_spoofed_forwarded_headers() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tester_cookie_enabled_parity() {
+    check_tester_cookie_routes(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tester_cookie_disabled_parity() {
+    check_tester_cookie_routes(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tester_cookie_post_keeps_local_fallback() {
+    let mut settings = test_settings();
+    settings.tester_cookie.enabled = true;
+    for adapter in [Adapter::Axum, Adapter::Cloudflare, Adapter::Spin] {
+        for path in ["/_ts/set-tester", "/_ts/clear-tester"] {
+            let (status, headers, _) =
+                send_with(adapter, settings.clone(), "POST", path, &[], None).await;
+            assert_eq!(status, 404, "POST {path} should keep the local 404");
+            assert!(
+                !headers.contains_key("set-cookie"),
+                "POST {path} should not change the tester cookie"
+            );
+        }
+    }
+}
+
+async fn check_tester_cookie_routes(enabled: bool) {
+    let mut settings = test_settings();
+    settings.tester_cookie.enabled = enabled;
+    settings.tester_cookie.max_age_seconds = 3600;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("should build the test HTTP client");
+
+    for (name, adapter) in [
+        ("Axum", Adapter::Axum),
+        ("Cloudflare", Adapter::Cloudflare),
+        ("Spin", Adapter::Spin),
+    ] {
+        let outbound = ScriptedHttpClient::forbidding();
+        let server = serve(adapter.app(settings.clone(), outbound.http_client())).await;
+        for (path, expected_cookie) in [
+            (
+                "/_ts/set-tester",
+                "ts-tester=true; Domain=.test-publisher.example.com; Path=/; Secure; SameSite=Lax; Max-Age=3600",
+            ),
+            (
+                "/_ts/clear-tester",
+                "ts-tester=; Domain=.test-publisher.example.com; Path=/; Secure; SameSite=Lax; Max-Age=0",
+            ),
+        ] {
+            let response = client
+                .get(format!("http://{}{path}", server.address()))
+                .send()
+                .await
+                .expect("should answer the tester request");
+            let label = format!("{name} GET {path}");
+            let headers = response.headers();
+            if enabled {
+                assert_eq!(response.status(), 204, "{label} should answer 204");
+                assert_eq!(
+                    headers["set-cookie"], expected_cookie,
+                    "{label} should set or expire the configured tester cookie"
+                );
+                assert_eq!(
+                    headers["cache-control"], "no-store, private",
+                    "{label} should prevent caching"
+                );
+            } else {
+                assert_eq!(response.status(), 404, "{label} should answer 404");
+                assert!(
+                    !headers.contains_key("set-cookie"),
+                    "{label} should not set a cookie"
+                );
+            }
+            let body = response
+                .bytes()
+                .await
+                .expect("should read the response body");
+            assert!(body.is_empty(), "{label} should return an empty body");
+        }
+        server
+            .shutdown()
+            .await
+            .expect("should stop the test server");
+        outbound.assert_no_requests();
+    }
+}
+
 const TURNED_OFF_REQUESTS: &[(&str, &str)] = &[
     ("GET", "/first-party/proxy"),
     ("GET", "/first-party/sign"),
