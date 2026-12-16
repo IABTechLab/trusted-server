@@ -535,7 +535,7 @@ describe('GPP API capture', () => {
     expect(onConsent).toHaveBeenCalledOnce();
   });
 
-  it('reports no API without throwing while the __gpp accessor throws', () => {
+  it('keeps answering for the captured API while the __gpp accessor throws', () => {
     target.__gpp = cmp().api;
     capture.start();
     Object.defineProperty(target, '__gpp', {
@@ -546,7 +546,19 @@ describe('GPP API capture', () => {
     });
 
     expect(() => capture.hasApi(), 'should not throw from an unreadable accessor').not.toThrow();
-    expect(capture.hasApi(), 'should report no readable API').toBe(false);
+    expect(capture.hasApi(), 'should keep answering for the captured API').toBe(true);
+  });
+
+  it('reports no API when an accessor that throws hid every API', () => {
+    Object.defineProperty(target, '__gpp', {
+      configurable: true,
+      get() {
+        throw new Error('synthetic unreadable accessor');
+      },
+    });
+    capture.start();
+
+    expect(capture.hasApi(), 'should report no API without a captured one').toBe(false);
   });
 
   it('passes the CMP parsed sections through from API 1.0 getGPPData', () => {

@@ -99,7 +99,9 @@ export class GppConsentCapture {
   }
 
   hasApi(): boolean {
-    return typeof this.readApi()?.value === 'function';
+    // An unreadable accessor is no change: keep answering for the captured API.
+    const current = this.readApi();
+    return typeof (current ? current.value : this.api) === 'function';
   }
 
   /** Discovers replacement APIs; lifecycle callers may retry an inactive capture. */
