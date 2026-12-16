@@ -140,9 +140,8 @@ pub async fn prepare_consent_update(
     }
     let mut cookies = Vec::new();
     for header in parts.headers.get_all(header::COOKIE) {
-        let value = header
-            .to_str()
-            .map_err(|_| response(StatusCode::BAD_REQUEST))?;
+        let value = crate::cookies::cookie_field_text(header)
+            .ok_or_else(|| response(StatusCode::BAD_REQUEST))?;
         for pair in value
             .split(';')
             .map(str::trim)
@@ -477,6 +476,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn consent_post_rejects_invalid_utf8_in_a_later_cookie_field() {
+        let mut req = request(Method::POST, Some("https://publisher.example"), snapshot());
+        req.headers_mut()
+            .append(header::COOKIE, HeaderValue::from_static("other=1"));
+        req.headers_mut().append(
+            header::COOKIE,
+            HeaderValue::from_bytes(b"city=\xff").expect("should build opaque field"),
+        );
+
+        let response = prepare_consent_update(&noop_services(), req)
+            .await
+            .expect_err("should reject malformed Cookie field");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn real_opt_out_snapshot_tombstones_the_existing_row_despite_later_grant_cookies() {
         // Synthetic protocol fixtures only, never visitor consent or identities.
         const OPT_OUT: &str = "DBABRg~BVVVVVVVVWA.AA";
@@ -521,7 +536,11 @@ mod tests {
                 "gppString": OPT_OUT, "applicableSections": [9]
             }),
         );
-        req.headers_mut().insert(
+        req.headers_mut().append(
+            header::COOKIE,
+            HeaderValue::from_str("city=Zürich").expect("should build UTF-8 field"),
+        );
+        req.headers_mut().append(
             header::COOKIE,
             HeaderValue::from_str(&format!("ts-ec={id}; __gpp={GPP}; __gpp_sid=7"))
                 .expect("should build the fixture cookie header"),
@@ -555,6 +574,16 @@ mod tests {
             response.status(),
             StatusCode::NO_CONTENT,
             "should acknowledge the persisted withdrawal"
+        );
+        assert!(
+            response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|value| value.to_str().is_ok_and(
+                    |cookie| cookie.starts_with("ts-ec=;") && cookie.contains("Max-Age=0")
+                )),
+            "should expire the held EC cookie"
         );
         assert!(
             !graph

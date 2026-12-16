@@ -94,7 +94,7 @@ use http::Request;
 
 use crate::consent::{self as consent_mod, ConsentContext, ConsentPipelineInput};
 use crate::constants::{COOKIE_TS_EC, COOKIE_TS_EC_PULL_COMPLETE, COOKIE_TS_EIDS_MIRROR};
-use crate::cookies::handle_request_cookies;
+use crate::cookies::{cookie_value_all_fields, handle_request_cookies};
 use crate::ec::cookies::ec_id_has_only_allowed_chars;
 use crate::error::TrustedServerError;
 use crate::geo::GeoInfo;
@@ -210,20 +210,7 @@ struct RequestEc {
     jar: Option<CookieJar>,
 }
 
-/// Returns the value of the first cookie named `name` across every Cookie
-/// header field of `req`.
-fn find_cookie_in_any_field(req: &Request<EdgeBody>, name: &str) -> Option<String> {
-    req.headers()
-        .get_all(http::header::COOKIE)
-        .iter()
-        .filter_map(crate::cookies::cookie_field_text)
-        .flat_map(cookie::Cookie::split_parse)
-        .filter_map(Result::ok)
-        .find(|cookie| cookie.name() == name)
-        .map(|cookie| cookie.value().to_owned())
-}
-
-/// Parses EC identity from request cookies in a single pass.
+/// Parses EC identity from request cookies.
 ///
 /// # Errors
 ///
@@ -235,11 +222,11 @@ fn parse_ec_from_request(req: &Request<EdgeBody>) -> Result<RequestEc, Report<Tr
         .and_then(|j| j.get(COOKIE_TS_EC))
         .map(cookie::Cookie::value)
         .and_then(|value| request_ec_id_if_allowed(value, "ts-ec cookie"));
-    // Browsers may split cookies across several Cookie fields, and the jar
-    // holds only the first, so every field is searched: a mirror or retired
-    // marker missed here would not be expired.
-    let pull_marker_present = find_cookie_in_any_field(req, COOKIE_TS_EC_PULL_COMPLETE).is_some();
-    let mirror_cookie = find_cookie_in_any_field(req, COOKIE_TS_EIDS_MIRROR);
+    let pull_marker_present = jar
+        .as_ref()
+        .is_some_and(|jar| jar.get(COOKIE_TS_EC_PULL_COMPLETE).is_some());
+    // Preserve the mirror's first-match behavior, unlike the last-wins jar.
+    let mirror_cookie = cookie_value_all_fields(req, COOKIE_TS_EIDS_MIRROR).map(str::to_owned);
 
     Ok(RequestEc {
         cookie_ec,
@@ -1247,6 +1234,37 @@ mod tests {
             Some("m-1"),
             "should capture the mirror from a later Cookie field"
         );
+    }
+
+    #[test]
+    fn split_cookie_fields_resolve_the_same_identity_and_consent_as_one_field() {
+        let settings = create_test_settings();
+        let id = valid_ec_id("b", "CkEc01");
+        let stale = valid_ec_id("a", "CkEc02");
+        let last = format!("ts-ec={id}; __gpp=DBABLA~BVQqAAAAAgA.QA; __gpp_sid=7");
+        for first in [
+            "city=Zürich".to_owned(),
+            format!("ts-ec={stale}; __gpp_sid=9"),
+        ] {
+            for req in [
+                create_test_request(&[("cookie", &first), ("cookie", &last)]),
+                create_test_request(&[("cookie", &format!("{first}; {last}"))]),
+            ] {
+                let ec = EcContext::read_from_request(&settings, &req, &noop_services())
+                    .expect("should read EC context");
+                assert_eq!(ec.ec_value(), Some(id.as_str()), "should keep the last EC");
+                assert_eq!(
+                    ec.consent().raw_gpp_string.as_deref(),
+                    Some("DBABLA~BVQqAAAAAgA.QA"),
+                    "should read consent from the later field"
+                );
+                assert_eq!(
+                    ec.consent().applicable_sections.as_deref(),
+                    Some([7].as_slice()),
+                    "should keep the last section list"
+                );
+            }
+        }
     }
 
     #[test]

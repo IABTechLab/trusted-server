@@ -73,16 +73,17 @@ pub(crate) fn tcf_consent_cookie(jar: &CookieJar) -> Option<&Cookie<'static>> {
 ///
 /// Returns an empty jar if the cookie string is unparseable.
 /// Individual invalid cookies are skipped rather than failing the entire parse.
+#[must_use]
 pub fn parse_cookies_to_jar(s: &str) -> CookieJar {
-    let cookie_str = s.trim().to_owned();
     let mut jar = CookieJar::new();
-    let cookies = Cookie::split_parse(cookie_str).filter_map(Result::ok);
-
-    for cookie in cookies {
-        jar.add_original(cookie);
-    }
-
+    add_cookie_field(&mut jar, s);
     jar
+}
+
+fn add_cookie_field(jar: &mut CookieJar, field: &str) {
+    for cookie in Cookie::split_parse(field).flatten() {
+        jar.add_original(cookie.into_owned());
+    }
 }
 
 /// Returns a `Cookie` field's text when it is valid UTF-8.
@@ -98,10 +99,9 @@ pub(crate) fn cookie_field_text(value: &http::HeaderValue) -> Option<&str> {
 
 /// Extracts and parses cookies from an HTTP request.
 ///
-/// Attempts to parse the Cookie header into a [`CookieJar`] for easy access
-/// to individual cookies. A field holding UTF-8 cookie values is accepted, as
-/// [`cookie_field_text`] judges it, so a non-ASCII cookie does not hide the
-/// others in the field.
+/// Parses every UTF-8 `Cookie` field into one [`CookieJar`] in request order,
+/// as if joined with `; `. The last parsed pair for each name wins.
+/// Returns `None` only when the request has no `Cookie` fields.
 ///
 /// # Errors
 ///
@@ -109,18 +109,16 @@ pub(crate) fn cookie_field_text(value: &http::HeaderValue) -> Option<&str> {
 pub fn handle_request_cookies(
     req: &Request<EdgeBody>,
 ) -> Result<Option<CookieJar>, Report<TrustedServerError>> {
-    if let Some(header_value) = req.headers().get(header::COOKIE) {
-        let header_value_str = cookie_field_text(header_value).ok_or_else(|| {
+    let mut jar = None;
+    for field in req.headers().get_all(header::COOKIE) {
+        let text = cookie_field_text(field).ok_or_else(|| {
             Report::new(TrustedServerError::InvalidHeaderValue {
                 message: "Cookie header contains invalid UTF-8".to_owned(),
             })
         })?;
-        let jar = parse_cookies_to_jar(header_value_str);
-        Ok(Some(jar))
-    } else {
-        log::debug!("No cookie header found in request");
-        Ok(None)
+        add_cookie_field(jar.get_or_insert_with(CookieJar::new), text);
     }
+    Ok(jar)
 }
 
 /// Returns the named value from the request's selected `Cookie` header.
@@ -271,24 +269,25 @@ mod tests {
 
     #[test]
     fn test_handle_request_cookies_invalid_utf8_cookie_header() {
-        // Truncated 4-byte UTF-8 sequence: `\xF0` starts a 4-byte code point but
-        // only two continuation bytes follow, so `to_str()` rejects it.
+        // Truncated four-byte UTF-8 sequence.
         let invalid_cookie_value =
             HeaderValue::from_bytes(b"\xF0\x90\x80").expect("should build header value");
-        let mut req = build_request(None);
-        req.headers_mut()
-            .insert(header::COOKIE, invalid_cookie_value);
+        for first in [None, Some("session=abc")] {
+            let mut req = build_request(first);
+            req.headers_mut()
+                .append(header::COOKIE, invalid_cookie_value.clone());
 
-        let err =
-            handle_request_cookies(&req).expect_err("should reject invalid UTF-8 cookie header");
+            let err = handle_request_cookies(&req)
+                .expect_err("should reject invalid UTF-8 in any Cookie field");
 
-        assert!(
-            matches!(
-                err.current_context(),
-                TrustedServerError::InvalidHeaderValue { .. }
-            ),
-            "should return InvalidHeaderValue for non-UTF-8 cookie header"
-        );
+            assert!(
+                matches!(
+                    err.current_context(),
+                    TrustedServerError::InvalidHeaderValue { .. }
+                ),
+                "should return InvalidHeaderValue for non-UTF-8 cookie header"
+            );
+        }
     }
 
     #[test]
