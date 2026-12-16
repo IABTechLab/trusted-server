@@ -8,7 +8,7 @@ use http::{Request, Response, StatusCode, header};
 use serde_json::Value as JsonValue;
 
 use crate::auction::formats::AdRequest;
-use crate::auction::orchestrator::OrchestrationResult;
+use crate::auction::orchestrator::{DeliveryPath, OrchestrationResult};
 use crate::consent::{
     allows_eid_persistence, consent_allows_server_side_auction, gate_eids_by_consent,
 };
@@ -38,7 +38,9 @@ use crate::trace::{
 };
 
 use super::AuctionOrchestrator;
-use super::formats::{convert_to_openrtb_response_with_trace, convert_tsjs_to_auction_request};
+use super::formats::{
+    convert_ranked_auction, convert_to_openrtb_response_with_trace, convert_tsjs_to_auction_request,
+};
 use super::telemetry::{
     AuctionObservationContext, AuctionSource, AuctionTerminalOutcome, build_auction_events,
     emit_auction_events_best_effort_lazy,
@@ -405,7 +407,10 @@ pub async fn handle_auction(
     );
 
     // Run the auction
-    let result = match orchestrator.run_auction(&auction_request, &context).await {
+    let mut auction = match orchestrator
+        .run_for_delivery(&auction_request, &context, DeliveryPath::Auction)
+        .await
+    {
         Ok(result) => result,
         Err(err) => {
             let elapsed_ms = observation.elapsed_ms();
@@ -427,8 +432,8 @@ pub async fn handle_auction(
         }
     };
 
-    let conversion = match convert_to_openrtb_response_with_trace(
-        &result,
+    let conversion = match convert_ranked_auction(
+        &mut auction,
         settings,
         &auction_request,
         ec_context.ec_allowed(),
@@ -442,7 +447,7 @@ pub async fn handle_auction(
                     observation,
                     AuctionTerminalOutcome::ExecutionFailed {
                         request: Some(&auction_request),
-                        provider_responses: &result.provider_responses,
+                        provider_responses: &auction.result.provider_responses,
                         reason: "response_conversion_failed",
                         elapsed_ms,
                     },
@@ -453,12 +458,13 @@ pub async fn handle_auction(
         }
     };
 
+    let result = &auction.result;
     emit_auction_events_best_effort_lazy(services, || {
         build_auction_events(
             observation,
             AuctionTerminalOutcome::Completed {
                 request: &auction_request,
-                result: &result,
+                result,
                 delivered_winner_slots: Some(&conversion.delivery.delivered_winner_slots),
             },
         )
@@ -1990,6 +1996,106 @@ mod tests {
             row.ids.keys().map(String::as_str).collect::<Vec<_>>(),
             vec!["unowned.example.com"],
             "should ingest only unowned sources without optouts"
+        );
+    }
+
+    #[tokio::test]
+    async fn auction_delivers_and_credits_only_the_first_renderable_bid_per_slot() {
+        // PBS accepts a response larger than the 1 MiB per-creative cap.
+        let settings = Settings::from_toml(&format!(
+            r#"{}
+[auction]
+enabled = true
+sanitize_creatives = true
+[auction.providers.pbs]
+protocol = "openrtb-2.6"
+profile = "prebid-server"
+endpoint = "https://pbs.example/auction"
+routing = "explicit"
+"#,
+            crate_test_settings_str()
+        ))
+        .expect("should parse auction settings");
+        let orchestrator =
+            crate::auction::build_orchestrator(&settings).expect("should build orchestrator");
+        let sink = Arc::new(RecordingTelemetrySink::default());
+        let clock = TestClock::new();
+        let bidders = ScriptedHttpClient::new(&clock);
+        let bids = json!({"seatbid": [{"seat":"example","bid":[
+            {"impid":"top","price":5.0,"adm":"x".repeat(1024*1024+1),"w":300,"h":250},
+            {"impid":"top","price":3.0,"adm":"<script>reject()</script>","w":300,"h":250},
+            {"impid":"top","price":3.0,"adm":"<div>fallback</div>","w":300,"h":250},
+            {"impid":"top","price":2.0,"adm":"<div>loser</div>","w":300,"h":250},
+            {"impid":"other","price":1.0,"adm":"<div>other</div>","w":300,"h":250},
+            {"impid":"empty","price":4.0,"adm":"<script>reject()</script>","w":300,"h":250}
+        ]}]});
+        bidders.respond_to(
+            http::Method::POST,
+            "https://pbs.example/auction",
+            ScriptedReply::status(StatusCode::OK)
+                .body(serde_json::to_vec(&bids).expect("should serialize bids")),
+        );
+        let services = RuntimeServices {
+            outbound_client: bidders.http_client(),
+            clock: clock.monotonic_clock(),
+            ..services_with_telemetry(Arc::clone(&sink))
+        };
+        let units = ["top", "other", "empty"].map(|code| {
+            json!({
+                "code": code, "mediaTypes": {"banner":{"sizes":[[300,250]]}},
+                "bids":[{"bidder":"trustedServer","params":{}}]
+            })
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("https://publisher.example/auction")
+            .body(EdgeBody::from(
+                serde_json::to_vec(&json!({"adUnits":units})).expect("should serialize units"),
+            ))
+            .expect("should build auction request");
+        let response = handle_auction(
+            &settings,
+            &orchestrator,
+            AuctionIdentity::default(),
+            &mut make_ec_context(Jurisdiction::NonRegulated, None),
+            &services,
+            req,
+        )
+        .await
+        .expect("should run auction");
+        let body: serde_json::Value = serde_json::from_slice(
+            &response
+                .into_body()
+                .into_bytes()
+                .expect("should read response"),
+        )
+        .expect("should parse response");
+        let seats = body["seatbid"].as_array().expect("should return bids");
+        assert_eq!(seats.len(), 2, "should omit only the exhausted slot");
+        let winner = seats
+            .iter()
+            .map(|s| &s["bid"][0])
+            .find(|b| b["impid"] == "top")
+            .expect("should recover the top slot");
+        assert_eq!(winner["price"], 3.0);
+        assert!(
+            winner["adm"]
+                .as_str()
+                .is_some_and(|adm| adm.contains("fallback"))
+        );
+        assert_eq!(body["ext"]["orchestrator"]["dropped_winner_count"], 1);
+        assert_eq!(bidders.requests().len(), 1, "should not re-auction");
+        let batches = sink.batches.lock().expect("should lock telemetry");
+        let wins = batches[0]
+            .rows()
+            .iter()
+            .filter(|row| row.event_kind == "bid" && row.slot_id.as_deref() == Some("top"))
+            .map(|row| row.is_win)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            wins,
+            [Some(0), Some(0), Some(1), Some(0)],
+            "should credit the delivered bid even with equal prices and absent IDs"
         );
     }
 

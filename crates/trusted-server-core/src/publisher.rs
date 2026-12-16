@@ -48,16 +48,18 @@ use crate::auction::endpoints::{
 };
 use crate::auction::formats::sanitize_publisher_page_url;
 use crate::auction::orchestrator::{
-    AuctionOrchestrator, DispatchAuctionOutcome, DispatchedAuction, ERROR_TYPE_ALL,
+    AuctionOrchestrator, DeliveryPath, DispatchAuctionOutcome, DispatchedAuction, ERROR_TYPE_ALL,
     ERROR_TYPE_HTTP_STATUS, ERROR_TYPE_LAUNCH_FAILED, ERROR_TYPE_PARSE_RESPONSE,
-    ERROR_TYPE_TIMEOUT, ERROR_TYPE_TRANSPORT,
+    ERROR_TYPE_TIMEOUT, ERROR_TYPE_TRANSPORT, RankedAuction,
 };
 use crate::auction::telemetry::{
     AuctionObservationContext, AuctionSource, AuctionTerminalOutcome, build_auction_events,
     emit_auction_events_best_effort_lazy,
 };
+#[cfg(test)]
+use crate::auction::types::Bid;
 use crate::auction::types::{
-    AuctionContext, AuctionRequest, Bid, DeviceInfo, PublisherInfo, SiteInfo, UserInfo,
+    AuctionContext, AuctionRequest, DeviceInfo, PublisherInfo, SiteInfo, UserInfo,
 };
 use crate::bounded_buffer::reserve_bounded;
 use crate::cache_policy::{
@@ -3549,7 +3551,7 @@ impl AdBidsState {
 }
 
 pub(crate) fn write_bids_to_state(
-    winning_bids: &std::collections::HashMap<String, Bid>,
+    auction: &mut RankedAuction,
     price_granularity: PriceGranularity,
     ad_bids_state: &AdBidsState,
     settings: &Settings,
@@ -3557,13 +3559,8 @@ pub(crate) fn write_bids_to_state(
     include_debug_bid: bool,
     auction_id: Option<&str>,
 ) -> std::collections::HashSet<String> {
-    log::debug!(
-        "write_bids_to_state: {} winning bid(s): [{}]",
-        winning_bids.len(),
-        winning_bids.keys().cloned().collect::<Vec<_>>().join(", ")
-    );
     let bid_map = build_bid_map_with_auction_id(
-        winning_bids,
+        auction,
         price_granularity,
         settings,
         request_origin,
@@ -3572,7 +3569,7 @@ pub(crate) fn write_bids_to_state(
     );
     let delivered_winner_slots = bid_map.keys().cloned().collect();
     if let Some(trace) = ad_bids_state.trace() {
-        trace.observe_delivery(winning_bids, &delivered_winner_slots);
+        trace.observe_delivery(&auction.result.winning_bids, &delivered_winner_slots);
     }
     ad_bids_state.set(bid_map);
     delivered_winner_slots
@@ -4170,14 +4167,15 @@ async fn collect_non_html_auction(
     let placeholder = mediator_placeholder_request();
     // Auction collection nests deadline and trace futures. Keep its future off
     // the WASI call stack.
-    let result = Box::pin(orchestrator.collect_dispatched_auction(
+    let mut auction = Box::pin(orchestrator.collect_for_delivery(
         dispatched,
         services,
         &make_collect_context(settings, services, &placeholder),
+        DeliveryPath::Page,
     ))
     .await;
     let delivered_winner_slots = write_bids_to_state(
-        &result.winning_bids,
+        &mut auction,
         params.price_granularity,
         &params.ad_bids_state,
         settings,
@@ -4185,6 +4183,7 @@ async fn collect_non_html_auction(
         settings.debug.inject_adm_for_testing,
         auction_id.as_deref(),
     );
+    let result = auction.result;
     if let (Some(observation), Some(auction_request)) =
         (telemetry.observation, telemetry.auction_request.as_ref())
     {
@@ -4232,14 +4231,19 @@ async fn collect_stream_auction(
     let collect_ctx = make_collect_context(settings, services, &placeholder);
     // Auction collection nests deadline and trace futures. Keep its future off
     // the WASI call stack.
-    let result =
-        Box::pin(orchestrator.collect_dispatched_auction(dispatched, services, &collect_ctx)).await;
+    let mut auction = Box::pin(orchestrator.collect_for_delivery(
+        dispatched,
+        services,
+        &collect_ctx,
+        DeliveryPath::Page,
+    ))
+    .await;
     log::info!(
         "body_close_hold_loop: collect complete - {} winning bid(s)",
-        result.winning_bids.len()
+        auction.result.winning_bids.len()
     );
     let delivered_winner_slots = write_bids_to_state(
-        &result.winning_bids,
+        &mut auction,
         *price_granularity,
         ad_bids_state,
         settings,
@@ -4247,6 +4251,7 @@ async fn collect_stream_auction(
         settings.debug.inject_adm_for_testing,
         auction_id.as_deref(),
     );
+    let result = auction.result;
     if let (Some(observation), Some(auction_request)) =
         (telemetry.observation, telemetry.auction_request.as_ref())
     {
@@ -6042,7 +6047,7 @@ pub(crate) fn build_bid_map(
     include_debug_bid: bool,
 ) -> serde_json::Map<String, serde_json::Value> {
     build_bid_map_with_auction_id(
-        winning_bids,
+        &mut RankedAuction::from_winners(winning_bids.clone()),
         granularity,
         settings,
         request_origin,
@@ -6052,7 +6057,7 @@ pub(crate) fn build_bid_map(
 }
 
 pub(crate) fn build_bid_map_with_auction_id(
-    winning_bids: &std::collections::HashMap<String, Bid>,
+    auction: &mut RankedAuction,
     granularity: crate::price_bucket::PriceGranularity,
     settings: &Settings,
     request_origin: &str,
@@ -6068,9 +6073,11 @@ pub(crate) fn build_bid_map_with_auction_id(
     } else {
         request_origin.to_owned()
     };
-    winning_bids
-        .iter()
-        .filter_map(|(slot_id, bid)| {
+    auction.deliver(|bid| {
+            let slot_id = &bid.slot_id;
+            if !DeliveryPath::Page.supports(bid) {
+                return Err(());
+            }
             bid.price.and_then(|cpm| {
                 let bucket = price_bucket(cpm, granularity);
                 let mut obj = serde_json::Map::new();
@@ -6107,7 +6114,7 @@ pub(crate) fn build_bid_map_with_auction_id(
                         .as_aps()
                         .map(|renderer| renderer.bid_id.as_str())
                 });
-                let hb_adid = non_empty(bid.cache_id.as_deref())
+                let hb_adid = bid.cache_id.as_deref().filter(|id| !id.trim().is_empty())
                     .or_else(|| renderer_bid_id.and_then(|id| non_empty(Some(id))))
                     .or_else(|| non_empty(bid.ad_id.as_deref()))
                     .or_else(|| non_empty(bid.bid_id.as_deref()));
@@ -6211,34 +6218,9 @@ pub(crate) fn build_bid_map_with_auction_id(
                     } else {
                         obj.insert("adm".to_string(), serde_json::Value::String(adm));
                     }
-                } else {
-                    // No creative of the bid's own, so the cache is the sole
-                    // render source and its coordinates are safe to emit. The
-                    // Prebid Universal Creative constructs:
-                    //   https://<hb_cache_host><hb_cache_path>?uuid=<hb_adid>
-                    //
-                    // Gated on a non-blank `cache_id`: PBS reports the cache
-                    // `url` and `cacheId` independently, and hb_adid falls back
-                    // to a non-cache identifier (`adid`, then the bid id).
-                    // Emitting the coordinates without a cache UUID would point
-                    // the Universal Creative at `?uuid=<non-cache-id>` — a
-                    // guaranteed cache miss. The gate matches the `non_empty`
-                    // chain used for hb_adid above so a blank `cacheId` cannot
-                    // pass here while losing the hb_adid precedence.
-                    if non_empty(bid.cache_id.as_deref()).is_some() {
-                        if let Some(ref host) = bid.cache_host {
-                            obj.insert(
-                                "hb_cache_host".to_string(),
-                                serde_json::Value::String(host.clone()),
-                            );
-                        }
-                        if let Some(ref path) = bid.cache_path {
-                            obj.insert(
-                                "hb_cache_path".to_string(),
-                                serde_json::Value::String(path.clone()),
-                            );
-                        }
-                    }
+                } else if !has_renderer && let Some((_, host, path)) = bid.page_cache() {
+                    obj.insert("hb_cache_host".to_string(), serde_json::Value::String(host.to_owned()));
+                    obj.insert("hb_cache_path".to_string(), serde_json::Value::String(path.to_owned()));
                 }
                 // Verbose per-bid debug blob only under the testing flag; also
                 // doubles as the client-side gate for the direct GAM-replace path.
@@ -6269,8 +6251,8 @@ pub(crate) fn build_bid_map_with_auction_id(
                     );
                 }
                 Some((slot_id.clone(), serde_json::Value::Object(obj)))
-            })
-        })
+            }).ok_or(())
+        }).into_iter().flatten()
         .collect()
 }
 
@@ -7514,8 +7496,8 @@ pub async fn handle_page_bids(
         .as_ref()
         .map(TraceAuctionCarry::cancellation_guard);
 
-    let (winning_bids, prebuilt_bid_map) = if matched_slots.is_empty() {
-        (std::collections::HashMap::new(), None)
+    let bid_map = if matched_slots.is_empty() {
+        serde_json::Map::new()
     } else {
         // Same publisher identity as the outbound bid request — see the
         // matching note on the initial-navigation observation above.
@@ -7595,26 +7577,26 @@ pub async fn handle_page_bids(
             };
             match auction
                 .orchestrator
-                .run_auction(&auction_request, &auction_context)
+                .run_for_delivery(&auction_request, &auction_context, DeliveryPath::Page)
                 .await
             {
-                Ok(result) => {
-                    let winning_bids = result.winning_bids.clone();
+                Ok(mut ranked) => {
                     let auction_id = trace_auction
                         .as_ref()
                         .map(|trace| trace.token().to_string())
                         .or_else(|| diagnostics_auction_id(settings));
                     let bid_map = build_bid_map_with_auction_id(
-                        &winning_bids,
+                        &mut ranked,
                         co_config.price_granularity,
                         settings,
                         &page_bids_request_origin,
                         settings.debug.inject_adm_for_testing,
                         auction_id.as_deref(),
                     );
+                    let result = ranked.result;
                     let delivered_winner_slots = bid_map.keys().cloned().collect();
                     if let Some(trace) = &trace_auction {
-                        trace.observe_delivery(&winning_bids, &delivered_winner_slots);
+                        trace.observe_delivery(&result.winning_bids, &delivered_winner_slots);
                     }
                     emit_auction_events_best_effort_lazy(services, || {
                         build_auction_events(
@@ -7627,7 +7609,7 @@ pub async fn handle_page_bids(
                         )
                     })
                     .await;
-                    (winning_bids, Some(bid_map))
+                    bid_map
                 }
                 Err(e) => {
                     log::warn!("page-bids auction failed: {e:?}");
@@ -7644,7 +7626,7 @@ pub async fn handle_page_bids(
                         )
                     })
                     .await;
-                    (std::collections::HashMap::new(), None)
+                    serde_json::Map::new()
                 }
             }
         } else {
@@ -7678,20 +7660,10 @@ pub async fn handle_page_bids(
                 )
             })
             .await;
-            (std::collections::HashMap::new(), None)
+            serde_json::Map::new()
         }
     };
 
-    let bid_map = prebuilt_bid_map.unwrap_or_else(|| {
-        build_bid_map_with_auction_id(
-            &winning_bids,
-            co_config.price_granularity,
-            settings,
-            &page_bids_request_origin,
-            settings.debug.inject_adm_for_testing,
-            None,
-        )
-    });
     // Gate slots on the ad-stack kill switch / consent: when disabled, return no
     // slots so the SPA hook does not call `adInit()` / create GPT slots.
     let slots_json: Vec<serde_json::Value> = if ad_stack_enabled {
@@ -26513,6 +26485,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             build_bid_map, build_bids_script, diagnostics_auction_id, html_escape_for_script,
             write_bids_to_state,
         };
+        use crate::auction::orchestrator::RankedAuction;
         use crate::auction::types::{
             ApsRendererV1, ApsTagType, AuctionRequest, Bid, BidRenderer, MediaType,
         };
@@ -26584,7 +26557,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 slot_id: slot_id.to_string(),
                 price: Some(price),
                 currency: "USD".to_string(),
-                creative: None,
+                creative: Some("<div>ad</div>".to_string()),
                 adomain: None,
                 bidder: bidder.to_string(),
                 returned_seat: None,
@@ -26843,7 +26816,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
 
             let state = AdBidsState::default();
             write_bids_to_state(
-                &winning_bids,
+                &mut RankedAuction::from_winners(winning_bids),
                 PriceGranularity::Dense,
                 &state,
                 &test_settings(),
@@ -26878,7 +26851,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             );
 
             write_bids_to_state(
-                &HashMap::new(),
+                &mut RankedAuction::from_winners(HashMap::new()),
                 PriceGranularity::Dense,
                 &state,
                 &test_settings(),
@@ -27689,7 +27662,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                     slot_id: "atf_sidebar_ad".to_string(),
                     price: Some(0.50),
                     currency: "USD".to_string(),
-                    creative: None,
+                    creative: Some("<div>ad</div>".to_string()),
                     adomain: None,
                     bidder: "amazon-aps".to_string(),
                     returned_seat: None,
@@ -27802,7 +27775,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                     slot_id: "atf_sidebar_ad".to_string(),
                     price: Some(0.50),
                     currency: "USD".to_string(),
-                    creative: None,
+                    creative: Some("<div>ad</div>".to_string()),
                     adomain: None,
                     bidder: "amazon-aps".to_string(),
                     returned_seat: None,
@@ -28732,6 +28705,126 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                     Some("https://publisher.example.com/2024/article"),
                     "should use public scheme with configured publisher page identity"
                 );
+            }
+        }
+
+        #[tokio::test]
+        async fn page_bids_selects_only_supported_cache_and_targets_the_delivered_winner() {
+            let mut settings = settings_with_co();
+            settings.auction.sanitize_creatives = true;
+            settings.auction.providers =
+                crate::auction::AuctionConfig::legacy_provider_map(&[AUCTION_ID_TEST_PROVIDER]);
+            let provider = settings
+                .auction
+                .providers
+                .values_mut()
+                .next()
+                .expect("should configure PBS");
+            provider.profile = "prebid-server".to_string();
+            provider.routing = crate::auction::plan::RoutingMode::Explicit;
+            let orchestrator =
+                crate::auction::build_orchestrator(&settings).expect("should build PBS auction");
+            let mut slots = article_slot();
+            slots[0].providers.prebid = Some(crate::creative_opportunities::PrebidSlotParams {
+                bidders: Default::default(),
+            });
+            for (floor, cache_url, expected_id) in [
+                (1.0, "https://cache.example/cache", Some("cache-id")),
+                (
+                    1.0,
+                    "https://cache.example/cache?uuid=cache-id",
+                    Some("cache-id"),
+                ),
+                (
+                    1.0,
+                    "https://cache.example/cache?uuid=other",
+                    Some("fallback"),
+                ),
+                (
+                    1.0,
+                    "https://cache.example/cache?uuid=cache-id&tenant=a",
+                    Some("fallback"),
+                ),
+                (1.0, "https://cache.example/", Some("fallback")),
+                (1.0, "malformed", Some("fallback")),
+                (1.01, "malformed", None),
+            ] {
+                slots[0].floor_price = Some(floor);
+                let clock = TestClock::new();
+                let bidder = ScriptedHttpClient::new(&clock);
+                let cache = |id: &str, url: &str| {
+                    serde_json::json!({
+                        "prebid":{"cache":{"bids":{"cacheId":id,"url":url}}}
+                    })
+                };
+                let bids = serde_json::json!({"seatbid": [
+                    {"seat":"rejected","bid":[
+                        {"impid":"atf","price":6.0,"ext":cache("  ", "https://cache.example/cache")},
+                        {"impid":"atf","price":5.0,"adm":"","ext":cache("empty", "https://cache.example/cache")},
+                        {"impid":"atf","price":4.0,"adm":"<script>reject()</script>",
+                         "nurl":"https://example.com/wrong","ext":cache("raw", "https://cache.example/cache")}
+                    ]},
+                    {"seat":"cached","bid":[{"impid":"atf","price":3.0,"ext":cache("cache-id",cache_url)}]},
+                    {"seat":"inline","bid":[
+                        {"impid":"atf","price":1.0,"id":"fallback","adm":"<div>accepted</div>",
+                         "nurl":"https://example.com/win?p=${AUCTION_PRICE}",
+                         "burl":"https://example.com/bill?p=${AUCTION_PRICE}"},
+                        {"impid":"atf","price":1.0,"id":"tied","adm":"<div>later</div>"}
+                    ]}
+                ]});
+                bidder.respond_to(
+                    Method::POST,
+                    AUCTION_ID_TEST_ENDPOINT,
+                    ScriptedReply::status(StatusCode::OK)
+                        .body(serde_json::to_vec(&bids).expect("should encode bids")),
+                );
+                let services = build_services_with_outbound_client(&bidder, &clock);
+                let response = handle_page_bids(
+                    &settings,
+                    &services,
+                    None,
+                    AuctionDispatch {
+                        integration_registry: &IntegrationRegistry::empty_for_tests(),
+                        orchestrator: &orchestrator,
+                        slots: &slots,
+                        registry: None,
+                    },
+                    &mut consent_allowing_ec_context(),
+                    make_page_bids_request("/2024/01/my-article/"),
+                )
+                .await
+                .expect("should return page bids");
+                let body: serde_json::Value = serde_json::from_slice(
+                    &response
+                        .into_body()
+                        .into_bytes()
+                        .expect("should read response"),
+                )
+                .expect("should parse page bids");
+                let winner = &body["bids"]["atf"];
+                assert_eq!(winner["hb_adid"].as_str(), expected_id, "{body}");
+                match expected_id {
+                    Some("cache-id") => {
+                        assert_eq!(winner["hb_pb"], "3.00");
+                        assert_eq!(winner["hb_bidder"], "cached");
+                        assert_eq!(winner["hb_cache_host"], "cache.example");
+                        assert_eq!(winner["hb_cache_path"], "/cache");
+                        assert!(winner.get("nurl").is_none());
+                    }
+                    Some(_) => {
+                        assert_eq!(winner["hb_pb"], "1.00");
+                        assert_eq!(winner["hb_bidder"], "inline");
+                        assert!(
+                            winner["adm"]
+                                .as_str()
+                                .is_some_and(|adm| adm.contains("accepted"))
+                        );
+                        assert_eq!(winner["nurl"], "https://example.com/win?p=1");
+                        assert_eq!(winner["burl"], "https://example.com/bill?p=1");
+                        assert!(winner.get("hb_cache_host").is_none());
+                    }
+                    None => assert!(winner.is_null(), "should not target a below-floor bid"),
+                }
             }
         }
 

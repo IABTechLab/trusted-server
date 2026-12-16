@@ -378,16 +378,26 @@ impl AuctionOrchestrator {
         self.planned_providers.len()
     }
 
-    async fn run_planned_auction(
+    pub(crate) async fn run_for_delivery(
         &self,
         request: &AuctionRequest,
         context: &AuctionContext<'_>,
-    ) -> Result<OrchestrationResult, Report<TrustedServerError>> {
+        path: DeliveryPath,
+    ) -> Result<RankedAuction, Report<TrustedServerError>> {
+        if !self.enabled {
+            if let Some(trace) = context.request.extensions().get::<TraceAuctionCarry>() {
+                trace.finish(
+                    TraceAuctionTerminalStatus::Skipped,
+                    Some(TraceAuctionTerminalReason::PolicySkipped),
+                );
+            }
+            return Ok(RankedAuction::empty());
+        }
         let trace = context.request.extensions().get::<TraceAuctionCarry>();
         let _trace_guard = trace.map(TraceAuctionCarry::cancellation_guard);
         match self.dispatch_planned_auction(request, context).await {
             DispatchAuctionOutcome::Dispatched(dispatched) => Ok(self
-                .collect_dispatched_auction(dispatched, context.services, context)
+                .collect_for_delivery(dispatched, context.services, context, path)
                 .await),
             DispatchAuctionOutcome::DispatchFailed {
                 fatal_admission_error,
@@ -410,7 +420,7 @@ impl AuctionOrchestrator {
                     if let Some(trace) = trace {
                         trace.finish(TraceAuctionTerminalStatus::Completed, None);
                     }
-                    Ok(OrchestrationResult::no_bid())
+                    Ok(RankedAuction::empty())
                 } else {
                     if let Some(trace) = trace {
                         trace.finish_dispatch_failed(true);
@@ -423,7 +433,10 @@ impl AuctionOrchestrator {
         }
     }
 
-    /// Execute an auction through the compiled plan.
+    /// Select initial winners for the `/auction` render sources.
+    ///
+    /// Delivery handlers use `run_for_delivery` to retain ranked
+    /// alternatives until creative processing finishes.
     ///
     /// # Errors
     ///
@@ -434,63 +447,10 @@ impl AuctionOrchestrator {
         request: &AuctionRequest,
         context: &AuctionContext<'_>,
     ) -> Result<OrchestrationResult, Report<TrustedServerError>> {
-        if !self.enabled {
-            if let Some(trace) = context.request.extensions().get::<TraceAuctionCarry>() {
-                trace.finish(
-                    TraceAuctionTerminalStatus::Skipped,
-                    Some(TraceAuctionTerminalReason::PolicySkipped),
-                );
-            }
-            return Ok(OrchestrationResult::no_bid());
-        }
-        self.run_planned_auction(request, context).await
-    }
-
-    /// Select the best decoded-price bid for each slot from all responses.
-    ///
-    /// Winning bids are verbatim clones of provider bids, and floor enforcement
-    /// only removes entries. Auction telemetry attributes local wins by matching
-    /// `bid_id` and `price`, so any future change that rewrites a winner (for
-    /// example currency conversion or bid shading) must update that matching too.
-    fn select_winning_bids(
-        &self,
-        responses: &[AuctionResponse],
-        floor_prices: &HashMap<String, f64>,
-    ) -> HashMap<String, Bid> {
-        let mut winning_bids: HashMap<String, Bid> = HashMap::new();
-
-        for response in responses {
-            if response.status != BidStatus::Success {
-                continue;
-            }
-
-            for bid in &response.bids {
-                let bid_price = match bid.price {
-                    Some(p) => p,
-                    None => {
-                        log::debug!(
-                            "Skipping bid for slot '{}' from '{}' without a comparable price",
-                            bid.slot_id,
-                            bid.bidder
-                        );
-                        continue;
-                    }
-                };
-
-                let should_replace = match winning_bids.get(&bid.slot_id) {
-                    Some(current_winner) => current_winner
-                        .price
-                        .is_none_or(|current_price| bid_price > current_price),
-                    None => true,
-                };
-
-                if should_replace {
-                    winning_bids.insert(bid.slot_id.clone(), bid.clone());
-                }
-            }
-        }
-
-        self.apply_floor_prices(winning_bids, floor_prices)
+        Ok(self
+            .run_for_delivery(request, context, DeliveryPath::Auction)
+            .await?
+            .result)
     }
 
     fn apply_floor_prices(
@@ -498,44 +458,7 @@ impl AuctionOrchestrator {
         mut winning_bids: HashMap<String, Bid>,
         floor_prices: &HashMap<String, f64>,
     ) -> HashMap<String, Bid> {
-        if floor_prices.is_empty() {
-            log::info!("Selected {} winning bids", winning_bids.len());
-            return winning_bids;
-        }
-
-        let starting_count = winning_bids.len();
-        winning_bids.retain(
-            |slot_id, bid| match (floor_prices.get(slot_id), bid.price) {
-                (Some(floor), Some(price)) if price >= *floor => true,
-                (Some(_), Some(_)) => {
-                    log::info!(
-                        "Dropping winning bid below floor price for slot '{}'",
-                        slot_id
-                    );
-                    false
-                }
-                (_, None) => {
-                    // Every downstream response requires a comparable numeric price,
-                    // so bids without one are always dropped before delivery.
-                    log::debug!(
-                        "Dropping bid for slot '{}' without a comparable price",
-                        slot_id
-                    );
-                    false
-                }
-                (None, Some(_)) => true,
-            },
-        );
-
-        if winning_bids.len() != starting_count {
-            log::info!(
-                "Filtered winning bids by floor price: {} -> {}",
-                starting_count,
-                winning_bids.len()
-            );
-        }
-
-        log::info!("Selected {} winning bids", winning_bids.len());
+        winning_bids.retain(|_, bid| eligible_price(bid, floor_prices).is_some());
         winning_bids
     }
 
@@ -838,7 +761,9 @@ impl AuctionOrchestrator {
         outcome
     }
 
-    /// Collect bid responses from a previously-dispatched auction.
+    /// Collect initial winners for the `/auction` render sources.
+    ///
+    /// Page handlers use `collect_for_delivery` with the page render sources.
     ///
     /// Observes the bidder batch until it finishes, then forwards the
     /// collected bids to the mediator, if one is configured. A bid that has
@@ -853,6 +778,18 @@ impl AuctionOrchestrator {
         services: &RuntimeServices,
         context: &AuctionContext<'_>,
     ) -> OrchestrationResult {
+        self.collect_for_delivery(dispatched, services, context, DeliveryPath::Auction)
+            .await
+            .result
+    }
+
+    pub(crate) async fn collect_for_delivery(
+        &self,
+        dispatched: DispatchedAuction,
+        services: &RuntimeServices,
+        context: &AuctionContext<'_>,
+        path: DeliveryPath,
+    ) -> RankedAuction {
         let DispatchedAuction {
             batch,
             slot_providers,
@@ -943,9 +880,10 @@ impl AuctionOrchestrator {
 
         let mediated = match &self.mediator {
             Some(mediator) => {
+                let eligible = path.mediator_inputs(&responses);
                 self.run_mediator(
                     mediator.as_ref(),
-                    &responses,
+                    &eligible,
                     &MediatorRun {
                         request: &request,
                         clock: &clock,
@@ -959,7 +897,7 @@ impl AuctionOrchestrator {
             }
             None => None,
         };
-        let winning_bids = match &mediated {
+        let (winning_bids, local) = match &mediated {
             Some(mediator_response) => {
                 let winning = mediator_response
                     .bids
@@ -977,20 +915,27 @@ impl AuctionOrchestrator {
                         }
                     })
                     .collect();
-                self.apply_floor_prices(winning, &floor_prices)
+                (
+                    self.apply_floor_prices(winning, &floor_prices),
+                    RankedSlots::new(),
+                )
             }
-            None => self.select_winning_bids(&responses, &floor_prices),
+            None => path.rank_local(&responses, &floor_prices),
         };
+        log::info!("Selected {} winning bids", winning_bids.len());
 
         if let Some(trace) = &trace {
             trace.finish(TraceAuctionTerminalStatus::Completed, None);
         }
-        OrchestrationResult {
-            provider_responses: responses,
-            mediator_response: mediated,
-            winning_bids,
-            total_time_ms: elapsed_ms(&clock, auction_start),
-            metadata: routing_metadata(planned_unroutable_bidder_count),
+        RankedAuction {
+            result: OrchestrationResult {
+                provider_responses: responses,
+                mediator_response: mediated,
+                winning_bids,
+                total_time_ms: elapsed_ms(&clock, auction_start),
+                metadata: routing_metadata(planned_unroutable_bidder_count),
+            },
+            local,
         }
     }
 
@@ -1260,6 +1205,151 @@ async fn parse_mediator_response(
             );
         })
         .ok()
+}
+
+fn eligible_price(bid: &Bid, floors: &HashMap<String, f64>) -> Option<f64> {
+    bid.price
+        .filter(|price| floors.get(&bid.slot_id).is_none_or(|floor| price >= floor))
+}
+
+/// The page bridge can fetch PBS Cache entries; the `OpenRTB` response cannot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryPath {
+    Auction,
+    Page,
+}
+
+impl DeliveryPath {
+    pub(crate) fn supports(self, bid: &Bid) -> bool {
+        bid.renderer.is_some()
+            || match bid.creative.as_deref() {
+                Some(raw) => !raw.trim().is_empty(),
+                None => self == Self::Page && bid.page_cache().is_some(),
+            }
+    }
+
+    pub(crate) fn mediator_candidate(self, bid: &Bid) -> bool {
+        bid.price.is_some() && self.supports(bid)
+    }
+
+    // Preserve provider diagnostics and the inputs to local ranking if mediation fails.
+    fn mediator_inputs(
+        self,
+        responses: &[AuctionResponse],
+    ) -> std::borrow::Cow<'_, [AuctionResponse]> {
+        let eligible = |bid: &Bid| self.mediator_candidate(bid);
+        if responses.iter().flat_map(|r| &r.bids).all(eligible) {
+            return std::borrow::Cow::Borrowed(responses);
+        }
+        let mut filtered = responses.to_vec();
+        for response in &mut filtered {
+            response.bids.retain(eligible);
+        }
+        std::borrow::Cow::Owned(filtered)
+    }
+
+    fn rank_local(
+        self,
+        responses: &[AuctionResponse],
+        floors: &HashMap<String, f64>,
+    ) -> (HashMap<String, Bid>, RankedSlots) {
+        let mut slots = RankedSlots::default();
+        for (provider, response) in responses.iter().enumerate() {
+            if response.status != BidStatus::Success {
+                continue;
+            }
+            for (index, bid) in response.bids.iter().enumerate() {
+                let Some(price) = eligible_price(bid, floors) else {
+                    continue;
+                };
+                if !self.supports(bid) {
+                    continue;
+                }
+                slots
+                    .entry(bid.slot_id.clone())
+                    .or_default()
+                    .push(BidIndex {
+                        provider,
+                        index,
+                        price,
+                    });
+            }
+        }
+        let mut winners = HashMap::with_capacity(slots.len());
+        for (slot, bids) in &mut slots {
+            // Preserve provider and response order for equal CPMs.
+            bids.sort_by(|a, b| {
+                b.price
+                    .partial_cmp(&a.price)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            winners.insert(slot.clone(), bids[0].get(responses).clone());
+        }
+        (winners, slots)
+    }
+}
+
+/// Index the unmodified provider responses rather than cloning losing creatives.
+struct BidIndex {
+    provider: usize,
+    index: usize,
+    price: f64,
+}
+
+impl BidIndex {
+    fn get<'a>(&self, responses: &'a [AuctionResponse]) -> &'a Bid {
+        &responses[self.provider].bids[self.index]
+    }
+}
+
+type RankedSlots = HashMap<String, Vec<BidIndex>>;
+
+/// A mediator decision never has a local ranking, even when it is a no-bid.
+pub(crate) struct RankedAuction {
+    pub(crate) result: OrchestrationResult,
+    local: RankedSlots,
+}
+
+impl RankedAuction {
+    #[cfg(test)]
+    pub(crate) fn from_winners(winning_bids: HashMap<String, Bid>) -> Self {
+        let mut auction = Self::empty();
+        auction.result.winning_bids = winning_bids;
+        auction
+    }
+
+    fn empty() -> Self {
+        Self {
+            result: OrchestrationResult::no_bid(),
+            local: RankedSlots::new(),
+        }
+    }
+
+    /// Promote the first usable alternative before trace and telemetry observe
+    /// the winner. If all fail, retain the original selection and its rejection.
+    pub(crate) fn deliver<T, E>(
+        &mut self,
+        mut prepare: impl FnMut(&Bid) -> Result<T, E>,
+    ) -> Vec<Result<T, E>> {
+        let mut output = Vec::with_capacity(self.result.winning_bids.len());
+        for (slot, winner) in &mut self.result.winning_bids {
+            let mut prepared = prepare(winner);
+            if prepared.is_err()
+                && let Some(bids) = self.local.get(slot)
+            {
+                for index in bids.iter().skip(1) {
+                    let bid = index.get(&self.result.provider_responses);
+                    if let Ok(value) = prepare(bid) {
+                        *winner = bid.clone();
+                        prepared = Ok(value);
+                        break;
+                    }
+                }
+            }
+            output.push(prepared);
+        }
+        output
+    }
 }
 
 /// Result of an orchestrated auction.
@@ -4899,6 +4989,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mediator_only_sees_supported_bids_and_rejection_does_not_reopen_selection() {
+        for status in [200, 204, 503] {
+            let clock = TestClock::new();
+            let http = ScriptedHttpClient::new(&clock);
+            let offers = serde_json::json!({"seatbid":[{"seat":"example","bid":[
+                {"impid":"fictional-slot","price":6.0},
+                {"impid":"fictional-slot","price":5.0,"adm":"<script>reject()</script>"},
+                {"impid":"fictional-slot","price":3.0,"adm":"<div>local</div>"}
+            ]}]});
+            respond(
+                &http,
+                "https://pbs.example.test/openrtb",
+                200,
+                serde_json::to_vec(&offers).expect("should serialize PBS bids"),
+            );
+            let decision = serde_json::json!({"seatbid":[{"seat":"pbs","bid":[{
+                "impid":"fictional-slot","price":5.0,"adm":"<script>reject()</script>","w":300,"h":250
+            }]}]});
+            respond(
+                &http,
+                MOCK_MEDIATOR_ENDPOINT,
+                status,
+                serde_json::to_vec(&decision).expect("should serialize mediation decision"),
+            );
+            let services = build_services_with_outbound_client(&http, &clock);
+            let plan = AuctionPlan::compile(planned_prebid_config(&[(
+                "pbs",
+                serde_json::json!({}),
+                NotificationConfig::default(),
+            )]))
+            .expect("should compile PBS auction");
+            let orchestrator = planned_orchestrator(plan, Some(mock_mediator()));
+            let mut settings = create_test_settings();
+            settings.auction.sanitize_creatives = true;
+            let context = AuctionContext {
+                settings: &settings,
+                request: &http::Request::new(edgezero_core::body::Body::empty()),
+                timeout_ms: 777,
+                provider_responses: None,
+                services: &services,
+            };
+            let request = planned_prebid_request();
+            let mut auction = orchestrator
+                .run_for_delivery(&request, &context, super::DeliveryPath::Auction)
+                .await
+                .expect("should run mediated auction");
+            let sent: serde_json::Value = serde_json::from_slice(&http.requests()[1].body)
+                .expect("should send mediation request");
+            let offers = sent["ext"]["bidder_responses"][0]["bids"]
+                .as_array()
+                .expect("should forward eligible bids");
+            assert_eq!(
+                offers.len(),
+                2,
+                "should exclude the missing source before mediation"
+            );
+            assert_eq!(offers[0]["price"], 5.0);
+            assert_eq!(offers[1]["price"], 3.0);
+            let conversion = crate::auction::formats::convert_ranked_auction(
+                &mut auction,
+                &settings,
+                &request,
+                false,
+                None,
+            )
+            .expect("should convert auction");
+            assert_eq!(
+                conversion
+                    .delivery
+                    .delivered_winner_slots
+                    .contains("fictional-slot"),
+                status == 503,
+                "only a mediator failure should let a local alternative win, status {status}"
+            );
+            if status == 503 {
+                assert_eq!(
+                    auction.result.winning_bids["fictional-slot"].price,
+                    Some(3.0)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn auction_skips_unsupported_pbs_sources_before_selection() {
+        let clock = TestClock::new();
+        let http = ScriptedHttpClient::new(&clock);
+        respond(&http, "https://pbs.example.test/openrtb", 200,
+            serde_json::to_vec(&serde_json::json!({
+                "seatbid": [{"seat": "example", "bid": [
+                    {"impid":"fictional-slot","price":6.0,"w":300,"h":250},
+                    {"impid":"fictional-slot","price":5.0,"w":300,"h":250,
+                     "ext":{"prebid":{"cache":{"bids":{"cacheId":"cache-a","url":"https://cache.example/cache"}}}}},
+                    {"impid":"fictional-slot","price":4.0,"w":300,"h":250,"adm":"  "},
+                    {"impid":"fictional-slot","price":3.0,"w":300,"h":250,"adm":"<div>ad</div>"}
+                ]}]
+            })).expect("should serialize PBS response"));
+        let services = build_services_with_outbound_client(&http, &clock);
+        let plan = AuctionPlan::compile(planned_prebid_config(&[(
+            "pbs",
+            serde_json::json!({}),
+            NotificationConfig::default(),
+        )]))
+        .expect("should compile PBS auction");
+        let orchestrator = planned_orchestrator(plan, None);
+        let context = AuctionContext {
+            settings: &create_test_settings(),
+            request: &http::Request::new(edgezero_core::body::Body::empty()),
+            timeout_ms: 777,
+            provider_responses: None,
+            services: &services,
+        };
+        let result = orchestrator
+            .run_auction(&planned_prebid_request(), &context)
+            .await
+            .expect("should run auction");
+        assert_eq!(result.total_bids(), 4, "should retain provider diagnostics");
+        assert_eq!(
+            result.winning_bids["fictional-slot"].price,
+            Some(3.0),
+            "should select the first bid supported by /auction"
+        );
+    }
+
+    #[tokio::test]
     async fn planned_prebid_instances_preserve_headers_metadata_suppression_and_identity() {
         let clock = TestClock::new();
         let http = ScriptedHttpClient::new(&clock);
@@ -6982,11 +7197,13 @@ mod tests {
 
     #[test]
     fn decoded_aps_bid_competes_directly_by_cpm() {
-        let orchestrator = empty_orchestrator(false);
+        let select = |responses: &[AuctionResponse], floors: &HashMap<String, f64>| {
+            super::DeliveryPath::Auction.rank_local(responses, floors).0
+        };
         let floor_prices = HashMap::new();
         let response = |provider: &str, bid: Bid| AuctionResponse::success(provider, vec![bid], 1);
 
-        let aps_wins = orchestrator.select_winning_bids(
+        let aps_wins = select(
             &[
                 response("aps", auction_bid("aps", 2.0)),
                 response("ordinary", auction_bid("ordinary", 1.0)),
@@ -6998,7 +7215,7 @@ mod tests {
         assert!(winner.renderer.is_some());
         assert!(winner.creative.is_none());
 
-        let ordinary_wins = orchestrator.select_winning_bids(
+        let ordinary_wins = select(
             &[
                 response("aps", auction_bid("aps", 2.0)),
                 response("ordinary", auction_bid("ordinary", 3.0)),
