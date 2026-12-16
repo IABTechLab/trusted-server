@@ -413,19 +413,20 @@ same-origin check rejects request path=/_ts/consent reason=authority_mismatch so
 `source=ingress` with the Compute domain as `expected` means the handoff is
 missing or was ignored. `forwarder` says which:
 
-| `forwarder`                | What to check                                                                                           |
-| -------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `-`                        | `[trusted_forwarder]` is not in the active config                                                       |
-| `no_credential`            | No credential arrived: check that the `miss` and `pass` snippets name the Trusted Server backend        |
-| `bad_credential`           | The credential was wrong, empty or sent twice: compare the dictionary entry with the secret store entry |
-| `missing_field`            | `X-Forwarded-Host` or `X-Forwarded-Proto` was not sent                                                  |
-| `repeated_field`           | A forwarding header arrived more than once                                                              |
-| `invalid_field`            | A forwarding header carried a list or a malformed scheme or host                                        |
-| `outside_publisher_domain` | The page host is neither `publisher.domain` nor one of its subdomains                                   |
+| `forwarder`                | What to check                                                                                                                                                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `-`                        | `[trusted_forwarder]` is not in the active config                                                                                                                                                      |
+| `no_credential`            | No credential arrived: check that the `miss` and `pass` snippets name the Trusted Server backend and set the header `auth_header` names, and that `ts_private_config` holds `trusted_forwarder_secret` |
+| `bad_credential`           | The credential was wrong, empty or sent twice: compare the dictionary entry with the secret store entry                                                                                                |
+| `missing_field`            | `X-Forwarded-Host` or `X-Forwarded-Proto` was not sent                                                                                                                                                 |
+| `repeated_field`           | A forwarding header arrived more than once                                                                                                                                                             |
+| `invalid_field`            | A forwarding header carried a list or a malformed scheme or host                                                                                                                                       |
+| `outside_publisher_domain` | The page host is neither `publisher.domain` nor one of its subdomains                                                                                                                                  |
 
 After the handoff works, a rejected cross-site request logs
 `source=forwarder` and `forwarder=accepted` with the page origin as
-`expected`. The line never includes the received `Origin`, forwarded values,
+`expected`. The line never includes the received `Origin`, unauthenticated
+forwarded values,
 cookies, the body or the credential.
 
 ## Create Config and Secret Stores

@@ -374,7 +374,8 @@ differed. The response is an empty `403` with no `Set-Cookie`. The line logs at 
 | `authority_match` | Whether the `Origin` host and written port matched, for a mismatch. A scheme's default port counts as no port.                                                                                                                          |
 | `forwarder`       | Why `[trusted_forwarder]` accepted or declined the forwarding: `accepted`, `no_credential`, `bad_credential`, `missing_field`, `repeated_field`, `invalid_field` or `outside_publisher_domain`. `-` when the section is not configured. |
 
-The line never includes the received `Origin`, forwarded values, cookies, the
+The line never includes the received `Origin`, unauthenticated forwarded
+values, cookies, the
 body or credentials.
 
 **Solution:** A cross-site caller is expected to fail this check. When the

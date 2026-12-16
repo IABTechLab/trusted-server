@@ -185,7 +185,7 @@ fn check_same_origin(
 /// A rejection logs one `info` line with the reason, the source and value of
 /// the resolved origin, which parts differed, and why an authenticated
 /// forwarder was accepted or declined. It never logs the received `Origin`,
-/// forwarded fields, cookies, body or credentials.
+/// unauthenticated forwarded fields, cookies, body or credentials.
 pub(super) fn same_origin(services: &RuntimeServices, req: &Request<EdgeBody>) -> bool {
     match check_same_origin(services, req) {
         Ok(()) => true,

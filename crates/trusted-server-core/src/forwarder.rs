@@ -93,25 +93,6 @@ impl ForwarderPreparation {
             },
         }
     }
-
-    /// A declined decision for forwarding fields the runtime could not read
-    /// as header values.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use trusted_server_core::forwarder::ForwarderPreparation;
-    ///
-    /// let prepared = ForwarderPreparation::unreadable_fields();
-    /// # let _ = prepared;
-    /// ```
-    #[must_use]
-    pub fn unreadable_fields() -> Self {
-        Self {
-            origin: None,
-            outcome: ForwarderOutcome::InvalidField,
-        }
-    }
 }
 
 /// Freeze forwarding metadata and remove forwarding credentials before routing.
@@ -521,6 +502,86 @@ mod tests {
                 "should fall back to received Host"
             );
             assert_eq!(info.scheme, "http", "should fall back to transport scheme");
+        }
+    }
+
+    #[test]
+    fn capture_checks_the_credential_first_and_names_unreadable_values() {
+        let host: &[u8] = b"publisher.example.com";
+        for (name, credentials, hosts, outcome) in [
+            (
+                "wrong credential and no host",
+                vec![b"fictional-wrong-secret-0123456789" as &[u8]],
+                vec![],
+                ForwarderOutcome::BadCredential,
+            ),
+            (
+                "no credential and a repeated host",
+                vec![],
+                vec![host, host],
+                ForwarderOutcome::NoCredential,
+            ),
+            (
+                "empty credential",
+                vec![b"" as &[u8]],
+                vec![host],
+                ForwarderOutcome::BadCredential,
+            ),
+            (
+                "non-UTF-8 credential",
+                vec![b"fictional-\xff-secret-0123456789" as &[u8]],
+                vec![host],
+                ForwarderOutcome::BadCredential,
+            ),
+            (
+                "non-UTF-8 host",
+                vec![SECRET.as_bytes()],
+                vec![b"publisher\xff.example.com" as &[u8]],
+                ForwarderOutcome::InvalidField,
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            for value in credentials {
+                headers.append(
+                    FORWARDER_AUTH_HEADER,
+                    HeaderValue::from_bytes(value).expect("should build a fixture credential"),
+                );
+            }
+            for value in hosts {
+                headers.append(
+                    "x-forwarded-host",
+                    HeaderValue::from_bytes(value).expect("should build a fixture host"),
+                );
+            }
+            headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+
+            let prepared = ForwarderPreparation::capture(&headers, &settings());
+
+            assert!(prepared.origin.is_none(), "{name}: should decline");
+            assert_eq!(prepared.outcome, outcome, "{name}: should name why");
+        }
+    }
+
+    #[test]
+    fn forwarder_outcome_displays_stable_log_tags() {
+        for (outcome, expected) in [
+            (ForwarderOutcome::NoDecision, "-"),
+            (ForwarderOutcome::Accepted, "accepted"),
+            (ForwarderOutcome::NoCredential, "no_credential"),
+            (ForwarderOutcome::BadCredential, "bad_credential"),
+            (ForwarderOutcome::MissingField, "missing_field"),
+            (ForwarderOutcome::RepeatedField, "repeated_field"),
+            (ForwarderOutcome::InvalidField, "invalid_field"),
+            (
+                ForwarderOutcome::OutsidePublisherDomain,
+                "outside_publisher_domain",
+            ),
+        ] {
+            assert_eq!(
+                outcome.to_string(),
+                expected,
+                "should log a fixed tag for {outcome:?}"
+            );
         }
     }
 

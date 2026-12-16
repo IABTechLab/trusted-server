@@ -302,7 +302,8 @@ same-origin check rejects request path=/_ts/consent reason=authority_mismatch so
   section. Every failure otherwise logs the same `source=ingress` line as a
   front door that sends nothing.
 - `expected` comes from validated server-side sources only. The line never
-  includes the received `Origin`, forwarded values, cookies, body, forwarder
+  includes the received `Origin`, unauthenticated forwarded values, cookies,
+  body, forwarder
   credential or client IP.
 - `path` comes from the matched fixed route, either `/_ts/consent` or
   `/_ts/api/v1/ec`.
@@ -477,3 +478,8 @@ binary keeps the diagnostic, which is inert until a rejection.
     rejection line logs it.
   - A host-only authority comparison passed every test. A non-default port
     case now pins the port half.
+  - An independent review of that fix: the Fastly native capture now hands
+    header values to `capture` unchanged, so an unreadable credential or
+    field gets the same outcome as on other adapters. Tests pin that the
+    credential is checked before the forwarded fields, the empty and
+    non-UTF-8 inputs, and every outcome's log tag.
