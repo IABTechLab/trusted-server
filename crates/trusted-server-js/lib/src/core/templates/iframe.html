@@ -14,6 +14,16 @@
         configurable: false,
         enumerable: false,
       });
+      {
+        const loadMessage = '%LOAD_MESSAGE%';
+        if (loadMessage) {
+          window.addEventListener(
+            'load',
+            () => window.parent.postMessage(loadMessage, window.__tsCreativeOrigin),
+            { once: true }
+          );
+        }
+      }
     </script>
     <style>
       %NORMALIZE_CSS%

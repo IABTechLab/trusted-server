@@ -73,6 +73,66 @@ describe('request.requestAds', () => {
     );
   });
 
+  it('notifies only the current loaded creative, once per notice and again on refresh', async () => {
+    const nurl = 'https://ads.example.com/win';
+    const burl = 'https://ads.example.com/bill';
+    const winner = { id: 'bid', impid: 'slot1', adm: '<div>Ad</div>', nurl, burl };
+    const fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: { get: () => 'application/json' },
+      json: async () => ({
+        seatbid: [
+          {
+            bid: [
+              winner,
+              { ...winner, impid: 'missing' },
+              { ...winner, impid: 'invalid', adm: ' ' },
+            ],
+          },
+        ],
+      }),
+    });
+    globalThis.fetch = fetch;
+    const { requestAds } = await import('../../src/core/request');
+    document.body.innerHTML = '<div id="slot1"></div><div id="invalid"></div>';
+
+    async function requestFrame() {
+      requestAds();
+      await flushRequestAds();
+      return document.querySelector<HTMLIFrameElement>('#slot1 iframe')!;
+    }
+    const notices = () => fetch.mock.calls.map(([url]) => url).filter((url) => url !== '/auction');
+    // Execute the actual srcdoc bootstrap: jsdom doesn't load iframe.srcdoc.
+    function loadDocument(iframe: HTMLIFrameElement) {
+      const source = iframe.contentWindow;
+      const script = new DOMParser()
+        .parseFromString(iframe.srcdoc, 'text/html')
+        .querySelector('head script')!;
+      const child = Object.assign(new EventTarget(), {
+        parent: {
+          postMessage(data: string, target: string) {
+            expect(target).toBe(location.origin);
+            window.dispatchEvent(new MessageEvent('message', { source, data }));
+          },
+        },
+      });
+      new Function('window', script.textContent!)(child);
+      return () => child.dispatchEvent(new Event('load'));
+    }
+    const stale = loadDocument(await requestFrame());
+    const current = await requestFrame();
+    const loaded = loadDocument(current);
+    stale();
+    current.dispatchEvent(new Event('load'));
+    expect(notices()).toEqual([]);
+    loaded();
+    loadDocument(current)();
+    expect(notices()).toEqual([nurl, burl]);
+
+    loadDocument(await requestFrame())();
+    expect(notices()).toEqual([nurl, burl, nurl, burl]);
+  });
+
   it('dispatches a valid APS descriptor to the opaque static renderer route', async () => {
     const apsBid = envelope.seatbid[0].bid[0];
     const renderer = {

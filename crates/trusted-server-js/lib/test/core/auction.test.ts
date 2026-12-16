@@ -218,6 +218,29 @@ describe('auction/parseAuctionResponse', () => {
     });
   });
 
+  it('preserves each valid notice independently without resolving relative URLs', () => {
+    const url = 'https://ads.example.com/report?price=1.50&token=a%2Fb';
+    const bids = parseAuctionResponse({
+      seatbid: [
+        {
+          bid: [
+            { nurl: url, burl: 42 },
+            { nurl: '/win', burl: url },
+            { nurl: 'data:,bad', burl: 'https:/bill' },
+            { nurl: 'https://', burl: 'not a URL' },
+          ],
+        },
+      ],
+    });
+
+    expect(bids.map((bid) => bid.notices)).toEqual([
+      { nurl: url },
+      { burl: url },
+      undefined,
+      undefined,
+    ]);
+  });
+
   it('parses an APS typed renderer without requiring adm', () => {
     const renderer = apsRenderer('fictional-creative-id');
     const bids = parseAuctionResponse({
@@ -227,6 +250,7 @@ describe('auction/parseAuctionResponse', () => {
           bid: [
             {
               id: renderer.bidId,
+              nurl: 'https://ads.example.com/win',
               impid: 'fictional-slot',
               price: 1.23,
               crid: renderer.creativeId,
@@ -240,6 +264,7 @@ describe('auction/parseAuctionResponse', () => {
     });
 
     expect(bids).toHaveLength(1);
+    expect(bids[0].notices).toBeUndefined();
     expect(bids[0]).toEqual(
       expect.objectContaining({
         impid: 'fictional-slot',

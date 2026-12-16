@@ -6,6 +6,7 @@ import {
   releaseTrustedServerFirstImpressionClaim,
   reservePublisherFirstImpressionFallback,
 } from '../../core/first_impression';
+import { queueWinBillingBeacon } from '../../core/auction_notices';
 import { log } from '../../core/log';
 import { resolveSlotElementByDivId } from '../../core/slot_element';
 import { getActiveTraceGptBridge } from '../../trace/runtime';
@@ -645,29 +646,6 @@ function fireWinBillingBeacons(slotId: string, bid: AuctionBidData): void {
       fired[beaconKey] = true;
     }
   }
-}
-
-function queueWinBillingBeacon(url: string): boolean {
-  if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-    try {
-      if (navigator.sendBeacon(url)) {
-        return true;
-      }
-    } catch (err) {
-      log.warn('[tsjs-gpt] win/billing sendBeacon failed', err);
-    }
-  }
-
-  if (typeof fetch === 'function') {
-    try {
-      void fetch(url, { method: 'POST', keepalive: true, mode: 'no-cors' });
-      return true;
-    } catch (err) {
-      log.warn('[tsjs-gpt] win/billing fetch fallback failed', err);
-    }
-  }
-
-  return false;
 }
 
 // ------------------------------------------------------------------

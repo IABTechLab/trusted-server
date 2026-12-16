@@ -631,6 +631,36 @@ For these bids, `id` preserves APS's upstream bid ID, `crid` is present only whe
 
 EC identity is maintained with the `ts-ec` cookie; auction responses do not emit EC ID headers.
 
+### Banner win and billing notices
+
+A winner in `POST /auction` can still lose a downstream Prebid or ad server
+auction. Trusted Server returns any unsuppressed `nurl` (win) and `burl`
+(billing) on the bid, but returning the bid does not fire either URL. It
+substitutes the exact winning CPM for `${AUCTION_PRICE}` in both URLs and
+in `adm` **before** rewriting or signing creative links, even when creative
+processing is disabled. APS tracking stays with its renderer.
+
+[OpenRTB distinguishes winning from spending](https://github.com/InteractiveAdvertisingBureau/openrtb2.x/blob/main/2.6.md#objectbid).
+For these banners, TSJS waits for render success before reporting a win and
+uses that same signal for billing unless the publisher defers it:
+
+- Direct `requestAds`: the sandboxed creative document reports its own load
+  while still attached to its slot. The parent iframe's load event alone
+  can also fire on failure. If the embedded script cannot run, TSJS sends
+  neither notice.
+- Prebid: the Trusted Server adapter receives `onAdRenderSucceeded`, not just
+  `bidWon`, which can occur even on render failure. With
+  [deferred billing](https://docs.prebid.org/dev-docs/bidder-adaptor.html#registering-on-bid-billable),
+  Prebid holds the creative until `pbjs.triggerBilling()`. The trigger alone
+  sends neither notice; rendering must still succeed.
+
+TSJS queues each supplied HTTP(S) notice once per rendered bid. Repeated
+callbacks do not resend it, and a refresh can reuse the same slot and URLs.
+These signals do not prove viewability or network delivery. As with the GPT
+bridge, the browser sends the notices directly. This differs from the
+[OpenRTB recommendation](https://github.com/InteractiveAdvertisingBureau/openrtb2.x/blob/main/implementation.md#counting)
+that an exchange send billing notices server-to-server based on a client event.
+
 ## Creative Processing
 
 Winning creatives returned by `POST /auction` pass through two independent
@@ -661,7 +691,7 @@ click-guard attributes on its own; `rewrite_clicks = true` also drops a bidder
 
 | `sanitize_creatives` | `rewrite_creatives` | Winning-bid `adm` behavior                                                                                                              |
 | -------------------- | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `false` (default)    | `false`             | Deliver the creative exactly as the bidder returned it (subject to the size cap).                                                       |
+| `false` (default)    | `false`             | Deliver the creative after price substitution only (subject to the size cap).                                                           |
 | `true`               | `false`             | Strip executable markup, then deliver without rewriting. Accepted asset and click URLs remain direct.                                   |
 | `false`              | `true` (default)    | Rewrite eligible URLs, add click-guard attributes, and inject creative TSJS into the raw bidder markup. Executable markup is preserved. |
 | `true`               | `true`              | Sanitize first, then rewrite eligible URLs, add click-guard attributes, and inject creative TSJS.                                       |

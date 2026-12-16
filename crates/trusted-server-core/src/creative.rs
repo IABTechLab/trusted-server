@@ -1050,6 +1050,21 @@ pub fn sanitize_creative_html(markup: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+/// Prepare a winning `/auction` banner with its exact clearing CPM.
+pub(crate) fn process_priced_auction_creative(
+    settings: &Settings,
+    raw: &str,
+    price: f64,
+) -> String {
+    // Preserve the input cap even when substitution would shrink the creative,
+    // and avoid copying unpriced markup on the common no-macro path.
+    if raw.len() > MAX_CREATIVE_SIZE || !raw.contains(AUCTION_PRICE_MACRO) {
+        return process_auction_creative(settings, raw);
+    }
+    // Expand before rewriting encodes the placeholder into a signed URL.
+    process_auction_creative(settings, &expand_auction_price_macro(raw, price))
+}
+
 /// Optionally sanitize auction creative HTML, then optionally rewrite it to
 /// first-party endpoints.
 ///
@@ -3978,6 +3993,18 @@ b{background:url(\"https://cdn.example/c.png\")}";
         assert!(
             !processed.contains("<base"),
             "should strip <base> from inline creatives too: {processed}"
+        );
+    }
+
+    #[test]
+    fn price_expansion_cannot_shrink_an_oversized_banner_past_the_input_cap() {
+        let settings = crate::test_support::tests::create_test_settings();
+        let token = super::AUCTION_PRICE_MACRO;
+        let oversized = token.repeat(super::MAX_CREATIVE_SIZE / token.len() + 1);
+        assert!(oversized.len() > super::MAX_CREATIVE_SIZE);
+        assert!(
+            super::process_priced_auction_creative(&settings, &oversized, 1.0).is_empty(),
+            "should reject the raw input before replacing its macros"
         );
     }
 
