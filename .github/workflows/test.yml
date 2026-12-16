@@ -641,3 +641,45 @@ jobs:
 
       - name: Run unit tests
         run: npm test -- --run
+
+  auctioneer-consumer:
+    name: Auctioneer committed-consumer receipt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # The receipt binds the actual consumer commit, independently of the
+      # synthetic merge used by the ordinary regression jobs.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Use pinned Node.js before the consumer builds
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .tool-versions
+
+      - name: Set up native Rust and the Fastly target
+        uses: ./.github/actions/setup-rust
+        with:
+          target: wasm32-wasip1
+          cache-key: rust-native
+          save-cache: 'false'
+
+      - name: Check receipt refusal controls
+        run: python3 scripts/test_auctioneer_consumer.py
+
+      - name: Verify the committed consumer and source identities
+        env:
+          CARGO_TERM_COLOR: never
+          CONSUMER_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: scripts/test-auctioneer-consumer.sh "$CONSUMER_COMMIT" "$RUNNER_TEMP/auctioneer-consumer"
+
+      - name: Retain the bounded consumer receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: auctioneer-consumer-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/auctioneer-consumer/receipt.json
+          if-no-files-found: error
+          retention-days: 14

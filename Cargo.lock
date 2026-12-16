@@ -324,7 +324,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "auctioneer-bidder"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/auctioneer?rev=71df1b65d647c8f029946d6ff6d03e7829bd8883#71df1b65d647c8f029946d6ff6d03e7829bd8883"
+source = "git+https://github.com/IABTechLab/auctioneer?rev=7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f#7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f"
 dependencies = [
  "auctioneer-config",
  "auctioneer-config-data",
@@ -350,7 +350,7 @@ dependencies = [
 [[package]]
 name = "auctioneer-config"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/auctioneer?rev=71df1b65d647c8f029946d6ff6d03e7829bd8883#71df1b65d647c8f029946d6ff6d03e7829bd8883"
+source = "git+https://github.com/IABTechLab/auctioneer?rev=7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f#7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f"
 dependencies = [
  "auctioneer-openrtb",
  "auctioneer-openrtb-catalogue",
@@ -375,7 +375,7 @@ dependencies = [
 [[package]]
 name = "auctioneer-config-data"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/auctioneer?rev=71df1b65d647c8f029946d6ff6d03e7829bd8883#71df1b65d647c8f029946d6ff6d03e7829bd8883"
+source = "git+https://github.com/IABTechLab/auctioneer?rev=7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f#7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f"
 dependencies = [
  "auctioneer-config",
  "auctioneer-gvl-schema",
@@ -403,7 +403,7 @@ dependencies = [
 [[package]]
 name = "auctioneer-gvl-schema"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/auctioneer?rev=71df1b65d647c8f029946d6ff6d03e7829bd8883#71df1b65d647c8f029946d6ff6d03e7829bd8883"
+source = "git+https://github.com/IABTechLab/auctioneer?rev=7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f#7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f"
 dependencies = [
  "serde",
  "serde_json",
@@ -415,7 +415,7 @@ dependencies = [
 [[package]]
 name = "auctioneer-macros"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/auctioneer?rev=71df1b65d647c8f029946d6ff6d03e7829bd8883#71df1b65d647c8f029946d6ff6d03e7829bd8883"
+source = "git+https://github.com/IABTechLab/auctioneer?rev=7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f#7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -425,7 +425,7 @@ dependencies = [
 [[package]]
 name = "auctioneer-openrtb"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/auctioneer?rev=71df1b65d647c8f029946d6ff6d03e7829bd8883#71df1b65d647c8f029946d6ff6d03e7829bd8883"
+source = "git+https://github.com/IABTechLab/auctioneer?rev=7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f#7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f"
 dependencies = [
  "auctioneer-macros",
  "ipnetwork",
@@ -440,7 +440,7 @@ dependencies = [
 [[package]]
 name = "auctioneer-openrtb-catalogue"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/auctioneer?rev=71df1b65d647c8f029946d6ff6d03e7829bd8883#71df1b65d647c8f029946d6ff6d03e7829bd8883"
+source = "git+https://github.com/IABTechLab/auctioneer?rev=7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f#7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f"
 dependencies = [
  "hex",
  "pulldown-cmark",
@@ -454,7 +454,7 @@ dependencies = [
 [[package]]
 name = "auctioneer-runtime"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/auctioneer?rev=71df1b65d647c8f029946d6ff6d03e7829bd8883#71df1b65d647c8f029946d6ff6d03e7829bd8883"
+source = "git+https://github.com/IABTechLab/auctioneer?rev=7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f#7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -4712,7 +4712,7 @@ dependencies = [
 [[package]]
 name = "jsonschema-macros-core"
 version = "0.62.0"
-source = "git+https://github.com/IABTechLab/auctioneer?rev=71df1b65d647c8f029946d6ff6d03e7829bd8883#71df1b65d647c8f029946d6ff6d03e7829bd8883"
+source = "git+https://github.com/IABTechLab/auctioneer?rev=7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f#7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f"
 dependencies = [
  "fancy-regex",
  "indexmap 2.14.0",
@@ -6038,7 +6038,7 @@ dependencies = [
 [[package]]
 name = "regex-automata"
 version = "0.4.19"
-source = "git+https://github.com/IABTechLab/auctioneer?rev=71df1b65d647c8f029946d6ff6d03e7829bd8883#71df1b65d647c8f029946d6ff6d03e7829bd8883"
+source = "git+https://github.com/IABTechLab/auctioneer?rev=7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f#7bda3d5f5465c044c5bd0ee83b7e8f9c960ce37f"
 dependencies = [
  "aho-corasick",
  "memchr",
