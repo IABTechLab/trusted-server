@@ -444,21 +444,9 @@ impl ClientRequestValues {
                 req.set_header("fastly-ssl", "1");
             }
 
-            // Strip any client-supplied x-ts-tls-* headers before injecting the trusted
-            // values from the Fastly SDK. Must run after sanitize_fastly_forwarded_headers.
+            // TLS protocol and cipher belong in ClientInfo, never in request headers.
             req.remove_header("x-ts-tls-protocol");
             req.remove_header("x-ts-tls-cipher");
-            if let Some(proto) = req.get_tls_protocol().ok().flatten().map(str::to_owned) {
-                req.set_header("x-ts-tls-protocol", proto);
-            }
-            if let Some(cipher) = req
-                .get_tls_cipher_openssl_name()
-                .ok()
-                .flatten()
-                .map(str::to_owned)
-            {
-                req.set_header("x-ts-tls-cipher", cipher);
-            }
         }
 
         // These accessors only return real values on the client request, so they
@@ -1344,6 +1332,23 @@ mod tests {
             assert_eq!(
                 skipped, 1,
                 "should warn once about the skipped operator entry for the {label} request"
+            );
+        }
+    }
+
+    #[test]
+    fn client_request_values_strip_spoofed_tls_headers() {
+        let mut req = FastlyRequest::get("https://publisher.example/article");
+        req.set_header("X-TS-TLS-Protocol", "untrusted");
+        req.set_header("x-ts-tls-cipher", "untrusted");
+        req.append_header("x-ts-tls-cipher", "duplicate");
+
+        ClientRequestValues::read(&mut req, &test_settings(), false);
+
+        for name in ["x-ts-tls-protocol", "x-ts-tls-cipher"] {
+            assert!(
+                req.get_header(name).is_none(),
+                "should strip client-supplied {name} before dispatch"
             );
         }
     }

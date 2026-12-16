@@ -4889,12 +4889,18 @@ pub async fn handle_publisher_request(
     if matches!(assembly_mode, AssemblyMode::Esi) && !reader_supports_assembly {
         log::debug!("template_cache bypass: reader accepts no representation TS can assemble");
     }
-    // Strip the internal `fastly-ssl` scheme signal before forwarding to the
-    // origin. On the EdgeZero path the entry point re-injects this header from
-    // trusted Fastly TLS metadata so in-process scheme detection works; the
-    // legacy path never sets it. Either way it is an internal edge signal that
-    // must not leak to publisher backends.
+    // Keep the Fastly scheme signal and any client-supplied TLS metadata
+    // out of the publisher request, regardless of which adapter received it.
     req.headers_mut().remove("fastly-ssl");
+    let tls_headers: Vec<_> = req
+        .headers()
+        .keys()
+        .filter(|name| name.as_str().starts_with("x-ts-tls-"))
+        .cloned()
+        .collect();
+    for name in tls_headers {
+        req.headers_mut().remove(name);
+    }
     // `ts-eids` was already read from `cookie_jar` above. Unless the operator
     // opts in, it stays out of the origin request so it cannot push the
     // origin's `Cookie` header past its size limit (#1726).
@@ -18990,6 +18996,43 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         assert!(
             header_values(&req, "fastly-client-ip").is_empty(),
             "should drop a client-supplied value when no client IP was resolved"
+        );
+    }
+
+    #[tokio::test]
+    async fn publisher_origin_request_omits_internal_tls_headers() {
+        let upstream = PublisherUpstream::new();
+        upstream.queue_origin(200, "ok", vec![("content-type", "text/plain")]);
+        let request = HttpRequest::builder()
+            .uri("https://publisher.example/article")
+            .header(header::HOST, "publisher.example")
+            .header("fastly-ssl", "1")
+            .header("X-TS-TLS-Protocol", "TLSv1.3")
+            .header("x-ts-tls-cipher", "untrusted")
+            .header("x-ts-tls-cipher", "duplicate")
+            .header("x-ts-tls-future", "untrusted")
+            .header("x-publisher", "keep")
+            .body(EdgeBody::empty())
+            .expect("should build publisher request");
+
+        run_publisher_proxy(&create_test_settings(), &upstream.services(), request).await;
+
+        let requests = upstream.origin_requests();
+        let origin = requests.first().expect("should reach the publisher origin");
+        for name in [
+            "fastly-ssl",
+            "x-ts-tls-protocol",
+            "x-ts-tls-cipher",
+            "x-ts-tls-future",
+        ] {
+            assert!(
+                !origin.headers.contains_key(name),
+                "should strip {name} before forwarding to the publisher"
+            );
+        }
+        assert_eq!(
+            origin.headers["x-publisher"], "keep",
+            "should forward unrelated publisher headers"
         );
     }
 
