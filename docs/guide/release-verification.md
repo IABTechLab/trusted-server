@@ -55,7 +55,8 @@ vulnerability scan.
 List the assets attached to your chosen tag with GitHub CLI.
 
 ```bash
-gh release view v1.0.0 --repo IABTechLab/trusted-server --json assets --jq '.assets[].name'
+TAG=v1.0.0
+gh release view "$TAG" --repo IABTechLab/trusted-server --json assets --jq '.assets[].name'
 ```
 
 For v1.0.0 the list is empty. The [tag workflow](https://github.com/IABTechLab/trusted-server/actions/runs/47966086977)

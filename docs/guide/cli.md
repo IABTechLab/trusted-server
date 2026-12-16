@@ -62,6 +62,7 @@ commands are shown explicitly.
 
 ## Install from source
 
+::: info Building v1.0.0
 The [v1.0.0 release](https://github.com/IABTechLab/trusted-server/releases/tag/v1.0.0)
 contains source archives only. To build that version, clone the tag into a new
 directory and print its commit.
@@ -72,12 +73,13 @@ cd trusted-server-v1.0.0
 git rev-parse HEAD
 ```
 
-The v1.0.0 tag points to `9553e828dc04b5a3e3134281d6279325f3fc9fb7`.
-Compare the output with the revision you approved and use the tool versions
-in that checkout’s `.tool-versions`. A local build has no release attestation.
+Compare the output with the commit from your independent source review.
+If they match, use the tool versions in that checkout’s `.tool-versions`.
+A local build has no release attestation.
 If your deployment requires an attested CLI, select a tag that publishes a
 binary for your platform and follow the
 [release verification guide](/guide/release-verification).
+:::
 
 From the repository root, install the `ts` binary with the workspace Cargo alias:
 
