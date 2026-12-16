@@ -8,6 +8,11 @@ on:
   # expected to arrive through PR merges, which already run this workflow.
   pull_request:
     types: [opened, synchronize, reopened]
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!*.md"
+      - "docs/guide/integration-guide.md"
   workflow_dispatch:
 
 env:
@@ -17,6 +22,10 @@ env:
   AXUM_ARTIFACT_PATH: /tmp/integration-test-artifacts/axum/trusted-server-axum
   DOCKER_ARTIFACT_PATH: /tmp/integration-test-artifacts/docker/test-images.tar
   CF_BUILD_ARTIFACT_PATH: /tmp/integration-test-artifacts/cloudflare/build
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 jobs:
   prepare-artifacts:
@@ -193,10 +202,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.shared-setup.outputs.node-version }}
-          cache: npm
-          cache-dependency-path: |
-            crates/trusted-server-integration-tests/browser/package-lock.json
-            crates/trusted-server-js/lib/package-lock.json
 
       - name: Install browser dependencies
         run: |
@@ -286,10 +291,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.shared-setup.outputs.node-version }}
-          cache: npm
-          cache-dependency-path: |
-            crates/trusted-server-integration-tests/browser/package-lock.json
-            crates/trusted-server-js/lib/package-lock.json
 
       - name: Build TSJS browser fixtures
         working-directory: crates/trusted-server-js/lib
