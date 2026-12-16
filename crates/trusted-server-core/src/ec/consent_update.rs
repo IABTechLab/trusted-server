@@ -551,6 +551,10 @@ mod tests {
                 Some("http://edge.publisher.example"),
                 "same-origin check rejects request path=/_ts/consent reason=scheme_mismatch source=runtime expected=https://publisher.example scheme_match=false authority_match=false",
             ),
+            (
+                Some("https://publisher.example:8443"),
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=runtime expected=https://publisher.example scheme_match=true authority_match=false",
+            ),
         ] {
             let capture = crate::test_support::logging::RecordCapture::start();
             let response =
