@@ -423,6 +423,7 @@ Every PR must pass:
 25. Native container and record image (`native-container.yml`, Docker): `docker build -t ts-rc-local:test .` and `node scripts/test-native-container.mjs ts-rc-local:test`, then the DynamoDB Local record image run, `node scripts/test-native-ec-image.mjs` (see the workflow for its arguments)
 26. Stock celld records (`stock-celld-records.yml`): the ignored `real_celld` Axum tests against EdgeZero's stock celld service; the workflow sets up the service and its sentinels
 27. Geo consent conformance: `node --test --test-timeout=60000 scripts/test-geo-consent.test.mjs && node scripts/test-geo-consent.mjs "$(command -v viceroy)"` (the real Fastly geo lookup under Viceroy), and the native identity and geo conformance rejection controls: `cargo test -p trusted-server-core --lib identity_conformance && cargo test -p trusted-server-core --lib geo_consent`
+28. CI concurrency policy guard: `node --test scripts/check-ci-concurrency.test.mjs && scripts/check-ci-concurrency.sh` (requires yq v4); every PR-triggered workflow must use `test.yml`'s first-attempt per-PR cancellation block, and every job that does not call a reusable workflow must set `timeout-minutes`
 
 CI also runs these HTML EOF checks. Run them locally only when changing EOF
 finalization, publisher or HTML-processor code:
