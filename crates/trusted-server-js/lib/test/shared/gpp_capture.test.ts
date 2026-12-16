@@ -535,6 +535,20 @@ describe('GPP API capture', () => {
     expect(onConsent).toHaveBeenCalledOnce();
   });
 
+  it('reports no API without throwing while the __gpp accessor throws', () => {
+    target.__gpp = cmp().api;
+    capture.start();
+    Object.defineProperty(target, '__gpp', {
+      configurable: true,
+      get() {
+        throw new Error('synthetic unreadable accessor');
+      },
+    });
+
+    expect(() => capture.hasApi(), 'should not throw from an unreadable accessor').not.toThrow();
+    expect(capture.hasApi(), 'should report no readable API').toBe(false);
+  });
+
   it('passes the CMP parsed sections through from API 1.0 getGPPData', () => {
     const parsedSections = { usca: { SaleOptOut: 1 } };
     target.__gpp = (command, callback) => {

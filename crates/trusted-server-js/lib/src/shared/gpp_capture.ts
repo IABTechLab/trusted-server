@@ -99,7 +99,7 @@ export class GppConsentCapture {
   }
 
   hasApi(): boolean {
-    return typeof this.target.__gpp === 'function';
+    return typeof this.readApi()?.value === 'function';
   }
 
   /** Discovers replacement APIs; lifecycle callers may retry an inactive capture. */

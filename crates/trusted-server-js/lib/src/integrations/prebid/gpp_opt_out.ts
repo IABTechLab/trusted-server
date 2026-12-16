@@ -29,8 +29,9 @@ const OPTED_OUT = 1;
 /** GPP consent value for "no consent". */
 const NO_CONSENT = 1;
 const OPT_OUT_FIELDS = ['SaleOptOut', 'SharingOptOut', 'TargetedAdvertisingOptOut'] as const;
-// Tennessee's specification names its single known-child field in the
-// singular; every other US section uses the plural.
+// Tennessee's specification spells its single known-child field in the
+// singular, but the IAB reference CMP library uses the plural there too.
+// Every other US section uses the plural. Accept both spellings.
 const KNOWN_CHILD_FIELDS = [
   'KnownChildSensitiveDataConsents',
   'KnownChildSensitiveDataConsent',

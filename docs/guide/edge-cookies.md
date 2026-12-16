@@ -173,7 +173,7 @@ Explicit `eids` in an `/auction` body also conditionally fill missing partner UI
 
 These Prebid EID writes follow the same consent rule as bidstream EID forwarding: when a TCF signal is present, Purpose 1 (store/access device) and Purpose 4 (personalized ads) must both be consented, and when GDPR applies without a TCF signal the writes are withheld. A user who consents to Purpose 1 but not Purpose 4 keeps their EC, but no EIDs from the request are persisted.
 
-After a GPP US opt-out, the browser also withholds Prebid EIDs from two places: the `ts-eids` cookie and the `/auction` request body. When the publisher's GPP CMP reports a sale, sharing or targeted-advertising opt-out in an applicable US section, TSJS deletes `ts-eids`, stops writing it, and sends `/auction` requests without `eids`. It does not delete the SharedID cookie. See [GPP US opt-out](./integrations/prebid.md#gpp-us-opt-out) for the exact rule.
+After a GPP US opt-out, the browser also withholds Prebid EIDs from two places: the `ts-eids` cookie and the `/auction` request body. When the publisher's GPP CMP reports a sale, sharing or targeted-advertising opt-out, a known-child refusal, or an asserted GPC subsection in an applicable US section, TSJS deletes `ts-eids`, stops writing it, and sends `/auction` requests without `eids`. It does not delete the SharedID cookie. See [GPP US opt-out](./integrations/prebid.md#gpp-us-opt-out) for the exact rule.
 
 ```mermaid
 sequenceDiagram
