@@ -55,8 +55,9 @@ use trusted_server_core::ec::eid_types::{ProviderId, UnixSeconds};
 use trusted_server_core::ec::kv_types::{KvEntry, KvMetadata, KvPartnerId, opt_out_uid_hash};
 #[cfg(feature = "geo-cloudfront")]
 use trusted_server_core::ec::record_backend::{EcRecordLayout, RecordEcKvStore};
+use trusted_server_core::test_support::ja4::CHROMIUM_JA4;
 #[cfg(feature = "geo-cloudfront")]
-use trusted_server_core::test_support::ja4::{CHROME_USER_AGENT, CHROMIUM_JA4, PYTHON_JA4};
+use trusted_server_core::test_support::ja4::{CHROME_USER_AGENT, PYTHON_JA4};
 
 const ADMIN_PASSWORD: &str = "native-admin-password-32-bytes-example";
 const PROXY_SECRET: &str = "native-proxy-secret-32-bytes-example";
@@ -905,6 +906,48 @@ fn assert_rewrite(body: &str, public_origin: &str, origin: &str) {
         !body.contains(&format!("href=\"{origin}/asset\"")),
         "should not leak origin href"
     );
+}
+
+#[test]
+fn ja4_debug_route_uses_managed_proxy_capture() {
+    const JA4_HEADER: &str = "x-ja4-fixture";
+    let origin = origin::Origin::start("ja4-debug");
+    let mut prepared = Prepared::new(&origin.base_url);
+    prepared.ja4_proxy_header = Some(JA4_HEADER);
+    let client = client();
+
+    for enabled in [false, true] {
+        prepared.data["debug"]["ja4_endpoint_enabled"] = json!(enabled);
+        prepared.publish();
+        let mut app = prepared.spawn(false);
+        app.ready();
+        for (value, expected) in [(CHROMIUM_JA4, CHROMIUM_JA4), ("invalid", "unavailable")] {
+            let response = client
+                .get(format!("{}/_ts/debug/ja4", app.base_url()))
+                .header(JA4_HEADER, value)
+                .send()
+                .expect("should reach the managed debug route");
+            assert_eq!(
+                response.status().as_u16(),
+                if enabled { 200 } else { 404 },
+                "should enforce the flag"
+            );
+            let body = response.text().expect("should read the debug response");
+            if enabled {
+                assert!(
+                    body.starts_with(&format!("ja4:         {expected}\n")),
+                    "should show the trusted capture or its fallback: {body}"
+                );
+            } else {
+                assert_eq!(
+                    body,
+                    trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY,
+                    "should answer locally"
+                );
+            }
+        }
+        app.stop_and_assert_no_secret_logs();
+    }
 }
 
 #[test]

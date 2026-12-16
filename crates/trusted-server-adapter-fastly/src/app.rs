@@ -1376,6 +1376,7 @@ impl TrustedServerApp {
         // lookups. Their other methods reach the catch-all fallback, which
         // denies admin diagnostics locally.
         router = state.identity.mount(router);
+        router = trusted_server_core::ja4_debug::mount(router, &state.settings.debug);
         for method in trusted_server_core::ec::app::EC_ROUTE_METHODS {
             let ec_state = Arc::clone(state);
             router = router.route(
@@ -1556,9 +1557,14 @@ mod tests {
     use base64::Engine as _;
     use bytes::Bytes;
     use edgezero_adapter_fastly::FastlyLogging;
-    use edgezero_core::app::Hooks as _;
+    use edgezero_core::app::{FrameworkErrorDetail, Hooks as _};
     use edgezero_core::body::Body;
+    use edgezero_core::client_info::{
+        Capture, ClientInfo as IngressClientInfo, UnavailableReason, ViewerTlsSource,
+        ViewerTlsValue,
+    };
     use edgezero_core::context::RequestContext;
+    use edgezero_core::geo::GeoOutcome;
     use edgezero_core::http::{
         HeaderValue, Method, Request, Response, StatusCode, header, request_builder,
     };
@@ -1568,6 +1574,9 @@ mod tests {
     use edgezero_core::outbound::ResponseDecoding;
     use edgezero_core::params::PathParams;
     use edgezero_core::router::RouterService;
+    use edgezero_core::{
+        IngressBeginOutcome, IngressFraming, IngressHeadAccounting, IngressHeadParts,
+    };
     use std::net::{IpAddr, Ipv4Addr};
 
     use error_stack::Report;
@@ -1810,6 +1819,82 @@ mod tests {
             "#,
         )
         .expect("should parse test settings")
+    }
+
+    #[test]
+    fn ja4_debug_route() {
+        block_on(trusted_server_core::test_support::ja4::assert_debug_route(
+            |enabled| {
+                let mut settings = test_settings();
+                settings.debug.ja4_endpoint_enabled = enabled;
+                TrustedServerApp::routes_for_state(&app_state_for_settings(settings))
+            },
+        ));
+    }
+
+    #[test]
+    fn ja4_debug_uses_ingress_for_tls_and_fastly_extension_only_for_h2() {
+        let mut settings = test_settings();
+        settings.debug.ja4_endpoint_enabled = true;
+        let app = App::new(TrustedServerApp::routes_for_state(&app_state_for_settings(
+            settings,
+        )));
+        let mut request = empty_request(Method::GET, "/_ts/debug/ja4");
+        insert_browser_signals(&mut request);
+        request
+            .headers_mut()
+            .insert("sec-ch-ua-mobile", HeaderValue::from_static("?0"));
+        request
+            .headers_mut()
+            .insert("sec-ch-ua-platform", HeaderValue::from_static("\"macOS\""));
+        request.extensions_mut().insert(ClientInfo {
+            h2_fingerprint: Some("1:65536;2:0".to_owned()),
+            tls_ja4: Some(PYTHON_JA4.to_owned()),
+            ..ClientInfo::default()
+        });
+        let head = IngressHeadParts::from_request(
+            &request,
+            IngressHeadAccounting::HostManaged,
+            IngressFraming::HostManaged,
+        );
+        let IngressBeginOutcome::Admitted(prepared) = app
+            .begin_ingress(head, app.monotonic_now())
+            .expect("should begin debug request")
+        else {
+            panic!("should admit debug request");
+        };
+        let client = IngressClientInfo::new(
+            Capture::Unavailable(UnavailableReason::NotExposed),
+            Capture::Unavailable(UnavailableReason::NotExposed),
+            ViewerTlsValue::capture_utf8(Ok(Some("TLSv1.3")), ViewerTlsSource::Fastly),
+            ViewerTlsValue::capture_utf8(
+                Ok(Some("TLS_AES_128_GCM_SHA256")),
+                ViewerTlsSource::Fastly,
+            ),
+        );
+
+        let envelope = block_on(app.dispatch_admitted_with_client_info(
+            prepared,
+            request,
+            FrameworkErrorDetail::Default,
+            GeoOutcome::NoSelection,
+            client,
+        ));
+
+        let expected = format!(
+            "ja4:         {CHROMIUM_JA4}\n\
+             h2_fp:       1:65536;2:0\n\
+             cipher:      TLS_AES_128_GCM_SHA256\n\
+             tls_version: TLSv1.3\n\
+             user-agent:  {CHROME_USER_AGENT}\n\
+             ch-mobile:   ?0\n\
+             ch-platform: \"macOS\"\n"
+        );
+        assert_eq!(
+            delivered_response(envelope).body().as_bytes(),
+            Some(expected.as_bytes()),
+            "should preserve Fastly's seven lines using the trusted ingress capture"
+        );
     }
 
     fn test_router() -> RouterService {

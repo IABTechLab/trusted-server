@@ -62,6 +62,7 @@ pub(crate) mod host_rewrite;
 pub mod html_processor;
 pub mod http_util;
 pub mod integrations;
+pub mod ja4_debug;
 pub mod models;
 pub mod openrtb;
 pub mod outbound;

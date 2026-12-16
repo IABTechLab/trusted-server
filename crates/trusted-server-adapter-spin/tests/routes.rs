@@ -69,6 +69,16 @@ fn test_settings() -> Settings {
     .expect("should parse route test settings")
 }
 
+#[tokio::test]
+async fn ja4_debug_route() {
+    trusted_server_core::test_support::ja4::assert_debug_route(|enabled| {
+        let mut settings = test_settings();
+        settings.debug.ja4_endpoint_enabled = enabled;
+        TrustedServerApp::routes_with_settings(settings).expect("should build adapter routes")
+    })
+    .await;
+}
+
 async fn route(router: RouterService, mut req: Request) -> Response {
     // `oneshot` skips `EdgeZero`'s request conversion, which installs the
     // adapter's default client, so install one that fails every request.
