@@ -1,27 +1,18 @@
 // Request orchestration for tsjs: unified auction endpoint with iframe-based creative rendering.
 import { dispatchApsRendering, renderApsCreative } from '../integrations/aps/render';
 
-import { buildAdRequest, sendAuction } from './auction';
+import { buildAdRequest, sendAuction, type AuctionBid } from './auction';
+import { notifyRenderedBid } from './auction_notices';
 import { collectContext } from './context';
 import { log } from './log';
 import { getAllUnits, firstSize } from './registry';
-import { createAdIframe, findSlot, buildCreativeDocument, sanitizeCreativeHtml } from './render';
+import { createAdIframe, findSlot, loadAdIframe, sanitizeCreativeHtml } from './render';
 
 export type RequestAdsCallback = () => void;
 export interface RequestAdsOptions {
   bidsBackHandler?: RequestAdsCallback;
   timeout?: number;
 }
-
-type RenderCreativeInlineOptions = {
-  slotId: string;
-  // Accept unknown input here because bidder JSON is untrusted at runtime.
-  creativeHtml: unknown;
-  creativeWidth?: number;
-  creativeHeight?: number;
-  seat: string;
-  creativeId: string;
-};
 
 // Entry point matching Prebid's requestBids signature; uses unified /auction endpoint.
 export function requestAds(
@@ -65,14 +56,7 @@ export function requestAds(
             log.debug('requestAds: bid has no adm, skipping', { slotId: bid.impid });
             continue;
           }
-          renderCreativeInline({
-            slotId: bid.impid,
-            creativeHtml: bid.adm,
-            creativeWidth: bid.width,
-            creativeHeight: bid.height,
-            seat: bid.seat,
-            creativeId: bid.creativeId,
-          });
+          renderCreativeInline(bid);
         }
         log.info('requestAds: rendered creatives from response');
       })
@@ -95,13 +79,14 @@ export function requestAds(
 // be raw bidder output (server-side sanitization is opt-in); the sandbox's
 // origin isolation is the security boundary.
 function renderCreativeInline({
-  slotId,
-  creativeHtml,
-  creativeWidth,
-  creativeHeight,
+  impid: slotId,
+  adm: creativeHtml,
+  width: creativeWidth,
+  height: creativeHeight,
   seat,
   creativeId,
-}: RenderCreativeInlineOptions): void {
+  notices,
+}: AuctionBid): void {
   const container = findSlot(slotId) as HTMLElement | null;
   if (!container) {
     log.warn('renderCreativeInline: slot not found; skipping render', { slotId, seat, creativeId });
@@ -147,7 +132,11 @@ function renderCreativeInline({
       height,
     });
 
-    iframe.srcdoc = buildCreativeDocument(sanitization.sanitizedHtml);
+    loadAdIframe(
+      iframe,
+      sanitization.sanitizedHtml,
+      notices ? () => notifyRenderedBid(notices) : undefined
+    );
 
     log.info('renderCreativeInline: rendered', {
       slotId,

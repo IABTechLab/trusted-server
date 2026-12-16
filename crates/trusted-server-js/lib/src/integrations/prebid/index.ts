@@ -29,6 +29,7 @@ import {
 } from '../../core/first_impression';
 import { log } from '../../core/log';
 import { buildAdRequest, parseAuctionResponse } from '../../core/auction';
+import { notifyRenderedBid, type AuctionNotices } from '../../core/auction_notices';
 import { registerApsPrebidRenderer, validateApsRenderer } from '../aps/render';
 import type { AuctionBid, AuctionEid } from '../../core/auction';
 import type { AuctionSlot, TsjsApi } from '../../core/types';
@@ -543,6 +544,10 @@ export function auctionBidsToPrebidBids(
         width: bid.width,
         height: bid.height,
         ad: renderer ? '' : bid.adm,
+        // Keep notices private to this adapter: Prebid eventtrackers can fire
+        // on a win even if the subsequent render fails. With deferBilling,
+        // Prebid holds the render itself until the publisher triggers billing.
+        ...(bid.notices ? { tsjsNotices: bid.notices, deferRendering: true } : {}),
         ...(renderer ? { [APS_RENDERER_FIELD]: renderer } : {}),
         ttl: 300,
         creativeId: bid.creativeId,
@@ -2579,6 +2584,12 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
           },
         }
       : {}),
+
+    // Prebid routes render success by adapterCode even when the returned
+    // seat differs from trustedServer. onBidBillable is routed by seat.
+    onAdRenderSucceeded(bid: { tsjsNotices?: AuctionNotices }) {
+      notifyRenderedBid(bid.tsjsNotices);
+    },
 
     isBidRequestValid(): boolean {
       return true; // All requests are valid — orchestrator handles filtering

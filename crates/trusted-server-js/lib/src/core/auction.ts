@@ -9,6 +9,7 @@ import {
   observeTraceApiFailure,
 } from '../trace/runtime';
 
+import { parseAuctionNotices, type AuctionNotices } from './auction_notices';
 import { log } from './log';
 import type { ApsRendererV1 } from './types';
 
@@ -55,6 +56,8 @@ export interface AuctionBid {
   adm: string;
   /** Typed APS renderer descriptor, when the bid does not carry `adm`. */
   renderer?: ApsRendererV1;
+  /** Optional win and billing URLs for this banner. */
+  notices?: AuctionNotices;
   /** CPM price. */
   price: number;
   /** Creative width. */
@@ -144,6 +147,7 @@ export function parseAuctionResponse(body: any): AuctionBid[] {
     for (const bid of seatBids) {
       const impid = typeof bid?.impid === 'string' ? bid.impid : '';
       const renderer = parseApsRendererDescriptor(bid?.ext?.trusted_server?.renderer);
+      const notices = renderer ? undefined : parseAuctionNotices(bid?.nurl, bid?.burl);
       const width = typeof bid?.w === 'number' ? bid.w : (renderer?.width ?? 300);
       const height = typeof bid?.h === 'number' ? bid.h : (renderer?.height ?? 250);
       const creativeId =
@@ -156,6 +160,7 @@ export function parseAuctionResponse(body: any): AuctionBid[] {
         // empty no-op creative.
         adm: bid?.adm ?? '',
         ...(renderer ? { renderer } : {}),
+        ...(notices ? { notices } : {}),
         price: typeof bid?.price === 'number' ? bid.price : 0,
         width,
         height,
