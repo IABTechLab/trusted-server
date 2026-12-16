@@ -299,6 +299,8 @@ For the detailed signing algorithm, validation steps, and security notes, see [P
 
 ## Content Type Handling
 
+Before rewriting HTML or CSS, the proxy decodes the body using the `charset` in the upstream `Content-Type`. Invalid byte sequences in a supported encoding become replacement characters (`U+FFFD`). If the charset is missing, malformed, or unsupported, the proxy preserves valid UTF-8 and otherwise decodes the body as Windows-1252. Rewritten responses are always served as UTF-8.
+
 ### HTML Rewriting
 
 **Triggers**: Response `Content-Type: text/html`
@@ -645,9 +647,9 @@ ProxyRequestConfig::new(url)
 
 **Buffered Mode**:
 
-- Decompresses origin response
-- Processes content
-- Returns uncompressed (Fastly can re-compress)
+- For HTML and CSS rewrites, decompresses a single gzip, deflate, or Brotli coding before decoding the text
+- Rejects unsupported or stacked content codings rather than treating compressed bytes as text
+- Recompresses the rewritten UTF-8 body using the original coding
 
 **Streaming Mode**:
 
