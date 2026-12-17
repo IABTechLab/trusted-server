@@ -3713,6 +3713,11 @@ mod tests {
                     "should withhold the source only when the provider's cookies opt out \
                      (after_response={after_response}, cookie={cookie})"
                 );
+                assert_eq!(
+                    fixture.sends(),
+                    0,
+                    "should call no identity provider while reading cookie opt-outs"
+                );
             }
         }
     }
@@ -4250,6 +4255,11 @@ mod tests {
             Some("p-1"),
             "should write the provider UID in the page-load write"
         );
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should send exactly one lookup to the provider"
+        );
     }
 
     #[test]
@@ -4271,6 +4281,11 @@ mod tests {
             owned_uid(&fixture, ec_id),
             None,
             "should not send a newly minted EC to a provider that sends the EC ID"
+        );
+        assert_eq!(
+            fixture.sends(),
+            0,
+            "should call no provider that needs the EC ID for a newly minted EC"
         );
     }
 
@@ -4294,6 +4309,82 @@ mod tests {
             owned_uid(&fixture, &ec_id).as_deref(),
             Some("p-1"),
             "should write the provider UID in the write that creates the row"
+        );
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should send exactly one lookup to the provider"
+        );
+    }
+
+    #[test]
+    fn unreachable_origin_answers_502_without_writing_identity() {
+        // Arrange: the other identity tests get a normal origin response; this
+        // one covers the origin-unreachable path on purpose.
+        // Mirroring is on and the row holds a stored UID, so a successful
+        // navigation would set the mirror cookie.
+        let mut fixture = mirrored_page_identity_fixture(Duration::ZERO);
+        fixture.client = ScriptedHttpClient::new(&fixture.clock);
+        let origin_url = format!("{}/article", fixture.state.settings.publisher.origin_url);
+        fixture.client.respond_to(
+            Method::GET,
+            &origin_url,
+            ScriptedReply::error(super::EdgeError::bad_gateway("example connection failure")),
+        );
+        fixture.client.respond_to(
+            Method::GET,
+            LOOKUP_URL,
+            ScriptedReply::status(StatusCode::OK).body("p-1"),
+        );
+        let ec_id = format!("{}.pg0004", "a".repeat(64));
+        let mut entry = trusted_server_core::ec::kv_types::KvEntry::tombstone(
+            trusted_server_core::ec::current_timestamp(),
+        );
+        entry.consent.ok = true;
+        entry.ids.insert(
+            "ids.example.com".to_owned(),
+            trusted_server_core::ec::kv_types::KvPartnerId::single("stored-uid"),
+        );
+        block_on(fixture.graph.create(&ec_id, &entry)).expect("should seed the row");
+
+        // Act
+        let (response, _, _) = finalized_response(
+            &fixture,
+            consented_request(navigation_request("/article"), Some(&ec_id)),
+        );
+
+        // Assert
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_GATEWAY,
+            "should answer 502 when the origin is unreachable"
+        );
+        assert_eq!(
+            fixture
+                .client
+                .requests()
+                .iter()
+                .filter(
+                    |request| request.method == Method::GET && request.uri == origin_url.as_str()
+                )
+                .count(),
+            1,
+            "should send the navigation to the scripted failing origin"
+        );
+        assert_eq!(
+            owned_uid(&fixture, &ec_id).as_deref(),
+            Some("stored-uid"),
+            "should keep the stored UID without an eligible document"
+        );
+        assert_eq!(
+            mirror_set_cookie(&response),
+            None,
+            "should set no mirror cookie on the error response"
+        );
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should send the lookup started beside the failed origin fetch"
         );
     }
 
@@ -4517,6 +4608,11 @@ mod tests {
             held < PAGE_LOOKUP_BUDGET / 2,
             "should start the lookup while the origin fetch is pending, not after it, held {held:?}"
         );
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should send exactly one lookup to the provider"
+        );
     }
 
     #[test]
@@ -4543,6 +4639,11 @@ mod tests {
         assert!(
             held <= PAGE_LOOKUP_BUDGET,
             "should release the response at the deadline, held {held:?}"
+        );
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should send the lookup even though its reply misses the deadline"
         );
     }
 
@@ -4688,6 +4789,11 @@ mod tests {
             "no-store, private",
             "should preserve terminal privacy for expiry cookies"
         );
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should send a lookup only for the returning reader's navigation"
+        );
     }
 
     /// The ID5 fetch URL for partner 1234 at the example endpoint.
@@ -4782,6 +4888,16 @@ mod tests {
             Some("id5-example-uid"),
             "should write the ID5 UID in the write that creates the record"
         );
+        assert_eq!(
+            fixture
+                .client
+                .requests()
+                .iter()
+                .filter(|request| request.method == Method::POST && request.uri == ID5_LOOKUP_URL)
+                .count(),
+            1,
+            "should send exactly one lookup to ID5"
+        );
         let decoded = decoded_mirror(&response)
             .expect("should set the mirror cookie on the same navigation response");
         assert!(
@@ -4817,6 +4933,11 @@ mod tests {
             lookups.and_then(|lookups| lookups.client_ip),
             Some(ipv6),
             "should pass the raw IPv6 address to providers"
+        );
+        assert_eq!(
+            fixture.sends(),
+            0,
+            "should send no lookup before the after-response phase runs"
         );
     }
 
