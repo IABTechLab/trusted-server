@@ -40,7 +40,7 @@ Supporting files: `edgezero.toml`,
 | Node        | 26.15.0 (from `.tool-versions`)           |
 | Fastly CLI  | 17.3.0 (from `.tool-versions`)            |
 | Viceroy     | 0.23.0 (from `.tool-versions`)            |
-| Wasmtime    | 48.0.1 (from `.tool-versions`)            |
+| Wasmtime    | 51.0.1 (from `.tool-versions`)            |
 | Spin        | 4.3.1 (from `.tool-versions`)             |
 | Wrangler    | 4.172.1 (from `.tool-versions`)           |
 | AWS CLI     | 2.36.45 (from `.tool-versions`)           |
