@@ -20,7 +20,7 @@ use crate::outbound::{
     BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES, OutboundRequestSource, buffered,
     outbound_error, outbound_request,
 };
-use crate::platform::{GeoInfo, RuntimeServices};
+use crate::platform::{GeoCodeError, GeoInfo, RuntimeServices};
 use crate::settings::{IntegrationConfig, Settings};
 
 const DIDOMI_INTEGRATION_ID: &str = "didomi";
@@ -115,25 +115,6 @@ struct DidomiGeo {
     region: String,
 }
 
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-enum DidomiGeoError {
-    MissingCountry,
-    MissingRegion,
-    InvalidCountry,
-    InvalidRegion,
-}
-
-impl DidomiGeoError {
-    const fn reason(self) -> &'static str {
-        match self {
-            Self::MissingCountry => "missing_country",
-            Self::MissingRegion => "missing_region",
-            Self::InvalidCountry => "invalid_country",
-            Self::InvalidRegion => "invalid_region",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Eq, PartialEq)]
 struct CanonicalLoaderUrl {
     browser_target: String,
@@ -157,39 +138,10 @@ fn is_notice_loader(method: &Method, consent_path: &str) -> bool {
         && segments.next().is_none()
 }
 
-fn normalize_didomi_geo(geo: &GeoInfo) -> Result<DidomiGeo, DidomiGeoError> {
-    let country = geo.country.trim_ascii().to_ascii_uppercase();
-    if country.is_empty() {
-        return Err(DidomiGeoError::MissingCountry);
-    }
-    if country.len() != 2
-        || !country.bytes().all(|byte| byte.is_ascii_alphabetic())
-        || matches!(country.as_str(), "XX" | "ZZ")
-    {
-        return Err(DidomiGeoError::InvalidCountry);
-    }
-
-    let Some(region) = geo.region.as_deref() else {
-        return Err(DidomiGeoError::MissingRegion);
-    };
-    let region = region.trim_ascii().to_ascii_uppercase();
-    if region.is_empty() {
-        return Err(DidomiGeoError::MissingRegion);
-    }
-    let region = match region.split_once('-') {
-        Some((prefix, subdivision)) if prefix == country => subdivision,
-        Some(_) => return Err(DidomiGeoError::InvalidRegion),
-        None => region.as_str(),
-    };
-    if !(1..=3).contains(&region.len()) || !region.bytes().all(|byte| byte.is_ascii_alphanumeric())
-    {
-        return Err(DidomiGeoError::InvalidRegion);
-    }
-
-    Ok(DidomiGeo {
-        country,
-        region: region.to_string(),
-    })
+fn normalize_didomi_geo(geo: &GeoInfo) -> Result<DidomiGeo, GeoCodeError> {
+    let country = geo.normalized_country()?;
+    let region = geo.normalized_region(&country)?;
+    Ok(DidomiGeo { country, region })
 }
 
 fn canonical_loader_url(path: &str, query: Option<&str>, geo: &DidomiGeo) -> CanonicalLoaderUrl {
@@ -417,7 +369,7 @@ impl IntegrationProxy for DidomiIntegration {
         let trusted_geo = if matches!(backend, DidomiBackend::Sdk) {
             Some(
                 match services.geo().lookup(services.client_info().client_ip) {
-                    Ok(Some(geo)) => normalize_didomi_geo(&geo).map_err(DidomiGeoError::reason),
+                    Ok(Some(geo)) => normalize_didomi_geo(&geo).map_err(GeoCodeError::reason),
                     Ok(None) => Err("geo_unavailable"),
                     Err(_) => Err("lookup_failed"),
                 },
@@ -567,32 +519,12 @@ mod tests {
     use super::*;
     use crate::integrations::{IntegrationDocumentState, IntegrationRegistry};
     use crate::outbound::{BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES};
-    use crate::platform::test_support::build_services_with_outbound_client;
-    use crate::platform::{ClientInfo, GeoInfo, PlatformError, PlatformGeo};
+    use crate::platform::test_support::{GeoResult, StubGeo, build_services_with_outbound_client};
+    use crate::platform::{ClientInfo, GeoInfo};
     use crate::test_support::scripted_client::{
         ExpectedTransport, ScriptedHttpClient, ScriptedReply, TestClock,
     };
     use crate::test_support::tests::{crate_test_settings_str, create_test_settings};
-
-    #[derive(Clone)]
-    enum GeoResult {
-        Value(Option<GeoInfo>),
-        Failure,
-    }
-
-    struct StubGeo(GeoResult);
-
-    impl PlatformGeo for StubGeo {
-        fn lookup(
-            &self,
-            _client_ip: Option<IpAddr>,
-        ) -> Result<Option<GeoInfo>, Report<PlatformError>> {
-            match &self.0 {
-                GeoResult::Value(geo) => Ok(geo.clone()),
-                GeoResult::Failure => Err(Report::new(PlatformError::Geo)),
-            }
-        }
-    }
 
     fn config(enabled: bool) -> DidomiIntegrationConfig {
         DidomiIntegrationConfig {
@@ -822,42 +754,6 @@ mod tests {
             assert!(
                 !is_notice_loader(&method, path),
                 "should reject {method} {path}"
-            );
-        }
-    }
-
-    #[test]
-    fn normalizes_only_complete_and_consistent_geo_pairs() {
-        let us_ca = DidomiGeo {
-            country: "US".to_string(),
-            region: "CA".to_string(),
-        };
-        for (case, country, region, expected) in [
-            (
-                "ASCII whitespace and lowercase",
-                " us \n",
-                Some(" ca\t"),
-                Some(&us_ca),
-            ),
-            ("matching country prefix", "us", Some("us-ca"), Some(&us_ca)),
-            ("both missing", "", None, None),
-            ("region missing", "US", None, None),
-            ("unknown country", "XX", Some("CA"), None),
-            ("reserved country", "ZZ", Some("CA"), None),
-            ("digit in country", "U1", Some("CA"), None),
-            ("long country", "USA", Some("CA"), None),
-            ("non-ASCII country", "ÜS", Some("CA"), None),
-            ("empty region", "US", Some(""), None),
-            ("invalid hyphen in region", "US", Some("C-A"), None),
-            ("invalid long region", "US", Some("CAL1"), None),
-            ("punctuation in region", "US", Some("CA!"), None),
-            ("conflicting prefix", "US", Some("GB-LND"), None),
-        ] {
-            let actual = normalize_didomi_geo(&geo_info(country, region));
-            assert_eq!(
-                actual.as_ref().ok(),
-                expected,
-                "{case}: should normalize only trusted geo pairs: {actual:?}"
             );
         }
     }

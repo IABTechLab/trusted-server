@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.0]
 
 ### Added
 
@@ -130,6 +130,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Sourcepoint proxy now sends the reader's location to Sourcepoint and no longer shares its API answers between readers (#1755). Sourcepoint decides `gdpr.applies` and its US state rules from the connecting IP, which for proxied requests is the Fastly POP, so a German reader served from Berlin was told GDPR doesn't apply and a Serbian reader served from Frankfurt that it does. Fastly then cached that answer for every reader at the POP for up to an hour. Dynamic Sourcepoint calls, meaning every proxied path that isn't a static asset (`/unified/*`, or a `.js`, `.mjs`, `.css`, image or font file), now carry Sourcepoint's `geoOverride=<country>-<region>` query parameter from Trusted Server's geo lookup, with `XX` for a missing region outside the US. They skip the platform cache, and their responses always get `Cache-Control: no-store, private`. A `geoOverride` already on the request, as Sourcepoint's `_sp_geo_override` test parameter produces, is forwarded unchanged. Without a usable country, Trusted Server sends no `geoOverride`, logs a warning, and Sourcepoint decides from the POP as before. A US reader without a region also gets no `geoOverride`, because Sourcepoint turns off its US rules for `US-XX`. Static assets keep their cache behavior, and `cache_ttl_seconds` now applies only to them. See [Reader location](docs/guide/integrations/sourcepoint.md#reader-location).
 - The Prebid shim now selects ad units the way Prebid's `requestBids` does (#1669). `pbjs.requestBids({ adUnitCodes: [] })` selects every ad unit in `pbjs.adUnits`; it used to select none, so those ad units got no `trustedServer` bid. A single `adUnitCodes` string now selects only that code instead of every global ad unit, and `adUnitCodes` also narrows explicit `adUnits`.
 - Honor decoded GPP sharing, targeted-advertising, known-child `NoConsent` and GPC refusals alongside sale opt-outs under configured US-state consent rules (#1695). These refusals block Edge Cookie creation and expire a held EC. Known-child value `1` counts without an independent age check, so publishers should check their CMP's encoding for adult readers before upgrading.
 - Signed S3 image preflights and raw `HEAD` requests to signed S3 routes now bypass Fastly's readthrough cache, preventing method rewrites that invalidate SigV4 signatures on cold cache entries. Raw error-body `GET` fetches also bypass the cache so they reflect the current origin response. Final IO requests, unsigned raw `HEAD` requests, and ordinary raw `GET` requests retain their existing caching behavior. Every S3+IO `GET` or `HEAD` reaching preflight now attempts an uncached S3 `HEAD`, including cached derivatives, adding origin request cost, latency, and availability dependency. See the [asset-routes request flow](docs/guide/asset-routes.md#request-flow).
@@ -150,6 +151,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add `ts keys rotate` and `ts keys deactivate` to drive a deployed service's signing-key admin routes, reading the admin password from `TRUSTED_SERVER_ADMIN_PASSWORD` only. `ts keys deactivate --delete` asks for confirmation first; runs whose stdin or stderr is not a terminal must pass `--yes` (#1430). The shared admin client behind `ts cache purge` and `ts ec` now tells an unreachable service apart from a lost reply, warns that a lost write may have been applied, and gives up on a connection after 10 s.
 - The Axum dev server reads its listener limits from `EDGEZERO__ADAPTER__INGRESS__MAX_CONNECTIONS` (default 256), `EDGEZERO__ADAPTER__INGRESS__MAX_RAW_HEAD_BYTES` (65536), `EDGEZERO__ADAPTER__INGRESS__MAX_HEADER_COUNT` (100), and `EDGEZERO__ADAPTER__INGRESS__HEAD_READ_TIMEOUT_MS` (10000) (#1506). An invalid value stops startup.
 - Add opt-in mobile ad-render tracing through `[integrations.gpt_diagnostics].trace_page_enabled` (default `false`, requiring GPT diagnostics). The same-tab `/_ts/trace` viewer presents bounded, redacted browser-local request, auction and GPT observations with copy, download, share and independent local/server cleanup controls. See the GPT diagnostics guide for deployment and rollout checks.
 - Add the opt-in `[trusted_forwarder]` section with required `auth_header` and secret-store `shared_secret` reference fields for authenticated public-origin forwarding.
@@ -163,7 +165,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Implemented basic authentication for configurable endpoint paths (#73)
 - Added integrations guide with example `testlight` integration
 
-## [1.2.0] - 2025-10-14
+## [0.0.20] - 2025-10-14
 
 ### Changed
 
@@ -175,7 +177,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added `.rust-analyzer.json` for improved development environment support with Neovim/rust-analyzer
 
-## [1.1.0] - 2025-10-05
+## [0.0.10] - 2025-10-05
 
 ### Added
 
@@ -205,7 +207,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Rebuild when `TRUSTED_SERVER__*` env variables change
 
-## [1.0.6] - 2025-05-29
+## [0.0.6] - 2025-05-29
 
 ### Changed
 
@@ -213,7 +215,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated README to better describe what Trusted Server does and high-level goal
 - Use Rust toolchain version from .tool-versions for GitHub actions
 
-## [1.0.5] - 2025-05-19
+## [0.0.5] - 2025-05-19
 
 ### Changed
 
@@ -225,32 +227,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Implemented GDPR consent for creating and passing synth headers
 
-## [1.0.4] - 2025-04-29
+## [0.0.4] - 2025-04-29
 
 ### Added
 
 - Implemented GDPR consent for creating and passing synth headers
 
-## [1.0.3] - 2025-04-23
+## [0.0.3] - 2025-04-23
 
 ### Changed
 
 - Upgraded to Fastly CLI v11.2.0
 
-## [1.0.2] - 2025-03-28
+## [0.0.2] - 2025-03-28
 
 ### Added
 
 - Documented project gogernance in [ProjectGovernance.md]
 - Document FAQ for POC [FAQ_POC.md]
 
-## [1.0.1] - 2025-03-27
+## [0.0.1] - 2025-03-27
 
 ### Changed
 
 - Allow to templatize synthetic cookies
 
-## [1.0.0] - 2025-03-26
+## [0.0.0] - 2025-03-26
 
 ### Added
 
