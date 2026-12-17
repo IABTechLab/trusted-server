@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Document how a fronting Fastly service keeps the page origin, and log why a same-origin consent update was rejected (#1789). A front door must override `Host` to reach Trusted Server's Compute service, so without `[trusted_forwarder]` Trusted Server treats its own Compute domain as the request origin and `POST /_ts/consent` and `POST /_ts/api/v1/ec` reject the page's `Origin` with an empty `403`. The new [CDN-fronted public origin](docs/guide/fastly.md#cdn-fronted-public-origin) guide covers the front-door stamping and `[trusted_forwarder]` setup. Each rejection now logs one `info` line with target `trusted_server::same_origin`, naming the reason, where the request origin came from, the resolved origin and why `[trusted_forwarder]` accepted or declined the forwarding, but never the received `Origin`, unauthenticated forwarded values, cookies, body or credentials. Which origins pass is unchanged.
+
 ## [1.0.0]
 
 ### Added

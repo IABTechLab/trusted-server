@@ -351,6 +351,40 @@ cookie_domain = ".example.com"  # Leading dot for subdomains
 - Cookie domain must be parent of request domain
 - Don't include protocol or port
 
+### Same-origin consent update rejected
+
+**Log Message:**
+
+```
+same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://ts.example.com scheme_match=true authority_match=false forwarder=no_credential
+```
+
+**Cause:** `POST /_ts/consent` or `POST /_ts/api/v1/ec` failed the
+same-origin check. The `Origin` header was missing, unparseable or more than
+an origin, Trusted Server could not resolve the request origin, or the two
+differed. The response is an empty `403` with no `Set-Cookie`. The line logs at `info` with target
+`trusted_server::same_origin`.
+
+| Field             | Meaning                                                                                                                                                                                                                                 |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `reason`          | `missing_origin`, `invalid_origin`, `non_origin_url`, `unresolved_request_origin`, `scheme_mismatch` or `authority_mismatch`                                                                                                            |
+| `source`          | Where the request origin came from: `forwarder`, `ingress`, `runtime` or `host`                                                                                                                                                         |
+| `expected`        | The resolved request origin                                                                                                                                                                                                             |
+| `scheme_match`    | Whether the `Origin` scheme matched, for a mismatch                                                                                                                                                                                     |
+| `authority_match` | Whether the `Origin` host and written port matched, for a mismatch. A scheme's default port counts as no port.                                                                                                                          |
+| `forwarder`       | Why `[trusted_forwarder]` accepted or declined the forwarding: `accepted`, `no_credential`, `bad_credential`, `missing_field`, `repeated_field`, `invalid_field` or `outside_publisher_domain`. `-` when the section is not configured. |
+
+The line never includes the received `Origin`, unauthenticated forwarded
+values, cookies, the
+body or credentials.
+
+**Solution:** A cross-site caller is expected to fail this check. When the
+browser's own page fails it with `source=ingress` and a Compute domain as
+`expected`, a fronting service is hiding the page origin. Configure
+[CDN-fronted public origin](./fastly.md#cdn-fronted-public-origin). Once it is
+configured, `forwarder` names why the handoff was declined; see
+[Verify the request origin](./fastly.md#verify-the-request-origin).
+
 ---
 
 ## Integration Errors

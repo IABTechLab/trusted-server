@@ -765,6 +765,11 @@ Omitted configuration stays omitted from serialized blobs. Deploy a compatible
 server before enabling this section, and remove it before rolling back to an
 older server.
 
+Behind a fronting Fastly service, the request origin is the Compute domain
+unless this section is configured. See
+[CDN-fronted public origin](./fastly.md#cdn-fronted-public-origin) for the
+front-door setup and how to verify it.
+
 ### `[trusted_client_ip]`
 
 | Field           | Type   | Required | Description                                                      |
