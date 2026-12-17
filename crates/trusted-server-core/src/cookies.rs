@@ -99,13 +99,13 @@ pub(crate) fn cookie_field_text(value: &http::HeaderValue) -> Option<&str> {
 
 /// Extracts and parses cookies from an HTTP request.
 ///
-/// Parses every UTF-8 `Cookie` field into one [`CookieJar`] in request order,
+/// Parses every `Cookie` field into one [`CookieJar`] in request order,
 /// as if joined with `; `. The last parsed pair for each name wins.
 /// Returns `None` only when the request has no `Cookie` fields.
 ///
 /// # Errors
 ///
-/// - [`TrustedServerError::InvalidHeaderValue`] if the Cookie header is not valid UTF-8
+/// - [`TrustedServerError::InvalidHeaderValue`] if any `Cookie` field is not valid UTF-8
 pub fn handle_request_cookies(
     req: &Request<EdgeBody>,
 ) -> Result<Option<CookieJar>, Report<TrustedServerError>> {
