@@ -1449,9 +1449,21 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn handle_batch_sync_passes_every_gating_vendor_to_the_writer() {
+        // Arrange: the partner sets vendor 7, and a disabled provider that
+        // claims its source keeps vendor 42 in the gate without making the
+        // source provider-owned.
         let mut partner = make_test_partner("ssp.example.com", "test-token-32-bytes-minimum-value");
         partner.tcf_vendor_id = NonZeroU16::new(7);
-        let registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
+        let mut ec = crate::test_support::tests::create_test_settings().ec;
+        ec.partners = vec![partner];
+        ec.identity_providers = vec![
+            toml::from_str(
+                "id = \"retired\"\nkind = \"k\"\nenabled = false\nsources = [\"ssp.example.com\"]\ntcf_vendor_id = 42",
+            )
+            .expect("should parse the disabled provider"),
+        ];
+        let registry =
+            PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
         let limiter = MockRateLimiter {
             should_exceed: false,
         };
@@ -1474,8 +1486,11 @@ mod tests {
 
         assert_eq!(
             writer.gates(),
-            vec![vec![NonZeroU16::new(7).expect("should be nonzero")]],
-            "should gate the write on the partner's vendor"
+            vec![vec![
+                NonZeroU16::new(7).expect("should be nonzero"),
+                NonZeroU16::new(42).expect("should be nonzero"),
+            ]],
+            "should gate the write on the partner's vendor and the disabled provider's"
         );
         assert_eq!(
             response_json(response)["errors"],
