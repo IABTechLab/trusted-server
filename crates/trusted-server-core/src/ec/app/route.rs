@@ -134,10 +134,6 @@ impl IdentityApp {
     where
         F: FnOnce(EcContext, Option<AfterResponseLookups>, &mut Response),
     {
-        let request = match self.prepare(request) {
-            Ok(request) => request,
-            Err(error) => return private_error(http_error(&error)),
-        };
         if request.method() != Method::GET && request.method() != Method::POST {
             let mut response = response(StatusCode::METHOD_NOT_ALLOWED);
             response
@@ -148,6 +144,19 @@ impl IdentityApp {
         if self.identity_graph().is_none() {
             return response(StatusCode::NOT_IMPLEMENTED);
         }
+        // Validate the original fields before diagnostics drops non-UTF-8 cookies.
+        let request = if request.method() == Method::POST {
+            match prepare_snapshot(services, request).await {
+                Ok(request) => request,
+                Err(response) => return *response,
+            }
+        } else {
+            request
+        };
+        let request = match self.prepare(request) {
+            Ok(request) => request,
+            Err(error) => return private_error(http_error(&error)),
+        };
         if request.method() == Method::GET {
             let mut response = response(StatusCode::NO_CONTENT);
             let mut observations = request.headers().get_all("x-ts-prebid-tcf").iter();
@@ -198,10 +207,6 @@ impl IdentityApp {
             }
             return response;
         }
-        let request = match prepare_snapshot(services, request).await {
-            Ok(request) => request,
-            Err(response) => return *response,
-        };
         let mut identity = match self.read_request(services, &request) {
             Ok(identity) => identity,
             Err(error) => return private_error(http_error(&error)),
@@ -315,9 +320,8 @@ async fn prepare_snapshot(
     }
     let mut cookies = Vec::new();
     for value in parts.headers.get_all(header::COOKIE) {
-        let value = value
-            .to_str()
-            .map_err(|_| Box::new(response(StatusCode::BAD_REQUEST)))?;
+        let value = crate::cookies::cookie_field_text(value)
+            .ok_or_else(|| Box::new(response(StatusCode::BAD_REQUEST)))?;
         for pair in value.split(';').map(str::trim) {
             let name = pair.split_once('=').map_or(pair, |(name, _)| name.trim());
             let replaced = match name {

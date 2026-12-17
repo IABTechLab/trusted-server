@@ -394,6 +394,8 @@ the CMP stub value, which behaves like an absent `__gpp_sid`. The browser
 client must match this cap.
 Malformed snapshots return `400`, oversized bodies `413`, and missing or
 cross-site `Origin` returns `403` before record or provider work.
+A `Cookie` field that is not valid UTF-8 also returns `400`, after the `Origin`
+check. Cookie values in UTF-8, such as `city=Zürich`, are accepted.
 
 The shared request/response fixture is
 `crates/trusted-server-js/lib/test/fixtures/ec-route-contract.json`; Axum and
