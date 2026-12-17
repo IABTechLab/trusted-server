@@ -34,6 +34,7 @@ httpdate = { workspace = true }
 iab_gpp = { workspace = true }
 jose-jwk = { workspace = true }
 log = { workspace = true }
+html-escape = { workspace = true }
 lol_html = { workspace = true }
 matchit = { workspace = true }
 mime = { workspace = true }
