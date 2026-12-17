@@ -229,6 +229,11 @@ headers before forwarding the request.
 
 ### Verify before trusting it
 
+With `[trusted_client_ip]` configured, [debug logging](#raising-the-level-at-runtime)
+reports `ip_header_present` and `auth_header_present` before authentication,
+without logging either value. Presence does not mean the value is valid. Check
+the following fallback message, if any, to see why the peer address was used.
+
 Geolocation response headers are the observable signal. From a client whose
 real location differs from the fronting POP, compare a request through the
 front door against one sent directly to the Compute service, and confirm

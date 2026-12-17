@@ -336,6 +336,11 @@ pub(crate) fn resolve_client_ip(
     let Some(config) = config else {
         return peer_ip;
     };
+    log::debug!(
+        "Trusted client IP: ip_header_present={} auth_header_present={}",
+        req.contains_header(&config.ip_header),
+        req.contains_header(&config.auth_header),
+    );
     let Some(auth_candidate) = single_utf8_header(req, &config.auth_header) else {
         log::debug!("Trusted client IP: auth header is missing, duplicated, or not UTF-8");
         return peer_ip;
