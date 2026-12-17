@@ -29414,7 +29414,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                             .extensions()
                             .get::<TraceCaptureGate>()
                             .is_some_and(|gate| gate.document_eligible(&decision)),
-                        "should build the navigation auction request before reading the row"
+                        "should make the navigation document trace-eligible before dispatch"
                     );
                 }
                 let (_, _owner) = handle_publisher_request(
