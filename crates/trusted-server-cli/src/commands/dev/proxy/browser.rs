@@ -76,28 +76,21 @@ fn proxy_connect_ip(listen: SocketAddr) -> IpAddr {
     }
 }
 
-/// A per-launch navigation proves that Chrome got beyond taking its early
-/// singleton lock, without enabling a debugging interface. The URL contains
-/// no publisher information, even if a competing Chrome receives it.
-pub(super) struct ChromeStartupPage {
-    target: String,
-    loaded: AtomicBool,
+/// A strict launch needs a fresh profile lock plus one signal from Chrome.
+pub(super) enum ChromeStartup {
+    DevTools(ChromeDebugPort),
+    Navigation { target: String, loaded: AtomicBool },
 }
 
-impl ChromeStartupPage {
+impl ChromeStartup {
     pub(super) fn for_options(options: &ChromeLaunchOptions) -> Option<Self> {
-        (options.user_data_dir.is_some() && options.debug_port.is_none()).then(|| Self {
+        if let Some(port) = options.debug_port {
+            return Some(Self::DevTools(port));
+        }
+        options.user_data_dir.as_ref().map(|_| Self::Navigation {
             target: format!("/{}", uuid::Uuid::new_v4()),
             loaded: AtomicBool::new(false),
         })
-    }
-
-    pub(super) fn target(&self) -> &str {
-        &self.target
-    }
-
-    pub(super) fn mark_loaded(&self) {
-        self.loaded.store(true, Ordering::Relaxed);
     }
 }
 
@@ -246,7 +239,7 @@ fn try_make_temp_dir(label: &str) -> std::io::Result<tempfile::TempDir> {
 /// kills the Chrome it was waiting on.
 fn launch_chrome(state: &ProxyState, cancel: &AtomicBool) -> Result<(), Report<ProxyError>> {
     let cfg = &state.config;
-    let strict = cfg.chrome.is_strict();
+    let strict = state.chrome_startup.is_some();
     let fail = |fatal: String, warnings: &[String]| {
         if strict {
             return Err(browser_error(fatal));
@@ -298,13 +291,11 @@ fn launch_chrome(state: &ProxyState, cancel: &AtomicBool) -> Result<(), Report<P
         cfg.chrome.debug_port,
         first_host.filter(|_| !kept),
     );
-    if let Some(page) = &state.chrome_startup {
-        cmd.arg(format!("http://{addr}{}", page.target()));
-    } else if cfg.chrome.debug_port.is_some() {
-        cmd.stderr(Stdio::piped());
-    }
-
-    if strict {
+    if let Some(startup) = &state.chrome_startup {
+        match startup {
+            ChromeStartup::Navigation { target, .. } => cmd.arg(format!("http://{addr}{target}")),
+            ChromeStartup::DevTools(_) => cmd.stderr(Stdio::piped()),
+        };
         check_chrome_profile_policy()?;
     }
     let stale_lock = if kept {
@@ -332,8 +323,15 @@ fn launch_chrome(state: &ProxyState, cancel: &AtomicBool) -> Result<(), Report<P
         }
     };
 
-    if strict {
-        match wait_until_chrome_ready(&profile, stale_lock.as_ref(), state, &mut child, cancel) {
+    if let Some(startup) = &state.chrome_startup {
+        match wait_until_chrome_ready(
+            &profile,
+            stale_lock.as_ref(),
+            startup,
+            &mut child,
+            cancel,
+            CHROME_READY_TIMEOUT,
+        ) {
             Ok(endpoint) => {
                 if kept {
                     output::info(&format!(
@@ -382,11 +380,11 @@ fn launch_chrome(state: &ProxyState, cancel: &AtomicBool) -> Result<(), Report<P
 fn wait_until_chrome_ready(
     profile: &Path,
     stale_lock: Option<&std::fs::Metadata>,
-    state: &ProxyState,
+    startup: &ChromeStartup,
     child: &mut Child,
     cancel: &AtomicBool,
+    timeout: std::time::Duration,
 ) -> Result<Option<DevToolsEndpoint>, String> {
-    let requested_port = state.config.chrome.debug_port;
     let endpoints = child
         .stderr
         .take()
@@ -395,56 +393,53 @@ fn wait_until_chrome_ready(
     let this_host = this_hostname();
     let child_pid =
         i32::try_from(child.id()).map_err(|err| format!("invalid Chrome pid: {err}"))?;
-    let waiting_for = if requested_port.is_some() {
-        "taking its user data directory and reporting a DevTools endpoint"
-    } else {
-        "taking its user data directory and loading the startup page"
+    let waiting_for = match startup {
+        ChromeStartup::DevTools(_) => {
+            "taking its user data directory and reporting a DevTools endpoint"
+        }
+        ChromeStartup::Navigation { .. } => {
+            "taking its user data directory and loading the startup page"
+        }
     };
-
     let started = std::time::Instant::now();
-    let outcome = wait_for_ready(
-        || {
-            if !lock_names(&lock, &this_host, child_pid, stale_lock) {
-                return None;
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Chrome launch cancelled".to_string());
+        }
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|err| format!("cannot check Chrome status: {err}"))?
+        {
+            return Err(format!(
+                "Chrome exited ({status}) before {waiting_for}; see Chrome's output above"
+            ));
+        }
+        if lock_names(&lock, &this_host, child_pid, stale_lock) {
+            match startup {
+                ChromeStartup::Navigation { loaded, .. } => {
+                    if loaded.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                }
+                ChromeStartup::DevTools(port) => {
+                    if let Some(endpoint) = endpoints.as_ref().and_then(|rx| {
+                        rx.try_iter().find(|endpoint| match port {
+                            ChromeDebugPort::Auto => true,
+                            ChromeDebugPort::Fixed(port) => endpoint.port == port.get(),
+                        })
+                    }) {
+                        return Ok(Some(endpoint));
+                    }
+                }
             }
-            match requested_port {
-                None => state
-                    .chrome_startup
-                    .as_ref()?
-                    .loaded
-                    .load(Ordering::Relaxed)
-                    .then_some(None),
-                Some(port) => endpoints
-                    .as_ref()?
-                    .try_iter()
-                    .find(|endpoint| match port {
-                        ChromeDebugPort::Auto => true,
-                        ChromeDebugPort::Fixed(port) => endpoint.port == port.get(),
-                    })
-                    .map(Some),
-            }
-        },
-        || match child.try_wait() {
-            Ok(None) => None,
-            Ok(Some(status)) => Some(status.to_string()),
-            Err(err) => Some(format!("status unavailable: {err}")),
-        },
-        || cancel.load(Ordering::SeqCst),
-        || started.elapsed(),
-        std::thread::sleep,
-        CHROME_READY_TIMEOUT,
-        CHROME_READY_POLL,
-    );
-    match outcome {
-        ReadyWait::Ready(endpoint) => Ok(endpoint),
-        ReadyWait::Exited(status) => Err(format!(
-            "Chrome exited ({status}) before {waiting_for}; see Chrome's output above"
-        )),
-        ReadyWait::TimedOut => Err(format!(
-            "Chrome did not finish {waiting_for} within {} s",
-            CHROME_READY_TIMEOUT.as_secs()
-        )),
-        ReadyWait::Cancelled => Err("Chrome launch cancelled".to_string()),
+        }
+        if started.elapsed() >= timeout {
+            return Err(format!(
+                "Chrome did not finish {waiting_for} within {} s",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(CHROME_READY_POLL);
     }
 }
 
@@ -643,49 +638,6 @@ fn parse_devtools_listening_line(line: &str) -> Option<DevToolsEndpoint> {
     })
 }
 
-/// Result of waiting for a strict Chrome launch.
-#[derive(Debug, PartialEq, Eq)]
-enum ReadyWait<T> {
-    Ready(T),
-    /// Chrome exited first; carries its exit status.
-    Exited(String),
-    TimedOut,
-    /// The proxy was interrupted while waiting.
-    Cancelled,
-}
-
-/// Polls until `probe` succeeds, the child exits, the wait is cancelled, or
-/// `timeout` elapses.
-///
-/// Cancellation and the child status are checked before the probe on each
-/// poll, so a Chrome that handed its URL to another process and exited is
-/// reported as exited.
-fn wait_for_ready<T>(
-    mut probe: impl FnMut() -> Option<T>,
-    mut child_exit: impl FnMut() -> Option<String>,
-    mut cancelled: impl FnMut() -> bool,
-    mut elapsed: impl FnMut() -> std::time::Duration,
-    mut sleep: impl FnMut(std::time::Duration),
-    timeout: std::time::Duration,
-    poll: std::time::Duration,
-) -> ReadyWait<T> {
-    loop {
-        if cancelled() {
-            return ReadyWait::Cancelled;
-        }
-        if let Some(status) = child_exit() {
-            return ReadyWait::Exited(status);
-        }
-        if let Some(ready) = probe() {
-            return ReadyWait::Ready(ready);
-        }
-        if elapsed() >= timeout {
-            return ReadyWait::TimedOut;
-        }
-        sleep(poll);
-    }
-}
-
 /// A fatal Chrome launch failure with one explanatory message.
 fn browser_error(message: String) -> Report<ProxyError> {
     Report::new(ProxyError::Browser).attach(message)
@@ -737,6 +689,16 @@ fn chrome_preflight_with(
                 dir.display()
             ))
         })?;
+        // Chromium trims ASCII whitespace from the whole argument before it
+        // parses --user-data-dir. A symlink can hide a trailing space.
+        if matches!(
+            real.as_os_str().as_encoded_bytes().last(),
+            Some(b' ' | b'\t'..=b'\r')
+        ) {
+            return Err(browser_error(format!(
+                "--chrome-user-data-dir {real:?} ends in whitespace that Chrome would trim; choose another directory"
+            )));
+        }
         if config::is_default_chrome_user_data_dir(&real, default_dirs) {
             return Err(browser_error(
                 config::ConfigError::ChromeDefaultUserDataDir {
@@ -1665,67 +1627,28 @@ mod tests {
         assert_eq!(endpoint.port, 41234, "should parse the announced port");
     }
 
-    /// Drives `wait_for_ready` with a fake clock that advances on sleep.
-    fn run_wait(
-        mut ready_on_poll: impl FnMut(u32) -> Option<&'static str>,
-        mut exit_on_poll: impl FnMut(u32) -> Option<String>,
-        mut cancel_on_poll: impl FnMut(u32) -> bool,
-    ) -> (ReadyWait<&'static str>, u32) {
-        let clock = std::cell::Cell::new(std::time::Duration::ZERO);
-        let polls = std::cell::Cell::new(0_u32);
-        let outcome = wait_for_ready(
-            || ready_on_poll(polls.get()),
-            || exit_on_poll(polls.get()),
-            || {
-                polls.set(polls.get() + 1);
-                cancel_on_poll(polls.get())
-            },
-            || clock.get(),
-            |step| clock.set(clock.get() + step),
-            std::time::Duration::from_secs(60),
-            std::time::Duration::from_millis(100),
-        );
-        (outcome, polls.get())
-    }
-
     #[test]
-    fn ready_wait_returns_once_the_probe_succeeds() {
-        let (outcome, polls) = run_wait(|poll| (poll == 3).then_some("ready"), |_| None, |_| false);
-        assert_eq!(
-            outcome,
-            ReadyWait::Ready("ready"),
-            "should report readiness"
+    fn chrome_readiness_deadline_expires_without_an_announcement() {
+        let dir = tempfile::tempdir().expect("should create profile");
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("should start child");
+        let result = wait_until_chrome_ready(
+            dir.path(),
+            None,
+            &ChromeStartup::DevTools(ChromeDebugPort::Auto),
+            &mut child,
+            &AtomicBool::new(false),
+            std::time::Duration::ZERO,
         );
-        assert_eq!(polls, 3, "should stop polling once ready");
-    }
-
-    #[test]
-    fn ready_wait_reports_an_early_exit_before_probing() {
-        let (outcome, polls) = run_wait(
-            |_| Some("ready"),
-            |poll| (poll == 1).then(|| "exit status: 0".to_string()),
-            |_| false,
+        let _ = child.kill();
+        let _ = child.wait();
+        let message = result.expect_err("should time out immediately");
+        assert!(
+            message.contains("within 0 s"),
+            "should report timeout: {message}"
         );
-        assert_eq!(
-            outcome,
-            ReadyWait::Exited("exit status: 0".to_string()),
-            "a Chrome that exits is never ready"
-        );
-        assert_eq!(polls, 1, "should stop at the first poll");
-    }
-
-    #[test]
-    fn ready_wait_stops_when_cancelled() {
-        let (outcome, polls) = run_wait(|_| None, |_| None, |poll| poll == 4);
-        assert_eq!(outcome, ReadyWait::Cancelled, "should report cancellation");
-        assert_eq!(polls, 4, "should stop at the cancelling poll");
-    }
-
-    #[test]
-    fn ready_wait_times_out_after_the_deadline() {
-        let (outcome, polls) = run_wait(|_| None, |_| None, |_| false);
-        assert_eq!(outcome, ReadyWait::TimedOut, "should give up");
-        assert_eq!(polls, 601, "60 s at 100 ms polls, plus the final check");
     }
 
     #[test]
@@ -1862,6 +1785,23 @@ mod tests {
             message.contains("exists and is not a directory"),
             "should explain the file, got {message}"
         );
+    }
+
+    #[test]
+    fn preflight_rejects_canonical_paths_chrome_would_trim() {
+        let root = tempfile::tempdir().expect("should create temp dir");
+        for suffix in [" ", "\t", "\n", "\u{b}", "\u{c}", "\r"] {
+            let target = root.path().join(format!("chrome{suffix}"));
+            std::fs::create_dir(&target).expect("should create the target");
+            let alias = root.path().join("alias");
+            std::os::unix::fs::symlink(&target, &alias).expect("should alias the target");
+            let message = preflight_message(&strict(Some(&alias), None), "box", |_| false);
+            assert!(
+                message.contains("whitespace"),
+                "should explain Chrome's trimming"
+            );
+            std::fs::remove_file(alias).expect("should remove the alias");
+        }
     }
 
     #[test]

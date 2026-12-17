@@ -157,7 +157,9 @@ Wait for the Chrome output before navigating. The proxy checks that its own
 Chrome has taken the expected directory. With a debug port, it also waits for
 Chrome to announce the endpoint. With only a kept directory, Chrome requests
 a unique startup URL on the proxy. This leaves the tab blank and does not
-enable debugging or contact the mapped site.
+enable debugging or contact the mapped site. Chrome blocks HTTP navigation to
+some ports, including 6000. If the proxy rejects your startup port, use
+`--listen 127.0.0.1:0` to let the OS choose one.
 
 ::: warning Debugging port access
 Any local process can control the browser through the debugging port. It can
@@ -173,11 +175,14 @@ test profiles. Chrome binds the port to loopback, and the proxy never adds
   `~/Library/Application Support/Google/Chrome`. Chrome 136 and later ignore the
   debugging port there anyway. On macOS the proxy also refuses either option
   when a managed `UserDataDir` policy would override the test directory.
+  Avoid trailing whitespace in directory names: Chrome trims it, so the proxy
+  rejects such paths even when reached through a symlink.
 - The dev CA trust from `ts dev proxy ca install` already covers a kept profile.
   The Linux user NSS database and the macOS login keychain apply to every Chrome
   profile.
-- Chrome keeps running after you stop the proxy. Its proxied requests then fail
-  with `ERR_PROXY_CONNECTION_FAILED`. Close the window yourself.
+- The proxy does not close a ready Chrome. Terminal Ctrl-C can also reach
+  Chrome and close it. If Chrome stays open, its proxied requests will fail
+  and its debugging port may still be active. Close the window yourself.
 
 ### Other examples
 
@@ -608,8 +613,9 @@ node scripts/test-linux-dev-proxy-launch.mjs --browser chromium
 ```
 
 It opens the local fixture through the printed DevTools endpoint and checks
-that an in-use profile is refused, a cookie survives relaunch, Chrome outlives
-the proxy, and a stale lock does not prevent the next launch.
+that an in-use profile is refused, a cookie survives relaunch, Chrome still
+answers CDP after SIGINT to the proxy alone, and a stale lock does not prevent
+the next launch.
 
 ### Linux NSS trust regression tests
 

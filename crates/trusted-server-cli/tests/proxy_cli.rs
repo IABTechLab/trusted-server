@@ -8,7 +8,6 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -29,66 +28,36 @@ fn linux_dev_proxy_help_is_available() {
     }
 }
 
-/// A running `ts dev proxy` whose combined output is collected as it arrives.
-///
-/// A browser the proxy launches inherits its output pipes and can outlive it,
-/// so readers are never joined unconditionally.
+/// A shared log lets us inspect both streams without waiting for a browser
+/// that inherited them to exit.
 struct ProxyProcess {
     child: Child,
-    output: Arc<Mutex<String>>,
-    readers_done: mpsc::Receiver<()>,
+    log: tempfile::NamedTempFile,
 }
 
 impl ProxyProcess {
     /// Starts `ts dev proxy` with `args`, an isolated CA directory, an ephemeral
     /// listen port and an optional `PATH`.
     fn start(args: &[&str], ca_dir: &Path, path_env: Option<&OsStr>) -> Self {
+        let log = tempfile::NamedTempFile::new().expect("should create proxy log");
+        let output = || log.as_file().try_clone().expect("should share proxy log");
         let mut command = Command::new(env!("CARGO_BIN_EXE_ts"));
         command
             .args(["dev", "proxy", "--listen", "127.0.0.1:0", "--ca-dir"])
             .arg(ca_dir)
             .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(output())
+            .stderr(output());
         if let Some(path) = path_env {
             command.env("PATH", path);
         }
-        let mut child = command.spawn().expect("should run the proxy command");
-        let output = Arc::new(Mutex::new(String::new()));
-        let (done, readers_done) = mpsc::channel();
-        let streams: [Box<dyn std::io::Read + Send>; 2] = [
-            Box::new(child.stdout.take().expect("should pipe stdout")),
-            Box::new(child.stderr.take().expect("should pipe stderr")),
-        ];
-        for mut stream in streams {
-            let output = Arc::clone(&output);
-            let done = done.clone();
-            std::thread::spawn(move || {
-                let mut buffer = [0_u8; 4096];
-                while let Ok(read) = stream.read(&mut buffer) {
-                    if read == 0 {
-                        break;
-                    }
-                    output
-                        .lock()
-                        .expect("should lock proxy output")
-                        .push_str(&String::from_utf8_lossy(&buffer[..read]));
-                }
-                let _ = done.send(());
-            });
-        }
-        Self {
-            child,
-            output,
-            readers_done,
-        }
+        let child = command.spawn().expect("should run the proxy command");
+        Self { child, log }
     }
 
     fn output(&self) -> String {
-        self.output
-            .lock()
-            .expect("should lock proxy output")
-            .clone()
+        let bytes = std::fs::read(self.log.path()).expect("should read proxy log");
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     /// Waits until the output contains `text`, or the proxy exits, or `timeout`.
@@ -100,8 +69,6 @@ impl ProxyProcess {
                 return true;
             }
             if self.has_exited() {
-                // Let the readers drain what the proxy wrote before exiting.
-                std::thread::sleep(Duration::from_millis(200));
                 return self.output().contains(text);
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -129,7 +96,7 @@ impl ProxyProcess {
         None
     }
 
-    /// Sends SIGINT, as Ctrl-C would.
+    /// Signals just the proxy, not the whole foreground process group.
     #[cfg(target_os = "linux")]
     fn interrupt(&self) {
         let status = Command::new("kill")
@@ -143,9 +110,6 @@ impl ProxyProcess {
     fn finish(mut self) -> String {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        for _ in 0..2 {
-            let _ = self.readers_done.recv_timeout(Duration::from_secs(2));
-        }
         self.output()
     }
 }

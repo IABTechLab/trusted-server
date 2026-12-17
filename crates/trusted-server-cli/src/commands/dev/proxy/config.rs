@@ -80,6 +80,11 @@ pub enum ConfigError {
     /// `--chrome-debug-port` equals the proxy's own listen port.
     #[display("--chrome-debug-port {port} is the proxy --listen port; pick another port or pass 0")]
     ChromeDebugPortConflict { port: u16 },
+    /// Chrome refuses a direct HTTP navigation to this proxy port.
+    #[display(
+        "Chrome blocks the startup page on --listen port {port}; choose another port or use --listen 127.0.0.1:0"
+    )]
+    ChromeStartupPort { port: u16 },
 }
 
 impl core::error::Error for ConfigError {}
@@ -490,6 +495,16 @@ fn resolve_chrome(
     launch: &[Browser],
     listen: SocketAddr,
 ) -> Result<ChromeLaunchOptions, ConfigError> {
+    // Kept profiles without debugging navigate directly to the proxy over HTTP.
+    // Chromium net/base/port_util.cc (kRestrictedPorts); 0 requests an OS port.
+    const BLOCKED_HTTP_PORTS: &[u16] = &[
+        1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101,
+        102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389,
+        427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636,
+        989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 5060, 5061, 6000, 6566, 6665, 6666,
+        6667, 6668, 6669, 6697, 10080,
+    ];
+
     if let Some(flag) = chrome_option_flag(args) {
         match launch
             .iter()
@@ -525,6 +540,15 @@ fn resolve_chrome(
         return Err(ConfigError::ChromeDebugPortConflict { port: port.get() });
     }
 
+    if user_data_dir.is_some()
+        && debug_port.is_none()
+        && BLOCKED_HTTP_PORTS.contains(&listen.port())
+    {
+        return Err(ConfigError::ChromeStartupPort {
+            port: listen.port(),
+        });
+    }
+
     Ok(ChromeLaunchOptions {
         user_data_dir,
         debug_port,
@@ -542,15 +566,22 @@ fn default_chrome_user_data_dirs(
     home: &Path,
 ) -> Vec<PathBuf> {
     let mut roots = vec![home.join(".config")];
-    roots.extend(
-        ["CHROME_CONFIG_HOME", "XDG_CONFIG_HOME"]
-            .into_iter()
-            .filter_map(env)
-            .filter(|path| !path.is_empty())
-            .filter_map(|path| std::path::absolute(path).ok()),
-    );
+    // base::Environment falls back to lowercase. Only CHROME_CONFIG_HOME
+    // treats an empty value as a relative root (the working directory).
+    let lookup = |key: &str| env(key).or_else(|| env(&key.to_ascii_lowercase()));
+    if let Some(path) = lookup("CHROME_CONFIG_HOME") {
+        roots.push(if path.is_empty() {
+            PathBuf::from(".")
+        } else {
+            path.into()
+        });
+    }
+    if let Some(path) = lookup("XDG_CONFIG_HOME").filter(|path| !path.is_empty()) {
+        roots.push(path.into());
+    }
     roots
         .iter()
+        .filter_map(|root| std::path::absolute(root).ok())
         .flat_map(|root| {
             [
                 "google-chrome",
@@ -1319,6 +1350,27 @@ mod tests {
     }
 
     #[test]
+    fn chrome_restricted_ports_only_block_profile_startup_navigation() {
+        let args = [
+            "--launch",
+            "chrome",
+            "--listen",
+            "127.0.0.1:6000",
+            "--chrome-user-data-dir",
+            "test-profile",
+        ];
+        let err = resolve_chrome_argv(&args).expect_err("Chrome should refuse HTTP on port 6000");
+        assert!(
+            err.current_context().to_string().contains("6000"),
+            "should name the port"
+        );
+        resolve_chrome_argv(&args[..4]).expect("plain launch needs no startup page");
+        let mut debug = args.to_vec();
+        debug.extend(["--chrome-debug-port", "0"]);
+        resolve_chrome_argv(&debug).expect("debugging uses the DevTools announcement");
+    }
+
+    #[test]
     fn chrome_debug_port_rejects_values_above_u16_at_parse_time() {
         assert!(
             try_parse_args(&[
@@ -1380,6 +1432,26 @@ mod tests {
             assert!(
                 dirs.contains(&PathBuf::from(expected)),
                 "should list {expected}, got {dirs:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_default_chrome_dirs_include_lowercase_and_empty_config_roots() {
+        let cwd = std::env::current_dir().expect("should read working directory");
+        for (name, value, root) in [
+            ("chrome_config_home", "/other", Path::new("/other")),
+            ("xdg_config_home", "/lower", Path::new("/lower")),
+            ("CHROME_CONFIG_HOME", "", cwd.as_path()),
+        ] {
+            let dirs = default_chrome_user_data_dirs(
+                |key| (key == name).then(|| value.into()),
+                Path::new("/home/tester"),
+            );
+            assert!(
+                dirs.contains(&root.join("google-chrome")),
+                "should protect Chrome's default for {name}={value:?}"
             );
         }
     }

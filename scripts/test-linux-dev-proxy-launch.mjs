@@ -16,7 +16,7 @@
 //   3. After Browser.close the profile lock is released. A relaunch on the same
 //      directory with a fixed debug port reports that port, and its first
 //      request already sends the cookie the fixture issued only to launch 1.
-//   4. Chrome outlives the proxy and still answers CDP.
+//   4. After SIGINT to the proxy alone, Chrome still answers CDP.
 //   5. After Chrome is killed with SIGKILL, the stale lock does not block the
 //      next launch.
 //
@@ -122,6 +122,9 @@ const env = {
   PATH: `${path.join(home, 'bin')}:${process.env.PATH}`,
 }
 delete env.CHROME_CONFIG_HOME
+delete env.chrome_config_home
+delete env.CHROME_USER_DATA_DIR
+delete env.chrome_user_data_dir
 const wayland = process.env.WAYLAND_DISPLAY
 if (wayland && !path.isAbsolute(wayland) && process.env.XDG_RUNTIME_DIR) {
   fs.symlinkSync(
@@ -156,6 +159,23 @@ await new Promise((resolve) => fixture.listen(0, '127.0.0.1', resolve))
 const fixturePort = fixture.address().port
 
 const proxies = []
+
+// A failed handshake leaves no CDP session. Signal only private groups
+// whose leader is still our unreaped child, never a PID from SingletonLock.
+function stopActiveGroups() {
+  for (const { child, exit } of proxies) {
+    if (!exit && child.pid) process.kill(-child.pid, 'SIGKILL')
+  }
+}
+
+// Detached groups don't receive the terminal's interrupt automatically.
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.once(signal, () => {
+    process.exitCode = 1
+    stopActiveGroups()
+  })
+}
+
 function startProxy(label, extra) {
   const log = fs.createWriteStream(path.join(logs, `${label}.log`))
   const child = spawn(
@@ -176,7 +196,9 @@ function startProxy(label, extra) {
       'chrome',
       ...extra,
     ],
-    { env, stdio: ['ignore', 'pipe', 'pipe'] }
+    // Own a separate process group so a failure before CDP connects can
+    // still stop this proxy and its browser without trusting a lock-file PID.
+    { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] }
   )
   const proxy = { child, output: '', exit: null }
   for (const stream of [child.stdout, child.stderr]) {
@@ -201,8 +223,8 @@ function startProxy(label, extra) {
 async function stopProxy(proxy) {
   if (proxy.exit) return
   proxy.child.kill('SIGINT')
-  await Promise.race([proxy.exited, delay(10_000)])
-  if (!proxy.exit) proxy.child.kill('SIGKILL')
+  await Promise.race([proxy.exited, delay(10_000, null, { ref: false })])
+  assert(proxy.exit, 'proxy should stop after SIGINT')
 }
 
 async function waitForEndpoint(proxy) {
@@ -379,7 +401,7 @@ try {
   // A refusal should never have launched Chrome, so its output must close.
   const secondExit = await Promise.race([
     Promise.all([second.exited, second.outputClosed]).then(([exit]) => exit),
-    delay(15_000),
+    delay(15_000, null, { ref: false }),
   ])
   assert(secondExit, 'second proxy should exit and drain output on its own')
   assert.notEqual(secondExit.code, 0, 'second proxy should exit non-zero')
@@ -422,8 +444,7 @@ try {
   )
   console.log(`relaunch: cookie kept, fixed port ${fixedPort}`)
 
-  // 4. Chrome outlives the proxy and still answers CDP, even though its stderr
-  // went through the proxy.
+  // 4. Signal only the proxy. Terminal Ctrl-C can signal Chrome as well.
   await stopProxy(third)
   await delay(1_000)
   const { product } = await thirdCdp.send('Browser.getVersion')
@@ -441,11 +462,13 @@ try {
 
   console.log(`PASS: ${version}; logs in ${logs}`)
 } finally {
-  for (const proxy of proxies) await stopProxy(proxy)
   for (const session of sessions) {
     await session.send('Browser.close').catch(() => {})
     session.close()
   }
+  stopActiveGroups()
+  // Wait for inherited output to close before deleting the profile.
+  await Promise.all(proxies.map((proxy) => proxy.outputClosed))
   fixture.closeAllConnections?.()
   fixture.close()
   fs.rmSync(home, { recursive: true, force: true })

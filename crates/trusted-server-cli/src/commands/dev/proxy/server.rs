@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -24,6 +25,7 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
+use super::browser::ChromeStartup;
 use super::ca::CertAuthority;
 use super::config::ResolvedConfig;
 use super::prefixed_io::PrefixedIo;
@@ -222,13 +224,13 @@ async fn handle_connection(
         return serve_pac(&mut client, pac).await;
     }
     if head.method == "GET"
-        && let Some(page) = &state.chrome_startup
-        && page.target() == head.target
+        && let Some(ChromeStartup::Navigation { target, loaded }) = &state.chrome_startup
+        && *target == head.target
     {
         // A 204 leaves the tab blank. Never redirect to the mapped site:
         // Chrome may have forwarded this navigation to an existing instance.
         respond_status_line(&mut client, StatusCode::NO_CONTENT).await?;
-        page.mark_loaded();
+        loaded.store(true, Ordering::Relaxed);
         return Ok(());
     }
     // Stray absolute-form plain HTTP.
