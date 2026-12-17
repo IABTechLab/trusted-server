@@ -130,6 +130,11 @@ impl AppConfigMeta for NoMtlsAppConfig {
 }
 
 /// Config for an adapter without EC identity providers.
+///
+/// Validation always rejects enabled EC identity providers. When `MTLS` is
+/// `false`, validation also rejects auction providers that set `mtls = true`.
+/// When `MTLS` is `true`, those providers still have to meet the core
+/// HTTPS requirement. Both `ts config push` and `ts config diff` use these checks.
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct ProviderlessAppConfig<const MTLS: bool = false>(CheckedAppConfig);

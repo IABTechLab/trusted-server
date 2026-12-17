@@ -859,10 +859,8 @@ mod tests {
         let (id, provider) = trusted_server_core::test_support::fixtures::mtls_auction_provider();
         settings.auction.providers.insert(id, provider);
 
-        assert!(
-            build_state_with_settings(settings).is_ok(),
-            "should start with an HTTPS mTLS auction provider"
-        );
+        build_state_with_settings(settings)
+            .expect("should start with an HTTPS mTLS auction provider");
     }
 
     #[test]

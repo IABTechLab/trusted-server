@@ -218,12 +218,16 @@ for missing, mismatched or invalid Fastly entries.
 
 ## Cloudflare Workers
 
-Upload each client certificate and key with Wrangler. Use the certificate ID
-returned by the command in the corresponding Worker environment.
+Follow [the OpenSSL steps above](#_2-issue-and-check-the-client-certificate) in
+a separate directory for each slot, named `blue` and `green` in this example.
+Upload each slot's `client-chain.pem` and matching `client.key` with Wrangler.
+Use the returned certificate ID in the corresponding Worker environment.
+Keep the private keys out of Git and logs, and remove the temporary local key
+copies after verifying the uploads.
 
 ```bash
-wrangler mtls-certificate upload --cert blue.pem --key blue.key --name auction-providers-blue
-wrangler mtls-certificate upload --cert green.pem --key green.key --name auction-providers-green
+wrangler mtls-certificate upload --cert blue/client-chain.pem --key blue/client.key --name auction-providers-blue
+wrangler mtls-certificate upload --cert green/client-chain.pem --key green/client.key --name auction-providers-green
 ```
 
 ```toml
