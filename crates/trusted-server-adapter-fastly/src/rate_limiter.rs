@@ -79,53 +79,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn zero_hourly_limit_denies_all() {
-        assert_eq!(
-            hourly_limit_to_per_minute_limit(0),
-            0,
-            "should preserve deny-all zero limit"
-        );
-        assert_eq!(
-            effective_hourly_limit(0),
-            0,
-            "should preserve effective zero limit"
-        );
-    }
-
-    #[test]
     fn hourly_limit_rounds_up_to_whole_requests_per_minute() {
-        assert_eq!(
-            hourly_limit_to_per_minute_limit(65),
-            2,
-            "should round 65/hr up to 2/min"
-        );
-        assert_eq!(
-            effective_hourly_limit(65),
-            120,
-            "should expose the resulting effective hourly budget"
-        );
-    }
-
-    #[test]
-    fn small_positive_hourly_limits_round_up_to_sixty_per_hour() {
-        assert_eq!(
-            hourly_limit_to_per_minute_limit(1),
-            1,
-            "should round any positive sub-60 hourly limit up to 1/min"
-        );
-        assert_eq!(
-            effective_hourly_limit(1),
-            60,
-            "should enforce a 60/hr effective minimum with the current counter window"
-        );
-    }
-
-    #[test]
-    fn effective_hourly_limit_stays_within_hourly_plus_fifty_nine() {
-        for hourly_limit in [1, 10, 59, 60, 61, 65, 119, 120, 121, 600] {
+        for (hourly, per_minute, effective) in [(0, 0, 0), (1, 1, 60), (65, 2, 120)] {
+            assert_eq!(
+                hourly_limit_to_per_minute_limit(hourly),
+                per_minute,
+                "{hourly}/hr: should preserve zero or round up to the next whole request per minute"
+            );
+            assert_eq!(
+                effective_hourly_limit(hourly),
+                effective,
+                "{hourly}/hr: should report the effective hourly budget"
+            );
+        }
+        for hourly in [1, 10, 59, 60, 61, 65, 119, 120, 121, 600] {
             assert!(
-                effective_hourly_limit(hourly_limit) <= hourly_limit.saturating_add(59),
-                "effective hourly limit should never overshoot by more than 59 requests"
+                effective_hourly_limit(hourly) <= hourly.saturating_add(59),
+                "{hourly}/hr: effective limit should overshoot by at most 59"
             );
         }
     }

@@ -498,8 +498,8 @@ Signing key not found: ts-2025-01-A
 3. Run key rotation to generate new key:
 
 ```bash
-curl -X POST https://edge.example.com/_ts/admin/keys/rotate \
-  -u admin:password
+# TRUSTED_SERVER_ADMIN_PASSWORD holds the admin password
+ts keys rotate --service https://edge.example.com
 ```
 
 ---
@@ -521,8 +521,8 @@ curl -X POST https://edge.example.com/_ts/admin/keys/rotate \
 1. Initialize keys using rotation endpoint:
 
 ```bash
-curl -X POST https://edge.example.com/_ts/admin/keys/rotate \
-  -u admin:password
+# TRUSTED_SERVER_ADMIN_PASSWORD holds the admin password
+ts keys rotate --service https://edge.example.com
 ```
 
 2. Verify Config Store has `active-kids` entry
@@ -740,7 +740,7 @@ Warning: viceroy version mismatch
 **Solution:**
 
 ```bash
-cargo install viceroy --version 0.22.0 --locked --force
+cargo install viceroy --version 0.23.0 --locked --force
 ```
 
 ---
@@ -778,7 +778,7 @@ The auction call below needs `[auction].enabled = true`. Otherwise
 
 ```bash
 # Start local server
-fastly compute serve
+fastly compute serve -C crates/trusted-server-adapter-fastly
 
 # Test the auction endpoint
 curl -X POST http://localhost:7676/auction \
@@ -795,7 +795,7 @@ curl -X POST http://localhost:7676/auction \
 ts config validate
 
 # Then check startup logs when exercising the runtime
-fastly compute serve 2>&1 | grep -i "settings"
+fastly compute serve -C crates/trusted-server-adapter-fastly 2>&1 | grep -i "settings"
 ```
 
 ---

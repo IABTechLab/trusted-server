@@ -209,11 +209,11 @@ prevent startup and cause the service to return its startup-error response.
 
 ## Configuration Files
 
-| File                  | Purpose                         |
-| --------------------- | ------------------------------- |
-| `trusted-server.toml` | Main application configuration  |
-| `fastly.toml`         | Fastly Compute service settings |
-| `.env.dev`            | Local development overrides     |
+| File                                               | Purpose                         |
+| -------------------------------------------------- | ------------------------------- |
+| `trusted-server.toml`                              | Main application configuration  |
+| `crates/trusted-server-adapter-fastly/fastly.toml` | Fastly Compute service settings |
+| `.env.dev`                                         | Local development overrides     |
 
 ## Key Sections
 

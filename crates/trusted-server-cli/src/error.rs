@@ -61,36 +61,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toml_error_location_reports_line_and_column() {
-        let source = "a = 1\nb = \"x\n";
-
-        let location = toml_error_location(source, Some(10..11));
-
-        assert_eq!(
-            location, " at line 2, column 5",
-            "should map offset to line and column"
-        );
-    }
-
-    #[test]
-    fn toml_error_location_is_empty_without_span() {
-        assert_eq!(
-            toml_error_location("a = 1", None),
-            "",
-            "should omit location without span"
-        );
-    }
-
-    #[test]
-    fn toml_error_location_counts_columns_in_characters() {
-        // "é" is two bytes, so counting bytes would report column 10.
-        let source = "a = \"é\" x\n";
-
-        let location = toml_error_location(source, Some(9..10));
-
-        assert_eq!(
-            location, " at line 1, column 9",
-            "should count the column in characters, not bytes"
-        );
+    fn toml_error_location_reports_character_based_coordinates() {
+        for (case, source, span, expected) in [
+            (
+                "ASCII on second line",
+                "a = 1\nb = \"x\n",
+                Some(10..11),
+                " at line 2, column 5",
+            ),
+            ("no span", "a = 1", None, ""),
+            (
+                "multibyte character",
+                "a = \"é\" x\n",
+                Some(9..10),
+                " at line 1, column 9",
+            ),
+        ] {
+            assert_eq!(
+                toml_error_location(source, span),
+                expected,
+                "{case}: should map the span to the error location"
+            );
+        }
     }
 }

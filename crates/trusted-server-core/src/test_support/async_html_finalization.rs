@@ -283,14 +283,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn framing_route_answers_with_a_trailer_field() {
-        let response = futures::executor::block_on(FramingTrailerProxy.handle(
-            &create_test_settings(),
-            &crate::platform::test_support::noop_services(),
-            Request::new(EdgeBody::empty()),
-        ))
-        .expect("should answer the framing route");
+    #[tokio::test]
+    async fn framing_route_answers_with_a_trailer_field() {
+        let response = FramingTrailerProxy
+            .handle(
+                &create_test_settings(),
+                &crate::platform::test_support::noop_services(),
+                Request::new(EdgeBody::empty()),
+            )
+            .await
+            .expect("should answer the framing route");
 
         assert_eq!(
             response.headers().get(header::TRAILER),

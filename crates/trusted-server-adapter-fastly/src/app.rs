@@ -1742,6 +1742,7 @@ mod tests {
         request
             .extensions_mut()
             .insert(RequestGeo::new(client_ip, None));
+        // Exercise dispatch without Tokio, as in the Fastly request callback.
         block_on(router.oneshot(request)).expect("should route request")
     }
 
@@ -1763,6 +1764,7 @@ mod tests {
         request
             .extensions_mut()
             .insert(RequestGeo::lookup_once(client_ip));
+        // Exercise SDK geo lookup under the production runtime-free executor.
         block_on(router.oneshot(request)).expect("should route request")
     }
 
@@ -1856,136 +1858,106 @@ mod tests {
     /// in every production request. That store is reserved for identity
     /// records, so generic runtime KV must stay unavailable instead of falling
     /// through to the registry default.
-    #[test]
-    fn per_request_services_never_reach_the_declared_kv_store() {
+    #[tokio::test]
+    async fn per_request_generic_kv_does_not_use_the_identity_registry() {
         let state = build_state_from_settings(test_settings()).expect("should build test state");
         let declared = TrustedServerApp::stores()
             .kv
-            .expect("should declare the `trusted_server_kv` store");
-        let calls = Arc::new(AtomicUsize::new(0));
-        let registry = edgezero_core::store_registry::KvRegistry::new(
-            std::collections::BTreeMap::from([(
-                declared.default.to_owned(),
-                edgezero_core::key_value_store::KvHandle::new(Arc::new(TraceCountingKv(
-                    Arc::clone(&calls),
-                ))),
-            )]),
-            declared.default.to_owned(),
-        );
-        let mut request = empty_request(Method::GET, "/article");
-        request.extensions_mut().insert(registry);
-        let context = context_with_client(
-            request,
-            HttpClient::with_client(ScriptedHttpClient::forbidding()),
-        );
+            .expect("should declare the trusted_server_kv store");
 
-        let services = build_per_request_services(&state, &context)
-            .expect("should build per-request services");
-        let read = block_on(services.kv_store().get_bytes("example-key"));
-        let write = block_on(
-            services
+        for (case, with_registry) in [("registered identity KV", true), ("no registry", false)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut request = empty_request(Method::GET, "/article");
+            if with_registry {
+                let registry = edgezero_core::store_registry::KvRegistry::new(
+                    std::collections::BTreeMap::from([(
+                        declared.default.to_owned(),
+                        edgezero_core::key_value_store::KvHandle::new(Arc::new(TraceCountingKv(
+                            Arc::clone(&calls),
+                        ))),
+                    )]),
+                    declared.default.to_owned(),
+                );
+                request.extensions_mut().insert(registry);
+            }
+            let context =
+                context_with_client(request, ScriptedHttpClient::forbidding().http_client());
+            let services = build_per_request_services(&state, &context)
+                .expect("should build per-request services");
+
+            let read = services.kv_store().get_bytes("example-key").await;
+            let write = services
                 .kv_store()
-                .put_bytes("example-key", Bytes::from_static(b"example-value")),
-        );
+                .put_bytes("example-key", Bytes::from_static(b"example-value"))
+                .await;
 
-        assert!(
-            matches!(
-                (&read, &write),
-                (
-                    Err(trusted_server_core::platform::KvError::Unavailable),
-                    Err(trusted_server_core::platform::KvError::Unavailable)
-                )
+            assert!(
+                matches!(
+                    (&read, &write),
+                    (
+                        Err(trusted_server_core::platform::KvError::Unavailable),
+                        Err(trusted_server_core::platform::KvError::Unavailable),
+                    )
+                ),
+                "{case}: should reject generic KV access, got {read:?} and {write:?}"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "{case}: should not call the identity store"
+            );
+        }
+    }
+
+    #[test]
+    fn per_request_services_report_the_missing_request_prerequisite() {
+        let state = build_state_from_settings(test_settings()).expect("should build test state");
+
+        for (case, client, geo, diagnostic) in [
+            (
+                "missing client",
+                false,
+                false,
+                "internal error: request has no outbound client",
             ),
-            "should answer generic KV operations as unavailable, got {read:?} and {write:?}"
-        );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            0,
-            "should never reach the store the request registry declares as its default"
-        );
-    }
-
-    #[test]
-    fn per_request_services_without_a_kv_registry_report_kv_unavailable() {
-        let state = build_state_from_settings(test_settings()).expect("should build test state");
-        let context = context_with_client(
-            empty_request(Method::GET, "/article"),
-            HttpClient::with_client(ScriptedHttpClient::forbidding()),
-        );
-
-        let services = build_per_request_services(&state, &context)
-            .expect("should build per-request services");
-        let result = block_on(services.kv_store().get_bytes("example-key"));
-
-        assert!(
-            matches!(
-                result,
-                Err(trusted_server_core::platform::KvError::Unavailable)
+            (
+                "missing geo",
+                true,
+                false,
+                "internal error: request has no geo",
             ),
-            "should fall back to the unavailable KV store, got {result:?}"
-        );
-    }
+            (
+                "missing client info",
+                true,
+                true,
+                "internal error: request has no client info",
+            ),
+        ] {
+            let mut request = empty_request(Method::GET, "/article");
+            if client {
+                request
+                    .extensions_mut()
+                    .insert(ScriptedHttpClient::forbidding().http_client());
+            }
+            if geo {
+                request.extensions_mut().insert(RequestGeo::default());
+            }
+            let context = RequestContext::new(request, PathParams::default());
 
-    #[test]
-    fn per_request_services_reject_a_request_without_an_outbound_client() {
-        let state = build_state_from_settings(test_settings()).expect("should build test state");
-        let context = RequestContext::new(
-            empty_request(Method::GET, "/article"),
-            PathParams::default(),
-        );
+            let error = build_per_request_services(&state, &context)
+                .expect_err("should reject the incomplete request");
 
-        let error = build_per_request_services(&state, &context)
-            .expect_err("should reject a request with no outbound client");
-
-        assert_eq!(
-            error.status(),
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "should answer a missing client with an internal error"
-        );
-        assert_eq!(
-            error.to_string(),
-            "internal error: request has no outbound client",
-            "should name the missing client"
-        );
-    }
-
-    #[test]
-    fn per_request_services_reject_a_request_without_geo() {
-        let state = build_state_from_settings(test_settings()).expect("should build test state");
-        let mut request = empty_request(Method::GET, "/article");
-        request
-            .extensions_mut()
-            .insert(ScriptedHttpClient::forbidding().http_client());
-        let context = RequestContext::new(request, PathParams::default());
-
-        let error = build_per_request_services(&state, &context)
-            .expect_err("should reject a request with no geo");
-
-        assert_eq!(
-            error.to_string(),
-            "internal error: request has no geo",
-            "should name the missing geo"
-        );
-    }
-
-    #[test]
-    fn per_request_services_reject_a_request_without_client_info() {
-        let state = build_state_from_settings(test_settings()).expect("should build test state");
-        let mut request = empty_request(Method::GET, "/article");
-        request
-            .extensions_mut()
-            .insert(ScriptedHttpClient::forbidding().http_client());
-        request.extensions_mut().insert(RequestGeo::default());
-        let context = RequestContext::new(request, PathParams::default());
-
-        let error = build_per_request_services(&state, &context)
-            .expect_err("should reject a request with no client info");
-
-        assert_eq!(
-            error.to_string(),
-            "internal error: request has no client info",
-            "should name the missing client info"
-        );
+            assert_eq!(
+                error.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{case}: should return an internal error"
+            );
+            assert_eq!(
+                error.to_string(),
+                diagnostic,
+                "{case}: should name the missing prerequisite"
+            );
+        }
     }
 
     #[test]
@@ -2029,36 +2001,42 @@ mod tests {
         );
     }
 
-    #[test]
-    fn per_request_services_queue_telemetry_when_tinybird_is_enabled() {
-        let mut settings = test_settings();
-        settings.tinybird = crate::tinybird::tests::enabled_config();
-        let state = build_state_from_settings(settings).expect("should build test state");
-        let queue = TelemetryQueue::default();
-        let mut request = empty_request(Method::GET, "/article");
-        request.extensions_mut().insert(queue.clone());
-        let client = ScriptedHttpClient::forbidding();
-        let context = context_with_client(request, client.http_client());
+    #[tokio::test]
+    async fn per_request_services_queue_telemetry_only_when_tinybird_is_enabled() {
+        for (case, enabled) in [("Tinybird disabled", false), ("Tinybird enabled", true)] {
+            let mut settings = test_settings();
+            let mut request = empty_request(Method::GET, "/article");
+            let queue = TelemetryQueue::default();
+            request.extensions_mut().insert(queue.clone());
+            if enabled {
+                settings.tinybird = crate::tinybird::tests::enabled_config();
+            }
+            let state = build_state_from_settings(settings).expect("should build test state");
+            let client = ScriptedHttpClient::forbidding();
+            let context = context_with_client(request, client.http_client());
+            let services = build_per_request_services(&state, &context)
+                .expect("should build per-request services");
 
-        let services = build_per_request_services(&state, &context)
-            .expect("should build per-request services");
-        block_on(services.auction_telemetry_sink().emit_auction_events(
-            &services,
-            AuctionEventBatch::new(vec![crate::tinybird::tests::test_row()]),
-        ))
-        .expect("should queue the batch");
+            let sink = services.auction_telemetry_sink();
+            sink.emit_auction_events(
+                &services,
+                AuctionEventBatch::new(vec![crate::tinybird::tests::test_row()]),
+            )
+            .await
+            .expect("should accept the batch");
 
-        client.assert_no_requests();
-
-        assert!(
-            services.auction_telemetry_sink().is_enabled(),
-            "should enable the telemetry sink"
-        );
-        assert_eq!(
-            queue.take().len(),
-            1,
-            "should queue the batch on the request's queue instead of sending it"
-        );
+            assert_eq!(
+                sink.is_enabled(),
+                enabled,
+                "{case}: should select the expected sink"
+            );
+            client.assert_no_requests();
+            assert_eq!(
+                queue.take().len(),
+                usize::from(enabled),
+                "{case}: should queue only through the enabled sink"
+            );
+        }
     }
 
     #[test]
@@ -2078,23 +2056,6 @@ mod tests {
             error.to_string(),
             "internal error: request has no telemetry queue",
             "should name the missing queue"
-        );
-    }
-
-    #[test]
-    fn per_request_services_send_no_telemetry_when_tinybird_is_disabled() {
-        let state = build_state_from_settings(test_settings()).expect("should build test state");
-        let context = context_with_client(
-            empty_request(Method::GET, "/article"),
-            ScriptedHttpClient::forbidding().http_client(),
-        );
-
-        let services = build_per_request_services(&state, &context)
-            .expect("should build per-request services without a queue");
-
-        assert!(
-            !services.auction_telemetry_sink().is_enabled(),
-            "should keep the no-op sink"
         );
     }
 
@@ -2473,8 +2434,8 @@ mod tests {
         prepared.into_response()
     }
 
-    #[test]
-    fn missing_config_blob_fails_startup_then_recovers_in_same_sandbox() {
+    #[tokio::test]
+    async fn missing_config_blob_fails_startup_then_recovers_in_same_sandbox() {
         let mut sandbox = crate::sandbox::Sandbox::default();
         let assemble = || {
             assemble_app(
@@ -2495,7 +2456,10 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             "should answer the fixed startup-failure status"
         );
-        let body = block_on(response.into_body().into_bytes_bounded(4096))
+        let body = response
+            .into_body()
+            .into_bytes_bounded(4096)
+            .await
             .expect("should read the startup failure body");
         assert_eq!(
             body.as_ref(),
@@ -2538,7 +2502,10 @@ mod tests {
                 .is_none(),
             "should carry no configured headers on an assembly error"
         );
-        let body = block_on(response.into_body().into_bytes_bounded(4096))
+        let body = response
+            .into_body()
+            .into_bytes_bounded(4096)
+            .await
             .expect("should read the assembly error body");
         let json: serde_json::Value =
             serde_json::from_slice(&body).expect("should answer with EdgeZero's JSON error");
@@ -3334,87 +3301,72 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_set_tester_is_disabled_by_default() {
-        let router = test_router();
-        let response = route(&router, empty_request(Method::GET, "/_ts/set-tester"));
+    fn tester_cookie_routes_require_opt_in_and_preserve_cookie_attributes() {
+        for (case, enabled) in [("disabled", false), ("enabled", true)] {
+            let mut settings = test_settings();
+            assert!(
+                !settings.tester_cookie.enabled,
+                "{case}: should be disabled by default"
+            );
+            settings.tester_cookie.enabled = enabled;
+            let state = app_state_for_settings(settings);
+            let router = TrustedServerApp::routes_for_state(&state);
 
-        assert_eq!(
-            response.status(),
-            StatusCode::NOT_FOUND,
-            "disabled tester-cookie route should return 404"
-        );
-        assert!(
-            response.headers().get(header::SET_COOKIE).is_none(),
-            "disabled tester-cookie route should not set a cookie"
-        );
-    }
+            for (operation, path, value, age) in [
+                (
+                    "set",
+                    "/_ts/set-tester",
+                    "ts-tester=true",
+                    "Max-Age=2592000",
+                ),
+                ("clear", "/_ts/clear-tester", "ts-tester=", "Max-Age=0"),
+            ] {
+                let response = route(&router, empty_request(Method::GET, path));
+                let cookie = response.headers().get(header::SET_COOKIE);
 
-    #[test]
-    fn dispatch_set_tester_sets_cookie_on_configured_domain() {
-        let mut settings = test_settings();
-        settings.tester_cookie.enabled = true;
-        let state = app_state_for_settings(settings);
-        let router = TrustedServerApp::routes_for_state(&state);
-        let response = route(&router, empty_request(Method::GET, "/_ts/set-tester"));
-
-        assert_eq!(
-            response.status(),
-            StatusCode::NO_CONTENT,
-            "enabled tester-cookie route should return no content"
-        );
-        let set_cookie = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .expect("should set tester cookie")
-            .to_str()
-            .expect("should render set-cookie as utf-8");
-        assert_eq!(
-            set_cookie,
-            "ts-tester=true; Domain=.test-publisher.com; Path=/; Secure; SameSite=Lax; Max-Age=2592000",
-            "tester cookie should use publisher.cookie_domain and persist across browser restarts"
-        );
-    }
-
-    #[test]
-    fn dispatch_clear_tester_is_disabled_by_default() {
-        let router = test_router();
-        let response = route(&router, empty_request(Method::GET, "/_ts/clear-tester"));
-
-        assert_eq!(
-            response.status(),
-            StatusCode::NOT_FOUND,
-            "disabled clear tester-cookie route should return 404"
-        );
-        assert!(
-            response.headers().get(header::SET_COOKIE).is_none(),
-            "disabled clear tester-cookie route should not set a cookie"
-        );
-    }
-
-    #[test]
-    fn dispatch_clear_tester_clears_cookie_on_configured_domain() {
-        let mut settings = test_settings();
-        settings.tester_cookie.enabled = true;
-        let state = app_state_for_settings(settings);
-        let router = TrustedServerApp::routes_for_state(&state);
-        let response = route(&router, empty_request(Method::GET, "/_ts/clear-tester"));
-
-        assert_eq!(
-            response.status(),
-            StatusCode::NO_CONTENT,
-            "enabled clear tester-cookie route should return no content"
-        );
-        let set_cookie = response
-            .headers()
-            .get(header::SET_COOKIE)
-            .expect("should clear tester cookie")
-            .to_str()
-            .expect("should render set-cookie as utf-8");
-        assert_eq!(
-            set_cookie,
-            "ts-tester=; Domain=.test-publisher.com; Path=/; Secure; SameSite=Lax; Max-Age=0",
-            "tester cookie clear should use publisher.cookie_domain"
-        );
+                if enabled {
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::NO_CONTENT,
+                        "{case} {operation}: should answer 204"
+                    );
+                    let cookie = cookie
+                        .and_then(|value| value.to_str().ok())
+                        .expect("should issue a valid tester cookie");
+                    let (pair, attributes) = cookie
+                        .split_once(';')
+                        .expect("should issue the tester cookie with attributes");
+                    assert_eq!(
+                        pair, value,
+                        "{case} {operation}: should set the expected cookie value"
+                    );
+                    let mut attributes = attributes.split(';').map(str::trim).collect::<Vec<_>>();
+                    attributes.sort_unstable();
+                    let mut expected = [
+                        "Domain=.test-publisher.com",
+                        "Path=/",
+                        "Secure",
+                        "SameSite=Lax",
+                        age,
+                    ];
+                    expected.sort_unstable();
+                    assert_eq!(
+                        attributes, expected,
+                        "{case} {operation}: should bind domain, security and lifetime"
+                    );
+                } else {
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::NOT_FOUND,
+                        "{case} {operation}: should answer 404"
+                    );
+                    assert!(
+                        cookie.is_none(),
+                        "{case} {operation}: should not issue a tester cookie"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -3626,7 +3578,7 @@ mod tests {
     }
 
     #[test]
-    fn navigation_without_fetch_metadata_gets_a_permit_via_the_accept_fallback() {
+    fn navigation_gets_a_permit_with_fetch_metadata_or_html_accept() {
         let router = test_router();
         let mut request = consented_navigation(empty_request(Method::GET, "/article"));
         request
@@ -3634,38 +3586,26 @@ mod tests {
             .insert(header::ACCEPT, HeaderValue::from_static("text/html"));
         insert_browser_signals(&mut request);
 
-        let mut response = route_with_host_geo(&router, request, &ScriptedHttpClient::forbidding());
+        for (case, request) in [
+            ("HTML Accept fallback", request),
+            (
+                "Fetch Metadata",
+                consented_navigation(navigation_request("/article")),
+            ),
+        ] {
+            let mut response =
+                route_with_host_geo(&router, request, &ScriptedHttpClient::forbidding());
 
-        let mut state = take_finalize_state(&mut response);
-        assert!(
-            state.ec_context.take_navigation_permit_for_test().is_some(),
-            "should classify the HTML Accept navigation"
-        );
-        assert!(
-            state.ec_context.ec_value().is_none(),
-            "should not prepare an unbacked EC without a record store"
-        );
-    }
-
-    #[test]
-    fn navigation_with_fetch_metadata_gets_a_permit() {
-        let router = test_router();
-
-        let mut response = route_with_host_geo(
-            &router,
-            consented_navigation(navigation_request("/article")),
-            &ScriptedHttpClient::forbidding(),
-        );
-
-        let mut state = take_finalize_state(&mut response);
-        assert!(
-            state.ec_context.take_navigation_permit_for_test().is_some(),
-            "should classify the document navigation"
-        );
-        assert!(
-            state.ec_context.ec_value().is_none(),
-            "should not prepare an unbacked EC without a record store"
-        );
+            let mut state = take_finalize_state(&mut response);
+            assert!(
+                state.ec_context.take_navigation_permit_for_test().is_some(),
+                "{case}: should classify as document navigation"
+            );
+            assert!(
+                state.ec_context.ec_value().is_none(),
+                "{case}: should not prepare an unbacked EC without a record store"
+            );
+        }
     }
 
     #[test]
@@ -3945,6 +3885,7 @@ mod tests {
             trusted_server_core::ec::current_timestamp(),
         );
         entry.consent.ok = true;
+        // Seed the record outside Tokio for the synchronous TestClock fixtures.
         block_on(graph.create(ec_id, &entry)).expect("should seed the row");
     }
 
@@ -3985,6 +3926,7 @@ mod tests {
             let ec_id = format!("{}.{suffix}", "b".repeat(64));
             match row {
                 Some(true) => seed_live_row(&fixture.graph, &ec_id),
+                // Keep KV observations in the same runtime-free fixture as Fastly ingress.
                 Some(false) => block_on(fixture.graph.create(
                     &ec_id,
                     &trusted_server_core::ec::kv_types::KvEntry::tombstone(
@@ -4497,6 +4439,7 @@ mod tests {
         );
         let ec_id = format!("{}.redir1", "c".repeat(64));
         seed_live_row(&fixture.graph, &ec_id);
+        // Seed and read the record outside the manually driven deadline sequence.
         let before = block_on(fixture.graph.get(&ec_id)).expect("should read the seeded row");
 
         let (response, collected, held) = finalized_response(
@@ -4828,6 +4771,7 @@ mod tests {
                     .map(str::to_owned)
             })
             .expect("should set ts-ec on the navigation that mints it");
+        // Read back the record outside the manually driven navigation.
         let snapshot = block_on(fixture.graph.load_snapshot(&ec_id));
         let stored = snapshot
             .entry_for(&ec_id)
@@ -4847,6 +4791,7 @@ mod tests {
     }
 
     fn owned_uid(fixture: &AfterResponseFixture, ec_id: &str) -> Option<String> {
+        // Read back the record without introducing Tokio into the TestClock tests.
         let snapshot = block_on(fixture.graph.load_snapshot(ec_id));
         snapshot
             .entry_for(ec_id)
@@ -4968,6 +4913,7 @@ mod tests {
         seed_live_row(&fixture.graph, &ec_id);
         let (mut ec_state, lookups) =
             finalized_navigation(&fixture, Some(&ec_id), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        // Prepare the tombstone without changing the TestClock cancellation control.
         block_on(fixture.graph.delete(&ec_id)).expect("should delete the row");
         block_on(fixture.graph.create(
             &ec_id,
@@ -4990,38 +4936,35 @@ mod tests {
     }
 
     #[test]
-    fn publisher_document_request_without_sec_fetch_mode_gets_a_permit() {
+    fn publisher_permit_distinguishes_document_and_subresource_requests() {
         let router = test_router();
         let mut prefetch = navigation_request("/article");
         prefetch
             .headers_mut()
             .insert("sec-purpose", HeaderValue::from_static("prefetch"));
 
-        for request in [
-            browser_request(Method::GET, "/article", "document"),
-            prefetch,
+        for (case, request, expected) in [
+            (
+                "document without fetch mode",
+                browser_request(Method::GET, "/article", "document"),
+                true,
+            ),
+            ("prefetch", prefetch, true),
+            (
+                "image",
+                browser_request(Method::GET, "/article", "image"),
+                false,
+            ),
         ] {
             let mut response = route(&router, request);
-
             let mut state = take_finalize_state(&mut response);
-            assert!(
+
+            assert_eq!(
                 state.ec_context.take_navigation_permit_for_test().is_some(),
-                "should issue a permit to any Sec-Fetch-Dest document navigation"
+                expected,
+                "{case}: should issue a permit only for document navigation"
             );
         }
-    }
-
-    #[test]
-    fn publisher_subresource_request_gets_no_permit() {
-        let router = test_router();
-
-        let mut response = route(&router, browser_request(Method::GET, "/article", "image"));
-
-        let mut state = take_finalize_state(&mut response);
-        assert!(
-            state.ec_context.take_navigation_permit_for_test().is_none(),
-            "should not issue a permit to a subresource request"
-        );
     }
 
     #[test]
@@ -5340,8 +5283,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn proxy_policy_named_route_delivers_eligible_cookie_identity() {
+    #[tokio::test]
+    async fn proxy_policy_named_route_delivers_eligible_cookie_identity() {
         let mut settings = test_settings();
         settings.proxy.identity_endpoints =
             vec![trusted_server_core::proxy_policy::ProxyIdentityEndpoint {
@@ -5423,7 +5366,9 @@ mod tests {
         else {
             panic!("should admit the signed creative request");
         };
-        let mut response = block_on(router.dispatch_resolved(resolved, request, ingress))
+        let mut response = router
+            .dispatch_resolved(resolved, request, ingress)
+            .await
             .expect("should route signed creative request on the scripted clock");
         assert_eq!(
             response.status(),
@@ -5481,8 +5426,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn proxy_policy_named_route_preserves_withdrawal_and_terminal_privacy() {
+    #[tokio::test]
+    async fn proxy_policy_named_route_preserves_withdrawal_and_terminal_privacy() {
         let mut settings = test_settings();
         settings.ec.ec_store = Some("trusted_server_kv".to_owned());
         settings
@@ -5497,7 +5442,10 @@ mod tests {
         let identity = format!("{}.Pd1234", "9".repeat(64));
         let mut entry = KvEntry::tombstone(1_700_000_000);
         entry.consent.ok = true;
-        block_on(graph.create(&identity, &entry)).expect("should seed a live test identity");
+        graph
+            .create(&identity, &entry)
+            .await
+            .expect("should seed a live test identity");
         let router = TrustedServerApp::routes_for_state(&state);
         let mut request = empty_request(
             Method::GET,
@@ -5530,7 +5478,7 @@ mod tests {
             .extensions_mut()
             .insert(RequestGeo::new(None, Some(geo)));
         request.extensions_mut().insert(ClientInfo::default());
-        let mut response = block_on(router.oneshot(request)).expect("should route request");
+        let mut response = router.oneshot(request).await.expect("should route request");
         assert_eq!(
             response.status(),
             StatusCode::FORBIDDEN,
@@ -5592,7 +5540,9 @@ mod tests {
             "should preserve ordinary integration cookies"
         );
 
-        let record = block_on(graph.get(&identity))
+        let record = graph
+            .get(&identity)
+            .await
             .expect("should read withdrawn record")
             .expect("should retain a tombstone")
             .0;
@@ -5754,7 +5704,7 @@ mod tests {
     }
 
     #[test]
-    fn admin_eids_diagnostic_skips_ec_finalization() {
+    fn admin_diagnostics_skip_ec_finalization() {
         let router = test_router();
         let ec_id = format!("{}.abc123", "a".repeat(64));
         let eids = serde_json::json!([{
@@ -5762,69 +5712,49 @@ mod tests {
             "uids": [{ "id": "example-uid", "atype": 1 }]
         }]);
         let eids_cookie = base64::engine::general_purpose::STANDARD.encode(eids.to_string());
-        let mut request = request_builder()
-            .method(Method::GET)
-            .uri("https://test-publisher.com/_ts/admin/eids")
-            .header(header::AUTHORIZATION, "Basic YWRtaW46YWRtaW4tcGFzcw==")
-            .header(
-                header::COOKIE,
-                format!("ts-ec={ec_id}; ts-eids={eids_cookie}; sharedId=example-shared-id"),
-            )
-            .body(Body::empty())
-            .expect("should build authenticated EIDs diagnostic request");
-        insert_browser_signals(&mut request);
+        for (case, target, expected) in [
+            (
+                "EIDs",
+                "https://test-publisher.com/_ts/admin/eids".to_owned(), // allow-domain: test-publisher.com
+                StatusCode::OK,
+            ),
+            (
+                "EC record",
+                format!("https://test-publisher.com/_ts/admin/ec/{ec_id}"), // allow-domain: test-publisher.com
+                StatusCode::NOT_IMPLEMENTED,
+            ),
+        ] {
+            let mut request = request_builder()
+                .method(Method::GET)
+                .uri(target)
+                .header(header::AUTHORIZATION, "Basic YWRtaW46YWRtaW4tcGFzcw==")
+                .header(
+                    header::COOKIE,
+                    format!("ts-ec={ec_id}; ts-eids={eids_cookie}; sharedId=example-shared-id"),
+                )
+                .body(Body::empty())
+                .expect("should build authenticated diagnostic request");
+            insert_browser_signals(&mut request);
 
-        let response = route(&router, request);
+            let response = route(&router, request);
 
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(
-            response
-                .extensions()
-                .get::<super::EcFinalizeState>()
-                .is_none(),
-            "admin EIDs diagnostics should not attach EC finalization state"
-        );
-    }
-
-    #[test]
-    fn admin_ec_diagnostic_skips_ec_finalization() {
-        let router = test_router();
-        let ec_id = format!("{}.abc123", "a".repeat(64));
-        let eids = serde_json::json!([{
-            "source": "example.com",
-            "uids": [{ "id": "example-uid", "atype": 1 }]
-        }]);
-        let eids_cookie = base64::engine::general_purpose::STANDARD.encode(eids.to_string());
-        let mut request = request_builder()
-            .method(Method::GET)
-            .uri(format!("https://test-publisher.com/_ts/admin/ec/{ec_id}"))
-            .header(header::AUTHORIZATION, "Basic YWRtaW46YWRtaW4tcGFzcw==")
-            .header(
-                header::COOKIE,
-                format!("ts-ec={ec_id}; ts-eids={eids_cookie}; sharedId=example-shared-id"),
-            )
-            .body(Body::empty())
-            .expect("should build authenticated EC diagnostic request");
-        insert_browser_signals(&mut request);
-
-        let response = route(&router, request);
-
-        assert_eq!(
-            response.status(),
-            StatusCode::NOT_IMPLEMENTED,
-            "configured admin EC handler should run and report the unavailable test KV graph"
-        );
-        assert!(
-            response
-                .extensions()
-                .get::<super::EcFinalizeState>()
-                .is_none(),
-            "admin EC diagnostics should not attach EC finalization state"
-        );
-        assert!(
-            response.headers().get(header::SET_COOKIE).is_none(),
-            "admin EC diagnostics should not mutate the EC cookie"
-        );
+            assert_eq!(
+                response.status(),
+                expected,
+                "{case}: should run the diagnostic handler"
+            );
+            assert!(
+                response
+                    .extensions()
+                    .get::<super::EcFinalizeState>()
+                    .is_none(),
+                "{case}: should not attach EC finalization"
+            );
+            assert!(
+                response.headers().get(header::SET_COOKIE).is_none(),
+                "{case}: should not issue a mutation cookie"
+            );
+        }
     }
 
     #[test]
@@ -6217,8 +6147,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dispatch_edge_authenticated_esi_request_stores_then_hits_template() {
+    #[tokio::test]
+    async fn dispatch_edge_authenticated_esi_request_stores_then_hits_template() {
         let settings = Arc::new(
             Settings::from_toml(
                 r#"
@@ -6384,7 +6314,9 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("miss-stored")
         );
-        block_on(cold.into_body().into_bytes_bounded(1024 * 1024))
+        cold.into_body()
+            .into_bytes_bounded(1024 * 1024)
+            .await
             .expect("should drain cold response");
 
         let warm = route(&router, authorized_request());
@@ -6394,7 +6326,9 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("hit")
         );
-        block_on(warm.into_body().into_bytes_bounded(1024 * 1024))
+        warm.into_body()
+            .into_bytes_bounded(1024 * 1024)
+            .await
             .expect("should drain warm response");
         assert_eq!(
             origin.requests().len(),
@@ -6403,8 +6337,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dispatch_asset_fallback_streams_origin_body_without_buffering() {
+    #[tokio::test]
+    async fn dispatch_asset_fallback_streams_origin_body_without_buffering() {
         // Regression guard for the EdgeZero asset streaming cutover: a successful
         // asset proxy must hand the entry point a streaming body (`Body::Stream`)
         // rather than draining the origin into a buffered `Body::Once`. A scripted
@@ -6458,13 +6392,8 @@ mod tests {
             .expect("should match the configured asset route");
         let effects = RequestFilterEffects::default();
 
-        let response = block_on(super::dispatch_asset_fallback(
-            &state,
-            &services,
-            req,
-            asset_route,
-            &effects,
-        ));
+        let response =
+            super::dispatch_asset_fallback(&state, &services, req, asset_route, &effects).await;
 
         assert_eq!(
             response.status(),
@@ -6498,6 +6427,7 @@ mod tests {
                 .header("accept", "text/html")
                 .body(Body::empty())
                 .expect("should build navigation");
+            // Match Fastly ingress by dispatching the composed page without Tokio.
             let response = block_on(super::dispatch_fallback(&state, &services, request));
             assert_eq!(
                 response.status(),
@@ -6520,6 +6450,7 @@ mod tests {
                 panic!("should retain lazy Fastly body");
             };
             let mut bytes = Vec::new();
+            // Match Fastly egress by draining the lazy body without Tokio.
             block_on(async {
                 while let Some(chunk) = stream.next().await {
                     bytes.extend_from_slice(&chunk.expect("should process every stream item"));
@@ -6529,8 +6460,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dispatch_fallback_streams_publisher_body_without_buffering() {
+    #[tokio::test]
+    async fn dispatch_fallback_streams_publisher_body_without_buffering() {
         // Regression guard for the publisher streaming cutover (#849): a
         // successful publisher origin fetch must hand the entry point a lazy
         // streaming body (`Body::Stream`) so headers commit at origin first
@@ -6554,7 +6485,7 @@ mod tests {
         let services = runtime_services_with_upstream(&origin, &clock);
         let req = empty_request(Method::GET, "/article");
 
-        let response = block_on(super::dispatch_fallback(&state, &services, req));
+        let response = super::dispatch_fallback(&state, &services, req).await;
 
         assert_eq!(
             response.status(),
@@ -6571,8 +6502,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dispatch_fallback_reads_returning_ec_beside_a_non_ascii_cookie() {
+    #[tokio::test]
+    async fn dispatch_fallback_reads_returning_ec_beside_a_non_ascii_cookie() {
         // Arrange
         let state = build_state_from_settings(test_settings()).expect("should build state");
         let clock = TestClock::new();
@@ -6596,7 +6527,7 @@ mod tests {
         );
 
         // Act
-        let mut response = block_on(super::dispatch_fallback(&state, &services, req));
+        let mut response = super::dispatch_fallback(&state, &services, req).await;
 
         // Assert
         let ec_state = take_finalize_state(&mut response);
@@ -6945,7 +6876,6 @@ mod tests {
 #[cfg(test)]
 mod trace_dispatch_tests {
     use super::*;
-    use futures::executor::block_on;
     use trusted_server_core::trace::TraceTerminalResponse;
 
     fn router(enabled: bool) -> RouterService {
@@ -6977,8 +6907,8 @@ mod trace_dispatch_tests {
         )
     }
 
-    #[test]
-    fn trace_dispatch_reserves_all_methods_before_ordinary_lifecycle() {
+    #[tokio::test]
+    async fn trace_dispatch_reserves_all_methods_before_ordinary_lifecycle() {
         let router = router(true);
         for (method, path, status) in [
             (Method::GET, "/_ts/trace/state", StatusCode::OK),
@@ -7004,8 +6934,10 @@ mod trace_dispatch_tests {
                 .uri(format!("https://publisher.example.com{path}"))
                 .body(edgezero_core::body::Body::empty())
                 .expect("should build trace request");
-            let response =
-                block_on(router.oneshot(request)).expect("should return local trace policy");
+            let response = router
+                .oneshot(request)
+                .await
+                .expect("should return local trace policy");
 
             assert_eq!(response.status(), status, "should bypass ordinary dispatch");
             assert!(
@@ -7031,15 +6963,15 @@ mod trace_dispatch_tests {
                 );
             }
         }
-        let response = block_on(
-            self::router(false).oneshot(
+        let response = self::router(false)
+            .oneshot(
                 edgezero_core::http::request_builder()
                     .uri("/_ts/trace/state")
                     .body(edgezero_core::body::Body::empty())
                     .expect("should build disabled request"),
-            ),
-        )
-        .expect("should reserve disabled namespace");
+            )
+            .await
+            .expect("should reserve disabled namespace");
         assert_eq!(
             response.status(),
             StatusCode::NOT_FOUND,
@@ -7060,7 +6992,6 @@ mod country_only_us_tests {
     use super::*;
     use crate::platform::{FastlyPlatformConfigStore, FastlyPlatformSecretStore};
     use edgezero_core::http::request_builder;
-    use futures::executor::block_on;
     use std::net::IpAddr;
     use trusted_server_core::consent::jurisdiction::Jurisdiction;
     use trusted_server_core::platform::{PlatformError, PlatformGeo, UnavailableKvStore};
@@ -7077,8 +7008,8 @@ mod country_only_us_tests {
         }
     }
 
-    #[test]
-    fn country_only_us_ec_requires_consent() {
+    #[tokio::test]
+    async fn country_only_us_ec_requires_consent() {
         let settings = Settings::from_toml(
             r#"
                 [[handlers]]
@@ -7136,7 +7067,8 @@ mod country_only_us_tests {
                 allowed,
                 "should require a US consent signal for cookie {cookie:?}"
             );
-            block_on(ec.generate_if_needed(&settings, None))
+            ec.generate_if_needed(&settings, None)
+                .await
                 .expect("should evaluate EC generation");
             assert_eq!(
                 ec.ec_value().is_some(),
