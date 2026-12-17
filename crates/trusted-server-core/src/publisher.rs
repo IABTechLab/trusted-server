@@ -29368,23 +29368,23 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 .header("sec-fetch-site", "same-origin")
                 .body(EdgeBody::empty())
                 .expect("should build an auction request");
+            if trace {
+                let hook = crate::trace::TracePreDispatchHook::new(
+                    Arc::clone(settings),
+                    Arc::new(|_| panic!("should not load trace setup metadata")),
+                );
+                request = crate::test_support::tests::run_pre_dispatch_hook(hook, request)
+                    .await
+                    .expect("should freeze the trace gate");
+                assert!(
+                    request
+                        .extensions()
+                        .get::<TraceCaptureGate>()
+                        .is_some_and(TraceCaptureGate::base_active),
+                    "should activate the trace gate before dispatch"
+                );
+            }
             if path == PAGE_BIDS_ARTICLE_PATH {
-                if trace {
-                    let hook = crate::trace::TracePreDispatchHook::new(
-                        Arc::clone(settings),
-                        Arc::new(|_| panic!("should not load SPA setup metadata")),
-                    );
-                    request = crate::test_support::tests::run_pre_dispatch_hook(hook, request)
-                        .await
-                        .expect("should freeze SPA gate");
-                    assert!(
-                        request
-                            .extensions()
-                            .get::<TraceCaptureGate>()
-                            .is_some_and(TraceCaptureGate::base_active),
-                        "should activate the SPA trace gate before dispatch"
-                    );
-                }
                 let response =
                     handle_page_bids(settings, &services, graph, auction, ec_context, request)
                         .await
@@ -29403,6 +29403,20 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 request
                     .headers_mut()
                     .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+                if trace {
+                    let decision = crate::integrations::gpt_diagnostics::prepare_request(
+                        settings,
+                        &mut request,
+                    )
+                    .expect("should prepare document diagnostics");
+                    assert!(
+                        request
+                            .extensions()
+                            .get::<TraceCaptureGate>()
+                            .is_some_and(|gate| gate.document_eligible(&decision)),
+                        "should build the navigation auction request before reading the row"
+                    );
+                }
                 let (_, _owner) = handle_publisher_request(
                     settings,
                     &services,
@@ -29537,31 +29551,29 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
 
         #[tokio::test]
-        async fn page_bids_traced_request_applies_bidder_ec_opt_in_after_reading_row() {
+        async fn traced_requests_apply_bidder_ec_opt_in_after_reading_row() {
             let ec_id = format!("{}.pbtrc1", "a".repeat(64));
             let live = graph_for(&ec_id, true).await;
             let empty = graph_for(&ec_id, false).await;
-            for (enabled, graph, expected, case) in [
-                (false, &live, false, "traced page-bids opted out"),
-                (true, &live, true, "traced page-bids opted in"),
-                (true, &empty, false, "traced page-bids without a row"),
-            ] {
-                let settings = bidder_identity_settings("standard", Some(enabled));
-                let mut context = cookie_ec_context(&ec_id);
+            for path in [ARTICLE_PATH, PAGE_BIDS_ARTICLE_PATH] {
+                for (enabled, graph, expected, control) in [
+                    (false, &live, false, "opted out"),
+                    (true, &live, true, "opted in"),
+                    (true, &empty, false, "without a row"),
+                ] {
+                    let settings = bidder_identity_settings("standard", Some(enabled));
+                    let mut context = cookie_ec_context(&ec_id);
+                    let case = format!("traced {path}, {control}");
 
-                let sent = identity_bid_request(
-                    &settings,
-                    PAGE_BIDS_ARTICLE_PATH,
-                    Some(graph),
-                    &mut context,
-                    true,
-                )
-                .await;
+                    let sent =
+                        identity_bid_request(&settings, path, Some(graph), &mut context, true)
+                            .await;
 
-                if expected {
-                    assert_ec_identity(&sent, &ec_id, case);
-                } else {
-                    assert_no_ec_identity(&sent, &ec_id, case);
+                    if expected {
+                        assert_ec_identity(&sent, &ec_id, &case);
+                    } else {
+                        assert_no_ec_identity(&sent, &ec_id, &case);
+                    }
                 }
             }
         }
