@@ -1618,6 +1618,22 @@ mod tests {
     use crate::tinybird::TelemetryQueue;
 
     #[test]
+    fn named_sign_route_buffers_guarded_streamed_json_under_its_existing_cap() {
+        let settings = trusted_server_core::test_support::named_route_inputs::sign_settings();
+        let state = build_state_from_settings(settings).expect("should build streamed-input state");
+        let router = TrustedServerApp::routes_for_state(&state);
+        futures::executor::block_on(
+            trusted_server_core::test_support::named_route_inputs::assert_sign_inputs_with(
+                &router,
+                |request| {
+                    request.extensions_mut().insert(ClientInfo::default());
+                    request.extensions_mut().insert(RequestGeo::default());
+                },
+            ),
+        );
+    }
+
+    #[test]
     fn hooks_store_metadata_matches_edgezero_manifest() {
         let manifest: toml::Value = toml::from_str(include_str!("../../../edgezero.toml"))
             .expect("should parse edgezero manifest");
