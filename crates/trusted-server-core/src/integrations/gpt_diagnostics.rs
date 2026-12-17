@@ -334,16 +334,6 @@ pub fn prepare_request(
     Ok(decision)
 }
 
-/// Read the request decision, defaulting to inactive when not prepared.
-#[must_use]
-pub fn request_decision(request: &Request<EdgeBody>) -> GptDiagnosticsRequestDecision {
-    request
-        .extensions()
-        .get::<GptDiagnosticsRequestDecision>()
-        .cloned()
-        .unwrap_or_default()
-}
-
 /// Apply activation cookie and strict cache privacy to an origin response.
 pub fn finalize_response(
     decision: &GptDiagnosticsRequestDecision,

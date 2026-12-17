@@ -7224,7 +7224,6 @@ name = "trusted-server-adapter-cloudflare"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "bytes",
  "derive_more",
  "edgezero-adapter-cloudflare",
@@ -7257,6 +7256,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "tokio",
  "toml",
  "trusted-server-core",
  "trusted-server-identity-providers",
@@ -7269,7 +7269,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.22.1",
  "bytes",
  "edgezero-adapter-spin",
  "edgezero-core",

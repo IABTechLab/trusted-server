@@ -1275,7 +1275,6 @@ mod tests {
         OutboundBatchCheck, OutboundBatchNext, OutboundBatchTermination, OutboundCollectedSlot,
         OutboundImageFormat, OutboundImageOptimizerRegion,
     };
-    use futures::executor::block_on;
 
     use super::*;
 
@@ -1309,8 +1308,8 @@ mod tests {
             .expect("should buffer the response body")
     }
 
-    #[test]
-    fn records_method_uri_headers_and_options() {
+    #[tokio::test]
+    async fn records_method_uri_headers_and_options() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         client
@@ -1351,8 +1350,10 @@ mod tests {
             .image_optimizer(options.clone())
             .stream_response();
 
-        block_on(http.send(bid)).expect("should answer the bid request");
-        block_on(http.send(image)).expect("should answer the image request");
+        http.send(bid).await.expect("should answer the bid request");
+        http.send(image)
+            .await
+            .expect("should answer the image request");
 
         assert!(
             !http.proxy_marker_enabled(),
@@ -1446,8 +1447,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn replies_in_fifo_order_per_method_and_uri() {
+    #[tokio::test]
+    async fn replies_in_fifo_order_per_method_and_uri() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         client
@@ -1474,12 +1475,23 @@ mod tests {
         let http = client.http_client();
         let post = OutboundRequest::post(uri("/a")).expect("should build the POST request");
 
-        let first = block_on(http.send(get("/a"))).expect("should answer the first GET");
-        let posted = block_on(http.send(post)).expect("should answer the POST");
-        let other = block_on(http.send(get("/b"))).expect("should answer the other URI");
-        let second = block_on(http.send(get("/a"))).expect("should answer the second GET");
-        let unscripted =
-            block_on(http.send(get("/a"))).expect_err("should fail once the script runs out");
+        let first = http
+            .send(get("/a"))
+            .await
+            .expect("should answer the first GET");
+        let posted = http.send(post).await.expect("should answer the POST");
+        let other = http
+            .send(get("/b"))
+            .await
+            .expect("should answer the other URI");
+        let second = http
+            .send(get("/a"))
+            .await
+            .expect("should answer the second GET");
+        let unscripted = http
+            .send(get("/a"))
+            .await
+            .expect_err("should fail once the script runs out");
 
         assert_eq!(
             first.status(),
@@ -1526,8 +1538,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn chunked_reply_streams_each_chunk() {
+    #[tokio::test]
+    async fn chunked_reply_streams_each_chunk() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         let chunks = vec![
@@ -1544,18 +1556,21 @@ mod tests {
         }
         let http = client.http_client();
 
-        let streamed = block_on(http.send(get("/stream").stream_response()))
+        let streamed = http
+            .send(get("/stream").stream_response())
+            .await
             .expect("should answer the streamed request");
         let Ok(stream) = streamed.into_body().into_stream() else {
             panic!("should stream the response body");
         };
-        let received: Vec<Bytes> = block_on(
-            stream
-                .map(|chunk| chunk.expect("should read each chunk"))
-                .collect(),
-        );
-        let buffered =
-            block_on(http.send(get("/stream"))).expect("should answer the buffered request");
+        let received: Vec<Bytes> = stream
+            .map(|chunk| chunk.expect("should read each chunk"))
+            .collect()
+            .await;
+        let buffered = http
+            .send(get("/stream"))
+            .await
+            .expect("should answer the buffered request");
 
         assert_eq!(
             received, chunks,
@@ -1568,8 +1583,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn held_reply_resolves_only_after_release() {
+    #[tokio::test]
+    async fn held_reply_resolves_only_after_release() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         let (begun_reply, begun_release) =
@@ -1582,7 +1597,10 @@ mod tests {
         let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
         let waker = Waker::from(Arc::clone(&wakes));
 
-        let mut pending = block_on(http.begin(get("/begun"))).expect("should begin the request");
+        let mut pending = http
+            .begin(get("/begun"))
+            .await
+            .expect("should begin the request");
         let mut sent = http.send(get("/sent"));
         clock.advance(Duration::from_millis(10));
         let begun_while_held = pending.is_ready();
@@ -1603,7 +1621,10 @@ mod tests {
             pending.is_ready(),
             "should resolve the begun request once released"
         );
-        let begun = block_on(pending.collect()).expect("should collect the released reply");
+        let begun = pending
+            .collect()
+            .await
+            .expect("should collect the released reply");
         assert_eq!(body_of(&begun), b"late", "should deliver the held body");
         assert!(
             matches!(poll_once(&mut sent, &waker), Poll::Ready(Ok(_))),
@@ -1611,8 +1632,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn batch_drops_reply_arriving_after_cutoff() {
+    #[tokio::test]
+    async fn batch_drops_reply_arriving_after_cutoff() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         client
@@ -1635,7 +1656,9 @@ mod tests {
             .start_batch_until(vec![get("/fast"), get("/slow")], cutoff);
         let before = batch.check().expect("should check the batch");
         clock.advance(Duration::from_millis(600));
-        let (slots, termination) = block_on(batch.collect())
+        let (slots, termination) = batch
+            .collect()
+            .await
             .expect("should collect the batch")
             .into_parts();
 
@@ -1670,8 +1693,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn error_reply_fails_only_its_slot() {
+    #[tokio::test]
+    async fn error_reply_fails_only_its_slot() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         client
@@ -1689,13 +1712,12 @@ mod tests {
             .monotonic_clock()
             .deadline_after(Duration::from_secs(1));
 
-        let (slots, termination) = block_on(
-            client
-                .http_client()
-                .send_all_until(vec![get("/ok"), get("/broken")], cutoff),
-        )
-        .expect("should collect the batch")
-        .into_parts();
+        let (slots, termination) = client
+            .http_client()
+            .send_all_until(vec![get("/ok"), get("/broken")], cutoff)
+            .await
+            .expect("should collect the batch")
+            .into_parts();
 
         assert_eq!(
             termination,
@@ -1729,16 +1751,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn forbidding_client_fails_and_records_every_request() {
+    #[tokio::test]
+    async fn forbidding_client_fails_and_records_every_request() {
         let client = ScriptedHttpClient::forbidding();
+        client.assert_no_requests();
+        assert!(
+            client.requests().is_empty(),
+            "before dispatch: should record no requests"
+        );
         client.respond_to(
             Method::GET,
             &uri("/forbidden"),
             ScriptedReply::status(StatusCode::OK),
         );
 
-        let error = block_on(client.http_client().send(get("/forbidden")))
+        let error = client
+            .http_client()
+            .send(get("/forbidden"))
+            .await
             .expect_err("should fail every request");
 
         assert!(
@@ -1761,15 +1791,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn header_mismatch_names_headers_without_their_values() {
+    #[tokio::test]
+    async fn header_mismatch_names_headers_without_their_values() {
         let client = ScriptedHttpClient::forbidding();
         let request = get("/headers?example=query-value")
             .header("authorization", "Bearer sent-value")
             .expect("should add the authorization header")
             .header("x-extra", "extra-value")
             .expect("should add the extra header");
-        block_on(client.http_client().send(request)).expect_err("should fail every request");
+        client
+            .http_client()
+            .send(request)
+            .await
+            .expect_err("should fail every request");
         let recorded = client.requests();
 
         let mismatch = recorded[0].header_mismatch(&[
@@ -1802,15 +1836,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn recorded_request_debug_holds_no_header_value_query_or_body() {
+    #[tokio::test]
+    async fn recorded_request_debug_holds_no_header_value_query_or_body() {
         let client = ScriptedHttpClient::forbidding();
         let request = OutboundRequest::post(uri("/collect?token=query-secret"))
             .expect("should build the POST request")
             .header("authorization", "Bearer header-secret")
             .expect("should add the authorization header")
             .body(Bytes::from_static(b"body-secret"));
-        block_on(client.http_client().send(request)).expect_err("should fail every request");
+        client
+            .http_client()
+            .send(request)
+            .await
+            .expect_err("should fail every request");
         let recorded = client.requests();
 
         let rendered = format!("{recorded:?}");
@@ -1839,8 +1877,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn header_mismatch_is_empty_for_the_same_headers_in_any_order_and_case() {
+    #[tokio::test]
+    async fn header_mismatch_is_empty_for_the_same_headers_in_any_order_and_case() {
         let client = ScriptedHttpClient::forbidding();
         let request = get("/headers")
             .header("x-example", "one")
@@ -1849,7 +1887,11 @@ mod tests {
             .expect("should add the accept header")
             .header("x-example", "two")
             .expect("should add the second value");
-        block_on(client.http_client().send(request)).expect_err("should fail every request");
+        client
+            .http_client()
+            .send(request)
+            .await
+            .expect_err("should fail every request");
 
         client.requests()[0].assert_headers(&[
             ("Accept", "application/json"),
@@ -1858,22 +1900,23 @@ mod tests {
         ]);
     }
 
-    #[test]
-    fn forbidding_client_records_an_upload_that_fails_before_it_is_collected() {
+    #[tokio::test]
+    async fn forbidding_client_records_an_upload_that_fails_before_it_is_collected() {
         let client = ScriptedHttpClient::forbidding();
         let upload = Body::from_stream(stream::iter([
             Ok(Bytes::from_static(b"partial")),
             Err(EdgeError::bad_request("example upload source failed")),
         ]));
 
-        let error = block_on(
-            client.http_client().send(
+        let error = client
+            .http_client()
+            .send(
                 OutboundRequest::post(uri("/upload"))
                     .expect("should build the POST request")
                     .body(upload),
-            ),
-        )
-        .expect_err("should fail the upload");
+            )
+            .await
+            .expect_err("should fail the upload");
 
         assert!(
             matches!(error, EdgeError::BadRequest { .. }),
@@ -1894,8 +1937,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn streamed_upload_over_its_cap_is_recorded_with_the_cap_and_fails_413() {
+    #[tokio::test]
+    async fn streamed_upload_over_its_cap_is_recorded_with_the_cap_and_fails_413() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         let upload = Body::from_stream(stream::iter([
@@ -1903,15 +1946,16 @@ mod tests {
             Ok(Bytes::from_static(b"5")),
         ]));
 
-        let error = block_on(
-            client.http_client().send(
+        let error = client
+            .http_client()
+            .send(
                 OutboundRequest::post(uri("/upload"))
                     .expect("should build the POST request")
                     .max_request_body_bytes(4)
                     .body(upload),
-            ),
-        )
-        .expect_err("should fail the upload over its cap");
+            )
+            .await
+            .expect_err("should fail the upload over its cap");
 
         assert_eq!(
             error.status(),
@@ -1958,15 +2002,6 @@ mod tests {
             1,
             "should record the request before its upload stalls"
         );
-    }
-
-    #[test]
-    fn forbidding_client_without_requests_passes_its_check() {
-        let client = ScriptedHttpClient::forbidding();
-
-        client.assert_no_requests();
-
-        assert!(client.requests().is_empty(), "should record nothing");
     }
 
     #[test]
@@ -2224,8 +2259,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn request_observer_sees_each_request_as_it_is_recorded() {
+    #[tokio::test]
+    async fn request_observer_sees_each_request_as_it_is_recorded() {
         let clock = TestClock::new();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let client = {
@@ -2240,7 +2275,10 @@ mod tests {
             ScriptedReply::status(StatusCode::OK),
         );
 
-        block_on(client.http_client().send(get("/observed")))
+        client
+            .http_client()
+            .send(get("/observed"))
+            .await
             .expect("should answer the observed request");
 
         assert_eq!(

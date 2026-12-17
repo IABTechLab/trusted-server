@@ -1048,6 +1048,40 @@ mod tests {
                 && !json.contains("visits"),
             "serialized entry should omit removed timestamp and visit fields: {json}"
         );
+        let sparse = serde_json::to_string(&KvEntry::tombstone(1000))
+            .expect("should serialize sparse entry");
+        for key in [
+            "ids",
+            "tcf",
+            "gpp",
+            "asn",
+            "dma",
+            "pub_properties",
+            "network",
+            "device",
+        ] {
+            assert!(
+                !sparse.contains(&format!("\"{key}\"")),
+                "sparse row: should omit {key} from JSON"
+            );
+        }
+        let legacy: KvEntry = serde_json::from_value(serde_json::json!({
+            "v": 1, "created": 1000, "last_seen": 1000,
+            "consent": {"ok": true, "updated": 1000}, "geo": {"country": "US"}
+        }))
+        .expect("should decode old row without optional fields");
+        assert!(
+            legacy.pub_properties.is_none(),
+            "legacy row: should default publisher properties to None"
+        );
+        assert!(
+            legacy.network.is_none(),
+            "legacy row: should default network to None"
+        );
+        assert!(
+            legacy.device.is_none(),
+            "legacy row: should default device to None"
+        );
     }
 
     #[test]
@@ -1196,8 +1230,9 @@ mod tests {
     }
 
     #[test]
-    fn metadata_serialization_roundtrip() {
-        let meta = KvMetadata {
+    fn metadata_roundtrips_enriched_and_legacy_shapes() {
+        let legacy = serde_json::json!({"ok": true, "country": "US", "v": 1});
+        let minimal = KvMetadata {
             ok: true,
             country: "US".to_owned(),
             v: 1,
@@ -1205,42 +1240,46 @@ mod tests {
             is_mobile: None,
             known_browser: None,
         };
-
-        let json = serde_json::to_string(&meta).expect("should serialize KvMetadata");
-        let deserialized: KvMetadata =
-            serde_json::from_str(&json).expect("should deserialize KvMetadata");
-
-        assert!(deserialized.ok, "should be ok=true");
-        assert_eq!(deserialized.country, "US");
-        assert_eq!(deserialized.v, 1);
-        assert!(deserialized.cluster_size.is_none());
-    }
-
-    #[test]
-    fn metadata_with_cluster_size_roundtrip() {
-        let meta = KvMetadata {
-            ok: true,
-            country: "US".to_owned(),
-            v: 1,
+        let enriched = KvMetadata {
             cluster_size: Some(3),
-            is_mobile: None,
-            known_browser: None,
+            is_mobile: Some(1),
+            known_browser: Some(true),
+            ..minimal.clone()
         };
-
-        let json = serde_json::to_string(&meta).expect("should serialize KvMetadata");
-        let deserialized: KvMetadata =
-            serde_json::from_str(&json).expect("should deserialize KvMetadata");
-
-        assert_eq!(deserialized.cluster_size, Some(3));
-    }
-
-    #[test]
-    fn metadata_without_cluster_size_deserializes() {
-        // Simulates metadata stored before cluster_size was added.
-        let json = r#"{"ok":true,"country":"US","v":1}"#;
-        let meta: KvMetadata = serde_json::from_str(json).expect("should deserialize old metadata");
-
-        assert!(meta.cluster_size.is_none(), "should default to None");
+        for (case, input, cluster, mobile, known) in [
+            (
+                "sparse roundtrip",
+                serde_json::to_value(minimal).expect("should serialize"),
+                None,
+                None,
+                None,
+            ),
+            (
+                "enriched roundtrip",
+                serde_json::to_value(enriched).expect("should serialize"),
+                Some(3),
+                Some(1),
+                Some(true),
+            ),
+            ("legacy shape", legacy, None, None, None),
+        ] {
+            let meta: KvMetadata = serde_json::from_value(input).expect("should decode metadata");
+            assert!(meta.ok, "{case}: should be consented");
+            assert_eq!(meta.country, "US", "{case}: should keep country");
+            assert_eq!(meta.v, 1, "{case}: should keep version");
+            assert_eq!(
+                meta.cluster_size, cluster,
+                "{case}: should keep optional cluster size"
+            );
+            assert_eq!(
+                meta.is_mobile, mobile,
+                "{case}: should keep optional mobile class"
+            );
+            assert_eq!(
+                meta.known_browser, known,
+                "{case}: should keep optional browser class"
+            );
+        }
     }
 
     #[test]
@@ -1263,134 +1302,209 @@ mod tests {
     }
 
     #[test]
-    fn new_entry_has_correct_initial_state() {
+    fn new_entry_initializes_geo_and_only_valid_publisher_properties() {
         let consent = sample_consent_context();
         let geo = sample_geo_info();
-        let entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
-
-        assert_eq!(entry.v, SCHEMA_VERSION);
-        assert_eq!(entry.created, 1000);
-        assert!(entry.consent.ok, "should be a live entry");
-        assert_eq!(entry.consent.updated, 1000);
-        assert_eq!(entry.geo.country, "US");
-        assert!(entry.ids.is_empty(), "should have no partner IDs initially");
-
-        let props = entry
-            .pub_properties
-            .as_ref()
-            .expect("should have pub_properties");
-        assert_eq!(props.origin_domain, "example.com");
-        assert_eq!(props.seen_domains.len(), 1);
-        assert!(
-            props.seen_domains.contains("example.com"),
-            "should have origin domain"
-        );
-    }
-
-    #[test]
-    fn new_entry_without_geo_uses_zz() {
-        let consent = ConsentContext::default();
-        let entry = KvEntry::new(&consent, None, 1000, "example.com");
-        assert_eq!(
-            entry.geo.country, "ZZ",
-            "should use ZZ when geo is unavailable"
-        );
-        assert!(entry.geo.region.is_none());
-        assert!(entry.geo.asn.is_none());
-        assert!(entry.geo.dma.is_none());
-    }
-
-    #[test]
-    fn validated_stored_domain_accepts_and_normalizes_ascii_hostnames() {
-        assert_eq!(
-            validated_stored_domain("Example.COM."),
-            Some("example.com".to_owned()),
-            "should lowercase and trim a trailing dot"
-        );
-    }
-
-    #[test]
-    fn validated_stored_domain_rejects_invalid_shapes() {
-        assert!(
-            validated_stored_domain("bad_domain").is_none(),
-            "underscores should be rejected"
-        );
-        assert!(
-            validated_stored_domain("-example.com").is_none(),
-            "labels should not start with hyphens"
-        );
-        assert!(
-            validated_stored_domain(&"a".repeat(MAX_STORED_DOMAIN_LENGTH + 1)).is_none(),
-            "overlong hostnames should be rejected"
-        );
-    }
-
-    #[test]
-    fn new_entry_skips_pub_properties_for_invalid_domain() {
-        let consent = sample_consent_context();
-        let geo = sample_geo_info();
-        let entry = KvEntry::new(&consent, Some(&geo), 1000, "bad_domain");
-
-        assert!(
-            entry.pub_properties.is_none(),
-            "invalid stored domains should not be persisted into pub_properties"
-        );
-    }
-
-    #[test]
-    fn validate_rejects_oversized_partner_uid() {
-        let mut entry = KvEntry::tombstone(1000);
-        entry.ids.insert(
-            "ssp_x".to_owned(),
-            KvPartnerId::single("x".repeat(MAX_STORED_UID_LENGTH + 1)),
-        );
-
-        let err = entry
-            .validate()
-            .expect_err("should reject oversized partner UIDs");
-        assert!(
-            err.contains("MAX_STORED_UID_LENGTH"),
-            "should describe the UID length validation failure"
-        );
-    }
-
-    #[test]
-    fn validate_rejects_unexpected_schema_version() {
-        let mut entry = KvEntry::tombstone(1000);
-        entry.v = SCHEMA_VERSION + 1;
-
-        let err = entry
-            .validate()
-            .expect_err("should reject unsupported schema versions");
-        assert!(
-            err.contains("unsupported KV entry schema version"),
-            "should describe the schema version validation failure"
-        );
-    }
-
-    #[test]
-    fn validate_rejects_seen_domains_over_cap() {
-        let consent = sample_consent_context();
-        let geo = sample_geo_info();
-        let mut entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
-        let pub_properties = entry
-            .pub_properties
-            .as_mut()
-            .expect("should initialize pub_properties");
-
-        for idx in 0..MAX_SEEN_DOMAINS {
-            pub_properties
-                .seen_domains
-                .insert(format!("extra-{idx}.example.com"));
+        let no_consent = ConsentContext::default();
+        for (case, consent, geo, domain, country, stored_domain) in [
+            (
+                "full geo and valid domain",
+                &consent,
+                Some(&geo),
+                "example.com",
+                "US",
+                Some("example.com"),
+            ),
+            (
+                "missing geo",
+                &no_consent,
+                None,
+                "example.com",
+                "ZZ",
+                Some("example.com"),
+            ),
+            (
+                "invalid domain",
+                &consent,
+                Some(&geo),
+                "bad_domain",
+                "US",
+                None,
+            ),
+        ] {
+            let entry = KvEntry::new(consent, geo, 1000, domain);
+            assert_eq!(entry.v, SCHEMA_VERSION, "{case}: should use current schema");
+            assert_eq!(
+                entry.created, 1000,
+                "{case}: should initialize creation time"
+            );
+            assert_eq!(
+                entry.consent.updated, 1000,
+                "{case}: should initialize consent update time"
+            );
+            assert!(entry.consent.ok, "{case}: should be live");
+            assert!(
+                entry.ids.is_empty(),
+                "{case}: should start without partner IDs"
+            );
+            assert_eq!(
+                entry.geo.country, country,
+                "{case}: should initialize country"
+            );
+            if geo.is_none() {
+                assert!(
+                    entry.geo.region.is_none()
+                        && entry.geo.asn.is_none()
+                        && entry.geo.dma.is_none(),
+                    "{case}: should not invent geo detail"
+                );
+            }
+            if let Some(domain) = stored_domain {
+                let props = entry
+                    .pub_properties
+                    .expect("should have publisher properties");
+                assert_eq!(
+                    props.origin_domain, domain,
+                    "{case}: should initialize origin"
+                );
+                assert_eq!(
+                    props.seen_domains.len(),
+                    1,
+                    "{case}: should initialize one seen domain"
+                );
+                assert!(
+                    props.seen_domains.contains(domain),
+                    "{case}: should include origin domain"
+                );
+            } else {
+                assert!(
+                    entry.pub_properties.is_none(),
+                    "{case}: should not store invalid publisher properties"
+                );
+            }
         }
+    }
 
-        let err = entry
-            .validate()
-            .expect_err("should reject entries with too many seen domains");
-        assert!(
-            err.contains("MAX_SEEN_DOMAINS"),
-            "should describe the seen_domains bound violation"
-        );
+    #[test]
+    fn validates_and_normalizes_stored_ascii_hostnames() {
+        let long = "a".repeat(MAX_STORED_DOMAIN_LENGTH + 1);
+        for (case, domain, expected) in [
+            (
+                "mixed case and trailing dot",
+                "Example.COM.",
+                Some("example.com"),
+            ),
+            ("underscore", "bad_domain", None),
+            ("leading hyphen", "-example.com", None),
+            ("overlong", long.as_str(), None),
+        ] {
+            assert_eq!(
+                validated_stored_domain(domain).as_deref(),
+                expected,
+                "{case}: should store only valid normalized hostnames"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_invalid_row_shapes_and_limits() {
+        let oversized_uid = {
+            let mut entry = KvEntry::tombstone(1000);
+            entry.ids.insert(
+                "ssp_x".to_owned(),
+                KvPartnerId::single("x".repeat(MAX_STORED_UID_LENGTH + 1)),
+            );
+
+            entry
+        };
+        let schema_version = {
+            let mut entry = KvEntry::tombstone(1000);
+            entry.v = SCHEMA_VERSION + 1;
+
+            entry
+        };
+        let consent = sample_consent_context();
+        let geo = sample_geo_info();
+        let domain_count = {
+            let mut entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
+            let pub_properties = entry
+                .pub_properties
+                .as_mut()
+                .expect("should initialize pub_properties");
+
+            for idx in 0..MAX_SEEN_DOMAINS {
+                pub_properties
+                    .seen_domains
+                    .insert(format!("extra-{idx}.example.com"));
+            }
+
+            entry
+        };
+        let invalid_origin = {
+            let mut entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
+            let pub_properties = entry
+                .pub_properties
+                .as_mut()
+                .expect("should initialize pub_properties");
+            pub_properties.origin_domain = "bad_domain".to_owned();
+
+            entry
+        };
+        let empty_eid = {
+            let mut entry = KvEntry::minimal("ids.example.com", "v", 1);
+            let record: KvPartnerId =
+                serde_json::from_value(serde_json::json!({ "uid": "v", "eids": [{ "uids": [] }] }))
+                    .expect("should parse");
+            entry.ids.insert("ids.example.com".to_owned(), record);
+
+            entry
+        };
+        let mut cases = vec![
+            (
+                "oversized UID",
+                oversized_uid,
+                Some("MAX_STORED_UID_LENGTH"),
+            ),
+            (
+                "unsupported schema",
+                schema_version,
+                Some("unsupported KV entry schema version"),
+            ),
+            (
+                "too many seen domains",
+                domain_count,
+                Some("MAX_SEEN_DOMAINS"),
+            ),
+            (
+                "invalid origin domain",
+                invalid_origin,
+                Some("origin_domain"),
+            ),
+            ("empty provider EID", empty_eid, None),
+        ];
+        let long = "a".repeat(crate::ec::eid_types::MAX_EID_FIELD_BYTES + 1);
+        cases.extend(["inserter", "matcher"].map(|field| {
+            let mut eid = serde_json::json!({ "uids": [{ "id": "v", "atype": 1 }] });
+            eid[field] = serde_json::Value::String(long.clone());
+            let record: KvPartnerId =
+                serde_json::from_value(serde_json::json!({ "uid": "v", "eids": [eid] }))
+                    .expect("should parse record");
+            let mut entry = KvEntry::minimal("ids.example.com", "v", 1);
+            entry.ids.insert("ids.example.com".to_owned(), record);
+
+            (field, entry, None)
+        }));
+        for (case, entry, reason) in cases {
+            let Err(error) = entry.validate() else {
+                panic!("{case}: should reject invalid row");
+            };
+            if let Some(reason) = reason {
+                assert!(
+                    error.contains(reason),
+                    "{case}: should describe {reason}, got {error}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1420,26 +1534,6 @@ mod tests {
         assert!(
             a_index < z_index,
             "should serialize seen_domains in lexical key order"
-        );
-    }
-
-    #[test]
-    fn validate_rejects_invalid_stored_domain_shapes() {
-        let consent = sample_consent_context();
-        let geo = sample_geo_info();
-        let mut entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
-        let pub_properties = entry
-            .pub_properties
-            .as_mut()
-            .expect("should initialize pub_properties");
-        pub_properties.origin_domain = "bad_domain".to_owned();
-
-        let err = entry
-            .validate()
-            .expect_err("should reject invalid stored origin domains");
-        assert!(
-            err.contains("origin_domain"),
-            "should report the invalid stored origin_domain"
         );
     }
 
@@ -1475,88 +1569,86 @@ mod tests {
     }
 
     #[test]
-    fn metadata_from_entry_mirrors_fields() {
+    fn projects_live_and_withdrawn_entries_into_metadata() {
         let consent = sample_consent_context();
         let geo = sample_geo_info();
-        let entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
-        let meta = KvMetadata::from_entry(&entry);
+        let mut live = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
+        live.network = Some(KvNetwork {
+            cluster_size: Some(5),
+        });
+        live.device = Some(KvDevice {
+            is_mobile: 1,
+            ja4_class: Some("t13d2013h2".to_owned()),
+            platform_class: Some("ios".to_owned()),
+            h2_fp_hash: None,
+            known_browser: Some(true),
+        });
 
-        assert_eq!(meta.ok, entry.consent.ok);
-        assert_eq!(meta.country, entry.geo.country);
-        assert_eq!(meta.v, entry.v);
+        for (case, entry, ok, cluster, mobile, known) in [
+            ("live", live, true, Some(5), Some(1), Some(true)),
+            (
+                "tombstone",
+                KvEntry::tombstone(1000),
+                false,
+                None,
+                None,
+                None,
+            ),
+        ] {
+            let meta = KvMetadata::from_entry(&entry);
+            assert_eq!(meta.ok, ok, "{case}: should record consent");
+            assert_eq!(
+                meta.country, entry.geo.country,
+                "{case}: should mirror country"
+            );
+            assert_eq!(meta.v, entry.v, "{case}: should mirror version");
+            assert_eq!(
+                meta.cluster_size, cluster,
+                "{case}: should mirror optional cluster size"
+            );
+            assert_eq!(
+                meta.is_mobile, mobile,
+                "{case}: should mirror optional mobile class"
+            );
+            assert_eq!(
+                meta.known_browser, known,
+                "{case}: should mirror optional browser class"
+            );
+        }
     }
 
     #[test]
-    fn tombstone_metadata_has_ok_false() {
-        let entry = KvEntry::tombstone(1000);
-        let meta = KvMetadata::from_entry(&entry);
-
-        assert!(!meta.ok, "tombstone metadata should have ok=false");
-    }
-
-    #[test]
-    fn empty_ids_omitted_from_json() {
-        let entry = KvEntry::tombstone(1000);
-        let json = serde_json::to_string(&entry).expect("should serialize");
-        assert!(
-            !json.contains("\"ids\""),
-            "empty ids should be omitted from JSON, got: {json}"
-        );
-    }
-
-    #[test]
-    fn none_consent_fields_omitted_from_json() {
-        let entry = KvEntry::tombstone(1000);
-        let json = serde_json::to_string(&entry).expect("should serialize");
-        assert!(
-            !json.contains("\"tcf\""),
-            "None tcf should be omitted from JSON"
-        );
-        assert!(
-            !json.contains("\"gpp\""),
-            "None gpp should be omitted from JSON"
-        );
-    }
-
-    #[test]
-    fn none_geo_fields_omitted_from_json() {
-        let entry = KvEntry::tombstone(1000);
-        let json = serde_json::to_string(&entry).expect("should serialize");
-        assert!(
-            !json.contains("\"asn\""),
-            "None asn should be omitted from JSON"
-        );
-        assert!(
-            !json.contains("\"dma\""),
-            "None dma should be omitted from JSON"
-        );
-    }
-
-    #[test]
-    fn geo_with_asn_and_dma_roundtrips() {
+    fn geo_preserves_asn_and_dma_and_reads_legacy_geo() {
         let geo = KvGeo {
             country: "US".to_owned(),
             region: Some("CA".to_owned()),
             asn: Some(7922),
             dma: Some(807),
         };
-        let json = serde_json::to_string(&geo).expect("should serialize KvGeo");
-        let deserialized: KvGeo = serde_json::from_str(&json).expect("should deserialize KvGeo");
-
-        assert_eq!(deserialized.asn, Some(7922));
-        assert_eq!(deserialized.dma, Some(807));
-    }
-
-    #[test]
-    fn geo_without_asn_deserializes_from_v1_json() {
-        // Simulates a KvGeo stored before asn/dma fields were added.
-        let v1_json = r#"{"country":"US","region":"CA"}"#;
-        let geo: KvGeo = serde_json::from_str(v1_json).expect("should deserialize v1 KvGeo");
-
-        assert_eq!(geo.country, "US");
-        assert_eq!(geo.region.as_deref(), Some("CA"));
-        assert!(geo.asn.is_none(), "asn should default to None");
-        assert!(geo.dma.is_none(), "dma should default to None");
+        for (case, value, asn, dma) in [
+            (
+                "full roundtrip",
+                serde_json::to_value(geo).expect("should serialize geo"),
+                Some(7922),
+                Some(807),
+            ),
+            (
+                "legacy geo",
+                serde_json::json!({"country": "US", "region": "CA"}),
+                None,
+                None,
+            ),
+        ] {
+            let geo: KvGeo = serde_json::from_value(value).expect("should decode geo");
+            assert_eq!(geo.country, "US", "{case}: should decode country");
+            assert_eq!(
+                geo.region.as_deref(),
+                Some("CA"),
+                "{case}: should decode region"
+            );
+            assert_eq!(geo.asn, asn, "{case}: should decode optional ASN");
+            assert_eq!(geo.dma, dma, "{case}: should decode optional DMA");
+        }
     }
 
     #[test]
@@ -1580,35 +1672,6 @@ mod tests {
     }
 
     #[test]
-    fn none_pub_properties_omitted_from_json() {
-        let entry = KvEntry::tombstone(1000);
-        let json = serde_json::to_string(&entry).expect("should serialize");
-        assert!(
-            !json.contains("\"pub_properties\""),
-            "None pub_properties should be omitted from JSON, got: {json}"
-        );
-    }
-
-    #[test]
-    fn entry_without_pub_properties_deserializes() {
-        // Simulates an entry stored before pub_properties was added.
-        let json = r#"{
-            "v": 1,
-            "created": 1000,
-            "last_seen": 1000,
-            "consent": { "ok": true, "updated": 1000 },
-            "geo": { "country": "US" }
-        }"#;
-        let entry: KvEntry =
-            serde_json::from_str(json).expect("should deserialize entry without pub_properties");
-
-        assert!(
-            entry.pub_properties.is_none(),
-            "missing pub_properties should deserialize as None"
-        );
-    }
-
-    #[test]
     fn pub_properties_deserializes_new_seen_domains_list_shape() {
         let json = r#"{
             "origin_domain": "example.com",
@@ -1627,187 +1690,64 @@ mod tests {
     }
 
     #[test]
-    fn network_roundtrip() {
-        let network = KvNetwork {
-            cluster_size: Some(3),
-        };
-        let json = serde_json::to_string(&network).expect("should serialize KvNetwork");
-        let deserialized: KvNetwork =
-            serde_json::from_str(&json).expect("should deserialize KvNetwork");
-
-        assert_eq!(deserialized.cluster_size, Some(3));
+    fn network_roundtrips_optional_cluster_size() {
+        for (case, cluster_size) in [("populated", Some(3)), ("absent", None)] {
+            let value =
+                serde_json::to_value(KvNetwork { cluster_size }).expect("should serialize network");
+            assert_eq!(
+                value
+                    .get("cluster_size")
+                    .and_then(serde_json::Value::as_u64),
+                cluster_size.map(u64::from),
+                "{case}: should encode cluster size as a number"
+            );
+            assert_eq!(
+                value.get("cluster_size").is_some(),
+                cluster_size.is_some(),
+                "{case}: should omit absent field"
+            );
+            let network: KvNetwork = serde_json::from_value(value).expect("should decode network");
+            assert_eq!(
+                network.cluster_size, cluster_size,
+                "{case}: should preserve optional cluster size"
+            );
+        }
     }
 
     #[test]
-    fn network_none_fields_omitted_from_json() {
-        let network = KvNetwork { cluster_size: None };
-        let json = serde_json::to_string(&network).expect("should serialize");
-        assert!(
-            !json.contains("\"cluster_size\""),
-            "None cluster_size should be omitted, got: {json}"
-        );
-    }
-
-    #[test]
-    fn none_network_omitted_from_entry_json() {
-        let entry = KvEntry::tombstone(1000);
-        let json = serde_json::to_string(&entry).expect("should serialize");
-        assert!(
-            !json.contains("\"network\""),
-            "None network should be omitted from JSON, got: {json}"
-        );
-    }
-
-    #[test]
-    fn entry_without_network_deserializes() {
-        // Simulates an entry stored before network was added.
-        let json = r#"{
-            "v": 1,
-            "created": 1000,
-            "last_seen": 1000,
-            "consent": { "ok": true, "updated": 1000 },
-            "geo": { "country": "US" }
-        }"#;
-        let entry: KvEntry =
-            serde_json::from_str(json).expect("should deserialize entry without network");
-
-        assert!(
-            entry.network.is_none(),
-            "missing network should deserialize as None"
-        );
-    }
-
-    #[test]
-    fn metadata_from_entry_mirrors_cluster_size() {
-        let consent = sample_consent_context();
-        let geo = sample_geo_info();
-        let mut entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
-        entry.network = Some(KvNetwork {
-            cluster_size: Some(5),
-        });
-
-        let meta = KvMetadata::from_entry(&entry);
-        assert_eq!(
-            meta.cluster_size,
-            Some(5),
-            "metadata should mirror entry network cluster_size"
-        );
-    }
-
-    #[test]
-    fn metadata_from_entry_without_network_has_none_cluster_size() {
-        let entry = KvEntry::tombstone(1000);
-        let meta = KvMetadata::from_entry(&entry);
-        assert!(
-            meta.cluster_size.is_none(),
-            "metadata should have None cluster_size when entry has no network"
-        );
-    }
-
-    #[test]
-    fn device_roundtrip() {
-        let device = KvDevice {
-            is_mobile: 0,
-            ja4_class: Some("t13d1516h2".to_owned()),
-            platform_class: Some("mac".to_owned()),
-            h2_fp_hash: Some("a3f9d21c8b04".to_owned()),
-            known_browser: Some(true),
-        };
-        let json = serde_json::to_string(&device).expect("should serialize KvDevice");
-        let deserialized: KvDevice =
-            serde_json::from_str(&json).expect("should deserialize KvDevice");
-
-        assert_eq!(deserialized.is_mobile, 0);
-        assert_eq!(deserialized.ja4_class.as_deref(), Some("t13d1516h2"));
-        assert_eq!(deserialized.platform_class.as_deref(), Some("mac"));
-        assert_eq!(deserialized.h2_fp_hash.as_deref(), Some("a3f9d21c8b04"));
-        assert_eq!(deserialized.known_browser, Some(true));
-    }
-
-    #[test]
-    fn device_none_fields_omitted_from_json() {
-        let device = KvDevice {
-            is_mobile: 2,
-            ja4_class: None,
-            platform_class: None,
-            h2_fp_hash: None,
-            known_browser: None,
-        };
-        let json = serde_json::to_string(&device).expect("should serialize");
-        assert!(
-            !json.contains("\"ja4_class\""),
-            "None ja4_class should be omitted, got: {json}"
-        );
-        assert!(
-            !json.contains("\"known_browser\""),
-            "None known_browser should be omitted, got: {json}"
-        );
-    }
-
-    #[test]
-    fn none_device_omitted_from_entry_json() {
-        let entry = KvEntry::tombstone(1000);
-        let json = serde_json::to_string(&entry).expect("should serialize");
-        assert!(
-            !json.contains("\"device\""),
-            "None device should be omitted from JSON, got: {json}"
-        );
-    }
-
-    #[test]
-    fn entry_without_device_deserializes() {
-        let json = r#"{
-            "v": 1,
-            "created": 1000,
-            "last_seen": 1000,
-            "consent": { "ok": true, "updated": 1000 },
-            "geo": { "country": "US" }
-        }"#;
-        let entry: KvEntry =
-            serde_json::from_str(json).expect("should deserialize entry without device");
-
-        assert!(
-            entry.device.is_none(),
-            "missing device should deserialize as None"
-        );
-    }
-
-    #[test]
-    fn metadata_from_entry_mirrors_device_fields() {
-        let consent = sample_consent_context();
-        let geo = sample_geo_info();
-        let mut entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
-        entry.device = Some(KvDevice {
-            is_mobile: 1,
-            ja4_class: Some("t13d2013h2".to_owned()),
-            platform_class: Some("ios".to_owned()),
-            h2_fp_hash: None,
-            known_browser: Some(true),
-        });
-
-        let meta = KvMetadata::from_entry(&entry);
-        assert_eq!(
-            meta.is_mobile,
-            Some(1),
-            "metadata should mirror device is_mobile"
-        );
-        assert_eq!(
-            meta.known_browser,
-            Some(true),
-            "metadata should mirror device known_browser"
-        );
-    }
-
-    #[test]
-    fn metadata_without_device_fields_deserializes() {
-        let json = r#"{"ok":true,"country":"US","v":1}"#;
-        let meta: KvMetadata = serde_json::from_str(json).expect("should deserialize old metadata");
-
-        assert!(meta.is_mobile.is_none(), "is_mobile should default to None");
-        assert!(
-            meta.known_browser.is_none(),
-            "known_browser should default to None"
-        );
+    fn device_roundtrips_full_and_sparse_signals() {
+        for (case, is_mobile, ja4, platform, h2, known) in [
+            (
+                "populated",
+                0,
+                Some("t13d1516h2"),
+                Some("mac"),
+                Some("a3f9d21c8b04"),
+                Some(true),
+            ),
+            ("absent", 2, None, None, None, None),
+        ] {
+            let device = KvDevice {
+                is_mobile,
+                ja4_class: ja4.map(str::to_owned),
+                platform_class: platform.map(str::to_owned),
+                h2_fp_hash: h2.map(str::to_owned),
+                known_browser: known,
+            };
+            let value = serde_json::to_value(&device).expect("should serialize device");
+            assert_eq!(
+                value.get("ja4_class").is_some(),
+                ja4.is_some(),
+                "{case}: should omit absent JA4"
+            );
+            assert_eq!(
+                value.get("known_browser").is_some(),
+                known.is_some(),
+                "{case}: should omit absent browser class"
+            );
+            let decoded: KvDevice = serde_json::from_value(value).expect("should decode device");
+            assert_eq!(decoded, device, "{case}: should preserve exact device data");
+        }
     }
 
     fn provider_uid(id: &str, expiry: Expiry) -> KvUid {
@@ -1868,30 +1808,45 @@ mod tests {
     }
 
     #[test]
-    fn provider_record_round_trips_with_owner_and_exp() {
-        let eid = KvEid::new(
-            EidFields::default(),
-            vec![provider_uid("v", Expiry::At(UnixSeconds::new(500)))],
-        );
-        let record = KvPartnerId::from_eids(vec![eid], UnixSeconds::new(1)).expect("should build");
-        let json = serde_json::to_value(&record).expect("should serialize");
-        assert_eq!(
-            json,
-            serde_json::json!({ "uid": "v", "eids": [{ "uids": [{ "id": "v", "atype": 1, "owner": "example-provider", "exp": 500 }] }] }),
-            "should store owner and exp"
-        );
-        let back: KvPartnerId = serde_json::from_value(json).expect("should deserialize");
-        assert_eq!(back, record, "should round-trip");
-    }
+    fn provider_record_round_trips_expiry_and_eid_level_fields() {
+        let ext = serde_json::value::to_raw_value(&serde_json::json!({ "k": 1 }))
+            .expect("should encode ext");
+        let fields = EidFields {
+            inserter: Some("inserter.example.com".into()),
+            matcher: Some("matcher.example.com".into()),
+            mm: Some(MatchMethod::Authenticated),
+            ext: Some(RawJson::try_from(ext.as_ref()).expect("should accept ext")),
+        };
 
-    #[test]
-    fn validate_rejects_empty_provider_eid() {
-        let mut entry = KvEntry::minimal("ids.example.com", "v", 1);
-        let record: KvPartnerId =
-            serde_json::from_value(serde_json::json!({ "uid": "v", "eids": [{ "uids": [] }] }))
-                .expect("should parse");
-        entry.ids.insert("ids.example.com".to_owned(), record);
-        assert!(entry.validate().is_err(), "should reject EID with no UIDs");
+        for (case, fields, expiry, expected) in [
+            (
+                "owner and expiry",
+                EidFields::default(),
+                Expiry::At(UnixSeconds::new(500)),
+                serde_json::json!({"uid": "v", "eids": [{"uids": [{"id": "v", "atype": 1, "owner": "example-provider", "exp": 500}]}]}),
+            ),
+            (
+                "flat fields beside uids",
+                fields,
+                Expiry::Never,
+                serde_json::json!({ "uid": "v", "eids": [{
+                "inserter": "inserter.example.com",
+                "matcher": "matcher.example.com",
+                "mm": 3,
+                "ext": { "k": 1 },
+                "uids": [{ "id": "v", "atype": 1, "owner": "example-provider" }]
+            }] }),
+            ),
+        ] {
+            let eid = KvEid::new(fields, vec![provider_uid("v", expiry)]);
+            let record = KvPartnerId::from_eids(vec![eid], UnixSeconds::new(1))
+                .expect("should build record");
+            let json = serde_json::to_value(&record).expect("should serialize");
+            assert_eq!(json, expected, "{case}: should preserve exact wire shape");
+
+            let back: KvPartnerId = serde_json::from_value(json).expect("should deserialize");
+            assert_eq!(back, record, "{case}: should round-trip");
+        }
     }
 
     #[test]
@@ -1957,37 +1912,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_record_round_trips_eid_level_fields() {
-        let ext = serde_json::value::to_raw_value(&serde_json::json!({ "k": 1 }))
-            .expect("should encode ext");
-        let fields = EidFields {
-            inserter: Some("inserter.example.com".into()),
-            matcher: Some("matcher.example.com".into()),
-            mm: Some(MatchMethod::Authenticated),
-            ext: Some(RawJson::try_from(ext.as_ref()).expect("should accept ext")),
-        };
-        let eid = KvEid::new(fields, vec![provider_uid("v", Expiry::Never)]);
-        let record =
-            KvPartnerId::from_eids(vec![eid], UnixSeconds::new(1)).expect("should build record");
-
-        let json = serde_json::to_string(&record).expect("should serialize");
-        let back: KvPartnerId = serde_json::from_str(&json).expect("should deserialize");
-
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&json).expect("should parse"),
-            serde_json::json!({ "uid": "v", "eids": [{
-                "inserter": "inserter.example.com",
-                "matcher": "matcher.example.com",
-                "mm": 3,
-                "ext": { "k": 1 },
-                "uids": [{ "id": "v", "atype": 1, "owner": "example-provider" }]
-            }] }),
-            "should store EID-level fields flat beside uids"
-        );
-        assert_eq!(back, record, "should round-trip EID-level fields");
-    }
-
-    #[test]
     fn provider_record_rejects_invalid_stored_ext() {
         let big = "x".repeat(crate::ec::eid_types::MAX_EXT_BYTES);
         let cases = [
@@ -2003,22 +1927,6 @@ mod tests {
                 serde_json::from_str::<KvPartnerId>(&text).is_err(),
                 "should reject invalid stored ext: {text}"
             );
-        }
-    }
-
-    #[test]
-    fn validate_rejects_oversized_inserter_and_matcher() {
-        let long = "a".repeat(crate::ec::eid_types::MAX_EID_FIELD_BYTES + 1);
-        for field in ["inserter", "matcher"] {
-            let mut eid = serde_json::json!({ "uids": [{ "id": "v", "atype": 1 }] });
-            eid[field] = serde_json::Value::String(long.clone());
-            let record: KvPartnerId =
-                serde_json::from_value(serde_json::json!({ "uid": "v", "eids": [eid] }))
-                    .expect("should parse record");
-            let mut entry = KvEntry::minimal("ids.example.com", "v", 1);
-            entry.ids.insert("ids.example.com".to_owned(), record);
-
-            assert!(entry.validate().is_err(), "should reject oversized {field}");
         }
     }
 
