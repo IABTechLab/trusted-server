@@ -84,18 +84,22 @@ fn validate_with_overlay(project: &MigratedProject, raw_value: &str) -> Output {
         .expect("should run ts config validate")
 }
 
-fn pushed_auction_with_env(
-    project: &MigratedProject,
-    key: &str,
-    raw_value: &str,
-) -> serde_json::Value {
-    pushed_config_with_env(project, key, raw_value)["auction"].clone()
-}
-
 fn pushed_config_with_env(
     project: &MigratedProject,
     key: &str,
     raw_value: &str,
+) -> serde_json::Value {
+    pushed_config_with_envs(project, &[(key, raw_value)], key)
+}
+
+#[allow(
+    clippy::panic,
+    reason = "integration test setup reports the case on failure"
+)]
+fn pushed_config_with_envs(
+    project: &MigratedProject,
+    overlays: &[(&str, &str)],
+    case: &str,
 ) -> serde_json::Value {
     let output = Command::new(env!("CARGO_BIN_EXE_ts"))
         .args(["config", "push", "--adapter", "axum", "--manifest"])
@@ -104,12 +108,12 @@ fn pushed_config_with_env(
         .arg(&project.config_path)
         .args(["--yes", "--no-diff"])
         .current_dir(project.directory.path())
-        .env(key, raw_value)
+        .envs(overlays.iter().copied())
         .output()
-        .expect("should run ts config push");
+        .unwrap_or_else(|error| panic!("{case}: should run ts config push: {error}"));
     assert!(
         output.status.success(),
-        "config push should succeed: {}",
+        "{case}: config push should succeed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 
@@ -118,54 +122,72 @@ fn pushed_config_with_env(
         .path()
         .join(".edgezero/local-config-trusted_server_config.json");
     let local_store: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(local_store_path).expect("should read pushed local config"),
+        &fs::read_to_string(local_store_path)
+            .unwrap_or_else(|error| panic!("{case}: should read pushed local config: {error}")),
     )
-    .expect("should parse local config store");
+    .unwrap_or_else(|error| panic!("{case}: should parse local config store: {error}"));
     let envelope_json = local_store
         .as_object()
         .and_then(|entries| entries.values().next())
         .and_then(serde_json::Value::as_str)
-        .expect("should contain a blob envelope");
-    let envelope: serde_json::Value =
-        serde_json::from_str(envelope_json).expect("should parse blob envelope");
+        .unwrap_or_else(|| panic!("{case}: should contain a blob envelope"));
+    let envelope: serde_json::Value = serde_json::from_str(envelope_json)
+        .unwrap_or_else(|error| panic!("{case}: should parse blob envelope: {error}"));
     let config = envelope["data"].clone();
     if config["publisher"].get("public_origin").is_none() {
         assert!(
             String::from_utf8_lossy(&output.stderr).contains("publisher.public_origin is unset"),
-            "push should warn before publishing the HTTPS/domain fallback"
+            "{case}: push should warn before publishing the HTTPS/domain fallback"
         );
     }
     config
 }
 
 #[test]
-fn public_origin_environment_override_applies_and_normalizes_when_leaf_present() {
-    let project = migrated_project();
-    let mut document = fs::read_to_string(&project.config_path)
-        .expect("should read migrated config")
-        .parse::<DocumentMut>()
-        .expect("should parse migrated config");
-    document["publisher"]["public_origin"] = value("https://ads.example.com");
-    fs::write(&project.config_path, document.to_string()).expect("should write config");
+fn config_push_applies_overrides_only_to_existing_leaves() {
+    for (case, has_leaves, origin_override) in [
+        ("optional leaves present", true, "http:localhost:7676"),
+        ("optional leaves absent", false, "http://localhost:7676"),
+    ] {
+        let project = migrated_project();
+        if has_leaves {
+            let mut document = fs::read_to_string(&project.config_path)
+                .unwrap_or_else(|error| panic!("{case}: should read migrated config: {error}"))
+                .parse::<DocumentMut>()
+                .unwrap_or_else(|error| panic!("{case}: should parse migrated config: {error}"));
+            document["publisher"]["public_origin"] = value("https://ads.example.com");
+            document["auction"]["rewrite_clicks"] = value(true);
+            fs::write(&project.config_path, document.to_string())
+                .unwrap_or_else(|error| panic!("{case}: should write config: {error}"));
+        }
 
-    let config = pushed_config_with_env(&project, PUBLIC_ORIGIN_ENV, "http:localhost:7676");
+        let config = pushed_config_with_envs(
+            &project,
+            &[(PUBLIC_ORIGIN_ENV, origin_override), (CLICKS_ENV, "false")],
+            case,
+        );
 
-    assert_eq!(
-        config["publisher"]["public_origin"], "http://localhost:7676",
-        "should push the normalized public origin from the existing-leaf override"
-    );
-}
-
-#[test]
-fn public_origin_environment_override_is_ignored_without_leaf() {
-    let project = migrated_project();
-
-    let config = pushed_config_with_env(&project, PUBLIC_ORIGIN_ENV, "http://localhost:7676");
-
-    assert!(
-        config["publisher"].get("public_origin").is_none(),
-        "should retain the omitted public origin when the TOML leaf is absent"
-    );
+        if has_leaves {
+            assert_eq!(
+                config["publisher"]["public_origin"], "http://localhost:7676",
+                "{case}: should push the normalized public origin"
+            );
+            assert_eq!(
+                config["auction"]["rewrite_clicks"],
+                serde_json::Value::Bool(false),
+                "{case}: should push the rewrite_clicks override"
+            );
+        } else {
+            assert!(
+                config["publisher"].get("public_origin").is_none(),
+                "{case}: should retain the omitted public origin"
+            );
+            assert!(
+                config["auction"].get("rewrite_clicks").is_none(),
+                "{case}: should omit the unset rewrite_clicks default"
+            );
+        }
+    }
 }
 
 #[test]
@@ -384,37 +406,6 @@ fn public_origin_template_placeholder_blocks_validate_and_push() {
 }
 
 #[test]
-fn rewrite_clicks_environment_override_applies_when_leaf_present() {
-    let project = migrated_project();
-    let mut document = fs::read_to_string(&project.config_path)
-        .expect("should read migrated config")
-        .parse::<DocumentMut>()
-        .expect("should parse migrated config");
-    document["auction"]["rewrite_clicks"] = value(true);
-    fs::write(&project.config_path, document.to_string()).expect("should write config");
-
-    let auction = pushed_auction_with_env(&project, CLICKS_ENV, "false");
-
-    assert_eq!(
-        auction["rewrite_clicks"],
-        serde_json::Value::Bool(false),
-        "pushed config should contain the rewrite_clicks environment override"
-    );
-}
-
-#[test]
-fn rewrite_clicks_environment_override_is_ignored_without_leaf() {
-    let project = migrated_project();
-
-    let auction = pushed_auction_with_env(&project, CLICKS_ENV, "false");
-
-    assert!(
-        auction.get("rewrite_clicks").is_none(),
-        "an override for a missing leaf should be ignored and the unset default omitted"
-    );
-}
-
-#[test]
 fn config_validate_explains_legacy_provider_list_migration() {
     let project = migrated_project();
     let mut document = fs::read_to_string(&project.config_path)
@@ -452,78 +443,39 @@ fn config_validate_explains_legacy_provider_list_migration() {
 }
 
 #[test]
-fn map_config_applies_rewrite_creatives_environment_override() {
-    let project = migrated_project();
-
-    let auction = pushed_auction_with_env(&project, REWRITE_ENV, "false");
-
-    assert_eq!(
-        auction["rewrite_creatives"],
-        serde_json::Value::Bool(false),
-        "pushed config should contain the environment override"
-    );
-}
-
-#[test]
 fn migrated_config_applies_boolean_environment_overrides() {
     let project = migrated_project();
-    let output = Command::new(env!("CARGO_BIN_EXE_ts"))
-        .args(["config", "push", "--adapter", "axum", "--manifest"])
-        .arg(&project.manifest_path)
-        .arg("--app-config")
-        .arg(&project.config_path)
-        .args(["--yes", "--no-diff"])
-        .current_dir(project.directory.path())
-        .env(GAM_ATTRIBUTION_ENV, "true")
-        .env(AD_TEMPLATES_ENABLED_ENV, "false")
-        .output()
-        .expect("should run ts config push");
-
-    assert!(
-        output.status.success(),
-        "valid boolean overlay should push successfully: {}",
-        String::from_utf8_lossy(&output.stderr)
+    let config = pushed_config_with_envs(
+        &project,
+        &[
+            (REWRITE_ENV, "false"),
+            (SANITIZE_ENV, "true"),
+            (GAM_ATTRIBUTION_ENV, "true"),
+            (AD_TEMPLATES_ENABLED_ENV, "false"),
+        ],
+        "boolean overrides",
     );
 
-    let local_store_path = project
-        .directory
-        .path()
-        .join(".edgezero/local-config-trusted_server_config.json");
-    let local_store: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(local_store_path).expect("should read pushed local config"),
-    )
-    .expect("should parse local config store");
-    let envelope_json = local_store
-        .as_object()
-        .and_then(|entries| entries.values().next())
-        .and_then(serde_json::Value::as_str)
-        .expect("should contain a blob envelope");
-    let envelope: serde_json::Value =
-        serde_json::from_str(envelope_json).expect("should parse blob envelope");
-
-    assert_eq!(
-        envelope["data"]["integrations"]["gpt"]["gam_attribution_enabled"],
-        serde_json::Value::Bool(true),
-        "pushed config should contain the GAM attribution environment override"
-    );
-    assert_eq!(
-        envelope["data"]["creative_opportunities"]["enabled"],
-        serde_json::Value::Bool(false),
-        "pushed config should contain the creative opportunities environment override"
-    );
-}
-
-#[test]
-fn migrated_config_applies_sanitize_creatives_environment_override() {
-    let project = migrated_project();
-
-    let auction = pushed_auction_with_env(&project, SANITIZE_ENV, "true");
-
-    assert_eq!(
-        auction["sanitize_creatives"],
-        serde_json::Value::Bool(true),
-        "pushed config should contain the sanitize environment override"
-    );
+    for (case, actual, expected) in [
+        (REWRITE_ENV, &config["auction"]["rewrite_creatives"], false),
+        (SANITIZE_ENV, &config["auction"]["sanitize_creatives"], true),
+        (
+            GAM_ATTRIBUTION_ENV,
+            &config["integrations"]["gpt"]["gam_attribution_enabled"],
+            true,
+        ),
+        (
+            AD_TEMPLATES_ENABLED_ENV,
+            &config["creative_opportunities"]["enabled"],
+            false,
+        ),
+    ] {
+        assert_eq!(
+            actual,
+            &serde_json::Value::Bool(expected),
+            "{case}: should contain the boolean environment override"
+        );
+    }
 }
 
 #[test]

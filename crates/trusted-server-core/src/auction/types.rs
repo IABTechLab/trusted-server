@@ -730,30 +730,4 @@ mod tests {
             "should default to Banner for serde field defaults"
         );
     }
-
-    #[test]
-    fn bid_has_ad_id_field() {
-        let bid = Bid {
-            slot_id: "s".to_string(),
-            price: Some(1.0),
-            currency: "USD".to_string(),
-            creative: None,
-            adomain: None,
-            bidder: "kargo".to_string(),
-            returned_seat: None,
-            width: 300,
-            height: 250,
-            nurl: None,
-            burl: None,
-            bid_id: None,
-            ad_id: Some("prebid-ad-id-abc".to_string()),
-            creative_id: None,
-            renderer: None,
-            cache_id: None,
-            cache_host: None,
-            cache_path: None,
-            metadata: Default::default(),
-        };
-        assert_eq!(bid.ad_id.as_deref(), Some("prebid-ad-id-abc"));
-    }
 }
