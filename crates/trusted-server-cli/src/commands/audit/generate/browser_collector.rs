@@ -21,8 +21,8 @@ use crate::commands::audit::collector::{
 };
 use crate::commands::audit::generate::collector::{
     AuditCollector, CONSENT_STUB_WARNING, CollectedGptSlot, CollectedLink, CollectedPage,
-    CollectedRequest, CollectedScriptTag, CollectionProgress, ControlFlow, PageSink, ProgressSink,
-    RootPlanner,
+    CollectedRequest, CollectedScriptTag, CollectionProgress, ControlFlow, PageSink,
+    PrebidInstanceUserIds, PrebidUserIdEvidence, ProgressSink, RootPlanner,
 };
 use crate::error::{CliResult, report_error};
 
@@ -761,6 +761,25 @@ async fn collect_open_page(
         }
     }
 
+    // Read after GPT polling so publisher `pbjs.que` callbacks, which usually
+    // call `setConfig`, have run. Entries are reduced to their names inside
+    // the page so module parameters and stored IDs never reach the audit.
+    let prebid_user_ids =
+        match timeout(CDP_OPERATION_TIMEOUT, page.evaluate(PREBID_USER_IDS_SCRIPT)).await {
+            Ok(Ok(result)) => match result.into_value::<Vec<PrebidInstanceUserIds>>() {
+                Ok(instances) => PrebidUserIdEvidence::Read { instances },
+                Err(error) => PrebidUserIdEvidence::Failed {
+                    reason: format!("failed to decode the Prebid User ID configuration: {error}"),
+                },
+            },
+            Ok(Err(error)) => PrebidUserIdEvidence::Failed {
+                reason: format!("failed to evaluate the Prebid User ID configuration: {error}"),
+            },
+            Err(_) => PrebidUserIdEvidence::Failed {
+                reason: "timed out reading the Prebid User ID configuration".to_string(),
+            },
+        };
+
     let links: Vec<CollectedLink> =
         match timeout(CDP_OPERATION_TIMEOUT, page.evaluate(LINKS_SCRIPT)).await {
             Ok(Ok(result)) => match result.into_value() {
@@ -840,6 +859,7 @@ async fn collect_open_page(
         gpt_slots,
         links,
         sitemap_locs,
+        prebid_user_ids,
         warnings,
     })
 }
@@ -968,6 +988,72 @@ const GPT_DIAGNOSTIC_SCRIPT: &str = r#"() => {
             try { return (window.tsjs && window.tsjs.adSlots || []).length } catch (error) { return -1 }
         })(),
     };
+}"#;
+
+/// Reads each Prebid.js global's `userSync.userIds` entry names.
+///
+/// Prebid.js records the name of every global it installs in `_pbjsGlobals`;
+/// `pbjs` is the fallback for a page whose library never loaded. Returns one
+/// `{global, config}` row per global. Only the entry `name` strings leave the
+/// page. A name over 128 characters, a nameless entry, and every entry past
+/// the 64th are counted as unreported rather than returned. A throw while
+/// reading one global marks that global unreadable without hiding the others.
+const PREBID_USER_IDS_SCRIPT: &str = r#"() => {
+    const MAX_ENTRIES = 64;
+    const MAX_NAME_LENGTH = 128;
+    let registered = [];
+    try {
+        if (Array.isArray(window._pbjsGlobals)) {
+            registered = window._pbjsGlobals.filter(
+                (name) => typeof name === 'string' && name && name.length <= 64
+            );
+        }
+    } catch (error) {
+        registered = [];
+    }
+    const globals = [...new Set(registered.length ? registered : ['pbjs'])];
+    const readConfig = (instance) => {
+        if (typeof instance.getConfig !== 'function') return { state: 'not_initialized' };
+        let userSync;
+        try {
+            userSync = instance.getConfig('userSync');
+        } catch (error) {
+            return { state: 'unreadable' };
+        }
+        const userIds = userSync && typeof userSync === 'object' ? userSync.userIds : undefined;
+        if (userIds === undefined || userIds === null) return { state: 'absent' };
+        if (!Array.isArray(userIds)) return { state: 'malformed' };
+        const names = [];
+        let unreported = Math.max(0, userIds.length - MAX_ENTRIES);
+        for (const entry of userIds.slice(0, MAX_ENTRIES)) {
+            const name = entry && typeof entry === 'object' ? entry.name : undefined;
+            if (typeof name === 'string' && name.trim() && name.length <= MAX_NAME_LENGTH) {
+                names.push(name);
+            } else {
+                unreported += 1;
+            }
+        }
+        // Prebid.js keeps modules from earlier setConfig calls unless the
+        // call that set this list also set retainConfig to false.
+        const retain_config = userSync.retainConfig !== false;
+        return { state: 'listed', names, unreported, retain_config };
+    };
+    const readings = [];
+    for (const global of globals) {
+        let instance;
+        try { instance = window[global]; } catch (error) { instance = undefined; }
+        if (!instance || (typeof instance !== 'object' && typeof instance !== 'function')) {
+            continue;
+        }
+        let config;
+        try {
+            config = readConfig(instance);
+        } catch (error) {
+            config = { state: 'unreadable' };
+        }
+        readings.push({ global, config });
+    }
+    return readings;
 }"#;
 
 /// Reads the live GPT slot registry into `{gam_unit_path, div_id, sizes}` rows.
@@ -1301,6 +1387,7 @@ mod tests {
 
     use super::*;
     use crate::commands::audit::browser::browser_fixture_available;
+    use crate::commands::audit::generate::collector::PrebidUserIdConfig;
 
     const LAZY_GPT_FIXTURE: &str = r#"<!doctype html>
 <html>
@@ -2423,5 +2510,201 @@ mod tests {
         );
 
         Some(Arc::new(request))
+    }
+
+    /// Prebid.js stand-in registered under a custom global, whose `userIds`
+    /// entries carry parameters and stored values that must stay in the page.
+    const PREBID_USER_IDS_FIXTURE: &str = r#"<!doctype html>
+<html><head><title>Prebid user ID fixture</title><script>
+  window._pbjsGlobals = ['examplePbjs'];
+  window.examplePbjs = {
+    que: [],
+    getConfig: function (path) {
+      if (path !== 'userSync') throw new Error('unexpected path');
+      return {
+        syncDelay: 3000,
+        userIds: [
+          { name: 'sharedId', storage: { type: 'cookie', name: 'FIXTURE_STORAGE_SENTINEL' } },
+          { name: 'pubCommonId', value: { pubcid: 'FIXTURE_ID_SENTINEL' } },
+          { name: 'exampleId', params: { pid: 'FIXTURE_PARAM_SENTINEL' } },
+          { params: { pid: 'nameless' } },
+          'not-an-entry'
+        ]
+      };
+    }
+  };
+</script></head><body></body></html>"#;
+
+    const PREBID_QUEUE_ONLY_FIXTURE: &str = r#"<!doctype html>
+<html><head><script>window.pbjs = window.pbjs || { que: [] };</script></head><body></body></html>"#;
+
+    const PREBID_THROWING_FIXTURE: &str = r#"<!doctype html>
+<html><head><script>
+  window._pbjsGlobals = ['pbjs'];
+  window.pbjs = { getConfig: function () { throw new Error('blocked'); } };
+</script></head><body></body></html>"#;
+
+    const PREBID_EMPTY_LIST_FIXTURE: &str = r#"<!doctype html>
+<html><head><script>
+  window._pbjsGlobals = ['pbjs'];
+  window.pbjs = { getConfig: function () { return { userIds: [] }; } };
+</script></head><body></body></html>"#;
+
+    const PREBID_EMPTY_LIST_WITHOUT_RETENTION_FIXTURE: &str = r#"<!doctype html>
+<html><head><script>
+  window._pbjsGlobals = ['pbjs'];
+  window.pbjs = {
+    getConfig: function () { return { userIds: [], retainConfig: false }; }
+  };
+</script></head><body></body></html>"#;
+
+    /// One global whose entry throws on `name` access, beside a healthy one.
+    const PREBID_HOSTILE_GETTER_FIXTURE: &str = r#"<!doctype html>
+<html><head><script>
+  window._pbjsGlobals = ['hostilePbjs', 'pbjs'];
+  var hostile = {};
+  Object.defineProperty(hostile, 'name', { get: function () { throw new Error('no'); } });
+  window.hostilePbjs = { getConfig: function () { return { userIds: [hostile] }; } };
+  window.pbjs = { getConfig: function () { return { userIds: [{ name: 'uid2' }] }; } };
+</script></head><body></body></html>"#;
+
+    const PREBID_ABSENT_LIST_FIXTURE: &str = r#"<!doctype html>
+<html><head><script>
+  window._pbjsGlobals = ['pbjs'];
+  window.pbjs = { getConfig: function () { return { syncDelay: 3000 }; } };
+</script></head><body></body></html>"#;
+
+    const NO_PREBID_FIXTURE: &str =
+        "<!doctype html><html><head><title>No Prebid</title></head><body></body></html>";
+
+    fn collect_prebid_fixture(html: &'static str) -> CollectedPage {
+        let fixture = gpt_fixture_server(html);
+        let options = GenerateBrowserOpts {
+            settle_quiet_ms: 200,
+            settle_max_ms: 2_000,
+            ..GenerateBrowserOpts::default()
+        };
+        BrowserAuditCollector::default()
+            .with_browser_options(&options)
+            .collect_page(fixture.url(), &[])
+            .expect("should collect the Prebid fixture")
+    }
+
+    fn single_instance(collected: &CollectedPage) -> &PrebidInstanceUserIds {
+        match &collected.prebid_user_ids {
+            PrebidUserIdEvidence::Read { instances } if instances.len() == 1 => &instances[0],
+            _ => panic!("should read exactly one Prebid global"),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local Chrome/Chromium; run through scripts/test-cli.sh"]
+    fn reads_prebid_user_id_names_without_values_or_parameters() {
+        if !browser_fixture_available() {
+            return;
+        }
+
+        let collected = collect_prebid_fixture(PREBID_USER_IDS_FIXTURE);
+
+        assert_eq!(
+            single_instance(&collected),
+            &PrebidInstanceUserIds {
+                global: "examplePbjs".to_string(),
+                config: PrebidUserIdConfig::Listed {
+                    names: vec![
+                        "sharedId".to_string(),
+                        "pubCommonId".to_string(),
+                        "exampleId".to_string(),
+                    ],
+                    unreported: 2,
+                    retain_config: true,
+                },
+            },
+            "should read entry names from the global named in _pbjsGlobals"
+        );
+        let evidence = serde_json::to_string(&collected.prebid_user_ids)
+            .expect("should serialize Prebid evidence");
+        for sentinel in [
+            "FIXTURE_STORAGE_SENTINEL",
+            "FIXTURE_ID_SENTINEL",
+            "FIXTURE_PARAM_SENTINEL",
+        ] {
+            assert!(
+                !evidence.contains(sentinel),
+                "should not capture {sentinel} from the page"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local Chrome/Chromium; run through scripts/test-cli.sh"]
+    fn distinguishes_unavailable_prebid_configurations() {
+        if !browser_fixture_available() {
+            return;
+        }
+
+        for (html, expected) in [
+            (
+                PREBID_QUEUE_ONLY_FIXTURE,
+                PrebidUserIdConfig::NotInitialized,
+            ),
+            (PREBID_THROWING_FIXTURE, PrebidUserIdConfig::Unreadable),
+            (PREBID_ABSENT_LIST_FIXTURE, PrebidUserIdConfig::Absent),
+            (
+                PREBID_EMPTY_LIST_FIXTURE,
+                PrebidUserIdConfig::Listed {
+                    names: Vec::new(),
+                    unreported: 0,
+                    retain_config: true,
+                },
+            ),
+            (
+                PREBID_EMPTY_LIST_WITHOUT_RETENTION_FIXTURE,
+                PrebidUserIdConfig::Listed {
+                    names: Vec::new(),
+                    unreported: 0,
+                    retain_config: false,
+                },
+            ),
+        ] {
+            let collected = collect_prebid_fixture(html);
+
+            assert_eq!(
+                single_instance(&collected).config,
+                expected,
+                "should classify the fixture's Prebid configuration"
+            );
+        }
+
+        let hostile = collect_prebid_fixture(PREBID_HOSTILE_GETTER_FIXTURE);
+        assert_eq!(
+            hostile.prebid_user_ids,
+            PrebidUserIdEvidence::Read {
+                instances: vec![
+                    PrebidInstanceUserIds {
+                        global: "hostilePbjs".to_string(),
+                        config: PrebidUserIdConfig::Unreadable,
+                    },
+                    PrebidInstanceUserIds {
+                        global: "pbjs".to_string(),
+                        config: PrebidUserIdConfig::Listed {
+                            names: vec!["uid2".to_string()],
+                            unreported: 0,
+                            retain_config: true,
+                        },
+                    },
+                ],
+            },
+            "a throwing global should not hide the others"
+        );
+
+        let without_prebid = collect_prebid_fixture(NO_PREBID_FIXTURE);
+        assert_eq!(
+            without_prebid.prebid_user_ids,
+            PrebidUserIdEvidence::Read {
+                instances: Vec::new()
+            },
+            "a page without Prebid should read as no globals"
+        );
     }
 }
