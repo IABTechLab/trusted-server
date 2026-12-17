@@ -389,8 +389,8 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
                         .map_err(|_| invalid_header(name))?;
                 let value = match value {
                     HashedEmailHeader::Value(value) => {
-                        let mut value =
-                            http::HeaderValue::from_str(value).map_err(|_| invalid_header(name))?;
+                        let mut value = http::HeaderValue::from_bytes(value.as_bytes())
+                            .map_err(|_| invalid_header(name))?;
                         value.set_sensitive(true);
                         StatusHeader::Value(value)
                     }
@@ -649,7 +649,7 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
             log::debug!("Identity lookup: hashed email status skipped: no cookies");
             return None;
         }
-        let Ok(mut cookie) = http::HeaderValue::from_str(cookie_header) else {
+        let Ok(mut cookie) = http::HeaderValue::from_bytes(cookie_header.as_bytes()) else {
             log::debug!("Identity lookup: hashed email status skipped: invalid Cookie header");
             return None;
         };
@@ -677,7 +677,7 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
                         );
                         return None;
                     };
-                    let Ok(mut found) = http::HeaderValue::from_str(found) else {
+                    let Ok(mut found) = http::HeaderValue::from_bytes(found.as_bytes()) else {
                         log::debug!(
                             "Identity lookup: hashed email status skipped: `{cookie_name}` cookie is not a valid header value"
                         );
@@ -3181,6 +3181,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn status_call_forwards_non_ascii_cookie_octets() {
+        // Arrange
+        let coordinator = post_hashed_email_coordinator();
+        let transport = CannedTransport::with_status(ok_reply, status_reply);
+        let cookies = "session=s-ü; label=Zürich";
+
+        // Act
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &live_row(),
+            &granting(),
+            &Limiter(false),
+            cookies,
+        )
+        .await;
+
+        // Assert
+        assert!(
+            matches!(only_status(&results), LookupStatus::Found { .. }),
+            "should look up with the hashed email"
+        );
+        let requests = transport.status_requests.borrow();
+        let [(_, headers, _)] = requests.as_slice() else {
+            panic!("should make one status call, made {}", requests.len());
+        };
+        assert_eq!(
+            headers
+                .get(http::header::COOKIE)
+                .map(http::HeaderValue::as_bytes),
+            Some(cookies.as_bytes()),
+            "should forward the UTF-8 Cookie header octets"
+        );
+        assert_eq!(
+            headers.get("x-session").map(http::HeaderValue::as_bytes),
+            Some("s-ü".as_bytes()),
+            "should send the UTF-8 session cookie value"
+        );
     }
 
     #[tokio::test]

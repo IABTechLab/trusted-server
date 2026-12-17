@@ -1196,7 +1196,9 @@ impl HashedEmailSource {
                 return Some(format!("header `{name}` is set by Trusted Server"));
             }
             match value {
-                HashedEmailHeader::Value(value) if http::HeaderValue::from_str(value).is_err() => {
+                HashedEmailHeader::Value(value)
+                    if http::HeaderValue::from_bytes(value.as_bytes()).is_err() =>
+                {
                     return Some(format!("header `{name}` has an invalid value"));
                 }
                 HashedEmailHeader::Cookie { cookie } if cookie.trim().is_empty() => {
@@ -4311,7 +4313,7 @@ impl Settings {
                     message: format!("Invalid response header name: {name}"),
                 })
             })?;
-            http::header::HeaderValue::from_str(value).map_err(|_| {
+            http::header::HeaderValue::from_bytes(value.as_bytes()).map_err(|_| {
                 Report::new(TrustedServerError::Configuration {
                     message: format!("Invalid response header value for {name}"),
                 })
@@ -5681,6 +5683,13 @@ mod tests {
                 header("x-ok", fixed("1")),
                 false,
                 "a fixed header",
+            ),
+            (
+                HashedEmailMethod::Get,
+                None,
+                header("x-label", fixed("Zürich")),
+                false,
+                "a fixed non-ASCII header value",
             ),
             (
                 HashedEmailMethod::Get,
@@ -8701,6 +8710,20 @@ source_domain = "partner.example.com"
                     Some(&"custom value".to_string())
                 );
             },
+        );
+    }
+
+    #[test]
+    fn response_headers_accept_non_ascii_values() {
+        let toml_str = crate_test_settings_str() + "\n[response_headers]\nX-Label = \"Zürich\"\n";
+
+        let settings = Settings::from_toml(&toml_str)
+            .expect("should accept a non-ASCII response header value");
+
+        assert_eq!(
+            settings.response_headers.get("X-Label").map(String::as_str),
+            Some("Zürich"),
+            "should keep the UTF-8 header value"
         );
     }
 
