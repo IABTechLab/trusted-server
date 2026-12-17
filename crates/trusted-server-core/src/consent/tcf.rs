@@ -479,6 +479,13 @@ mod tests {
             distinct_range_ids(&mut ranges).eq(1..=MAX_VENDOR_ID),
             "should not walk covered IDs again"
         );
+
+        // A range nested in an earlier one must not reopen the IDs after it.
+        let mut nested = [(6, 10), (1, 10), (2, 5)];
+        assert!(
+            distinct_range_ids(&mut nested).eq(1..=10),
+            "should not walk IDs again after a nested range"
+        );
     }
 
     #[test]
