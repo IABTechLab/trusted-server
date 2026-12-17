@@ -853,6 +853,21 @@ fn actual_runtime() -> HarnessResult<()> {
                 "should prohibit shared caching"
             );
         }
+        // Viceroy sees the guest handoff, not the CDN's negotiated wire bytes.
+        if adapter == "fastly" && case == "auction" {
+            assert_eq!(headers["x-compress-hint"], "on");
+            assert!(!headers.contains_key("content-encoding"));
+            assert!(!headers.contains_key("content-length"));
+            assert!(headers.get_all("vary").iter().any(|field| {
+                field.to_str().is_ok_and(|value| {
+                    value
+                        .split(',')
+                        .any(|name| name.trim().eq_ignore_ascii_case("accept-encoding"))
+                })
+            }));
+        } else {
+            assert!(!headers.contains_key("x-compress-hint"));
+        }
         // Spec test 11's Viceroy legs need the fixture's test-utils route.
         if adapter == "fastly" && case == "success" {
             head_limit_414_431_and_framing_500_carry_synthesized_headers(

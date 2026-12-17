@@ -3455,6 +3455,19 @@ for compatibility with existing configurations. Set it to `false` to stop
 publisher HTML and SPA page-bids template delivery while retaining the slot
 configuration and direct `POST /auction` endpoint.
 
+#### Fastly delivery compression
+
+On Fastly, eligible server-side ad stack (SSAT) HTML is decoded and rewritten
+in Compute, then handed to Fastly as identity bytes for gzip or Brotli delivery.
+This is automatic for successful, body-bearing documents, including assembled
+template hits. It does not change the `Accept-Encoding` sent to the origin, the
+reader-neutral template, or the response's privacy policy. No setting is needed.
+
+When reader negotiation selects deflate or fails, Trusted Server keeps its
+existing encoding behavior. Other adapters and requests that skip the ad stack
+also keep that behavior. Unsupported or stacked origin codings pass through
+without rewriting or template storage.
+
 #### Publisher document cache policy
 
 For a successful GET publisher document, Trusted Server applies the

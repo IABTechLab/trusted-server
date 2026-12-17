@@ -125,9 +125,8 @@ impl HtmlEofDriver {
                 message: "HTML processor EOF capabilities are inconsistent".to_string(),
             })?;
         processor.set_finish_marker(marker.as_deref());
-        let compression = params.input_compression;
         let limit = params.max_input_bytes(settings);
-        let input = TerminalInput::new(body, compression, limit)?;
+        let input = TerminalInput::new(body, params.compression.input, limit)?;
         let hold = params.dispatched_auction.take().map(|dispatched| {
             AuctionHoldState::new(
                 DispatchedAuctionGuard::new(dispatched),
@@ -141,7 +140,7 @@ impl HtmlEofDriver {
         Ok(Self {
             response_status: params.response_status,
             input,
-            encoder: BodyStreamEncoder::new(compression),
+            encoder: BodyStreamEncoder::new(params.transform_compression()),
             processor,
             replay: VecDeque::new(),
             hold,

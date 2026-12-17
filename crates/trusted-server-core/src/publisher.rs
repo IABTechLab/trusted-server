@@ -32,6 +32,7 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Utc};
 use cookie::CookieJar;
 use edgezero_core::body::{Body as EdgeBody, BodyStream};
+use edgezero_core::delivery_compression::DeliveryCompressionSupport;
 use edgezero_core::error::EdgeError;
 use edgezero_core::outbound::{
     OutboundCachePolicy, OutboundRequest, OutboundResponse, OutboundScopeOwner, ResponseDecoding,
@@ -511,9 +512,9 @@ fn set_response_compression(response: &mut Response<EdgeBody>, compression: Comp
         .iter()
         .any(|value| {
             value.to_str().is_ok_and(|value| {
-                value
-                    .split(',')
-                    .any(|name| name.trim().eq_ignore_ascii_case("accept-encoding"))
+                value.split(',').any(|name| {
+                    name.trim() == "*" || name.trim().eq_ignore_ascii_case("accept-encoding")
+                })
             })
         });
     if !varies_on_encoding {
@@ -524,13 +525,78 @@ fn set_response_compression(response: &mut Response<EdgeBody>, compression: Comp
     response.headers_mut().remove(header::CONTENT_LENGTH);
 }
 
-fn response_compression(response: &Response<EdgeBody>) -> Compression {
-    response
-        .headers()
-        .get(header::CONTENT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-        .map(Compression::from_content_encoding)
-        .unwrap_or(Compression::None)
+/// The input decoder and final encoder are independent. A template is always
+/// stored as identity, regardless of what this reader will receive.
+#[derive(Clone, Copy, Debug)]
+struct PublisherCompression {
+    input: Compression,
+    delivery: DeliveryEncoding,
+}
+
+/// Pending output, not an assertion about the (possibly still encoded) origin body.
+#[derive(Clone, Copy, Debug)]
+enum DeliveryEncoding {
+    Guest(Compression),
+    AdapterIdentity(DeliveryCompressionSupport),
+}
+
+impl DeliveryEncoding {
+    fn encoder(self) -> Compression {
+        match self {
+            Self::Guest(codec) => codec,
+            Self::AdapterIdentity(_) => Compression::None,
+        }
+    }
+
+    fn install(
+        self,
+        mut response: Response<EdgeBody>,
+        body: EdgeBody,
+    ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
+        *response.body_mut() = body;
+        if let Self::AdapterIdentity(support) = self {
+            // Only a completed transform or its final lazy producer can assert
+            // identity. Raw, rejected and range responses never come through here.
+            set_response_compression(&mut response, Compression::None);
+            support
+                .mark_identity_response(&mut response)
+                .change_context_lazy(|| TrustedServerError::Proxy {
+                    message: "failed to mark identity delivery output".to_string(),
+                })?;
+        }
+        Ok(response)
+    }
+}
+
+impl PublisherCompression {
+    fn mirror(input: Compression) -> Self {
+        Self {
+            input,
+            delivery: DeliveryEncoding::Guest(input),
+        }
+    }
+
+    fn select(
+        response: &mut Response<EdgeBody>,
+        input: Compression,
+        template_encoding: Option<Compression>,
+        offload: Option<DeliveryCompressionSupport>,
+    ) -> Self {
+        if let Some(support) = offload {
+            Self {
+                input,
+                delivery: DeliveryEncoding::AdapterIdentity(support),
+            }
+        } else if let Some(codec) = template_encoding {
+            set_response_compression(response, codec);
+            Self {
+                input,
+                delivery: DeliveryEncoding::Guest(codec),
+            }
+        } else {
+            Self::mirror(input)
+        }
+    }
 }
 
 fn encode_complete_body(
@@ -726,17 +792,9 @@ async fn process_response_streaming_async<W: Write>(
     log::debug!(
         "process_response_streaming_async: content_type={}, input_compression={:?}",
         params.content_type,
-        params.input_compression
+        params.compression.input
     );
 
-    let input_compression = params.input_compression;
-    // A template-cache response is always identity bytes. Decode during the transform instead of
-    // recompressing and immediately decoding the entire buffered result afterwards.
-    let output_compression = if params.template_cache_key.is_some() {
-        Compression::None
-    } else {
-        input_compression
-    };
     // This path has no seam controller, so it must never be reached with a
     // pending auction; `deferred_inline_seam_token` returns `None` for it.
     let (mut processor, inline_seam_token) =
@@ -754,8 +812,8 @@ async fn process_response_streaming_async<W: Write>(
         body,
         output,
         &mut processor,
-        input_compression,
-        output_compression,
+        params.compression.input,
+        params.transform_compression(),
         params.max_input_bytes(settings),
     )
     .await
@@ -1653,7 +1711,7 @@ pub struct OwnedProcessResponseParams {
     pub(crate) seam_ad_slots: Option<String>,
     /// Origin policy headers to store with the template and replay on a hit.
     pub(crate) policy_headers: Vec<(String, String)>,
-    pub(crate) input_compression: Compression,
+    compression: PublisherCompression,
     pub(crate) origin_host: String,
     pub(crate) origin_url: String,
     pub(crate) request_host: String,
@@ -1693,6 +1751,15 @@ pub struct OwnedProcessResponseParams {
 }
 
 impl OwnedProcessResponseParams {
+    /// An authorized miss is encoded only after storing and assembling the template.
+    fn transform_compression(&self) -> Compression {
+        if self.template_cache_key.is_some() {
+            Compression::None
+        } else {
+            self.compression.delivery.encoder()
+        }
+    }
+
     /// Cumulative cap on the raw and decoded origin bytes the rewrite reads.
     ///
     /// It is the adapter's input cap where the adapter collects the response
@@ -1946,7 +2013,7 @@ pub async fn buffer_publisher_response_async(
                 set_assembly_response_state(&mut response, state);
             }
             let bytes = if was_authorized {
-                encode_complete_body(bytes, response_compression(&response))?
+                encode_complete_body(bytes, params.compression.delivery.encoder())?
             } else {
                 bytes
             };
@@ -1954,8 +2021,10 @@ pub async fn buffer_publisher_response_async(
                 http::header::CONTENT_LENGTH,
                 http::HeaderValue::from(bytes.len() as u64),
             );
-            *response.body_mut() = EdgeBody::from(bytes);
-            Ok(response)
+            params
+                .compression
+                .delivery
+                .install(response, EdgeBody::from(bytes))
         }
         PublisherResponse::AssembleTemplate {
             mut response,
@@ -1995,13 +2064,15 @@ pub async fn buffer_publisher_response_async(
             assembled.extend_from_slice(head);
             assembled.extend_from_slice(seam.as_bytes());
             assembled.extend_from_slice(tail);
-            let assembled = encode_complete_body(assembled, response_compression(&response))?;
+            let assembled = encode_complete_body(assembled, params.compression.delivery.encoder())?;
             response.headers_mut().insert(
                 http::header::CONTENT_LENGTH,
                 http::HeaderValue::from(assembled.len() as u64),
             );
-            *response.body_mut() = EdgeBody::from(assembled);
-            Ok(response)
+            params
+                .compression
+                .delivery
+                .install(response, EdgeBody::from(assembled))
         }
     }
 }
@@ -2166,6 +2237,7 @@ fn seam_script_for(params: &OwnedProcessResponseParams) -> String {
 /// per-reader parts are attached here, from this request.
 fn build_template_assembly_params(
     entry: &crate::platform::TemplateEntry,
+    compression: PublisherCompression,
     settings: &Settings,
     request_host: &str,
     request_scheme: &str,
@@ -2181,7 +2253,7 @@ fn build_template_assembly_params(
         template_cache_key: None,
         seam_ad_slots: None,
         policy_headers: Vec::new(),
-        input_compression: Compression::None,
+        compression,
         origin_host: String::new(),
         origin_url: settings.publisher.origin_url.clone(),
         request_host: request_host.to_string(),
@@ -2321,7 +2393,6 @@ impl core::error::Error for SeamError {}
 /// Used only by the shared-template assembly modes, which are opt-in per deployment.
 fn build_cached_template_response(
     entry: &crate::platform::TemplateEntry,
-    reader_compression: Compression,
 ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
     let invalid = |what: &str| TrustedServerError::Proxy {
         message: format!("cached template has an unusable {what}"),
@@ -2355,7 +2426,6 @@ fn build_cached_template_response(
     // Last, after replay. Metadata decoding rejects cache-controlling names, and this
     // terminal stamp is defense in depth for direct/test entries and future format bugs.
     enforce_synthesized_html_cache_privacy(&mut response);
-    set_response_compression(&mut response, reader_compression);
     set_template_cache_response_state(&mut response, TemplateCacheResponseState::Hit);
     set_assembly_response_state(&mut response, AssemblyResponseState::ByteSeam);
     Ok(response)
@@ -2506,7 +2576,7 @@ pub async fn publisher_response_into_streaming_response(
             let services = services.clone();
             let settings = Arc::clone(&settings);
             let orchestrator = Arc::clone(&orchestrator);
-            let compression = response_compression(&response);
+            let delivery = params.compression.delivery;
             // Arm the drop warning before constructing the lazy body. A reader can
             // disconnect after receiving the cached article prefix but before the seam
             // is polled, just like on the ordinary streaming path.
@@ -2525,7 +2595,7 @@ pub async fn publisher_response_into_streaming_response(
             let stream = async_stream::try_stream! {
                 let (head, tail) = split_template_at_seam(&template)
                     .map_err(|e| EdgeError::internal(std::io::Error::other(e.to_string())))?;
-                let mut encoder = BodyStreamEncoder::new(compression);
+                let mut encoder = BodyStreamEncoder::new(delivery.encoder());
                 let encoded_head = encoder
                     .encode_chunk(head.to_vec())
                     .map_err(publisher_stream_error)?;
@@ -2575,8 +2645,7 @@ pub async fn publisher_response_into_streaming_response(
                     yield bytes::Bytes::from(trailer);
                 }
             };
-            *response.body_mut() = EdgeBody::from_stream(stream);
-            Ok(response)
+            delivery.install(response, EdgeBody::from_stream(stream))
         }
         PublisherResponse::Stream {
             mut response,
@@ -2619,6 +2688,7 @@ pub async fn publisher_response_into_streaming_response(
             }
             response.headers_mut().remove(header::CONTENT_LENGTH);
             let mut params = *params;
+            let delivery = params.compression.delivery;
             if is_html_content_type(&params.content_type)
                 && integration_registry.has_async_html_finish()
             {
@@ -2662,8 +2732,7 @@ pub async fn publisher_response_into_streaming_response(
                         }
                     }
                 };
-                *response.body_mut() = EdgeBody::from_stream(stream);
-                return Ok(response);
+                return delivery.install(response, EdgeBody::from_stream(stream));
             }
 
             let (mut processor, inline_seam_token) =
@@ -2697,9 +2766,8 @@ pub async fn publisher_response_into_streaming_response(
             });
             let max_body_bytes = params.max_input_bytes(&settings);
             let stream = async_stream::try_stream! {
-                let compression = params.input_compression;
-                let mut decoder = BodyStreamDecoder::new(compression, max_body_bytes);
-                let mut encoder = BodyStreamEncoder::new(compression);
+                let mut decoder = BodyStreamDecoder::new(params.compression.input, max_body_bytes);
+                let mut encoder = BodyStreamEncoder::new(params.transform_compression());
                 let mut source = BodyChunkSource::new(body)
                     .map_err(publisher_stream_error)?
                     .with_max_bytes(max_body_bytes);
@@ -2837,8 +2905,7 @@ pub async fn publisher_response_into_streaming_response(
                     }
                 }
             };
-            *response.body_mut() = EdgeBody::from_stream(stream);
-            Ok(response)
+            delivery.install(response, EdgeBody::from_stream(stream))
         }
     }
 }
@@ -3204,18 +3271,12 @@ pub async fn stream_publisher_body_async<W: Write>(
         }
     };
 
-    let input_compression = params.input_compression;
-    let output_compression = if params.template_cache_key.is_some() {
-        Compression::None
-    } else {
-        input_compression
-    };
     body_close_hold_loop(
         body,
         output,
         &mut processor,
-        input_compression,
-        output_compression,
+        params.compression.input,
+        params.transform_compression(),
         AuctionCollectCtx {
             dispatched,
             telemetry,
@@ -4827,6 +4888,14 @@ pub async fn handle_publisher_request(
         || datadome_suppression_requires_origin;
     let reader_compression = negotiate_reader_compression(req.headers());
     let reader_supports_assembly = reader_compression.is_ok();
+    let support = DeliveryCompressionSupport::from_request(&req);
+    let offload = (should_run_ad_stack
+        && support == DeliveryCompressionSupport::GzipBrotli
+        && matches!(
+            reader_compression,
+            Ok(Compression::None | Compression::Gzip | Compression::Brotli)
+        ))
+    .then_some(support);
     // A failed negotiation bypasses template cache below, so this value is used only on an
     // admitted path. Keeping an identity fallback avoids making that relationship
     // a panic-prone invariant in the public request handler.
@@ -5315,9 +5384,16 @@ pub async fn handle_publisher_request(
                     //
                     // Headers are constructed rather than replayed, so no origin header
                     // can reach a second reader through the cache.
-                    let response = build_cached_template_response(&entry, reader_compression)?;
+                    let mut response = build_cached_template_response(&entry)?;
+                    let compression = PublisherCompression::select(
+                        &mut response,
+                        Compression::None,
+                        Some(reader_compression),
+                        offload,
+                    );
                     let mut params = build_template_assembly_params(
                         &entry,
+                        compression,
                         settings,
                         request_host,
                         request_scheme,
@@ -5646,9 +5722,6 @@ pub async fn handle_publisher_request(
     {
         enforce_synthesized_html_cache_privacy(&mut response);
     }
-    if template_cache_key.is_some() {
-        set_response_compression(&mut response, reader_compression);
-    }
 
     let publisher_response = match route {
         ResponseRoute::PassThrough => {
@@ -5723,6 +5796,17 @@ pub async fn handle_publisher_request(
                 "Streaming response - Content-Type: {content_type}, input compression: {input_compression:?}"
             );
 
+            // Range-associated and opaque bodies were already routed around rewriting.
+            let compression = PublisherCompression::select(
+                &mut response,
+                input_compression,
+                template_cache_key.is_some().then_some(reader_compression),
+                offload.filter(|_| {
+                    status.is_success()
+                        && response_carries_body(&request_method, status)
+                        && is_html_content_type(&content_type)
+                }),
+            );
             let body = std::mem::replace(response.body_mut(), EdgeBody::empty());
             response.headers_mut().remove(header::CONTENT_LENGTH);
             let trace_bootstrap = trace_gate
@@ -5756,7 +5840,7 @@ pub async fn handle_publisher_request(
                     template_cache_key,
                     seam_ad_slots,
                     policy_headers,
-                    input_compression,
+                    compression,
                     origin_host,
                     origin_url: settings.publisher.origin_url.clone(),
                     request_host: request_host.to_string(),
@@ -9587,7 +9671,9 @@ mod tests {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            input_compression: Compression::from_content_encoding(content_encoding),
+            compression: PublisherCompression::mirror(Compression::from_content_encoding(
+                content_encoding,
+            )),
             origin_host: settings.publisher.origin_host(),
             origin_url: settings.publisher.origin_url.clone(),
             request_host: settings.publisher.domain.clone(),
@@ -11495,6 +11581,7 @@ mod tests {
         use crate::auction::test_support::{assert_no_user_eids, user_eids};
         use crate::platform::ClientInfo;
         use crate::test_support::tests::crate_test_settings_str;
+        use edgezero_core::delivery_compression::DeliveryCompressionIntent;
         use std::collections::HashMap;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -12329,9 +12416,29 @@ mod tests {
             orchestrator: AuctionOrchestrator,
             finalizer: Finalizer,
         ) -> Response<EdgeBody> {
-            let orchestrator = Arc::new(orchestrator);
             let registry =
                 IntegrationRegistry::new(settings).expect("should create integration registry");
+            run_with_registry(
+                settings,
+                services,
+                request,
+                orchestrator,
+                registry,
+                finalizer,
+            )
+            .await
+        }
+
+        async fn run_with_registry(
+            settings: &Arc<Settings>,
+            services: &RuntimeServices,
+            request: Request<EdgeBody>,
+            orchestrator: AuctionOrchestrator,
+            registry: IntegrationRegistry,
+            finalizer: Finalizer,
+        ) -> Response<EdgeBody> {
+            let method = request.method().clone();
+            let orchestrator = Arc::new(orchestrator);
             let consent = crate::consent::ConsentContext {
                 jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
                 ..Default::default()
@@ -12358,7 +12465,14 @@ mod tests {
             .await
             .expect("should proxy publisher request");
 
+            let pending = match &publisher_response {
+                PublisherResponse::Buffered(response)
+                | PublisherResponse::Stream { response, .. }
+                | PublisherResponse::AssembleTemplate { response, .. } => response,
+            };
+            assert!(!offloaded(pending), "must not mark unfinished output");
             let response = finalize_test_publisher_response(
+                &method,
                 publisher_response,
                 settings,
                 services,
@@ -12373,6 +12487,7 @@ mod tests {
         }
 
         async fn finalize_test_publisher_response(
+            method: &Method,
             publisher_response: PublisherResponse,
             settings: &Arc<Settings>,
             services: &RuntimeServices,
@@ -12383,7 +12498,7 @@ mod tests {
             match finalizer {
                 Finalizer::Streaming => publisher_response_into_streaming_response(
                     publisher_response,
-                    &Method::GET,
+                    method,
                     Arc::clone(settings),
                     registry,
                     orchestrator,
@@ -12393,7 +12508,7 @@ mod tests {
                 .expect("should finalize publisher response"),
                 Finalizer::Buffered => buffer_publisher_response_async(
                     publisher_response,
-                    &Method::GET,
+                    method,
                     settings,
                     registry,
                     &orchestrator,
@@ -13449,6 +13564,105 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn template_fallback_and_hit_negotiate_independently_of_the_origin() {
+            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+                let stub = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let assembler = Arc::new(RecordingTemplateAssembler::default());
+                assembler.fail.store(true, Ordering::Relaxed);
+                assembler.require_store_before_call(Arc::clone(&cache.insert_completed));
+                let services = services_with_assembler(&stub, Arc::clone(&cache), assembler);
+                let settings = Arc::new(settings_with_mode("esi"));
+                stub.queue_origin(
+                    200,
+                    gzip_encode(b"<html><head></head><body>article</body></html>"),
+                    vec![
+                        ("content-type", "text/html"),
+                        ("content-encoding", "gzip"),
+                        ("cache-control", "public, max-age=300"),
+                    ],
+                );
+
+                let mut cold = navigation_request();
+                cold.headers_mut().append(
+                    header::ACCEPT_ENCODING,
+                    HeaderValue::from_static("gzip;q=0.5"),
+                );
+                cold.headers_mut().append(
+                    header::ACCEPT_ENCODING,
+                    HeaderValue::from_static("identity"),
+                );
+                let response = run_via(&settings, &services, cold, finalizer).await;
+                assert_eq!(
+                    response.headers()[HEADER_X_TS_TEMPLATE_CACHE],
+                    "miss-stored"
+                );
+                assert_eq!(
+                    response.headers()[HEADER_X_TS_ASSEMBLY],
+                    "byte-seam-fallback"
+                );
+                assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
+                let identity = body_of(response).await;
+                let html =
+                    std::str::from_utf8(&identity).expect("should serve rewritten identity HTML");
+                assert!(html.contains("article") && html.contains("scheduleInitialAdInit"));
+                assert!(!html.contains(AD_ASSEMBLY_SEAM));
+
+                let mut warm = navigation_request();
+                warm.headers_mut().insert(
+                    header::ACCEPT_ENCODING,
+                    HeaderValue::from_static("deflate, identity;q=0"),
+                );
+                let response = run_via(&settings, &services, warm, finalizer).await;
+                assert_eq!(response.headers()[HEADER_X_TS_TEMPLATE_CACHE], "hit");
+                assert_eq!(response.headers()[HEADER_X_TS_ASSEMBLY], "byte-seam");
+                assert_eq!(response.headers()[header::CONTENT_ENCODING], "deflate");
+                assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
+                assert!(
+                    response.headers()[header::CACHE_CONTROL]
+                        .to_str()
+                        .expect("should read cache policy")
+                        .contains("private")
+                );
+                assert_eq!(
+                    response.body().is_stream(),
+                    matches!(finalizer, Finalizer::Streaming)
+                );
+                assert_eq!(deflate_decode(&body_of(response).await), identity);
+                let requests = stub.origin_requests();
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].headers[header::ACCEPT_ENCODING], "gzip");
+                let entries = cache.entries.lock().expect("should inspect template");
+                let entry = entries.values().next().expect("should retain template");
+                assert_eq!(entry.metadata.content_encoding, "identity");
+                assert!(
+                    std::str::from_utf8(&entry.body)
+                        .expect("should store identity HTML")
+                        .contains(AD_ASSEMBLY_SEAM)
+                );
+            }
+        }
+
+        fn offloaded(response: &Response<EdgeBody>) -> bool {
+            response
+                .extensions()
+                .get::<DeliveryCompressionIntent>()
+                .is_some()
+        }
+
+        fn capable(mut request: Request<EdgeBody>) -> Request<EdgeBody> {
+            request
+                .extensions_mut()
+                .insert(DeliveryCompressionSupport::GzipBrotli);
+            request
+        }
+
+        mod delivery_compression_tests {
+            use super::*;
+            include!("publisher/delivery_compression_tests.rs");
+        }
+
+        #[tokio::test]
         async fn one_identity_template_is_negotiated_per_reader_on_miss_and_hit() {
             let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
@@ -13687,8 +13901,14 @@ mod tests {
                             ),
                         );
 
-                        let response =
-                            run_via(&settings, &services, navigation_request(), finalizer).await;
+                        let response = run_via(
+                            &settings,
+                            &services,
+                            capable(navigation_request()),
+                            finalizer,
+                        )
+                        .await;
+                        assert!(!offloaded(&response));
                         let headers = response.headers();
                         assert_eq!(
                             headers.get(header::CONTENT_LENGTH),
@@ -15720,6 +15940,7 @@ mod tests {
             .await
             .expect("should serve a first visit");
             let response = finalize_test_publisher_response(
+                &Method::GET,
                 response,
                 &settings,
                 &services,
@@ -15814,6 +16035,7 @@ mod tests {
                 .await
                 .expect("should serve a first visit");
                 let response = finalize_test_publisher_response(
+                    &Method::GET,
                     response,
                     &settings,
                     &services,
@@ -15959,6 +16181,7 @@ mod tests {
                         "should preload this reader's identity even during withdrawal on a hit"
                     );
                     let mut response = finalize_test_publisher_response(
+                        &Method::GET,
                         response,
                         &settings,
                         &services,
@@ -16435,6 +16658,7 @@ mod tests {
                         .await
                         .expect("should dispatch real publisher auction");
                         let response = finalize_test_publisher_response(
+                            &Method::GET,
                             publisher,
                             &settings,
                             &services,
@@ -16822,6 +17046,7 @@ mod tests {
                         let document = String::from_utf8(
                             body_of(
                                 finalize_test_publisher_response(
+                                    &Method::GET,
                                     response,
                                     &settings,
                                     &services,
@@ -21788,6 +22013,29 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     }
 
     #[test]
+    fn negotiated_delivery_preserves_existing_vary_coverage() {
+        for vary in ["*", "Cookie, ACCEPT-ENCODING"] {
+            let response = Response::builder()
+                .header(header::VARY, "Origin")
+                .header(header::VARY, vary)
+                .body(EdgeBody::empty())
+                .expect("should build a response with multiple Vary fields");
+            let response =
+                DeliveryEncoding::AdapterIdentity(DeliveryCompressionSupport::GzipBrotli)
+                    .install(response, EdgeBody::from("identity"))
+                    .expect("should install identity output");
+            assert!(
+                response
+                    .headers()
+                    .get_all(header::VARY)
+                    .iter()
+                    .map(HeaderValue::as_bytes)
+                    .eq([b"Origin".as_slice(), vary.as_bytes()])
+            );
+        }
+    }
+
+    #[test]
     fn esi_reader_encoding_negotiation_honours_quality_identity_and_repeated_fields() {
         let headers = |values: &[&str]| {
             let mut headers = edgezero_core::http::HeaderMap::new();
@@ -21817,6 +22065,24 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             negotiate_reader_compression(&headers(&["gzip;q=0.5"])),
             Ok(Compression::None),
             "implicit identity has q=1"
+        );
+        for (preferences, expected) in [
+            ("", Compression::None),
+            ("identity", Compression::None),
+            ("gzip, identity;q=0", Compression::Gzip),
+            ("br, identity;q=0", Compression::Brotli),
+            ("deflate, identity;q=0", Compression::Deflate),
+            ("*;q=1, br;q=0", Compression::Gzip),
+        ] {
+            assert_eq!(
+                negotiate_reader_compression(&headers(&[preferences])),
+                Ok(expected),
+                "{preferences}"
+            );
+        }
+        assert_eq!(
+            negotiate_reader_compression(&headers(&["*;q=0"])),
+            Err(ReaderEncodingError::NoAcceptableEncoding)
         );
         assert_eq!(
             negotiate_reader_compression(&headers(&["zstd, identity;q=0"])),
@@ -22251,7 +22517,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            input_compression: Compression::None,
+            compression: PublisherCompression::mirror(Compression::None),
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -22466,7 +22732,9 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            input_compression: Compression::from_content_encoding(content_encoding),
+            compression: PublisherCompression::mirror(Compression::from_content_encoding(
+                content_encoding,
+            )),
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -22598,7 +22866,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            input_compression: Compression::None,
+            compression: PublisherCompression::mirror(Compression::None),
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -22676,7 +22944,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            input_compression: Compression::Gzip,
+            compression: PublisherCompression::mirror(Compression::Gzip),
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -22760,7 +23028,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            input_compression: Compression::None,
+            compression: PublisherCompression::mirror(Compression::None),
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -22837,7 +23105,9 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            input_compression: Compression::from_content_encoding(content_encoding),
+            compression: PublisherCompression::mirror(Compression::from_content_encoding(
+                content_encoding,
+            )),
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -24849,7 +25119,9 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            input_compression: Compression::from_content_encoding(content_encoding),
+            compression: PublisherCompression::mirror(Compression::from_content_encoding(
+                content_encoding,
+            )),
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -24994,6 +25266,29 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             !html.contains("var b=JSON.parse("),
             "bids inject only at </body> after collection, which the first poll must not wait for. Got: {html}"
         );
+    }
+
+    #[tokio::test]
+    async fn identity_delivery_emits_decoded_prefix_before_origin_eof_and_auction() {
+        let mut params = html_stream_params(
+            "gzip",
+            Some(DispatchedAuction::empty_for_test(
+                test_auction_request(),
+                500,
+            )),
+        );
+        params.compression.delivery =
+            DeliveryEncoding::AdapterIdentity(DeliveryCompressionSupport::GzipBrotli);
+        let page = b"<html><head></head><body>article</body></html>";
+        let body = streaming_finalize_response(
+            params,
+            origin_chunk_then_pending(bytes::Bytes::from(gzip_encode(page))),
+        )
+        .await;
+        let first = first_lazy_body_chunk(body);
+        let prefix = std::str::from_utf8(&first).expect("should emit an identity prefix");
+        assert!(prefix.contains("article"));
+        assert!(!prefix.contains("var b=JSON.parse("));
     }
 
     #[tokio::test]
@@ -25469,7 +25764,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 template_cache_key: None,
                 seam_ad_slots: None,
                 policy_headers: Vec::new(),
-                input_compression: Compression::None,
+                compression: PublisherCompression::mirror(Compression::None),
                 origin_host: "origin.example.com".to_string(),
                 origin_url: "https://origin.example.com".to_string(),
                 request_host: "proxy.example.com".to_string(),
@@ -25635,7 +25930,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            input_compression: Compression::Gzip,
+            compression: PublisherCompression::mirror(Compression::Gzip),
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -25720,7 +26015,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            input_compression: Compression::None,
+            compression: PublisherCompression::mirror(Compression::None),
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -25789,7 +26084,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            input_compression: Compression::Gzip,
+            compression: PublisherCompression::mirror(Compression::Gzip),
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -25875,7 +26170,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            input_compression: Compression::None,
+            compression: PublisherCompression::mirror(Compression::None),
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -25947,7 +26242,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            input_compression: Compression::None,
+            compression: PublisherCompression::mirror(Compression::None),
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
