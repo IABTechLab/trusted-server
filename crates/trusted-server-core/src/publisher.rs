@@ -8321,7 +8321,7 @@ mod tests {
         );
     }
 
-    use crate::auction::types::{AdFormat, AdSlot, MediaType};
+    use crate::auction::types::{AdFormat, AdSlot, FloorEnforcement, MediaType};
     use crate::consent::ConsentContext;
     use crate::ec::kv_backend::test_support::InMemoryEcKv;
     use crate::ec::kv_backend::{EcKvLookup, EcKvStore, EcKvWrite, EcKvWriteOutcome};
@@ -9620,6 +9620,7 @@ mod tests {
                     height: 250,
                 }],
                 floor_price: None,
+                floor_enforcement: FloorEnforcement::Enforced,
                 targeting: Default::default(),
                 bidders: Default::default(),
             }],

@@ -1011,7 +1011,9 @@ mod tests {
 
     use serde_json::json;
 
-    use crate::auction::types::{AdFormat, AdSlot, DeviceInfo, PublisherInfo, UserInfo};
+    use crate::auction::types::{
+        AdFormat, AdSlot, DeviceInfo, FloorEnforcement, PublisherInfo, UserInfo,
+    };
 
     use super::*;
 
@@ -1089,6 +1091,7 @@ mod tests {
                     height: 250,
                 }],
                 floor_price: None,
+                floor_enforcement: FloorEnforcement::Enforced,
                 targeting: HashMap::new(),
                 bidders: HashMap::new(),
             }],
