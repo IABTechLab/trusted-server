@@ -191,6 +191,26 @@ mod tests {
     }
 
     #[test]
+    fn set_response_headers_keeps_non_ascii_place_names() {
+        let geo = GeoInfo {
+            city: Some("Zürich".to_string()),
+            ..sample_geo_info()
+        };
+        let mut response = build_response();
+
+        geo.set_response_headers(&mut response);
+
+        assert_eq!(
+            response
+                .headers()
+                .get(HEADER_X_GEO_CITY)
+                .map(HeaderValue::as_bytes),
+            Some("Zürich".as_bytes()),
+            "should keep the UTF-8 city octets"
+        );
+    }
+
+    #[test]
     fn set_response_headers_only_emits_available_detail() {
         let partial = |region| GeoInfo::country_region("US", region);
         for (case, geo, region, city, continent, coordinates, metro) in [

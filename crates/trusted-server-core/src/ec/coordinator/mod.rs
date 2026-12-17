@@ -3184,6 +3184,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_call_forwards_non_ascii_cookie_octets() {
+        // Arrange
+        let coordinator = post_hashed_email_coordinator();
+        let transport = CannedTransport::with_status(ok_reply, status_reply);
+        let cookies = "session=s-ü; label=Zürich";
+
+        // Act
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &live_row(),
+            &granting(),
+            &Limiter(false),
+            cookies,
+        )
+        .await;
+
+        // Assert
+        assert!(
+            matches!(only_status(&results), LookupStatus::Found { .. }),
+            "should look up with the hashed email"
+        );
+        let requests = transport.status_requests.borrow();
+        let [(_, headers, _)] = requests.as_slice() else {
+            panic!("should make one status call, made {}", requests.len());
+        };
+        assert_eq!(
+            headers
+                .get(http::header::COOKIE)
+                .map(http::HeaderValue::as_bytes),
+            Some(cookies.as_bytes()),
+            "should forward the UTF-8 Cookie header octets"
+        );
+        assert_eq!(
+            headers.get("x-session").map(http::HeaderValue::as_bytes),
+            Some("s-ü".as_bytes()),
+            "should send the UTF-8 session cookie value"
+        );
+    }
+
+    #[tokio::test]
     async fn no_usable_status_reply_skips_a_hashed_email_source_for_input() {
         for status in [
             status_without_path as Reply,

@@ -5687,6 +5687,13 @@ mod tests {
             (
                 HashedEmailMethod::Get,
                 None,
+                header("x-label", fixed("Zürich")),
+                false,
+                "a fixed non-ASCII header value",
+            ),
+            (
+                HashedEmailMethod::Get,
+                None,
                 header("Cookie", fixed("a=1")),
                 true,
                 "Cookie",
@@ -8703,6 +8710,20 @@ source_domain = "partner.example.com"
                     Some(&"custom value".to_string())
                 );
             },
+        );
+    }
+
+    #[test]
+    fn response_headers_accept_non_ascii_values() {
+        let toml_str = crate_test_settings_str() + "\n[response_headers]\nX-Label = \"Zürich\"\n";
+
+        let settings = Settings::from_toml(&toml_str)
+            .expect("should accept a non-ASCII response header value");
+
+        assert_eq!(
+            settings.response_headers.get("X-Label").map(String::as_str),
+            Some("Zürich"),
+            "should keep the UTF-8 header value"
         );
     }
 
