@@ -525,6 +525,26 @@ fn set_response_compression(response: &mut Response<EdgeBody>, compression: Comp
     response.headers_mut().remove(header::CONTENT_LENGTH);
 }
 
+/// Negotiated once, before restricting the origin request. Failed negotiation
+/// permits neither shared assembly nor adapter delivery.
+#[derive(Clone, Copy)]
+struct ReaderDelivery {
+    codec: Compression,
+    support: DeliveryCompressionSupport,
+}
+
+impl ReaderDelivery {
+    fn negotiate(request: &Request<EdgeBody>, should_run_ad_stack: bool) -> Option<Self> {
+        let codec = negotiate_reader_compression(request.headers()).ok()?;
+        let support = if should_run_ad_stack && codec != Compression::Deflate {
+            DeliveryCompressionSupport::from_request(request)
+        } else {
+            DeliveryCompressionSupport::Unavailable
+        };
+        Some(Self { codec, support })
+    }
+}
+
 /// The input decoder and final encoder are independent. A template is always
 /// stored as identity, regardless of what this reader will receive.
 #[derive(Clone, Copy, Debug)]
@@ -579,23 +599,31 @@ impl PublisherCompression {
     fn select(
         response: &mut Response<EdgeBody>,
         input: Compression,
-        template_encoding: Option<Compression>,
-        offload: Option<DeliveryCompressionSupport>,
+        reader: Option<ReaderDelivery>,
+        shared_template: bool,
     ) -> Self {
-        if let Some(support) = offload {
-            Self {
-                input,
-                delivery: DeliveryEncoding::AdapterIdentity(support),
-            }
-        } else if let Some(codec) = template_encoding {
-            set_response_compression(response, codec);
-            Self {
-                input,
-                delivery: DeliveryEncoding::Guest(codec),
-            }
+        let Some(reader) = reader else {
+            return Self::mirror(input);
+        };
+        // Only SSAT GETs have support here. The stream route already excludes
+        // ranges, opaque codings and 204/205; template hits are always 200.
+        // Unlike the legacy rewrite predicate, only the media type may match.
+        let delivery = if reader.support == DeliveryCompressionSupport::GzipBrotli
+            && response.status().is_success()
+            && single_representation_header_value(response.headers(), header::CONTENT_TYPE)
+                .ok()
+                .flatten()
+                .and_then(|content_type| content_type.split(';').next())
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"))
+        {
+            DeliveryEncoding::AdapterIdentity(reader.support)
+        } else if shared_template {
+            set_response_compression(response, reader.codec);
+            DeliveryEncoding::Guest(reader.codec)
         } else {
-            Self::mirror(input)
-        }
+            DeliveryEncoding::Guest(input)
+        };
+        Self { input, delivery }
     }
 }
 
@@ -4886,20 +4914,7 @@ pub async fn handle_publisher_request(
     let reader_requires_origin = request_bypasses_template_cache(req.headers())
         || gpt_diagnostics.requires_private_no_store()
         || datadome_suppression_requires_origin;
-    let reader_compression = negotiate_reader_compression(req.headers());
-    let reader_supports_assembly = reader_compression.is_ok();
-    let support = DeliveryCompressionSupport::from_request(&req);
-    let offload = (should_run_ad_stack
-        && support == DeliveryCompressionSupport::GzipBrotli
-        && matches!(
-            reader_compression,
-            Ok(Compression::None | Compression::Gzip | Compression::Brotli)
-        ))
-    .then_some(support);
-    // A failed negotiation bypasses template cache below, so this value is used only on an
-    // admitted path. Keeping an identity fallback avoids making that relationship
-    // a panic-prone invariant in the public request handler.
-    let reader_compression = reader_compression.unwrap_or(Compression::None);
+    let reader = ReaderDelivery::negotiate(&req, should_run_ad_stack);
 
     if should_run_ad_stack
         || datadome_suppression_requires_full_body
@@ -4950,7 +4965,7 @@ pub async fn handle_publisher_request(
         && request_can_use_shared_template(
             shared_request_inputs,
             matches!(assembly_mode, AssemblyMode::Esi),
-            reader_supports_assembly,
+            reader.is_some(),
             reader_requires_origin,
         );
 
@@ -4958,7 +4973,7 @@ pub async fn handle_publisher_request(
     // remains unconditional when template cache negotiation fails: that request bypasses shared
     // assembly, but its origin response still needs to be processable for TSJS injection.
     restrict_accept_encoding(&mut req);
-    if matches!(assembly_mode, AssemblyMode::Esi) && !reader_supports_assembly {
+    if matches!(assembly_mode, AssemblyMode::Esi) && reader.is_none() {
         log::debug!("template_cache bypass: reader accepts no representation TS can assemble");
     }
     // Strip the internal `fastly-ssl` scheme signal before forwarding to the
@@ -5388,8 +5403,8 @@ pub async fn handle_publisher_request(
                     let compression = PublisherCompression::select(
                         &mut response,
                         Compression::None,
-                        Some(reader_compression),
-                        offload,
+                        reader,
+                        true,
                     );
                     let mut params = build_template_assembly_params(
                         &entry,
@@ -5796,16 +5811,11 @@ pub async fn handle_publisher_request(
                 "Streaming response - Content-Type: {content_type}, input compression: {input_compression:?}"
             );
 
-            // Range-associated and opaque bodies were already routed around rewriting.
             let compression = PublisherCompression::select(
                 &mut response,
                 input_compression,
-                template_cache_key.is_some().then_some(reader_compression),
-                offload.filter(|_| {
-                    status.is_success()
-                        && response_carries_body(&request_method, status)
-                        && is_html_content_type(&content_type)
-                }),
+                reader,
+                template_cache_key.is_some(),
             );
             let body = std::mem::replace(response.body_mut(), EdgeBody::empty());
             response.headers_mut().remove(header::CONTENT_LENGTH);
@@ -13563,86 +13573,6 @@ mod tests {
             );
         }
 
-        #[tokio::test]
-        async fn template_fallback_and_hit_negotiate_independently_of_the_origin() {
-            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
-                let stub = PublisherUpstream::new();
-                let cache = Arc::new(MemoryTemplateCache::default());
-                let assembler = Arc::new(RecordingTemplateAssembler::default());
-                assembler.fail.store(true, Ordering::Relaxed);
-                assembler.require_store_before_call(Arc::clone(&cache.insert_completed));
-                let services = services_with_assembler(&stub, Arc::clone(&cache), assembler);
-                let settings = Arc::new(settings_with_mode("esi"));
-                stub.queue_origin(
-                    200,
-                    gzip_encode(b"<html><head></head><body>article</body></html>"),
-                    vec![
-                        ("content-type", "text/html"),
-                        ("content-encoding", "gzip"),
-                        ("cache-control", "public, max-age=300"),
-                    ],
-                );
-
-                let mut cold = navigation_request();
-                cold.headers_mut().append(
-                    header::ACCEPT_ENCODING,
-                    HeaderValue::from_static("gzip;q=0.5"),
-                );
-                cold.headers_mut().append(
-                    header::ACCEPT_ENCODING,
-                    HeaderValue::from_static("identity"),
-                );
-                let response = run_via(&settings, &services, cold, finalizer).await;
-                assert_eq!(
-                    response.headers()[HEADER_X_TS_TEMPLATE_CACHE],
-                    "miss-stored"
-                );
-                assert_eq!(
-                    response.headers()[HEADER_X_TS_ASSEMBLY],
-                    "byte-seam-fallback"
-                );
-                assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
-                let identity = body_of(response).await;
-                let html =
-                    std::str::from_utf8(&identity).expect("should serve rewritten identity HTML");
-                assert!(html.contains("article") && html.contains("scheduleInitialAdInit"));
-                assert!(!html.contains(AD_ASSEMBLY_SEAM));
-
-                let mut warm = navigation_request();
-                warm.headers_mut().insert(
-                    header::ACCEPT_ENCODING,
-                    HeaderValue::from_static("deflate, identity;q=0"),
-                );
-                let response = run_via(&settings, &services, warm, finalizer).await;
-                assert_eq!(response.headers()[HEADER_X_TS_TEMPLATE_CACHE], "hit");
-                assert_eq!(response.headers()[HEADER_X_TS_ASSEMBLY], "byte-seam");
-                assert_eq!(response.headers()[header::CONTENT_ENCODING], "deflate");
-                assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
-                assert!(
-                    response.headers()[header::CACHE_CONTROL]
-                        .to_str()
-                        .expect("should read cache policy")
-                        .contains("private")
-                );
-                assert_eq!(
-                    response.body().is_stream(),
-                    matches!(finalizer, Finalizer::Streaming)
-                );
-                assert_eq!(deflate_decode(&body_of(response).await), identity);
-                let requests = stub.origin_requests();
-                assert_eq!(requests.len(), 1);
-                assert_eq!(requests[0].headers[header::ACCEPT_ENCODING], "gzip");
-                let entries = cache.entries.lock().expect("should inspect template");
-                let entry = entries.values().next().expect("should retain template");
-                assert_eq!(entry.metadata.content_encoding, "identity");
-                assert!(
-                    std::str::from_utf8(&entry.body)
-                        .expect("should store identity HTML")
-                        .contains(AD_ASSEMBLY_SEAM)
-                );
-            }
-        }
-
         fn offloaded(response: &Response<EdgeBody>) -> bool {
             response
                 .extensions()
@@ -13660,98 +13590,6 @@ mod tests {
         mod delivery_compression_tests {
             use super::*;
             include!("publisher/delivery_compression_tests.rs");
-        }
-
-        #[tokio::test]
-        async fn one_identity_template_is_negotiated_per_reader_on_miss_and_hit() {
-            let stub = PublisherUpstream::new();
-            let cache = Arc::new(MemoryTemplateCache::default());
-            let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(&stub, Arc::clone(&cache));
-            stub.queue_origin(
-                200,
-                gzip_encode(b"<html><head></head><body>origin</body></html>"),
-                vec![
-                    ("content-type", "text/html; charset=utf-8"),
-                    ("content-encoding", "gzip"),
-                    ("cache-control", "public, max-age=300"),
-                    ("vary", "accept-encoding"),
-                ],
-            );
-
-            let mut gzip_request = navigation_request();
-            gzip_request
-                .headers_mut()
-                .insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
-            let cold = run(&settings, &services, gzip_request).await;
-            assert_eq!(
-                cold.headers()
-                    .get(header::CONTENT_ENCODING)
-                    .and_then(|value| value.to_str().ok()),
-                Some("gzip")
-            );
-            assert!(
-                cold.headers().get_all(header::VARY).iter().any(|value| {
-                    value.to_str().is_ok_and(|value| {
-                        value
-                            .split(',')
-                            .any(|name| name.trim().eq_ignore_ascii_case("accept-encoding"))
-                    })
-                }),
-                "the encoded cold response must declare reader negotiation"
-            );
-            let cold_decoded = gzip_decode(&body_of(cold).await);
-
-            let warm_identity = run(&settings, &services, navigation_request()).await;
-            assert!(
-                warm_identity
-                    .headers()
-                    .get(header::CONTENT_ENCODING)
-                    .is_none(),
-                "a reader that did not advertise compression must receive identity"
-            );
-            let warm_identity_body = body_of(warm_identity).await;
-
-            let mut warm_gzip_request = navigation_request();
-            warm_gzip_request
-                .headers_mut()
-                .insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
-            let warm_gzip = run(&settings, &services, warm_gzip_request).await;
-            assert_eq!(
-                warm_gzip
-                    .headers()
-                    .get(header::CONTENT_ENCODING)
-                    .and_then(|value| value.to_str().ok()),
-                Some("gzip")
-            );
-            assert_eq!(
-                warm_gzip
-                    .headers()
-                    .get(header::VARY)
-                    .and_then(|value| value.to_str().ok()),
-                Some("Accept-Encoding")
-            );
-            let warm_gzip_decoded = gzip_decode(&body_of(warm_gzip).await);
-
-            let mut warm_brotli_request = navigation_request();
-            warm_brotli_request.headers_mut().insert(
-                header::ACCEPT_ENCODING,
-                HeaderValue::from_static("br, gzip;q=0.5"),
-            );
-            let warm_brotli = run(&settings, &services, warm_brotli_request).await;
-            assert_eq!(
-                warm_brotli
-                    .headers()
-                    .get(header::CONTENT_ENCODING)
-                    .and_then(|value| value.to_str().ok()),
-                Some("br")
-            );
-            let warm_brotli_decoded = brotli_decode(&body_of(warm_brotli).await);
-
-            assert_eq!(stub.origin_uris().len(), 1);
-            assert_eq!(cold_decoded, warm_identity_body);
-            assert_eq!(warm_gzip_decoded, warm_identity_body);
-            assert_eq!(warm_brotli_decoded, warm_identity_body);
         }
 
         /// The `Cookie` fields the origin receives for a request carrying
@@ -25266,29 +25104,6 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             !html.contains("var b=JSON.parse("),
             "bids inject only at </body> after collection, which the first poll must not wait for. Got: {html}"
         );
-    }
-
-    #[tokio::test]
-    async fn identity_delivery_emits_decoded_prefix_before_origin_eof_and_auction() {
-        let mut params = html_stream_params(
-            "gzip",
-            Some(DispatchedAuction::empty_for_test(
-                test_auction_request(),
-                500,
-            )),
-        );
-        params.compression.delivery =
-            DeliveryEncoding::AdapterIdentity(DeliveryCompressionSupport::GzipBrotli);
-        let page = b"<html><head></head><body>article</body></html>";
-        let body = streaming_finalize_response(
-            params,
-            origin_chunk_then_pending(bytes::Bytes::from(gzip_encode(page))),
-        )
-        .await;
-        let first = first_lazy_body_chunk(body);
-        let prefix = std::str::from_utf8(&first).expect("should emit an identity prefix");
-        assert!(prefix.contains("article"));
-        assert!(!prefix.contains("var b=JSON.parse("));
     }
 
     #[tokio::test]

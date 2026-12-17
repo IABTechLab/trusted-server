@@ -1,7 +1,7 @@
 # Trusted Server delivery compression: implementation and verification
 
 [Issue #858](https://github.com/IABTechLab/trusted-server/issues/858) ·
-[Draft #884](https://github.com/IABTechLab/trusted-server/pull/884) ·
+[PR #884](https://github.com/IABTechLab/trusted-server/pull/884) ·
 [Target design](../specs/2026-10-29-858-ssat-delivery-compression-offload-design.md)
 
 ## Implementation
@@ -24,7 +24,7 @@ Reproduce locally with the repository toolchain:
 ```sh
 cargo test --locked -p trusted-server-core --lib -- \
   opaque_origin_codings single_supported_origin_coding delivery_offload identity_delivery \
-  template_fallback_and_hit one_identity_template esi_reader_encoding
+  one_identity_template esi_reader_encoding
 cargo test-fastly
 cargo test-fastly-reuse
 ./scripts/async-html-finalization-local-test.sh axum --auction
@@ -33,7 +33,7 @@ cargo test-fastly-reuse
 
 ## Dependency and release gates
 
-The temporary [EdgeZero #452 revision](https://github.com/IABTechLab/edgezero/commit/a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee)
+The temporary [EdgeZero #452 revision](https://github.com/IABTechLab/edgezero/commit/020baac94414e2d475826db0a92397846de8a5b8)
 includes the required stores and managed Fastly egress. The earlier draft pin
 did not. All eight workspace declarations and ten lock sources must move
 together. Do not restore the old custom sender.

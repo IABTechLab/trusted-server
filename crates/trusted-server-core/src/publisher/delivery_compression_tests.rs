@@ -105,10 +105,112 @@ async fn identity_delivery_decodes_before_inline_and_eof_processing() {
 }
 
 #[tokio::test]
-async fn delivery_offload_uses_this_readers_eligibility_on_miss_hit_and_fallback() {
+async fn identity_delivery_emits_decoded_prefix_before_origin_eof_and_auction() {
+    use futures::{FutureExt as _, StreamExt as _};
+
+    let stub = PublisherUpstream::new();
+    let settings = Arc::new(settings_with_bidder("inline"));
+    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+    let (bid, release) = ScriptedReply::status(StatusCode::NO_CONTENT).held();
+    stub.client
+        .respond_to(Method::POST, STUB_BIDDER_ENDPOINT, bid);
+    let polls = Arc::new(AtomicUsize::new(0));
+    stub.queue_origin_reply(
+        ScriptedReply::status(StatusCode::OK)
+            .header("content-type", "Text/HTML; charset=utf-8")
+            .header("content-encoding", "gzip")
+            .counting_body_polls(&polls)
+            .chunks(vec![bytes::Bytes::from(gzip_encode(ARTICLE))]),
+    );
+
+    let response = run(&settings, &services, capable(reader("gzip"))).await;
+    assert_offloaded(&response);
+    let mut stream = response
+        .into_body()
+        .into_stream()
+        .expect("should keep a lazy body");
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+    let mut prefix = Vec::new();
+    while let Some(chunk) = stream.next().now_or_never() {
+        prefix.extend_from_slice(
+            &chunk
+                .expect("should pause at the bid")
+                .expect("should stream the prefix"),
+        );
+    }
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        1,
+        "should not read origin EOF before the seam"
+    );
+    assert!(release.is_awaited(), "the bid must still be in flight");
+    let prefix = std::str::from_utf8(&prefix).expect("should emit identity HTML");
+    assert!(prefix.contains("Example article") && !prefix.contains("var b=JSON.parse("));
+
+    release.release();
+    let mut tail = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        tail.extend_from_slice(&chunk.expect("should finish the response"));
+    }
+    assert!(
+        String::from_utf8(tail)
+            .expect("should decode the tail")
+            .contains("var b=JSON.parse(")
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedDelivery {
+    Offloaded,
+    Identity,
+    Gzip,
+    Brotli,
+    Deflate,
+}
+
+impl ExpectedDelivery {
+    async fn decode(self, response: Response<EdgeBody>) -> Vec<u8> {
+        let headers = response.headers();
+        assert_eq!(headers[header::VARY], "Accept-Encoding");
+        assert!(
+            headers[header::CACHE_CONTROL]
+                .to_str()
+                .expect("should read policy")
+                .contains("private")
+        );
+        if self == Self::Offloaded {
+            assert_offloaded(&response);
+        } else {
+            assert!(!offloaded(&response));
+        }
+        let coding = headers.get(header::CONTENT_ENCODING).cloned();
+        let bytes = body_of(response).await;
+        match (self, coding.as_ref().map(HeaderValue::as_bytes)) {
+            (Self::Offloaded | Self::Identity, None) => bytes,
+            (Self::Gzip, Some(b"gzip")) => gzip_decode(&bytes),
+            (Self::Brotli, Some(b"br")) => brotli_decode(&bytes),
+            (Self::Deflate, Some(b"deflate")) => deflate_decode(&bytes),
+            _ => panic!("expected {self:?}, got Content-Encoding {coding:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn one_identity_template_is_negotiated_per_reader_on_miss_hit_and_fallback() {
+    use ExpectedDelivery::{Brotli, Deflate, Gzip, Identity, Offloaded};
+    let settings = Arc::new(settings_with_mode("esi"));
     for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
-        for fail_assembly in [false, true] {
-            let settings = Arc::new(settings_with_mode("esi"));
+        let mut prefer_identity = reader("gzip;q=0.5");
+        prefer_identity.headers_mut().append(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        for (cold, expected, fail_assembly) in [
+            (reader("gzip"), Gzip, false),
+            (prefer_identity, Identity, true),
+            (capable(reader("br, gzip")), Offloaded, false),
+            (capable(reader("br, gzip")), Offloaded, true),
+        ] {
             let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let assembler = Arc::new(RecordingTemplateAssembler::default());
@@ -119,52 +221,60 @@ async fn delivery_offload_uses_this_readers_eligibility_on_miss_hit_and_fallback
                 200,
                 gzip_encode(ARTICLE),
                 vec![
-                    ("content-type", "text/html"),
+                    ("content-type", "text/html; charset=utf-8"),
                     ("content-encoding", "gzip"),
                     ("cache-control", "public, max-age=300"),
+                    ("vary", "Accept-Encoding"),
                 ],
             );
-            for state in ["miss-stored", "hit"] {
-                let response =
-                    run_via(&settings, &services, capable(reader("br, gzip")), finalizer).await;
-                assert_offloaded(&response);
-                assert_eq!(response.headers()[HEADER_X_TS_TEMPLATE_CACHE], state);
-                let assembly = if state == "hit" {
-                    "byte-seam"
-                } else if fail_assembly {
+            let response = run_via(&settings, &services, cold, finalizer).await;
+            assert_eq!(
+                response.headers()[HEADER_X_TS_TEMPLATE_CACHE],
+                "miss-stored"
+            );
+            assert_eq!(
+                response.headers()[HEADER_X_TS_ASSEMBLY],
+                if fail_assembly {
                     "byte-seam-fallback"
                 } else {
                     "esi-parser"
-                };
-                assert_eq!(response.headers()[HEADER_X_TS_ASSEMBLY], assembly);
-                let html =
-                    String::from_utf8(body_of(response).await).expect("should deliver identity");
-                assert!(html.contains("Example article") && !html.contains(AD_ASSEMBLY_SEAM));
+                }
+            );
+            let identity = expected.decode(response).await;
+            let html = std::str::from_utf8(&identity).expect("should decode assembled HTML");
+            assert!(html.contains("Example article") && html.contains("scheduleInitialAdInit"));
+            assert!(!html.contains(AD_ASSEMBLY_SEAM));
+
+            for (request, expected) in [
+                (navigation_request(), Identity),
+                (reader("gzip"), Gzip),
+                (reader("br, gzip;q=0.5"), Brotli),
+                (capable(reader("br, gzip")), Offloaded),
+                (capable(reader("deflate, identity;q=0")), Deflate),
+            ] {
+                let response = run_via(&settings, &services, request, finalizer).await;
+                assert_eq!(response.headers()[HEADER_X_TS_TEMPLATE_CACHE], "hit");
+                assert_eq!(response.headers()[HEADER_X_TS_ASSEMBLY], "byte-seam");
+                assert_eq!(
+                    response.body().is_stream(),
+                    matches!(finalizer, Finalizer::Streaming)
+                );
+                assert_eq!(expected.decode(response).await, identity, "{expected:?}");
             }
             let mut prefetch = prefetch_navigation_request();
             prefetch
                 .headers_mut()
                 .insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
-            for request in [
-                capable(prefetch),
-                reader("gzip"),
-                capable(reader("deflate, identity;q=0")),
-            ] {
-                let response = run_via(&settings, &services, request, finalizer).await;
-                assert_eq!(response.headers()[HEADER_X_TS_TEMPLATE_CACHE], "hit");
-                assert!(!offloaded(&response));
-                let decoded = match response.headers()[header::CONTENT_ENCODING].as_bytes() {
-                    b"gzip" => gzip_decode(&body_of(response).await),
-                    b"deflate" => deflate_decode(&body_of(response).await),
-                    _ => panic!("expected guest compression"),
-                };
-                assert!(
-                    String::from_utf8(decoded)
-                        .expect("should decode template")
-                        .contains("Example article")
-                );
+            let response = run_via(&settings, &services, capable(prefetch), finalizer).await;
+            assert_eq!(response.headers()[HEADER_X_TS_TEMPLATE_CACHE], "hit");
+            let html =
+                String::from_utf8(Gzip.decode(response).await).expect("should decode prefetch");
+            assert!(html.contains("Example article"));
+            let requests = stub.origin_requests();
+            assert_eq!(requests.len(), 1);
+            if expected == Identity {
+                assert_eq!(requests[0].headers[header::ACCEPT_ENCODING], "gzip");
             }
-            assert_eq!(stub.origin_requests().len(), 1);
             let entries = cache
                 .entries
                 .lock()
@@ -230,6 +340,14 @@ async fn delivery_offload_excludes_unmodified_and_non_ssat_responses() {
     for (status, content_type, eligible, method, range) in [
         (200, "text/html", false, Method::GET, false),
         (200, "text/css", true, Method::GET, false),
+        (
+            200,
+            r#"multipart/related; type="text/html""#,
+            true,
+            Method::GET,
+            false,
+        ),
+        (200, "text/htmlx", true, Method::GET, false),
         (302, "text/html", true, Method::GET, false),
         (404, "text/html", true, Method::GET, false),
         (500, "text/html", true, Method::GET, false),

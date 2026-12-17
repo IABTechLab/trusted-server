@@ -60,14 +60,14 @@ cssparser = "0.36"
 derive_more = { version = "2.0", features = ["display", "error"] }
 directories = "5"
 ed25519-dalek = { version = "2.2", features = ["rand_core"] }
-edgezero-adapter-axum = { git = "https://github.com/IABTechLab/edgezero", rev = "a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee", default-features = false }
-edgezero-adapter-cloudflare = { git = "https://github.com/IABTechLab/edgezero", rev = "a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee", default-features = false }
-edgezero-adapter-fastly = { git = "https://github.com/IABTechLab/edgezero", rev = "a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee", default-features = false }
-edgezero-adapter-spin = { git = "https://github.com/IABTechLab/edgezero", rev = "a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee", default-features = false }
-edgezero-cli = { git = "https://github.com/IABTechLab/edgezero", rev = "a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee" }
-edgezero-core = { git = "https://github.com/IABTechLab/edgezero", rev = "a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee", default-features = false }
-edgezero-store-aws = { git = "https://github.com/IABTechLab/edgezero", rev = "a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee", default-features = false }
-edgezero-store-celld = { git = "https://github.com/IABTechLab/edgezero", rev = "a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee", default-features = false }
+edgezero-adapter-axum = { git = "https://github.com/IABTechLab/edgezero", rev = "020baac94414e2d475826db0a92397846de8a5b8", default-features = false }
+edgezero-adapter-cloudflare = { git = "https://github.com/IABTechLab/edgezero", rev = "020baac94414e2d475826db0a92397846de8a5b8", default-features = false }
+edgezero-adapter-fastly = { git = "https://github.com/IABTechLab/edgezero", rev = "020baac94414e2d475826db0a92397846de8a5b8", default-features = false }
+edgezero-adapter-spin = { git = "https://github.com/IABTechLab/edgezero", rev = "020baac94414e2d475826db0a92397846de8a5b8", default-features = false }
+edgezero-cli = { git = "https://github.com/IABTechLab/edgezero", rev = "020baac94414e2d475826db0a92397846de8a5b8" }
+edgezero-core = { git = "https://github.com/IABTechLab/edgezero", rev = "020baac94414e2d475826db0a92397846de8a5b8", default-features = false }
+edgezero-store-aws = { git = "https://github.com/IABTechLab/edgezero", rev = "020baac94414e2d475826db0a92397846de8a5b8", default-features = false }
+edgezero-store-celld = { git = "https://github.com/IABTechLab/edgezero", rev = "020baac94414e2d475826db0a92397846de8a5b8", default-features = false }
 env_logger = "0.11"
 error-stack = "0.6"
 esi = "0.7.2"

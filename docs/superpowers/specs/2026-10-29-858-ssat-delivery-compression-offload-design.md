@@ -5,8 +5,8 @@
 Issue #858 targets final SSAT HTML compression in Fastly Compute. Preserve
 origin negotiation, rewriting, auctions, streaming, template caching and privacy.
 
-**Current draft:** The consumer is integrated with the [EdgeZero #452 test
-revision](https://github.com/IABTechLab/edgezero/commit/a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee).
+**Review dependency:** The consumer is integrated with the [EdgeZero #452 test
+revision](https://github.com/IABTechLab/edgezero/commit/020baac94414e2d475826db0a92397846de8a5b8).
 A merged release and live delivery evidence are still required. See the
 [implementation plan](../plans/2026-11-02-858-edgezero-delivery-compression.md).
 
@@ -208,8 +208,14 @@ This documents the intended contract; staging must still verify this application
 
 ## Review log
 
-The following reviews cover the previous design and integration, not the
-current sender or the modernized draft.
+The current implementation's self-review identified a false positive for
+`multipart/related; type="text/html"`. Offload now checks the actual media
+type separately from rewrite eligibility. The consolidated template matrix
+asserts each reader's exact coding, and a held bidder verifies prefix delivery
+before origin EOF and auction completion.
+
+The following earlier reviews cover the previous design and integration, not
+the current sender.
 
 - Round 1, independent agent using `openai-codex/gpt-6.1-sol`: no blocking
   design defects. Clarified per-reader template eligibility, the current

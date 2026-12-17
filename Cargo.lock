@@ -2009,7 +2009,7 @@ dependencies = [
 [[package]]
 name = "edgezero-adapter"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee#a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee"
+source = "git+https://github.com/IABTechLab/edgezero?rev=020baac94414e2d475826db0a92397846de8a5b8#020baac94414e2d475826db0a92397846de8a5b8"
 dependencies = [
  "base16ct 1.0.0",
  "edgezero-core",
@@ -2024,7 +2024,7 @@ dependencies = [
 [[package]]
 name = "edgezero-adapter-axum"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee#a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee"
+source = "git+https://github.com/IABTechLab/edgezero?rev=020baac94414e2d475826db0a92397846de8a5b8#020baac94414e2d475826db0a92397846de8a5b8"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2065,7 +2065,7 @@ dependencies = [
 [[package]]
 name = "edgezero-adapter-cloudflare"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee#a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee"
+source = "git+https://github.com/IABTechLab/edgezero?rev=020baac94414e2d475826db0a92397846de8a5b8#020baac94414e2d475826db0a92397846de8a5b8"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2092,7 +2092,7 @@ dependencies = [
 [[package]]
 name = "edgezero-adapter-fastly"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee#a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee"
+source = "git+https://github.com/IABTechLab/edgezero?rev=020baac94414e2d475826db0a92397846de8a5b8#020baac94414e2d475826db0a92397846de8a5b8"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2125,7 +2125,7 @@ dependencies = [
 [[package]]
 name = "edgezero-adapter-spin"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee#a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee"
+source = "git+https://github.com/IABTechLab/edgezero?rev=020baac94414e2d475826db0a92397846de8a5b8#020baac94414e2d475826db0a92397846de8a5b8"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2152,7 +2152,7 @@ dependencies = [
 [[package]]
 name = "edgezero-cli"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee#a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee"
+source = "git+https://github.com/IABTechLab/edgezero?rev=020baac94414e2d475826db0a92397846de8a5b8#020baac94414e2d475826db0a92397846de8a5b8"
 dependencies = [
  "clap",
  "edgezero-adapter",
@@ -2181,7 +2181,7 @@ dependencies = [
 [[package]]
 name = "edgezero-core"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee#a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee"
+source = "git+https://github.com/IABTechLab/edgezero?rev=020baac94414e2d475826db0a92397846de8a5b8#020baac94414e2d475826db0a92397846de8a5b8"
 dependencies = [
  "adler2",
  "alloc-no-stdlib",
@@ -2226,7 +2226,7 @@ dependencies = [
 [[package]]
 name = "edgezero-macros"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee#a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee"
+source = "git+https://github.com/IABTechLab/edgezero?rev=020baac94414e2d475826db0a92397846de8a5b8#020baac94414e2d475826db0a92397846de8a5b8"
 dependencies = [
  "log",
  "proc-macro2",
@@ -2241,7 +2241,7 @@ dependencies = [
 [[package]]
 name = "edgezero-store-aws"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee#a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee"
+source = "git+https://github.com/IABTechLab/edgezero?rev=020baac94414e2d475826db0a92397846de8a5b8#020baac94414e2d475826db0a92397846de8a5b8"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2264,7 +2264,7 @@ dependencies = [
 [[package]]
 name = "edgezero-store-celld"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?rev=a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee#a4fb5dc4d9f997b48dd53114dfb0471cd125f3ee"
+source = "git+https://github.com/IABTechLab/edgezero?rev=020baac94414e2d475826db0a92397846de8a5b8#020baac94414e2d475826db0a92397846de8a5b8"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
