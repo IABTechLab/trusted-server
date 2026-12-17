@@ -43,6 +43,33 @@ pub fn escape_terminal_text(value: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
+/// Serializes service-supplied JSON so it stays valid JSON and is safe to print.
+///
+/// The output is compact, so whitespace between tokens (such as a carriage return)
+/// is dropped, and `serde_json` escapes every C0 control inside strings. The
+/// remaining characters that [`escape_terminal_text`] treats as controls (DEL, the
+/// C1 range, bidi, zero-width and invisible characters) can then only occur inside
+/// strings, where they are written as JSON `\uXXXX` escapes. A JSON parser reads
+/// them back as the same characters, and a terminal shows them as plain text.
+#[must_use]
+pub fn escape_terminal_json(value: &serde_json::Value) -> String {
+    let compact = value.to_string();
+    if !compact.chars().any(is_terminal_control) {
+        return compact;
+    }
+    let mut escaped = String::with_capacity(compact.len());
+    for ch in compact.chars() {
+        if is_terminal_control(ch) {
+            // Every terminal control is in the Basic Multilingual Plane, so one
+            // `\uXXXX` escape represents it without a surrogate pair.
+            escaped.push_str(&format!("\\u{:04X}", ch as u32));
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
 /// Whether `ch` can act as a terminal control code (C0, DEL, or C1) or change how
 /// the surrounding text reads on screen.
 fn is_terminal_control(ch: char) -> bool {
@@ -389,6 +416,30 @@ mod tests {
             escape_terminal_text("Example News — Story"),
             "Example News — Story"
         );
+    }
+
+    #[test]
+    fn escape_terminal_json_keeps_valid_json_without_raw_controls() {
+        let value = serde_json::json!({
+            "message": "a\u{1b}[1A\r\u{7f}\u{9b}\u{202E}b",
+            "count": 1
+        });
+
+        let rendered = escape_terminal_json(&value);
+
+        assert!(
+            !rendered.chars().any(is_terminal_control),
+            "should not pass raw control characters through: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("\\u007F")
+                && rendered.contains("\\u009B")
+                && rendered.contains("\\u202E"),
+            "should write the non-C0 controls as JSON escapes: {rendered:?}"
+        );
+        let reparsed: serde_json::Value =
+            serde_json::from_str(&rendered).expect("should still parse as JSON");
+        assert_eq!(reparsed, value, "should round-trip to the same value");
     }
 
     #[test]
