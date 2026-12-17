@@ -36,6 +36,7 @@ use edgezero_core::error::EdgeError;
 use edgezero_core::outbound::{
     OutboundCachePolicy, OutboundRequest, OutboundResponse, OutboundScopeOwner, ResponseDecoding,
 };
+use edgezero_core::{ContentEncoding, PassthroughReason, classify_content_encoding};
 use error_stack::{Report, ResultExt};
 use futures::StreamExt as _;
 use http::{HeaderValue, Method, Request, Response, StatusCode, Uri, header};
@@ -723,12 +724,12 @@ async fn process_response_streaming_async<W: Write>(
     integration_registry: &IntegrationRegistry,
 ) -> Result<(), Report<TrustedServerError>> {
     log::debug!(
-        "process_response_streaming_async: content_type={}, content_encoding={}",
+        "process_response_streaming_async: content_type={}, input_compression={:?}",
         params.content_type,
-        params.content_encoding
+        params.input_compression
     );
 
-    let input_compression = Compression::from_content_encoding(&params.content_encoding);
+    let input_compression = params.input_compression;
     // A template-cache response is always identity bytes. Decode during the transform instead of
     // recompressing and immediately decoding the entire buffered result afterwards.
     let output_compression = if params.template_cache_key.is_some() {
@@ -1558,8 +1559,8 @@ pub(crate) enum ResponseRoute {
     /// `2xx` non-processable content (images, fonts, video), not `204/205`,
     /// returned unmodified via [`PublisherResponse::Buffered`].
     PassThrough,
-    /// Processable content with supported encoding.
-    Stream,
+    /// Processable content and its single, validated input coding.
+    Stream(Compression),
     /// Response returned unmodified via [`PublisherResponse::Buffered`].
     BufferedUnmodified,
 }
@@ -1571,7 +1572,7 @@ pub(crate) enum ResponseRoute {
 pub(crate) fn classify_response_route(
     status: StatusCode,
     content_type: &str,
-    content_encoding: &str,
+    content_encoding: &ContentEncoding,
     request_host: &str,
 ) -> ResponseRoute {
     if status == StatusCode::NO_CONTENT || status == StatusCode::RESET_CONTENT {
@@ -1591,11 +1592,13 @@ pub(crate) fn classify_response_route(
         return ResponseRoute::BufferedUnmodified;
     }
 
-    if !is_supported_content_encoding(content_encoding) {
-        return ResponseRoute::BufferedUnmodified;
+    match content_encoding {
+        ContentEncoding::Identity => ResponseRoute::Stream(Compression::None),
+        ContentEncoding::Gzip => ResponseRoute::Stream(Compression::Gzip),
+        ContentEncoding::Deflate => ResponseRoute::Stream(Compression::Deflate),
+        ContentEncoding::Brotli => ResponseRoute::Stream(Compression::Brotli),
+        ContentEncoding::Passthrough(_) => ResponseRoute::BufferedUnmodified,
     }
-
-    ResponseRoute::Stream
 }
 
 fn response_cache_control_is_private_or_no_store(response: &Response<EdgeBody>) -> bool {
@@ -1650,7 +1653,7 @@ pub struct OwnedProcessResponseParams {
     pub(crate) seam_ad_slots: Option<String>,
     /// Origin policy headers to store with the template and replay on a hit.
     pub(crate) policy_headers: Vec<(String, String)>,
-    pub(crate) content_encoding: String,
+    pub(crate) input_compression: Compression,
     pub(crate) origin_host: String,
     pub(crate) origin_url: String,
     pub(crate) request_host: String,
@@ -2178,7 +2181,7 @@ fn build_template_assembly_params(
         template_cache_key: None,
         seam_ad_slots: None,
         policy_headers: Vec::new(),
-        content_encoding: entry.metadata.content_encoding.clone(),
+        input_compression: Compression::None,
         origin_host: String::new(),
         origin_url: settings.publisher.origin_url.clone(),
         request_host: request_host.to_string(),
@@ -2694,7 +2697,7 @@ pub async fn publisher_response_into_streaming_response(
             });
             let max_body_bytes = params.max_input_bytes(&settings);
             let stream = async_stream::try_stream! {
-                let compression = Compression::from_content_encoding(&params.content_encoding);
+                let compression = params.input_compression;
                 let mut decoder = BodyStreamDecoder::new(compression, max_body_bytes);
                 let mut encoder = BodyStreamEncoder::new(compression);
                 let mut source = BodyChunkSource::new(body)
@@ -3201,7 +3204,7 @@ pub async fn stream_publisher_body_async<W: Write>(
         }
     };
 
-    let input_compression = Compression::from_content_encoding(&params.content_encoding);
+    let input_compression = params.input_compression;
     let output_compression = if params.template_cache_key.is_some() {
         Compression::None
     } else {
@@ -5624,13 +5627,9 @@ pub async fn handle_publisher_request(
 
     let status = response.status();
 
-    let content_encoding = response
-        .headers()
-        .get(header::CONTENT_ENCODING)
-        .map(|h| h.to_str().unwrap_or_default())
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
+    // A coding stack can span multiple fields. Decoding just the first layer
+    // would feed still-encoded bytes to the rewriter, even on a template bypass.
+    let content_encoding = classify_content_encoding(response.headers());
     // Rewriting changes the body's length, so a range-associated body no longer
     // matches the origin's `Content-Range` once processed. Relay it unmodified.
     let range_associated_bypass = range_associated_html_bypass
@@ -5641,7 +5640,7 @@ pub async fn handle_publisher_request(
         classify_response_route(status, &content_type, &content_encoding, request_host)
     };
     if async_html_finish_present
-        && route == ResponseRoute::Stream
+        && matches!(route, ResponseRoute::Stream(_))
         && is_html_content_type(&content_type)
         && response_carries_body(&request_method, status)
     {
@@ -5687,7 +5686,7 @@ pub async fn handle_publisher_request(
                     content_type,
                     status,
                 );
-            } else if !is_supported_content_encoding(&content_encoding) {
+            } else if matches!(content_encoding, ContentEncoding::Passthrough(_)) {
                 log::warn!("Unsupported Content-Encoding; returning response unmodified");
             } else {
                 log::debug!(
@@ -5719,11 +5718,9 @@ pub async fn handle_publisher_request(
             }
             PublisherResponse::Buffered(response)
         }
-        ResponseRoute::Stream => {
+        ResponseRoute::Stream(input_compression) => {
             log::debug!(
-                "Streaming response - Content-Type: {}, Content-Encoding: {}",
-                content_type,
-                content_encoding
+                "Streaming response - Content-Type: {content_type}, input compression: {input_compression:?}"
             );
 
             let body = std::mem::replace(response.body_mut(), EdgeBody::empty());
@@ -5759,7 +5756,7 @@ pub async fn handle_publisher_request(
                     template_cache_key,
                     seam_ad_slots,
                     policy_headers,
-                    content_encoding,
+                    input_compression,
                     origin_host,
                     origin_url: settings.publisher.origin_url.clone(),
                     request_host: request_host.to_string(),
@@ -7074,17 +7071,13 @@ fn template_cache_ttl(
     {
         return Err(TemplateCacheBypassReason::NotHtml);
     }
-    let content_encoding =
-        single_representation_header_value(response_headers, header::CONTENT_ENCODING)?
-            .map_or_else(
-                || "identity".to_string(),
-                |value| value.trim().to_ascii_lowercase(),
-            );
-    if content_encoding.is_empty() {
-        return Err(TemplateCacheBypassReason::MalformedRepresentationHeaders);
-    }
-    if !is_supported_content_encoding(&content_encoding) {
-        return Err(TemplateCacheBypassReason::UnsupportedContentEncoding);
+    if let ContentEncoding::Passthrough(reason) = classify_content_encoding(response_headers) {
+        return Err(match reason {
+            PassthroughReason::Unsupported(_) => {
+                TemplateCacheBypassReason::UnsupportedContentEncoding
+            }
+            _ => TemplateCacheBypassReason::MalformedRepresentationHeaders,
+        });
     }
     replayable_policy_headers(response_headers)?;
     origin_shared_ttl(response_headers, policy.max_age)
@@ -7196,15 +7189,6 @@ fn is_html_content_type(content_type: &str) -> bool {
 
 fn content_type_contains_ascii_case_insensitive(content_type: &str, needle: &str) -> bool {
     content_type.to_ascii_lowercase().contains(needle)
-}
-
-/// Whether the `Content-Encoding` is one the streaming pipeline can handle.
-///
-/// Unsupported encodings (e.g. `zstd` from a misbehaving origin) bypass the
-/// rewrite pipeline entirely and are returned unchanged. Processing such bodies
-/// as identity-encoded would produce garbled output.
-fn is_supported_content_encoding(encoding: &str) -> bool {
-    matches!(encoding, "" | "identity" | "gzip" | "deflate" | "br")
 }
 
 /// Canonical URL path of the SPA re-auction endpoint.
@@ -9603,7 +9587,7 @@ mod tests {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            content_encoding: content_encoding.to_owned(),
+            input_compression: Compression::from_content_encoding(content_encoding),
             origin_host: settings.publisher.origin_host(),
             origin_url: settings.publisher.origin_url.clone(),
             request_host: settings.publisher.domain.clone(),
@@ -13669,47 +13653,82 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn an_unsupported_origin_encoding_bypasses_template_cache_without_relabeling_the_body()
-         {
-            let stub = PublisherUpstream::new();
-            let cache = Arc::new(MemoryTemplateCache::default());
-            let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(&stub, Arc::clone(&cache));
-            let wire_body = b"opaque-zstd-wire-bytes".to_vec();
-            stub.queue_origin(
-                200,
-                wire_body.clone(),
-                vec![
-                    ("content-type", "text/html; charset=utf-8"),
-                    ("content-encoding", "zstd"),
-                    ("cache-control", "public, max-age=300"),
-                ],
-            );
+        async fn opaque_origin_codings_preserve_fields_and_bytes_without_template_storage() {
+            let gzip = gzip_encode(b"<html><head></head><body>article</body></html>");
+            let stacked = gzip_encode(&gzip);
+            for (fields, wire) in [
+                (&["gzip", "gzip"][..], stacked.as_slice()),
+                (&["gzip, gzip"], &stacked),
+                (&["identity", "gzip"], &gzip),
+                (&["gzip", "br"], &brotli_encode(&gzip)),
+                (&["gzip,"], &gzip),
+                (&[""], &gzip),
+                (&["\u{80}"], &gzip),
+                (&["zstd"], b"opaque-zstd-wire-bytes"),
+            ] {
+                for mode in ["inline", "esi"] {
+                    for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+                        let stub = PublisherUpstream::new();
+                        let cache = Arc::new(MemoryTemplateCache::default());
+                        let settings = Arc::new(settings_with_mode(mode));
+                        let services = services(&stub, Arc::clone(&cache));
+                        let length = wire.len().to_string();
+                        let mut reply = ScriptedReply::status(StatusCode::OK)
+                            .header("content-type", "text/html")
+                            .header("cache-control", "public, max-age=300")
+                            .header("content-length", &length);
+                        for field in fields {
+                            reply = reply.header("content-encoding", field);
+                        }
+                        let polls = Arc::new(AtomicUsize::new(0));
+                        stub.queue_origin_reply(
+                            reply.counting_body_polls(&polls).chunks(
+                                wire.chunks(11).map(bytes::Bytes::copy_from_slice).collect(),
+                            ),
+                        );
 
-            let response = run(&settings, &services, navigation_request()).await;
-            assert_eq!(
-                response
-                    .headers()
-                    .get(header::CONTENT_ENCODING)
-                    .and_then(|value| value.to_str().ok()),
-                Some("zstd"),
-                "the pass-through bytes must keep the origin's representation label"
-            );
-            assert_eq!(
-                response
-                    .headers()
-                    .get(HEADER_X_TS_TEMPLATE_CACHE)
-                    .and_then(|value| value.to_str().ok()),
-                Some("bypass-response")
-            );
-            assert_eq!(body_of(response).await, wire_body);
-            assert!(
-                cache
-                    .entries
-                    .lock()
-                    .expect("should lock entries")
-                    .is_empty()
-            );
+                        let response =
+                            run_via(&settings, &services, navigation_request(), finalizer).await;
+                        let headers = response.headers();
+                        assert_eq!(
+                            headers.get(header::CONTENT_LENGTH),
+                            Some(&HeaderValue::from(wire.len() as u64)),
+                            "{fields:?}: should preserve encoded framing"
+                        );
+                        assert!(
+                            headers
+                                .get_all(header::CONTENT_ENCODING)
+                                .iter()
+                                .map(HeaderValue::as_bytes)
+                                .eq(fields.iter().map(|s| s.as_bytes())),
+                            "{fields:?}: should retain every coding in order"
+                        );
+                        assert!(!headers.contains_key(HEADER_X_COMPRESS_HINT));
+                        if mode == "esi" {
+                            assert_eq!(headers[HEADER_X_TS_TEMPLATE_CACHE], "bypass-response");
+                        }
+                        if matches!(finalizer, Finalizer::Streaming) {
+                            assert_eq!(
+                                polls.load(Ordering::Relaxed),
+                                0,
+                                "should not poll the origin before delivery"
+                            );
+                        }
+                        assert_eq!(
+                            body_of(response).await,
+                            wire,
+                            "{fields:?}: should relay the untouched origin bytes"
+                        );
+                        assert!(
+                            cache
+                                .entries
+                                .lock()
+                                .expect("should lock entries")
+                                .is_empty()
+                        );
+                    }
+                }
+            }
         }
 
         #[tokio::test]
@@ -21227,21 +21246,28 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     }
 
     #[test]
-    fn supported_content_encoding_classifies_coding_names() {
+    fn only_a_single_supported_origin_coding_selects_a_decoder() {
         for (encoding, expected) in [
-            ("", true),
-            ("identity", true),
-            ("gzip", true),
-            ("deflate", true),
-            ("br", true),
-            ("zstd", false),
-            ("compress", false),
-            ("snappy", false),
+            ("identity", ResponseRoute::Stream(Compression::None)),
+            (" GZip ", ResponseRoute::Stream(Compression::Gzip)),
+            ("deflate", ResponseRoute::Stream(Compression::Deflate)),
+            ("br", ResponseRoute::Stream(Compression::Brotli)),
+            ("zstd", ResponseRoute::BufferedUnmodified),
+            ("compress", ResponseRoute::BufferedUnmodified),
+            ("snappy", ResponseRoute::BufferedUnmodified),
+            ("", ResponseRoute::BufferedUnmodified),
         ] {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
             assert_eq!(
-                is_supported_content_encoding(encoding),
+                classify_response_route(
+                    StatusCode::OK,
+                    "text/html",
+                    &classify_content_encoding(&headers),
+                    "example.com"
+                ),
                 expected,
-                "{encoding:?}: should recognize only handled content encodings"
+                "{encoding:?}"
             );
         }
     }
@@ -21593,122 +21619,109 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     }
 
     #[test]
-    fn unsupported_encoding_response_is_returned_unmodified() {
-        assert_eq!(
-            classify_response_route(
-                StatusCode::OK,
-                "text/html; charset=utf-8",
-                "zstd",
-                "example.com"
-            ),
-            ResponseRoute::BufferedUnmodified,
-        );
-    }
-
-    #[test]
     fn response_route_depends_on_status_media_encoding_and_host() {
         for (status, content_type, encoding, host, expected) in [
             (
                 StatusCode::OK,
                 "text/html; charset=utf-8",
-                "gzip",
+                ContentEncoding::Gzip,
                 "example.com",
-                ResponseRoute::Stream,
+                ResponseRoute::Stream(Compression::Gzip),
             ),
             (
                 StatusCode::OK,
                 "Text/HTML; Charset=utf-8",
-                "gzip",
+                ContentEncoding::Gzip,
                 "example.com",
-                ResponseRoute::Stream,
+                ResponseRoute::Stream(Compression::Gzip),
             ),
             (
                 StatusCode::OK,
                 "application/json",
-                "gzip",
+                ContentEncoding::Gzip,
                 "example.com",
-                ResponseRoute::Stream,
+                ResponseRoute::Stream(Compression::Gzip),
             ),
             (
                 StatusCode::OK,
                 "text/html",
-                "zstd",
+                ContentEncoding::Passthrough(PassthroughReason::Unsupported("zstd".into())),
                 "example.com",
                 ResponseRoute::BufferedUnmodified,
             ),
             (
                 StatusCode::OK,
                 "image/png",
-                "",
+                ContentEncoding::Identity,
                 "example.com",
                 ResponseRoute::PassThrough,
             ),
             (
                 StatusCode::NOT_FOUND,
                 "image/png",
-                "",
+                ContentEncoding::Identity,
                 "example.com",
                 ResponseRoute::BufferedUnmodified,
             ),
             (
                 StatusCode::NO_CONTENT,
                 "image/png",
-                "",
+                ContentEncoding::Identity,
                 "example.com",
                 ResponseRoute::BufferedUnmodified,
             ),
             (
                 StatusCode::RESET_CONTENT,
                 "image/png",
-                "",
+                ContentEncoding::Identity,
                 "example.com",
                 ResponseRoute::BufferedUnmodified,
             ),
             (
                 StatusCode::NO_CONTENT,
                 "text/html; charset=utf-8",
-                "gzip",
+                ContentEncoding::Gzip,
                 "example.com",
                 ResponseRoute::BufferedUnmodified,
             ),
             (
                 StatusCode::RESET_CONTENT,
                 "application/json",
-                "",
+                ContentEncoding::Identity,
                 "example.com",
                 ResponseRoute::BufferedUnmodified,
             ),
             (
                 StatusCode::NOT_FOUND,
                 "text/html; charset=utf-8",
-                "gzip",
+                ContentEncoding::Gzip,
                 "example.com",
-                ResponseRoute::Stream,
+                ResponseRoute::Stream(Compression::Gzip),
             ),
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "application/json",
-                "gzip",
+                ContentEncoding::Gzip,
                 "example.com",
-                ResponseRoute::Stream,
+                ResponseRoute::Stream(Compression::Gzip),
             ),
             (
                 StatusCode::OK,
                 "image/png",
-                "",
+                ContentEncoding::Identity,
                 "",
                 ResponseRoute::PassThrough,
             ),
             (
                 StatusCode::OK,
                 "text/html",
-                "gzip",
+                ContentEncoding::Gzip,
                 "",
                 ResponseRoute::BufferedUnmodified,
             ),
         ] {
             assert_eq!(
-                classify_response_route(status, content_type, encoding, host),
+                classify_response_route(status, content_type, &encoding, host),
                 expected,
                 "{status}, {content_type}, encoding {encoding:?}, host {host:?}: should select the expected response path"
             );
@@ -22238,7 +22251,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            content_encoding: String::new(),
+            input_compression: Compression::None,
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -22453,7 +22466,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            content_encoding: content_encoding.to_string(),
+            input_compression: Compression::from_content_encoding(content_encoding),
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -22585,7 +22598,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            content_encoding: String::new(),
+            input_compression: Compression::None,
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -22663,7 +22676,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            content_encoding: "gzip".to_string(),
+            input_compression: Compression::Gzip,
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -22747,7 +22760,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            content_encoding: String::new(),
+            input_compression: Compression::None,
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -22824,7 +22837,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            content_encoding: content_encoding.to_string(),
+            input_compression: Compression::from_content_encoding(content_encoding),
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -24030,14 +24043,22 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
 
     #[tokio::test]
     async fn html_finalization_handles_eligible_and_excluded_responses() {
-        for (method, status, content_type, encoding) in [
-            (Method::GET, 200, "text/html", ""),
-            (Method::HEAD, 200, "text/html", ""),
-            (Method::GET, 204, "text/html", ""),
-            (Method::GET, 205, "text/html", ""),
-            (Method::GET, 304, "text/html", ""),
-            (Method::GET, 200, "text/plain", ""),
-            (Method::GET, 200, "text/html", "example-unsupported"),
+        for (method, status, content_type, encoding, expected_calls) in [
+            (Method::GET, 200, "text/html", None, 1),
+            (Method::GET, 200, "text/html", Some("identity"), 1),
+            (Method::GET, 200, "text/html", Some(""), 0),
+            (Method::HEAD, 200, "text/html", None, 0),
+            (Method::GET, 204, "text/html", None, 0),
+            (Method::GET, 205, "text/html", None, 0),
+            (Method::GET, 304, "text/html", None, 0),
+            (Method::GET, 200, "text/plain", None, 0),
+            (
+                Method::GET,
+                200,
+                "text/html",
+                Some("example-unsupported"),
+                0,
+            ),
         ] {
             let settings = Arc::new(crate::publisher::allow_eof_test_settings(
                 create_test_settings(),
@@ -24047,14 +24068,11 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 CountingTerminalFactory(Arc::clone(&calls)),
             )]);
             let http = PublisherUpstream::new();
-            http.queue_origin(
-                status,
-                b"Example body".to_vec(),
-                vec![
-                    ("content-type", content_type),
-                    ("content-encoding", encoding),
-                ],
-            );
+            let mut headers = vec![("content-type", content_type)];
+            if let Some(encoding) = encoding {
+                headers.push(("content-encoding", encoding));
+            }
+            http.queue_origin(status, b"Example body".to_vec(), headers);
             let services = http.services();
             let orchestrator = Arc::new(
                 crate::auction::build_orchestrator(&settings)
@@ -24102,14 +24120,10 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 .into_bytes_bounded(1024 * 1024)
                 .await
                 .expect("should drain excluded output");
-            let eligible = method == Method::GET
-                && status == 200
-                && content_type == "text/html"
-                && encoding.is_empty();
             assert_eq!(
                 calls.load(Ordering::SeqCst),
-                usize::from(eligible),
-                "should invoke only eligible callbacks: method={method}, status={status}, type={content_type}, encoding={encoding}"
+                expected_calls,
+                "should invoke only eligible callbacks: method={method}, status={status}, type={content_type}, encoding={encoding:?}"
             );
         }
     }
@@ -24835,7 +24849,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            content_encoding: content_encoding.to_string(),
+            input_compression: Compression::from_content_encoding(content_encoding),
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -25455,7 +25469,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 template_cache_key: None,
                 seam_ad_slots: None,
                 policy_headers: Vec::new(),
-                content_encoding: String::new(),
+                input_compression: Compression::None,
                 origin_host: "origin.example.com".to_string(),
                 origin_url: "https://origin.example.com".to_string(),
                 request_host: "proxy.example.com".to_string(),
@@ -25621,7 +25635,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            content_encoding: "gzip".to_string(),
+            input_compression: Compression::Gzip,
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -25706,7 +25720,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            content_encoding: String::new(),
+            input_compression: Compression::None,
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -25775,7 +25789,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            content_encoding: "gzip".to_string(),
+            input_compression: Compression::Gzip,
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -25842,10 +25856,10 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             classify_response_route(
                 StatusCode::OK,
                 "text/html; charset=utf-8",
-                "",
+                &ContentEncoding::Identity,
                 "proxy.example.com",
             ),
-            ResponseRoute::Stream,
+            ResponseRoute::Stream(Compression::None),
             "HTML with stream processors must route to Stream"
         );
 
@@ -25861,7 +25875,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            content_encoding: String::new(),
+            input_compression: Compression::None,
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
@@ -25933,7 +25947,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             template_cache_key: None,
             seam_ad_slots: None,
             policy_headers: Vec::new(),
-            content_encoding: String::new(),
+            input_compression: Compression::None,
             origin_host: "origin.example.com".to_string(),
             origin_url: "https://origin.example.com".to_string(),
             request_host: "proxy.example.com".to_string(),
