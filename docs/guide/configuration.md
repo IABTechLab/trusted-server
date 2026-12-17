@@ -991,12 +991,14 @@ load writes the row. A navigation with nothing else to write does not read the
 row just to refresh them, so they can lag a reader's latest choice until the
 next write, and a legacy row still over the size cap keeps its strings until a
 write trims it; while `[consent].check_expiration` is on, a stored TC string older
-than `[consent].max_consent_age_days` counts as refused. Without
-`tcf_vendor_id`, a partner's vendor gate (in batch sync as elsewhere) is only
-the vendor of any identity provider that claims its source, enabled or
-disabled, or of a known provider kind whose default sources include it (for
-example vendor 91 for `criteo.com`); identify and egress also require the
-EID-persistence purposes. `ts config validate`, `push` and `diff` warn about each partner that sets none, unless such a provider
+than `[consent].max_consent_age_days` counts as refused. When the row stored
+both a TC string and a GPP string with an EU TCF section, a refusal in either
+one counts. Without `tcf_vendor_id`, a partner's vendor gate in batch sync,
+identify and egress is only the vendor of any identity provider that claims
+its source, enabled or disabled, or of a known provider kind whose default
+sources include it (for example vendor 91 for `criteo.com`); identify and
+egress also require the EID-persistence purposes. Pull sync checks only the
+partner's own `tcf_vendor_id`, so without it no vendor gates the pull. `ts config validate`, `push` and `diff` warn about each partner that sets none, unless such a provider
 vendor already gates its source and it does not run pull sync, its source is
 withheld wherever GDPR applies, or it is a SharedID source (`pubcid.org` or
 `sharedid.org`), which has no vendor. An older Trusted Server rejects a config that

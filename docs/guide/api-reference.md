@@ -535,8 +535,9 @@ request on this path is proxied to the publisher origin.
   writes the entry, never cleared by a request without consent cookies. While
   `[consent].check_expiration` is on (the default), a stored TC string older
   than `[consent].max_consent_age_days` counts as refused, as it does on a
-  request. An entry stored without either string is
-  not gated.
+  request. When the entry stored both a TC string and a GPP string with an EU
+  TCF section, a refusal in either one counts. An entry stored without either
+  string is not gated.
 - If a KV infrastructure failure occurs, every valid mapping in the failing
   group and each unprocessed valid group is rejected as `kv_unavailable`; no
   later group is updated. Already processed groups keep their outcomes, and
