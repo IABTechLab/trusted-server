@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (consent):** On Cloudflare, a `cf-ipcountry` value outside the pinned EdgeZero ISO-assigned country catalogue, such as `T1` (Tor) or `XK`, now gives no geo and the `Unknown` jurisdiction instead of `NonRegulated`, as on Fastly and Axum (#1824). Without a consent signal that permits it, such a request gets no server-side auction. `X-Geo-Info-Available` and the trace page's country apply the same check, so they no longer report geo for these values.
+
 ## [1.1.0] - 2026-12-17
 
 ### Added
