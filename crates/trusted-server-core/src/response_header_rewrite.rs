@@ -20,6 +20,10 @@
 //!   permitted. Host changes cannot authorize nonce-less inline inserts; that
 //!   is out of scope here.
 //!
+//! The HTML rewriter applies the same rules to the page-body counterparts,
+//! `<meta http-equiv="refresh">` and `<meta http-equiv="Content-Security-Policy">`
+//! (and `-Report-Only`), through [`rewrite_origin_urls_in_meta`].
+//!
 //! Each response's own header values are rewritten, so per-page policies are
 //! preserved. Operator `[response_headers]` overrides are applied later and
 //! still take precedence.
@@ -262,6 +266,31 @@ pub(crate) fn rewrite_origin_urls_in_headers(
     for name in CSP_HEADERS {
         rewrite_header_values(headers, name, |value| rewrite_csp(value, rewrite));
     }
+}
+
+/// Rewrite the `content` of a `<meta http-equiv>` tag that mirrors a response
+/// header, with the same rules as that header.
+///
+/// Covers `refresh`, `Content-Security-Policy`, and
+/// `Content-Security-Policy-Report-Only`, matched case-insensitively. Returns
+/// [`None`] for any other `http-equiv` value or when nothing changes.
+pub(crate) fn rewrite_origin_urls_in_meta(
+    http_equiv: &str,
+    content: &str,
+    rewrite: &OriginHeaderRewrite<'_>,
+) -> Option<String> {
+    if !rewrite.is_active() {
+        return None;
+    }
+    let http_equiv = http_equiv.trim();
+    if http_equiv.eq_ignore_ascii_case(header::REFRESH.as_str()) {
+        return rewrite_refresh(content, rewrite);
+    }
+    CSP_HEADERS
+        .iter()
+        .any(|name| http_equiv.eq_ignore_ascii_case(name.as_str()))
+        .then(|| rewrite_csp(content, rewrite))
+        .flatten()
 }
 
 fn rewrite_header_values(
@@ -594,6 +623,42 @@ mod tests {
 
     fn single(name: &HeaderName, value: &str) -> String {
         rewritten(name, &[value]).remove(0)
+    }
+
+    #[test]
+    fn meta_tags_follow_their_header_rules() {
+        assert_eq!(
+            rewrite_origin_urls_in_meta(
+                " REFRESH ",
+                "0; url=https://origin.example.com/next",
+                &REWRITE
+            ),
+            Some("0; url=https://www.example.com/next".to_string()),
+            "should rewrite a refresh meta target"
+        );
+        assert_eq!(
+            rewrite_origin_urls_in_meta(
+                "refresh",
+                "0; url=https://origin.example.com/current?page=1",
+                &REWRITE
+            ),
+            None,
+            "should keep a scheme-change refresh to the current request"
+        );
+        assert_eq!(
+            rewrite_origin_urls_in_meta(
+                "Content-Security-Policy-Report-Only",
+                "img-src https://origin.example.com",
+                &REWRITE
+            ),
+            Some("img-src https://origin.example.com https://www.example.com".to_string()),
+            "should add a serving-host source to a meta policy"
+        );
+        assert_eq!(
+            rewrite_origin_urls_in_meta("location", "https://origin.example.com/", &REWRITE),
+            None,
+            "should ignore http-equiv values that are not refresh or CSP"
+        );
     }
 
     #[test]
