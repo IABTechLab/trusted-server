@@ -36,6 +36,8 @@ import { getActiveTraceCollector, prepareTraceAuctionRequest } from '../../trace
 import { createTracePending, type TracePendingHandle } from '../../trace/pending';
 
 import { installEcRouteClient, validEcRoute } from './ec_route';
+import { usGppRefusal } from './gpp_opt_out';
+import { createGppReader } from './gpp_reader';
 import { installSharedIdHashReporter } from './sharedid_hash';
 import { mergeIdentityMirror, readMirror, type MirrorEid } from './identity';
 import { deduplicateBidderEids, deduplicatePbsEids } from './identity_dedup';
@@ -1950,6 +1952,21 @@ function prebidIdsOptedOut(): boolean {
 }
 
 /**
+ * Whether the latest ready GPP reading holds a governing US refusal, decided
+ * when that reading arrived. Set when the integration installs.
+ */
+let gppRefused = false;
+
+/**
+ * Whether the browser withholds Prebid EIDs from `/auction` and `ts-eids`:
+ * Prebid's ID opt-out marker, or a governing GPP US refusal in the latest ready
+ * reading. Unresolved GPP consent withholds nothing; the server decides.
+ */
+function prebidIdsWithheld(): boolean {
+  return prebidIdsOptedOut() || gppRefused;
+}
+
+/**
  * Collects the EIDs to forward to `/auction` and the `ts-eids` cookie.
  *
  * User ID Module EIDs come first, and sources found only in
@@ -2409,6 +2426,16 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
   // copy it into the cookie in both modes (SID-2).
   syncPubcidOptOut();
   document.addEventListener('visibilitychange', syncPubcidOptOut);
+  gppRefused = false;
+  const reader = createGppReader(window);
+  reader.onConsent((consent) => {
+    // Decide inside the CMP callback: the CMP may keep editing the
+    // parsedSections object it handed over while it reports not ready.
+    gppRefused = usGppRefusal(consent);
+    // ts-eids rides on every same-origin request, so a refusal withdraws it
+    // now rather than at the next auction.
+    if (gppRefused) clearPrebidEidsCookie();
+  });
   const hashPath = validEcRoute(injected?.sharedIdHashRoute, window.location);
   const hashReporter =
     hashPath && typeof window.fetch === 'function'
@@ -2422,8 +2449,12 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
   const ecRoutePath = validEcRoute(injected?.ecRoute, window.location);
   const ecRoute =
     ecRoutePath && typeof window.fetch === 'function'
-      ? installEcRouteClient(ecRoutePath, syncPubcidOptOut, hashReporter?.refresh)
+      ? installEcRouteClient(ecRoutePath, reader, syncPubcidOptOut, hashReporter?.refresh)
       : undefined;
+  // The EC route starts the reader where it started its own capture before,
+  // after subscribing, so it still sees every startup reading in order.
+  // Without one, start it here.
+  reader.start();
 
   if (injected?.mode === 'identity') {
     // Native User ID modules enrich after the request hook. Normalize the
@@ -2592,7 +2623,7 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
       log.debug('[tsjs-prebid] buildRequests', { count: validBidRequests.length });
       const requestScopedBidRequests = [...validBidRequests];
       const hasUserIdApi = typeof pbjs.getUserIdsAsEids === 'function';
-      const optedOut = prebidIdsOptedOut();
+      const optedOut = prebidIdsWithheld();
       const auctionEids = optedOut ? undefined : collectAuctionEids();
       if (optedOut || (hasUserIdApi && !auctionEids)) {
         clearPrebidEidsCookie();
@@ -3278,7 +3309,7 @@ function syncPrebidEidsCookie(identityCapture = false): void {
     if (!identityCapture || currentValue() !== undefined) clearPrebidEidsCookie();
   };
   try {
-    const eids = prebidIdsOptedOut() ? undefined : collectAuctionEids(identityCapture);
+    const eids = prebidIdsWithheld() ? undefined : collectAuctionEids(identityCapture);
     const payload = eids ? fitAuctionEidsToCookie(eids) : undefined;
     if (!payload) {
       clearStale();
