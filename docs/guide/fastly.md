@@ -158,8 +158,12 @@ if (!req.backend.is_shield) {
 ```
 
 Replace `F_Trusted_Server` with the VCL name of the backend that reaches the
-Trusted Server Compute service. Backends created in the web interface get an
-`F_` prefix.
+Trusted Server Compute service. Most backends created in the web interface, the
+API or the CLI get an `F_` prefix. If the name is another backend's, no error
+appears: Trusted Server receives no secret and falls back to the peer address.
+If requests reach Trusted Server through a director, check which name
+`req.backend` holds in `vcl_miss` and `vcl_pass` before relying on the
+comparison; the same silent fallback follows a mismatch.
 
 Attach an edge dictionary named `ts_private_config` to the fronting service and
 store the secret under the key `trusted_client_ip_secret`. Create the dictionary
@@ -186,8 +190,11 @@ Four details in that example carry weight:
 - **The final hop decides.** The secret is added in `vcl_miss` and
   `vcl_pass`, after the backend is chosen, and only for the Trusted Server
   backend. A hostname often routes some paths or readers elsewhere, such as to
-  the publisher origin; those backends receive neither the secret nor the
-  reader address. [`req.backend.is_shield`](https://www.fastly.com/documentation/reference/vcl/variables/backend-connection/req-backend-is-shield/)
+  the publisher origin; requests that reach those backends through `vcl_miss`
+  or `vcl_pass` carry neither the secret nor the reader address. A request
+  that leaves VCL without either, such as a WebSocket `upgrade`, keeps the
+  address remembered in `vcl_recv` but never receives the secret.
+  [`req.backend.is_shield`](https://www.fastly.com/documentation/reference/vcl/variables/backend-connection/req-backend-is-shield/)
   is `true` on the hop from the edge to a shield, so the secret is added once,
   where the request leaves for Compute, and the remembered address travels to
   the shield with the request.
@@ -198,7 +205,8 @@ Four details in that example carry weight:
 
 Earlier versions of this guide added the secret in `vcl_recv` when the host
 matched. On a hostname that also routes to other backends, that sends the
-secret to them as well. Replace that block with the snippets above, and rotate
+secret to them as well. Replace that block with the snippets above, repeat the
+checks in [Verify before trusting it](#verify-before-trusting-it), and rotate
 the secret in both stores if another backend could have received or logged it.
 
 Configure the identical header names and the secret-store key name in Trusted
