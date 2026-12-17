@@ -912,8 +912,10 @@ pub fn configure_http_fixture(settings: &mut crate::settings::Settings) {
 /// The Prebid integration fixture, with `SharedID` kept in `storage_type`.
 fn prebid_fixture(storage_type: &str) -> serde_json::Value {
     serde_json::json!({
-        "enabled": true, "external_bundle_url": "https://assets.example.com/prebid.js",
-        "bundle": {"modules":{"bidder":["exampleBidderBidAdapter"]}},
+        "enabled": true,
+        "external_bundle_url": "https://assets.example.com/prebid.js",
+        "external_bundle_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "external_bundle_sri": "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         "managed_user_ids":[{"name":"sharedId","storage":{"type": storage_type, "name":"_pubcid"}}]
     })
 }

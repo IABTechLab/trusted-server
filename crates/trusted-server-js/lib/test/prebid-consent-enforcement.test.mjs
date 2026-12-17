@@ -21,7 +21,12 @@ import { fileURLToPath } from 'node:url';
 import { JSDOM } from 'jsdom';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { main } from '../build-prebid-external.mjs';
+import { moduleBuildOptions } from '../build-module-options.mjs';
+import {
+  buildPublisherPrebid,
+  prebidFixtureConsentModules,
+  wrapPublisherFixture,
+} from './fixtures/publisher-prebid.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const libDir = path.resolve(__dirname, '..');
@@ -54,47 +59,32 @@ function envelopeRequests(urls) {
 let outputDirectory;
 let bundleCode;
 let shimCode;
+let coreCode;
 
 beforeAll(async () => {
   outputDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'trusted-server-prebid-consent-'));
 
-  await main([
-    '--modules-json',
-    JSON.stringify({
-      bidder: ['adfBidAdapter'],
-      userId: ['identityLinkIdSystem'],
-    }),
-    '--out',
-    outputDirectory,
+  bundleCode = await buildPublisherPrebid(outputDirectory, 'publisher-consent', [
+    ...prebidFixtureConsentModules,
+    'adfBidAdapter',
+    'identityLinkIdSystem',
   ]);
-  const manifest = JSON.parse(fs.readFileSync(path.join(outputDirectory, 'manifest.json'), 'utf8'));
-  bundleCode = fs.readFileSync(path.join(outputDirectory, manifest.filename), 'utf8');
 
   const { build } = await import('vite');
-  await build({
-    configFile: false,
-    root: libDir,
-    build: {
-      emptyOutDir: false,
-      outDir: outputDirectory,
-      assetsDir: '.',
-      sourcemap: false,
-      minify: 'esbuild',
-      rollupOptions: {
-        input: path.join(libDir, 'src', 'integrations', 'prebid', 'index.ts'),
-        output: {
-          format: 'iife',
-          dir: outputDirectory,
-          entryFileNames: 'tsjs-prebid.js',
-          inlineDynamicImports: true,
-          extend: false,
-          name: 'tsjs_prebid',
-        },
-      },
-    },
-    logLevel: 'warn',
-  });
+  for (const [name, entry] of [
+    ['prebid', 'integrations/prebid/index.ts'],
+    ['core', 'core/index.ts'],
+  ]) {
+    await build(
+      moduleBuildOptions({
+        name,
+        entryPath: path.join(libDir, 'src', entry),
+        outDir: outputDirectory,
+      })
+    );
+  }
   shimCode = fs.readFileSync(path.join(outputDirectory, 'tsjs-prebid.js'), 'utf8');
+  coreCode = fs.readFileSync(path.join(outputDirectory, 'tsjs-core.js'), 'utf8');
 }, 240_000);
 
 afterAll(() => {
@@ -219,6 +209,7 @@ async function runGdprPage(
   // script in document order.
   pageWindow.eval('window.pbjs = { que: [], cmd: [] };');
   pageWindow.__tsjs_prebid = {
+    rehostProtocolVersion: 1,
     clientSideBidders: [],
     managedUserIds: [
       {
@@ -234,7 +225,7 @@ async function runGdprPage(
     ],
   };
 
-  pageWindow.eval(bundleCode);
+  pageWindow.pbjs.yield = false;
   const publisherConfig = {
     // Resolve User IDs before the auction so one auction is enough to observe
     // whether IdentityLink ran.
@@ -243,13 +234,14 @@ async function runGdprPage(
   if (publisherConsentManagement !== undefined) {
     publisherConfig.consentManagement = publisherConsentManagement;
   }
-  pageWindow.pbjs.setConfig(publisherConfig);
+  pageWindow.pbjs.que.push(() => pageWindow.pbjs.setConfig(publisherConfig));
   if (lateCmp && queueAuction) {
     pageWindow.pbjs.que.push(() => {
       pageWindow.pbjs.requestBids({ adUnits: [], bidsBackHandler: () => {} });
     });
   }
-  pageWindow.eval(shimCode);
+  pageWindow.eval(coreCode);
+  pageWindow.eval(wrapPublisherFixture(bundleCode, shimCode));
   if (lateCmp) {
     await new Promise((resolve) => setTimeout(resolve, 25));
     pageWindow.__tcfapi = cmp;
