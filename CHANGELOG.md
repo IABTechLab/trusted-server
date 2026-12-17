@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Publish the provenance- and SBOM-attested `trusted-server-fastly.tar.gz` alongside the Fastly Wasm. Operators can verify and deploy the downloaded package unchanged (#1449).
+- Build Fastly twice on every push to `main` and every `v*` tag. The complete Wasm and deployable package must match byte for byte before signing and publication. The signed `trusted-server-fastly.wasm.rebuild-check.json` records the result (#1449).
+
 ### Changed
 
 - **Breaking (bidder-visible):** After upgrade, publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the Edge Cookie from OpenRTB `user.id` by default (#1790). Set `send_to_bidders = true` under `[ec]` to restore forwarding subject to the existing consent and EC record checks. Deploy supporting runtimes before publishing the opt-in. See [Sending the EC to bidders](docs/guide/configuration.md#sending-the-ec-to-bidders) for rollout and rollback.
