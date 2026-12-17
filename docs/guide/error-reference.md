@@ -778,7 +778,7 @@ The auction call below needs `[auction].enabled = true`. Otherwise
 
 ```bash
 # Start local server
-fastly compute serve
+fastly compute serve -C crates/trusted-server-adapter-fastly
 
 # Test the auction endpoint
 curl -X POST http://localhost:7676/auction \
@@ -795,7 +795,7 @@ curl -X POST http://localhost:7676/auction \
 ts config validate
 
 # Then check startup logs when exercising the runtime
-fastly compute serve 2>&1 | grep -i "settings"
+fastly compute serve -C crates/trusted-server-adapter-fastly 2>&1 | grep -i "settings"
 ```
 
 ---

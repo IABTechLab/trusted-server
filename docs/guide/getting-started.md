@@ -60,7 +60,7 @@ cp trusted-server.example.toml trusted-server.toml
 set -a && source .env.dev && set +a
 
 ts config push --adapter fastly --local --yes --no-diff
-fastly compute serve
+fastly compute serve -C crates/trusted-server-adapter-fastly
 ```
 
 The local manifest provides public development-only values for the starter

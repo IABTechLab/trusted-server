@@ -26,7 +26,8 @@ crates/
     lib/         # TS source, Vitest tests, esbuild pipeline
 ```
 
-Supporting files: `edgezero.toml`, `fastly.toml`,
+Supporting files: `edgezero.toml`,
+`crates/trusted-server-adapter-fastly/fastly.toml`,
 `trusted-server.example.toml`, `.env.dev`, `rust-toolchain.toml`,
 `CONTRIBUTING.md`. Operator-owned `trusted-server.toml` files are gitignored.
 
@@ -59,7 +60,7 @@ cargo build-fastly && cargo build-axum && cargo build-cloudflare
 cargo build --package trusted-server-adapter-fastly --release --target wasm32-wasip1
 
 # Run locally with Fastly simulator
-fastly compute serve
+fastly compute serve -C crates/trusted-server-adapter-fastly
 
 # Deploy to Fastly (managed path; links logical stores to the version)
 EDGEZERO_MANIFEST="<release-root>/edgezero.toml" \
@@ -351,14 +352,14 @@ IntegrationRegistration::builder(ID)
 
 ## Configuration Files
 
-| File                          | Purpose                                                                                           |
-| ----------------------------- | ------------------------------------------------------------------------------------------------- |
-| `edgezero.toml`               | EdgeZero app/platform manifest and logical stores                                                 |
-| `fastly.toml`                 | Fastly service configuration and build settings                                                   |
-| `trusted-server.example.toml` | Source-controlled Trusted Server app-config template                                              |
-| `trusted-server.toml`         | Operator-owned app config; gitignored; `ts config push` publishes it as an EdgeZero blob envelope |
-| `rust-toolchain.toml`         | Pins Rust version to 1.100.1                                                                      |
-| `.env.dev`                    | Local development environment variables                                                           |
+| File                                               | Purpose                                                                                           |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `edgezero.toml`                                    | EdgeZero app/platform manifest and logical stores                                                 |
+| `crates/trusted-server-adapter-fastly/fastly.toml` | Fastly service configuration and build settings                                                   |
+| `trusted-server.example.toml`                      | Source-controlled Trusted Server app-config template                                              |
+| `trusted-server.toml`                              | Operator-owned app config; gitignored; `ts config push` publishes it as an EdgeZero blob envelope |
+| `rust-toolchain.toml`                              | Pins Rust version to 1.100.1                                                                      |
+| `.env.dev`                                         | Local development environment variables                                                           |
 
 ---
 

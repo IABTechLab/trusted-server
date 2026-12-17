@@ -325,12 +325,16 @@ info "Seeding an isolated config store (tracked fastly.toml remains untouched)"
 # `config push --local` edits the adapter manifest. Give it a complete temporary
 # project instead of editing the tracked manifest and trying to restore it afterward:
 # a SIGKILL, machine crash, or failed restore could otherwise leave real serialized
-# credentials in a tracked file. The crates symlink keeps manifest path validation
-# pointed at this checkout without copying the workspace.
+# credentials in a tracked file. EdgeZero accepts only project-relative adapter
+# paths without symlinks and validates every adapter (Spin's check reads
+# spin.toml), so the project mirrors the manifests at their repository paths.
+WORK_FASTLY="$WORK/crates/trusted-server-adapter-fastly/fastly.toml"
+mkdir -p "$WORK/crates/trusted-server-adapter-fastly" "$WORK/crates/trusted-server-adapter-spin"
 cp "$REPO_ROOT/edgezero.toml" "$WORK/edgezero.toml"
-cp "$REPO_ROOT/fastly.toml" "$WORK/fastly.toml"
+cp "$REPO_ROOT/crates/trusted-server-adapter-fastly/fastly.toml" "$WORK_FASTLY"
+cp "$REPO_ROOT/crates/trusted-server-adapter-spin/spin.toml" "$WORK/crates/trusted-server-adapter-spin/spin.toml"
 
-python3 - "$WORK/fastly.toml" <<'PYEOF'
+python3 - "$WORK_FASTLY" <<'PYEOF'
 import sys
 
 with open(sys.argv[1], "a") as manifest:
@@ -351,7 +355,7 @@ PYEOF
 
 # EdgeZero's runtime level override: the same production-info wasm logs at debug
 # here, so the debug-only template_cache store line reaches viceroy.log.
-cat >> "$WORK/fastly.toml" <<'TOMLEOF'
+cat >> "$WORK_FASTLY" <<'TOMLEOF'
 
 [local_server.config_stores.edgezero_logging]
 format = "inline-toml"
@@ -360,7 +364,6 @@ format = "inline-toml"
 EDGEZERO__LOGGING__LEVEL = "debug"
 TOMLEOF
 
-ln -s "$REPO_ROOT/crates" "$WORK/crates"
 (cd "$WORK" && "$TS" config push --adapter fastly --local \
   --manifest "$WORK/edgezero.toml" --app-config "$WORK/app.toml" \
   --no-diff --yes >/dev/null)
@@ -370,7 +373,7 @@ info "Starting Trusted Server on :$TS_PORT"
 # cleanup would kill the wrapper and orphan viceroy. The next run would fail to bind
 # and answer from the stale server instead — with the previous mode's config and a warm
 # cache, which looks like a test result rather than a mistake.
-RUST_LOG=info viceroy serve -C "$WORK/fastly.toml" \
+RUST_LOG=info viceroy serve -C "$WORK_FASTLY" \
   --addr "127.0.0.1:$TS_PORT" "$WASM" > "$WORK/viceroy.log" 2>&1 &
 VICEROY_PID=$!
 
@@ -754,7 +757,7 @@ if [ "$MODE" = "purge" ]; then
   # auth value is the seeded secret itself. Read it back from the generated manifest so
   # this cannot drift from the seeding block above.
   ADMIN_PASSWORD=$(awk -F'"' '/^key = "handler_password"/ { found = 1; next } \
-    found && /^data = / { print $2; exit }' "$WORK/fastly.toml")
+    found && /^data = / { print $2; exit }' "$WORK_FASTLY")
   if [ -z "$ADMIN_PASSWORD" ]; then
     bad "could not read the seeded admin password from the generated manifest"
     ADMIN_PASSWORD="unreadable"

@@ -593,7 +593,7 @@ mod tests {
         }
     }
 
-    const FASTLY_CONFIG: &str = include_str!("../../../../fastly.toml");
+    const FASTLY_CONFIG: &str = include_str!("../../../trusted-server-adapter-fastly/fastly.toml");
     const VICEROY_TEMPLATE: &str = include_str!("../../fixtures/configs/viceroy-template.toml");
     const LOGICAL_SECRET_STORE_ID: &str = "trusted_server_secrets";
 
@@ -718,7 +718,7 @@ mod tests {
     #[test]
     fn local_fastly_config_defines_runtime_kv_stores() {
         let parsed: toml::Value =
-            toml::from_str(FASTLY_CONFIG).expect("should parse root fastly.toml");
+            toml::from_str(FASTLY_CONFIG).expect("should parse the Fastly adapter fastly.toml");
         let stores = &parsed["local_server"]["kv_stores"];
 
         assert!(
@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn local_fastly_config_defines_starter_secret_references() {
         let parsed: toml::Value =
-            toml::from_str(FASTLY_CONFIG).expect("should parse root fastly.toml");
+            toml::from_str(FASTLY_CONFIG).expect("should parse the Fastly adapter fastly.toml");
         let entries = parsed["local_server"]["secret_stores"][LOGICAL_SECRET_STORE_ID]
             .as_array()
             .expect("fastly.toml should define trusted_server_secrets");
