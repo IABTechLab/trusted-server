@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (bidder-visible):** After upgrade, publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the Edge Cookie from OpenRTB `user.id` by default (#1790). Set `send_to_bidders = true` under `[ec]` to restore forwarding subject to the existing consent and EC record checks. Deploy supporting runtimes before publishing the opt-in. See [Sending the EC to bidders](docs/guide/configuration.md#sending-the-ec-to-bidders) for rollout and rollback.
+
 ## [1.1.0] - 2026-12-17
 
 ### Added
@@ -38,8 +42,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `ts ec show` and `ts ec eids` (#1432), operator diagnostics that call a deployed service's `/_ts/admin/ec/{id}` and `/_ts/admin/eids` routes with the admin password from `TRUSTED_SERVER_ADMIN_PASSWORD`. `ts ec show` prints the stored identity-graph record for an EC ID and its auction EID preview; `ts ec eids` previews which configured partners would match `ts-eids` and SharedID cookie values, with the SharedID cookie named by `--shared-id-cookie`. `--json` prints the service's response unchanged; other output escapes control and invisible characters. See the [CLI guide](docs/guide/cli.md).
 
 ### Changed
-
-- **Breaking (bidder-visible):** After upgrade, publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the Edge Cookie from OpenRTB `user.id` by default (#1790). Set `send_to_bidders = true` under `[ec]` to restore forwarding subject to the existing consent and EC record checks. Deploy supporting runtimes before publishing the opt-in. See [Sending the EC to bidders](docs/guide/configuration.md#sending-the-ec-to-bidders) for rollout and rollback.
 
 - **Breaking (consent):** A request located in the US whose region is missing or unreadable now uses the strict US-state rules (`UsState("US")`) instead of the non-regulated fallback (#1705). Without a consent signal it creates no EC; a valid US GPP non-opt-out signal can permit creation, and GPC or an explicit US opt-out blocks it. See [GDPR compliance](docs/guide/gdpr-compliance.md#operational-behavior).
 - **Breaking (consent):** An explicit storage refusal now blocks EC creation for a non-regulated reader and expires a held EC there, and also withdraws a held EC when the jurisdiction is unknown (#1708). The refusals are a decoded TCF Purpose 1 refusal, GPC, a decoded GPP US opt-out and a US Privacy sale opt-out; missing signals alone still do not withdraw. The new opt-in `[consent.us_states].all_states` (default `false`) applies the US-state rules to every US reader, including those outside `privacy_states`. See [GDPR compliance](docs/guide/gdpr-compliance.md#operational-behavior).

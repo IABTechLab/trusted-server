@@ -108,7 +108,9 @@ impl UserInfo {
     /// Builds the user for an outbound auction request.
     ///
     /// This is the one place that decides whether bidders receive the EC as
-    /// `user.id`. Forwarding requires the publisher to opt in. `ec_id` must already pass [`crate::ec::EcContext::ec_allowed`],
+    /// `user.id`. Forwarding requires the publisher to opt in through
+    /// `[ec].send_to_bidders`. `ec_id` must already pass
+    /// [`crate::ec::EcContext::ec_allowed`],
     /// which under GDPR needs only TCF Purpose 1. Passing the EC to bidders is
     /// processing beyond storage, so it also needs the rule that gates partner
     /// EIDs, [`crate::consent::allows_eid_persistence`] (Purposes 1 and 4).

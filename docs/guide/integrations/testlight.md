@@ -16,9 +16,10 @@ is `false`. This development route forwards the cookie value without checking
 request consent or reading an EC record.
 
 The upstream response remains status- and header-preserving except for
-`Content-Length`, which is removed after bounded collection. Valid JSON is
-re-serialized and receives `application/json`; non-JSON bytes are returned
-unchanged without claiming a JSON content type.
+`Content-Length`, which is removed after bounded collection. A JSON object is
+re-serialized and receives `application/json`; other bodies, including JSON
+arrays and scalars, are returned unchanged without claiming a JSON content
+type.
 
 ## Script rewrite
 

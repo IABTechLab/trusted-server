@@ -1032,6 +1032,10 @@ allow the updated blob to propagate before activating the older runtime.
 Axum applies the published configuration at startup, so restart or redeploy
 to load it. Remove the key from TOML before using an older CLI or runtime
 that reads that file directly.
+
+Rolling back to a runtime without this setting can resume sending eligible
+Edge Cookies to bidders. These steps make the configuration compatible with
+the older runtime; they do not preserve the new default of withholding the EC.
 :::
 
 ### Configurable EC lifetime and sliding expiration

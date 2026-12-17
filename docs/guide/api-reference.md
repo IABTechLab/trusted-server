@@ -1553,7 +1553,8 @@ EC record checks.
 
 **Response:**
 Returns the configured endpoint's upstream status and response body. JSON
-responses are reserialized and returned as `application/json`.
+objects are reserialized and returned as `application/json`. Other response
+bodies pass through without a content-type override.
 
 **Response Headers:**
 
