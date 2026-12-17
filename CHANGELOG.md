@@ -115,6 +115,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Preserved APS renderer capabilities through the client-side `trustedServer` Prebid adapter, allowing its generated `hb_adid` to render through GAM and Prebid Universal Creative instead of producing an empty creative.
 - Upgraded to EdgeZero `v1.0.1` and its toolchain: Rust 1.100.1, Node.js 26.15.0, Fastly CLI 17.3.0, Viceroy 0.23.0, Spin 4.3.1, Wrangler 4.172.1, `worker` 0.9 and `http` 1.6 (#1801). The Cloudflare Worker moves to `compatibility_date = "2026-12-07"`.
 - **Breaking (local development):** `fastly.toml` moved to `crates/trusted-server-adapter-fastly/fastly.toml` (#1801), because EdgeZero `v1.0.1` requires each adapter manifest inside its crate for `config push --local`. Run `fastly compute serve -C crates/trusted-server-adapter-fastly` instead of `fastly compute serve` from the repository root.
+- Publisher-body Brotli coding moved from `brotli` 8 to `brotli` 9, the version EdgeZero `v1.0.1` pins, so the Wasm builds carry one Brotli stack (#1801, #1890). Its decoder is strict (RFC 7932): a publisher `br` body that uses the large-window extension (RFC 9841) now fails to decode on every adapter, as it already did on Cloudflare through EdgeZero.
 
 ### Security
 

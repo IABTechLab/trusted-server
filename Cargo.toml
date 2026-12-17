@@ -44,7 +44,7 @@ async-stream = "0.3"
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
-brotli = "8.0"
+brotli = "9.1"
 build-print = "1.0.1"
 # Exact pins on bytes, fastly and worker mirror EdgeZero's own `=` requirements;
 # move them together with the edgezero-* tag.
