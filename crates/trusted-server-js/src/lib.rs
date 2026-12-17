@@ -14,6 +14,9 @@ pub mod trace_assets;
 )]
 #[path = "../build/bundle_set.rs"]
 mod bundle_set;
+#[cfg(test)]
+#[path = "../build/node_version.rs"]
+mod node_version;
 
 pub use bundle::{
     all_module_ids, concatenate_modules, concatenated_hash, module_bundle, single_module_hash,
