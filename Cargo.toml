@@ -46,6 +46,8 @@ axum = "0.8"
 base64 = "0.22"
 brotli = "8.0"
 build-print = "1.0.1"
+# Exact pins on bytes, fastly and worker mirror EdgeZero's own `=` requirements;
+# move them together with the edgezero-* tag.
 bytes = "=1.12.2"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
 chrono = "0.4.44"
@@ -69,6 +71,7 @@ edgezero-store-celld = { git = "https://github.com/IABTechLab/edgezero", tag = "
 env_logger = "0.11"
 error-stack = "0.6"
 esi = "0.7.2"
+# Mirrors EdgeZero's exact pin; see the note on `bytes`.
 fastly = "=0.13.3"
 flate2 = "1.1"
 futures = "0.3"
@@ -129,6 +132,7 @@ validator = { version = "0.21", features = ["derive"] }
 web-time = "1"
 webpki-roots = "1"
 which = "8"
+# Mirrors EdgeZero's exact pin; see the note on `bytes`.
 worker = { version = "=0.9.0", default-features = false, features = ["http"] }
 x509-parser = "0.16"
 

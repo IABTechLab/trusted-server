@@ -1,9 +1,8 @@
 name = "trusted-server"
 main = "build/index.js"
-# Keep in sync with wrangler.toml. This date enables `cache_option_enabled`,
-# `enable_weak_ref` and `enable_request_signal` by default.
+# Keep in sync with wrangler.toml, which explains the date and the flags.
 compatibility_date = "2026-12-07"
-compatibility_flags = ["nodejs_compat"]
+compatibility_flags = ["nodejs_compat", "cache_option_overrides_cache_control"]
 # No [build] section — bundle is pre-built in CI; wrangler dev must not rebuild.
 
 [[kv_namespaces]]
