@@ -1606,6 +1606,76 @@ fn settings_with_response_headers(headers: &[(&str, &str)]) -> Settings {
     settings
 }
 
+/// Header values in field order, so a test sees each separate field.
+fn header_values<'a>(response: &'a reqwest::Response, name: &str) -> Vec<&'a str> {
+    response
+        .headers()
+        .get_all(name)
+        .iter()
+        .map(|value| {
+            value
+                .to_str()
+                .expect("should be a visible ASCII header value")
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_party_proxy_keeps_document_isolation_after_operator_headers() {
+    let operator_policy = "default-src 'self'";
+    let mut settings = settings_with_response_headers(&[
+        ("content-security-policy", operator_policy),
+        ("x-content-type-options", "sniff"),
+    ]);
+    settings.auction.rewrite_creatives = true;
+    let target = "https://cdn.example.com/creative.html";
+    let token = trusted_server_core::http_util::compute_encrypted_sha256_token(&settings, target);
+    let clock = TestClock::new();
+    let origin = ScriptedHttpClient::new(&clock);
+    origin.respond_to(
+        edgezero_core::http::Method::GET,
+        target,
+        ScriptedReply::status(edgezero_core::http::StatusCode::OK)
+            .header("content-type", "text/html")
+            .body("<html><body><p>creative</p></body></html>"),
+    );
+    // The followed proxy chain takes its deadline from the services' clock, so
+    // the services must read the scripted client's clock.
+    let router = TrustedServerApp::routes_with_settings_and_services(
+        settings,
+        nextjs_auction::services_with_outbound_client(&origin, &clock),
+    )
+    .expect("should build router with scripted services");
+    let server = TestServer::serve(router).await;
+
+    let response = send(
+        server
+            .request("GET", "/first-party/proxy")
+            .query(&[("tsurl", target), ("tstoken", token.as_str())]),
+    )
+    .await;
+
+    assert_eq!(
+        response.status().as_u16(),
+        200,
+        "should proxy the signed creative"
+    );
+    assert_eq!(origin.requests().len(), 1, "should fetch the creative once");
+    assert_eq!(
+        header_values(&response, "content-security-policy"),
+        [
+            operator_policy,
+            trusted_server_core::response_privacy::CREATIVE_DOCUMENT_SANDBOX
+        ],
+        "should keep the sandbox beside the operator policy"
+    );
+    assert_eq!(
+        header_values(&response, "x-content-type-options"),
+        ["nosniff"],
+        "should not let the operator weaken nosniff"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_skips_malformed_connection_entry_and_serves_real_status() {
     // A live config that predates validation can hold any of these. `x example`

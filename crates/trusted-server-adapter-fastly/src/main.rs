@@ -29,6 +29,7 @@ use trusted_server_core::health::{
 use trusted_server_core::integrations::RequestFilterEffects;
 use trusted_server_core::platform::ClientInfo;
 use trusted_server_core::proxy::AssetProxyCachePolicy;
+#[cfg(test)]
 use trusted_server_core::response_privacy::TerminalPrivateResponse;
 use trusted_server_core::settings::Settings;
 use trusted_server_core::trace::{TraceTerminalResponse, is_trace_path};
@@ -745,21 +746,10 @@ async fn apply_edgezero_ec_finalize(
         .await;
 }
 
-/// Restores privacy after identity finalization and request-filter effects.
+/// Restores privacy and proxied-document isolation after identity finalization
+/// and request-filter effects.
 fn apply_terminal_response_effects(response: &mut HttpResponse) {
-    let must_remain_private = response
-        .extensions()
-        .get::<TerminalPrivateResponse>()
-        .is_some();
-    if must_remain_private {
-        trusted_server_core::response_privacy::enforce_private_no_store(response);
-    }
-
-    // Final cache guards: EC finalization and request-filter effects may have
-    // added a per-user Set-Cookie or a private/no-store directive after
-    // `apply_finalize_headers` and normalized asset policy reapplication ran.
-    crate::middleware::enforce_set_cookie_cache_privacy(response);
-    crate::middleware::enforce_uncacheable_cache_privacy(response);
+    trusted_server_core::response_privacy::enforce_terminal_response_invariants(response);
 }
 
 const FALLBACK_UNAVAILABLE: &str = "unavailable";

@@ -302,7 +302,7 @@ const REBUILD_PATH = '/first-party/proxy-rebuild';
 // `allow-forms`, and the endpoint answers a form-encoded POST with the same 302
 // it gives a GET. Only ever called from a click handler: submitting outside a
 // user gesture would navigate the frame on its own.
-function submitRebuildNavigation(anchor: AnchorLike, rebuildUrl: string): boolean {
+function submitRebuildNavigation(rebuildUrl: string, target: string, relTokens: string[]): boolean {
   try {
     if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
       return false;
@@ -311,7 +311,8 @@ function submitRebuildNavigation(anchor: AnchorLike, rebuildUrl: string): boolea
     const form = document.createElement('form');
     form.method = 'POST';
     form.action = parsed.origin + parsed.pathname;
-    form.target = anchor.getAttribute('target') || '_self';
+    form.target = target;
+    if (relTokens.length > 0) form.setAttribute('rel', relTokens.join(' '));
     form.style.display = 'none';
     for (const field of ['tsclick', 'add', 'del']) {
       const value = parsed.searchParams.get(field);
@@ -332,28 +333,74 @@ function submitRebuildNavigation(anchor: AnchorLike, rebuildUrl: string): boolea
   }
 }
 
-// Send the user to the resolved URL while respecting middle clicks and targets.
-// Root-relative URLs are absolutized against the pinned trusted base first: in
-// the sandboxed srcdoc iframe there is no usable document URL for the
-// navigation APIs to resolve them against.
+const RESERVED_TARGETS = new Set(['_blank', '_self', '_parent', '_top']);
+
+// HTML matches target keywords and `rel` tokens ASCII case-insensitively.
+function asciiLower(value: string): string {
+  return value.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+// Normalize empty and reserved targets; preserve case for named browsing contexts.
+function normalizeTarget(target: string): string {
+  if (!target) return '_self';
+  const lower = asciiLower(target);
+  return RESERVED_TARGETS.has(lower) ? lower : target;
+}
+
+// Effective primary-click target: anchor `target`, else first `<base target>`, else `_self`.
+function effectiveTarget(anchor: AnchorLike): string {
+  const own = anchor.getAttribute('target');
+  if (own !== null) return normalizeTarget(own);
+  if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    const base = document.querySelector('base[target]');
+    if (base) return normalizeTarget(base.getAttribute('target') ?? '');
+  }
+  return '_self';
+}
+
+// Opener/referrer tokens for `target`. `_blank` always severs both; named
+// targets honor the anchor's `rel` (`noreferrer` implies `noopener`);
+// `_self`, `_top`, and `_parent` never open a new browsing context.
+function navigationRelTokens(anchor: AnchorLike, target: string): string[] {
+  if (target === '_blank') return ['noopener', 'noreferrer'];
+  if (target === '_self' || target === '_top' || target === '_parent') return [];
+  const rel = anchor.getAttribute('rel');
+  if (!rel) return [];
+  const tokens = new Set(rel.split(/[\t\n\f\r ]+/).map(asciiLower));
+  if (tokens.has('noreferrer')) return ['noopener', 'noreferrer'];
+  if (tokens.has('noopener')) return ['noopener'];
+  return [];
+}
+
+// Navigate to the resolved URL while honoring middle clicks, targets, and `rel`.
+// `_top`, `_parent`, and named targets go through `window.open` (never
+// `window.top.location`, which throws when blocked) inside `try/catch` so a
+// blocked navigation never falls back and navigates twice.
 function navigate(a: AnchorLike, url: string, isMiddle: boolean): void {
   const resolved = resolveSafeNavigationUrl(url);
   if (!resolved) return;
-  // An over-long recovery URL would be rejected by the platform before the
-  // handler runs, losing the click entirely. Carry it in a form body instead.
-  if (
-    !isMiddle &&
-    resolved.length > MAX_REBUILD_URL_LENGTH &&
-    resolved.includes(REBUILD_PATH) &&
-    submitRebuildNavigation(a, resolved)
-  ) {
-    return;
-  }
-  const target = a.getAttribute('target') || (isMiddle ? '_blank' : '_self');
-  if (target === '_blank' || isMiddle) {
-    window.open(resolved, target, 'noopener,noreferrer');
-  } else {
-    location.href = resolved;
+  const target = isMiddle ? '_blank' : effectiveTarget(a);
+  const relTokens = navigationRelTokens(a, target);
+  try {
+    // An over-long recovery URL would be rejected by the platform before the
+    // handler runs, losing the click entirely. Carry it in a form body instead.
+    if (
+      !isMiddle &&
+      resolved.length > MAX_REBUILD_URL_LENGTH &&
+      resolved.includes(REBUILD_PATH) &&
+      submitRebuildNavigation(resolved, target, relTokens)
+    ) {
+      return;
+    }
+    if (target === '_self') {
+      location.href = resolved;
+    } else if (relTokens.length > 0) {
+      window.open(resolved, target, relTokens.join(','));
+    } else if (!window.open(resolved, target)) {
+      log.warn('tsjs-creative:click: navigation to target was blocked', target);
+    }
+  } catch (err) {
+    log.warn('tsjs-creative:click: navigation failed', err);
   }
 }
 

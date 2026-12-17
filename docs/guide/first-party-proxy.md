@@ -89,6 +89,8 @@ GET /first-party/proxy?tsurl=https://example.com/ad.html&tstoken=signature
    - **CSS** (`text/css`) - Rewrites `url()` values, returns `text/css`
    - **Images** - Detects pixels, sets `application/octet-stream` if missing
    - **Other** - Passthrough without modification
+5. **Isolates** every response from the publisher origin with a sandbox CSP and
+   `nosniff`. See [Response Isolation](#response-isolation).
 
 **Example**:
 
@@ -685,7 +687,9 @@ Origins depending on browser UA, referrer, or client IP need migration testing.
 This profile does not promise anonymity: negotiation headers and vendor identity
 already present elsewhere in a URL may identify a reader. Creative responses
 strip upstream `Set-Cookie`, `Strict-Transport-Security`, `Clear-Site-Data`, and
-CORS grants. An identity rule does not enable CORS. A separate stricter readable
+CORS grants, and they add the sandbox `Content-Security-Policy` and
+`X-Content-Type-Options: nosniff` described in
+[Response Isolation](#response-isolation). An identity rule does not enable CORS. A separate stricter readable
 asset capability is future work under #982; it is not part of this policy.
 
 ## Error Handling
@@ -824,6 +828,37 @@ Trusted Server:
   3. Rejects if mismatch (403 Forbidden)
 ```
 
+### Response Isolation
+
+`/first-party/proxy` serves upstream responses from the publisher's own origin.
+To keep a proxied document from running with that origin's cookies, storage,
+and same-origin requests, every `/first-party/proxy` response carries two
+headers:
+
+- `Content-Security-Policy: sandbox allow-forms allow-popups allow-popups-to-escape-sandbox allow-scripts allow-top-navigation-by-user-activation`.
+  The policy has no `allow-same-origin`, so a proxied HTML, SVG, or other
+  document runs in an opaque origin, whether it is opened directly or embedded
+  by an unsandboxed frame. The tokens match the sandbox of the creative frames
+  the runtime renders. The header is appended and never replaces an upstream
+  policy; the browser enforces each policy, so an upstream policy can only
+  tighten the result. Images, scripts, stylesheets, and fonts loaded as
+  subresources ignore it.
+- `X-Content-Type-Options: nosniff`, replacing any upstream value. A proxied
+  script or stylesheet served with a wrong `Content-Type`, such as JavaScript
+  as `text/plain`, is refused by the browser.
+
+Operator `[response_headers]` and integration request filters cannot remove
+either header. They may still replace an upstream `Content-Security-Policy`.
+Integration proxies, such as Google Tag Manager, and [Asset Routes](/guide/asset-routes)
+serve publisher-approved content and do not get these headers.
+
+A proxied document therefore has the same limits as a sandboxed creative
+frame: CORS-mode subresources it loads from `/first-party/proxy` (such as
+`@font-face` fonts, module scripts, and `fetch`) fail, scripts cannot reach
+`window.top` or `window.parent`, and only a user click can navigate the top
+page. In a nested frame, a `_parent` link to a cross-origin parent that is not
+the top page is blocked.
+
 ### Content Security
 
 **Automatic Protection**:
@@ -836,7 +871,10 @@ Trusted Server:
 
 - Origin content is still served (validate trusted sources)
 - Streaming mode bypasses HTML inspection
-- Enable CSP headers for additional protection
+- Enable CSP headers for additional protection. A configured
+  `Content-Security-Policy` or `X-Content-Type-Options` in `[response_headers]`
+  cannot remove the `/first-party/proxy` sandbox or `nosniff`; see
+  [Response Isolation](#response-isolation)
 
 ## Monitoring & Debugging
 

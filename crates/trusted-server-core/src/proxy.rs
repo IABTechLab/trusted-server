@@ -42,7 +42,7 @@ use crate::outbound::{
 use crate::platform::RuntimeServices;
 use crate::proxy_policy::{CompiledProxyPolicy, ProxyChainState, ProxyDisclosureContext};
 use crate::proxy_query::{location_path_allows_identity, rewrite_ec_query};
-use crate::response_privacy::enforce_terminal_private_cache_privacy;
+use crate::response_privacy::{enforce_terminal_private_cache_privacy, isolate_creative_document};
 use crate::s3_sigv4::{self, S3Credentials};
 use crate::settings::{AssetOriginAuth, OriginQueryPolicy, ProxyAssetRoute, Settings};
 use crate::streaming_processor::{Compression, PipelineConfig, StreamProcessor, StreamingPipeline};
@@ -747,6 +747,7 @@ fn finalize_proxy_chain_response(
         for name in FIRST_PARTY_PASSTHROUGH_STRIP_HEADERS {
             response.headers_mut().remove(name);
         }
+        isolate_creative_document(&mut response);
     }
     if private {
         enforce_terminal_private_cache_privacy(&mut response);
@@ -2406,6 +2407,7 @@ mod tests {
     };
     use crate::proxy_policy::ProxyIdentityEndpoint;
     use crate::redacted::Redacted;
+    use crate::response_privacy::CREATIVE_DOCUMENT_SANDBOX;
     use crate::settings::{
         AssetImageOptimizerConfig, AssetOriginAuth, ImageOptimizerAspectRatioConfig,
         ImageOptimizerCropOffsetsConfig, ImageOptimizerProfileSet, ImageOptimizerSettings,
@@ -4597,6 +4599,272 @@ mod tests {
             None,
             "streaming passthrough must agree"
         );
+    }
+
+    fn header_values<'a>(
+        response: &'a Response<EdgeBody>,
+        name: &header::HeaderName,
+    ) -> Vec<&'a str> {
+        response
+            .headers()
+            .get_all(name)
+            .iter()
+            .map(|value| {
+                value
+                    .to_str()
+                    .expect("should be a visible ASCII header value")
+            })
+            .collect()
+    }
+
+    /// Asserts both isolation headers on a proxied creative response.
+    fn assert_creative_document_isolation(response: &Response<EdgeBody>, label: &str) {
+        assert!(
+            !CREATIVE_DOCUMENT_SANDBOX.contains("allow-same-origin"),
+            "should never grant the publisher origin to a proxied document"
+        );
+        let policies = header_values(response, &header::CONTENT_SECURITY_POLICY);
+        assert_eq!(
+            policies
+                .iter()
+                .filter(|policy| **policy == CREATIVE_DOCUMENT_SANDBOX)
+                .count(),
+            1,
+            "{label}: should carry the sandbox policy as one separate value: {policies:?}"
+        );
+        assert_eq!(
+            header_values(response, &header::X_CONTENT_TYPE_OPTIONS),
+            ["nosniff"],
+            "{label}: should carry a single nosniff"
+        );
+    }
+
+    /// Proxies one signed creative target through the handler with a scripted upstream.
+    fn proxy_creative_with_replies(
+        replies: Vec<(&str, ScriptedReply)>,
+    ) -> (ScriptedHttpClient, Response<EdgeBody>) {
+        let settings = create_test_settings();
+        let (_clock, client, services) = scripted_services();
+        let target = replies
+            .first()
+            .map(|(url, _)| (*url).to_owned())
+            .expect("should script at least one reply");
+        for (url, reply) in replies {
+            client.respond_to(Method::GET, url, reply);
+        }
+        let first_party = creative::build_proxy_url(&settings, &target, "");
+        let req = HttpRequest::builder()
+            .method(Method::GET)
+            .uri(format!("https://edge.example.com{first_party}"))
+            .body(EdgeBody::empty())
+            .expect("should build the first-party proxy request");
+        let response = futures::executor::block_on(handle_first_party_proxy(
+            &settings,
+            &services,
+            &EcContext::default(),
+            req,
+        ))
+        .expect("should proxy the creative");
+        (client, response)
+    }
+
+    #[test]
+    fn first_party_proxy_isolates_every_response_type() {
+        let html = r#"<html><body><img src="https://cdn.example.com/a.png"><a href="https://landing.example.com/">Ad</a></body></html>"#;
+        let cases: [(&str, StatusCode, Option<&str>, &str); 10] = [
+            ("rewritten html", StatusCode::OK, Some("text/html"), html),
+            (
+                "svg",
+                StatusCode::OK,
+                Some("image/svg+xml"),
+                r#"<svg xmlns="http://www.w3.org/2000/svg"><script>void 0</script></svg>"#,
+            ),
+            (
+                "xhtml",
+                StatusCode::OK,
+                Some("application/xhtml+xml"),
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"></html>"#,
+            ),
+            (
+                "missing content type",
+                StatusCode::OK,
+                None,
+                "<p>untyped</p>",
+            ),
+            ("image", StatusCode::OK, Some("image/png"), "png"),
+            ("css", StatusCode::OK, Some("text/css"), "body{color:red}"),
+            (
+                "script",
+                StatusCode::OK,
+                Some("application/javascript"),
+                "void 0;",
+            ),
+            (
+                "client error",
+                StatusCode::NOT_FOUND,
+                Some("text/html"),
+                html,
+            ),
+            (
+                "server error",
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("text/html"),
+                html,
+            ),
+            ("forbidden", StatusCode::FORBIDDEN, Some("text/html"), html),
+        ];
+
+        for (label, status, content_type, body) in cases {
+            let mut reply = ScriptedReply::status(status).body(body.to_owned());
+            if let Some(content_type) = content_type {
+                reply = reply.header("content-type", content_type);
+            }
+
+            let (_client, response) =
+                proxy_creative_with_replies(vec![("https://cdn.example.com/creative", reply)]);
+
+            assert_eq!(
+                response.status(),
+                status,
+                "{label}: should relay the status"
+            );
+            assert_creative_document_isolation(&response, label);
+            assert_eq!(
+                header_values(&response, &header::CONTENT_SECURITY_POLICY),
+                [CREATIVE_DOCUMENT_SANDBOX],
+                "{label}: should carry exactly the sandbox policy"
+            );
+            if label == "rewritten html" {
+                assert_eq!(
+                    response_header(&response, header::CONTENT_TYPE),
+                    Some("text/html; charset=utf-8"),
+                    "should take the creative rewrite path"
+                );
+                assert!(
+                    response_body_string(response).contains("/first-party/proxy?tsurl="),
+                    "should rewrite the document"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn first_party_proxy_appends_sandbox_and_normalizes_upstream_isolation_headers() {
+        let upstream_csp = "sandbox allow-same-origin allow-scripts";
+        let (_client, response) = proxy_creative_with_replies(vec![(
+            "https://cdn.example.com/creative.html",
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "text/html")
+                .header("content-security-policy", upstream_csp)
+                .header("x-content-type-options", "sniff")
+                .header("x-content-type-options", "nosniff")
+                .body("<p>ad</p>"),
+        )]);
+
+        assert_eq!(
+            header_values(&response, &header::CONTENT_SECURITY_POLICY),
+            [upstream_csp, CREATIVE_DOCUMENT_SANDBOX],
+            "should keep the upstream policy and append the sandbox as a separate value"
+        );
+        assert_creative_document_isolation(&response, "upstream isolation headers");
+    }
+
+    #[test]
+    fn first_party_proxy_isolates_the_terminal_response_after_a_redirect() {
+        let (client, response) = proxy_creative_with_replies(vec![
+            (
+                "https://cdn.example.com/start",
+                redirect_reply(302, "https://cdn.example.com/final.html"),
+            ),
+            (
+                "https://cdn.example.com/final.html",
+                ScriptedReply::status(StatusCode::OK)
+                    .header("content-type", "text/html")
+                    .body("<p>final</p>"),
+            ),
+        ]);
+
+        assert_eq!(
+            sent_uris(&client),
+            [
+                "https://cdn.example.com/start",
+                "https://cdn.example.com/final.html"
+            ],
+            "should follow the redirect"
+        );
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "should relay the final hop"
+        );
+        assert_creative_document_isolation(&response, "redirect terminal");
+    }
+
+    #[test]
+    fn creative_chain_finalization_isolates_passthrough_and_head_responses() {
+        let settings = create_test_settings();
+        let html = "<html><body><script>void 0</script></body></html>";
+        for (label, method, streaming, body) in [
+            ("streaming passthrough", Method::GET, true, html),
+            ("head", Method::HEAD, false, ""),
+        ] {
+            let mut upstream = build_http_response(StatusCode::OK, EdgeBody::from(body));
+            upstream.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/html; charset=utf-8"),
+            );
+
+            let response = super::finalize_proxy_chain_response(
+                &settings,
+                &build_http_request(method, "https://edge.example.com/first-party/proxy"),
+                "https://cdn.example.com/creative.html",
+                upstream,
+                streaming,
+                true,
+                false,
+            )
+            .expect("should finalize the creative response");
+
+            assert_creative_document_isolation(&response, label);
+        }
+    }
+
+    #[test]
+    fn integration_proxy_responses_are_not_isolated() {
+        futures::executor::block_on(async {
+            let settings = create_test_settings();
+            let target = "https://cdn.example.com/gtm.js";
+            let (_clock, client, services) = scripted_services();
+            client.respond_to(
+                Method::GET,
+                target,
+                ScriptedReply::status(StatusCode::OK)
+                    .header("content-type", "text/html")
+                    .body("<p>integration</p>"),
+            );
+
+            let response = proxy_request(
+                &settings,
+                build_http_request(Method::GET, "https://publisher.example.com/gtm.js"),
+                ProxyRequestConfig::new(target),
+                &services,
+            )
+            .await
+            .expect("should proxy the integration resource");
+
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::CONTENT_SECURITY_POLICY),
+                "should not add a sandbox policy to integration responses"
+            );
+            assert!(
+                !response
+                    .headers()
+                    .contains_key(header::X_CONTENT_TYPE_OPTIONS),
+                "should not add nosniff to integration responses"
+            );
+        });
     }
 
     #[test]
