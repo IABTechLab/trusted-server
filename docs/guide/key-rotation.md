@@ -193,7 +193,7 @@ Verify your setup is correct:
 
 ```bash
 # Test local development
-fastly compute serve
+fastly compute serve -C crates/trusted-server-adapter-fastly
 
 # Check that stores are accessible
 curl http://localhost:7676/.well-known/trusted-server.json
