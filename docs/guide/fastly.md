@@ -234,8 +234,9 @@ reports `ip_header_present` and `auth_header_present` before authentication,
 without logging either value. Presence does not mean the value is valid. Check
 the following fallback message, if any, to see why the peer address was used.
 For a single auth value that fails comparison, `auth_header_empty` distinguishes
-an empty value from a nonempty one. `auth_length_matches` compares its byte
-length with the configured secret's without logging either length.
+an empty value from a nonempty one. `auth_received_bytes` reports the received
+value's byte count, and `auth_length_matches` indicates whether that count
+matches the configured secret's length. Neither credential is logged.
 
 Geolocation response headers are the observable signal. From a client whose
 real location differs from the fronting POP, compare a request through the

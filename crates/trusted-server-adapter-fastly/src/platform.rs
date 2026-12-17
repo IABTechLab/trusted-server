@@ -348,9 +348,10 @@ pub(crate) fn resolve_client_ip(
     if !config.authenticates(auth_candidate) {
         log::debug!(
             "Trusted client IP: auth header did not match the configured shared secret; \
-             auth_header_empty={} auth_length_matches={}",
+             auth_header_empty={} auth_length_matches={} auth_received_bytes={}",
             auth_candidate.is_empty(),
             auth_candidate.len() == config.shared_secret.expose().len(),
+            auth_candidate.len(),
         );
         return peer_ip;
     }
