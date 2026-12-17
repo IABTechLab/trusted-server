@@ -64,6 +64,7 @@ pub fn compile_auction_plan(
         bidders: settings.auction.bidders.clone(),
         mediator: settings.auction.mediator.clone(),
         request_signing: settings.request_signing.clone(),
+        mtls_slot: settings.auction.mtls_slot,
     })
     .map(|plan| plan.with_enabled(settings.auction.enabled))
 }
@@ -134,6 +135,8 @@ mod plan_sharing_tests {
         std::collections::BTreeMap::from([(
             "aps-main".parse().expect("should parse APS provider ID"),
             ProviderConfig {
+                allow_insecure_http: false,
+                mtls: false,
                 protocol: "openrtb-2.6".to_string(),
                 profile: "aps".to_string(),
                 endpoint: "https://aps.example/e/pb/bid".to_string(),
@@ -160,10 +163,24 @@ mod plan_sharing_tests {
 
     #[test]
     fn configured_mediator_requires_enabled_exact_registration() {
-        for mediator_config in [None, Some(serde_json::json!({"enabled": false}))] {
+        for (label, config, enabled) in [
+            ("unregistered", None, false),
+            (
+                "disabled",
+                Some(serde_json::json!({"enabled": false})),
+                false,
+            ),
+            (
+                "enabled",
+                Some(
+                    serde_json::json!({"enabled": true, "endpoint": "https://mediator.example/mediate"}),
+                ),
+                true,
+            ),
+        ] {
             let mut settings = create_test_settings();
-            settings.auction.mediator = Some("adserver_mock".to_string());
-            if let Some(config) = mediator_config {
+            settings.auction.mediator = Some("adserver_mock".to_owned());
+            if let Some(config) = config {
                 settings
                     .integrations
                     .insert_config("adserver_mock", &config)
@@ -172,55 +189,16 @@ mod plan_sharing_tests {
                 settings.integrations.remove("adserver_mock");
             }
             let plan = Arc::new(compile_auction_plan(&settings).expect("should compile plan"));
-
-            let error = match build_orchestrator_with_plan(plan, &settings) {
-                Ok(_) => panic!("should require enabled mediator registration"),
-                Err(error) => error,
-            };
-            assert!(error.to_string().contains("adserver_mock"));
-        }
-    }
-
-    #[test]
-    fn configured_mediator_builds_when_exact_registration_is_enabled() {
-        let mut settings = create_test_settings();
-        settings.auction.mediator = Some("adserver_mock".to_string());
-        settings
-            .integrations
-            .insert_config(
-                "adserver_mock",
-                &serde_json::json!({
-                    "enabled": true,
-                    "endpoint": "https://mediator.example/mediate"
-                }),
-            )
-            .expect("should insert mediator config");
-        let plan = Arc::new(compile_auction_plan(&settings).expect("should compile plan"));
-
-        build_orchestrator_with_plan(plan, &settings)
-            .expect("should build with enabled exact mediator registration");
-    }
-
-    #[test]
-    fn cloudflare_and_spin_reject_multi_provider_plans_before_runtime_construction() {
-        let mut settings = create_test_settings();
-        settings.auction.enabled = true;
-        settings.auction.providers =
-            AuctionConfig::legacy_provider_map(&["provider-a", "provider-b"]);
-        let plan = compile_auction_plan(&settings).expect("should compile target-independent plan");
-
-        for target in [
-            crate::platform::AuctionTargetId::Cloudflare,
-            crate::platform::AuctionTargetId::Spin,
-        ] {
-            let error = plan
-                .validate_for_target(target)
-                .expect_err("should reject unsupported multi-provider fanout");
-            assert!(
-                error
-                    .to_string()
-                    .contains("does not support concurrent provider fanout")
-            );
+            match build_orchestrator_with_plan(plan, &settings) {
+                Ok(_) => assert!(
+                    enabled,
+                    "{label}: should build only with an enabled exact registration"
+                ),
+                Err(error) => assert!(
+                    !enabled && error.to_string().contains("adserver_mock"),
+                    "{label}: should identify the unavailable registration: {error}"
+                ),
+            }
         }
     }
 

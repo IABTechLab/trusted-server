@@ -45,7 +45,10 @@ accounts and harmless for single-service ones, so prefer it by default.
   physical store to the service version under its logical ID. Publishing with
   the Fastly CLI clones the active version's links, so the new version is
   missing the links the runtime opens: app config fails to load and every
-  publisher route returns 500 while `/health` still answers 200. Deploy with
+  publisher route returns the fixed plain-text `503` while `/health` still answers
+  `200` and `/ready` returns `503`. Earlier releases can return `500` and may lack
+  `/ready`; when verifying a rollback, check readiness if supported and always
+  make a separate publisher request. A green `/health` alone is insufficient. Deploy with
   `ts deploy --adapter fastly --service-id=<SID> --application-release <root>`,
   with `EDGEZERO_MANIFEST` set to the release's `edgezero.toml`, or EdgeZero's
   `deploy-fastly` action.

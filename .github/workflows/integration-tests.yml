@@ -8,6 +8,11 @@ on:
   # expected to arrive through PR merges, which already run this workflow.
   pull_request:
     types: [opened, synchronize, reopened]
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!*.md"
+      - "docs/guide/integration-guide.md"
   workflow_dispatch:
 
 env:
@@ -17,6 +22,10 @@ env:
   AXUM_ARTIFACT_PATH: /tmp/integration-test-artifacts/axum/trusted-server-axum
   DOCKER_ARTIFACT_PATH: /tmp/integration-test-artifacts/docker/test-images.tar
   CF_BUILD_ARTIFACT_PATH: /tmp/integration-test-artifacts/cloudflare/build
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 jobs:
   prepare-artifacts:
@@ -95,7 +104,8 @@ jobs:
         run: docker load --input "$DOCKER_ARTIFACT_PATH"
 
       - name: Install wrangler
-        run: npm install -g wrangler
+        run: |
+          bash "$GITHUB_WORKSPACE/scripts/install-wrangler.sh"
 
       - name: Run integration tests
         run: >-
@@ -105,6 +115,9 @@ jobs:
           -- --include-ignored
           --skip test_wordpress_fastly --skip test_nextjs_fastly
           --skip trace_browser_workflow --skip trace_runtime_boundary
+          --skip multi_provider_auction_runs_spin --skip spin_runtime_
+          --skip navigation_bids_include_180_and_320_ms_and_exclude_600_ms_spin
+          --skip publisher_head_and_conditional_304_return_real_status_spin
           --test-threads=1
         env:
           WASM_BINARY_PATH: ${{ env.WASM_ARTIFACT_PATH }}
@@ -189,10 +202,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.shared-setup.outputs.node-version }}
-          cache: npm
-          cache-dependency-path: |
-            crates/trusted-server-integration-tests/browser/package-lock.json
-            crates/trusted-server-js/lib/package-lock.json
 
       - name: Install browser dependencies
         run: |
@@ -200,13 +209,13 @@ jobs:
           npm ci --prefix crates/trusted-server-integration-tests/browser
           cd crates/trusted-server-integration-tests/browser
           npx playwright install --with-deps chromium
-          npm install -g wrangler@4.83.0
+          bash "$GITHUB_WORKSPACE/scripts/install-wrangler.sh"
 
       - name: Install the verified Spin runtime
         run: |
           spin_version=$(awk '$1 == "spin" { print $2; exit }' .tool-versions)
           case "$spin_version" in
-            4.1.0) spin_sha256=aeeb892f94cf861f5302546faa0bdaa82cc4be30539621299746a6dc011f3b5a ;;
+            4.3.1) spin_sha256=85b092600424a874d5ec2e603e56c8264e84ae2f4d8848a350c0dfe7dd0b850b ;;
             *) echo "::error::No verified Spin checksum for pin '$spin_version'; update the installer with .tool-versions"; exit 1 ;;
           esac
           trace_spin_dir="$RUNNER_TEMP/trace-spin"
@@ -229,6 +238,7 @@ jobs:
         run: |
           cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --target x86_64-unknown-linux-gnu --test integration trace_runtime_boundary -- --ignored --test-threads=1 --nocapture
           cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --target x86_64-unknown-linux-gnu --test integration trace_browser_workflow -- --ignored --test-threads=1 --nocapture
+          cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --target x86_64-unknown-linux-gnu --test integration -- --ignored --test-threads=1 --nocapture multi_provider_auction_runs_spin spin_runtime_ navigation_bids_include_180_and_320_ms_and_exclude_600_ms_spin publisher_head_and_conditional_304_return_real_status_spin
         env:
           WASM_BINARY_PATH: ${{ env.WASM_ARTIFACT_PATH }}
           AXUM_BINARY_PATH: ${{ env.AXUM_ARTIFACT_PATH }}
@@ -281,10 +291,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.shared-setup.outputs.node-version }}
-          cache: npm
-          cache-dependency-path: |
-            crates/trusted-server-integration-tests/browser/package-lock.json
-            crates/trusted-server-js/lib/package-lock.json
 
       - name: Build TSJS browser fixtures
         working-directory: crates/trusted-server-js/lib
@@ -311,7 +317,7 @@ jobs:
 
       - name: Test trace fixture cleanup
         working-directory: crates/trusted-server-integration-tests/browser
-        run: node --test trace-fixture.test.cjs
+        run: node --test trace-fixture.test.cjs readiness.test.cjs
 
       - name: Test initial render ownership
         working-directory: crates/trusted-server-integration-tests/browser

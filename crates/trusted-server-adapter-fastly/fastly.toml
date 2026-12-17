@@ -1,0 +1,95 @@
+# This file describes a Fastly Compute package. To learn more visit:
+# https://www.fastly.com/documentation/reference/compute/fastly-toml
+
+authors = ["jason@stackpop.com"]
+cloned_from = "https://github.com/fastly/compute-starter-kit-rust-default"
+description = "EdgePubs - Trusted Server"
+language = "rust"
+manifest_version = 3
+name = "trusted-server-adapter-fastly"
+service_id = "dysUw6h73VzeomD61eal85"
+
+[scripts]
+build = """
+    cargo build --bin trusted-server-adapter-fastly --release --target wasm32-wasip1 --color always
+"""
+
+# Direct integrations will be initialized as dynamic backends and don't need to be declared here.
+[backends]
+
+[local_server]
+    address = "127.0.0.1:7676"
+
+    [local_server.backends]
+
+    [local_server.kv_stores]
+        record_ec_fixture = []
+        # EC records, linked under the logical record store ID `trusted_server_kv`
+        # that `[ec.storage]` in trusted-server.example.toml selects.
+        [[local_server.kv_stores.trusted_server_kv]]
+            key = "placeholder"
+            data = "placeholder"
+
+        # Pre-seeded test EC entry for local script testing (test-prebid-eids.sh).
+        # Matches the TEST_EC_ID used in that script.
+        [[local_server.kv_stores.trusted_server_kv]]
+            key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.test01"
+            data = '{"v":1,"created":1700000000,"last_seen":1700000000,"consent":{"ok":true,"updated":1700000000},"geo":{"country":"US"}}'
+    [local_server.secret_stores]
+        [[local_server.secret_stores.signing_keys]]
+            key = "ts-2025-10-A"
+            data = "NVnTYrw5xoyTJDOwoUWoPJO3A6UCCXOJJUzgGTxxx7k="
+
+        [[local_server.secret_stores.api-keys]]
+            key = "api_key"
+            env = "FASTLY_KEY"
+
+        # Local-only values for the three secret references in
+        # trusted-server.example.toml. These are public development fixtures.
+        # App-config references use logical `trusted_server_secrets`. Viceroy
+        # exposes the store under that ID, matching the resource link a
+        # deployment creates for the selected physical store.
+        [[local_server.secret_stores.trusted_server_secrets]]
+            key = "publisher_proxy_secret"
+            data = "local-only-publisher-proxy-secret"
+
+        [[local_server.secret_stores.trusted_server_secrets]]
+            key = "ec_passphrase"
+            data = "local-only-ec-passphrase-32-bytes"
+
+        [[local_server.secret_stores.trusted_server_secrets]]
+            key = "handler_password"
+            data = "local-only-handler-password"
+
+        [[local_server.secret_stores.trusted_server_secrets]]
+            key = "tinybird_auction_append_token"
+            data = "test-tinybird-auction-append-token"
+
+        # Auction provider mTLS: the active slot's client key for providers with
+        # `mtls = true` (auction-providers-blue unless auction.mtls_slot = "green").
+        # Uncomment with a development key, for example from
+        # deploy/pbs-example/scripts/make-dev-mtls-certs.sh.
+        # [[local_server.secret_stores.trusted_server_secrets]]
+        #     key = "auction-providers-blue.private-key"
+        #     data = '''-----BEGIN PRIVATE KEY-----
+        #     ...
+        #     -----END PRIVATE KEY-----'''
+
+    [local_server.config_stores]
+        [local_server.config_stores.trusted_server_config]
+            format = "inline-toml"
+        [local_server.config_stores.trusted_server_config.contents]
+            # Auction provider mTLS: the client certificate chain and the origins it is
+            # presented to, one per line.
+            # "auction-providers-blue.certificate" = '''-----BEGIN CERTIFICATE-----
+            # ...
+            # -----END CERTIFICATE-----'''
+            # "auction-providers-blue.hosts" = "https://pbs.example.com"
+
+        [local_server.config_stores.jwks_store]
+            format = "inline-toml"
+        [local_server.config_stores.jwks_store.contents]
+            ts-2025-10-A = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"ts-2025-10-A\",\"use\":\"sig\",\"x\":\"UVTi04QLrIuB7jXpVfHjUTVN5aIdcbPNr50umTtN8pw\"}"
+            ts-2025-10-B = "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"ts-2025-10-B\",\"use\":\"sig\",\"x\":\"HVTi04QLrIuB7jXpVfHjUTVN5aIdcbPNr50umTtN8pw\"}"
+            current-kid = "ts-2025-10-A"
+            active-kids = "ts-2025-10-A,ts-2025-10-B"
