@@ -151,7 +151,7 @@ fi
 if [ "$SKIP_BUILD" = false ]; then
     log_header "BUILD"
     log_info "Building WASM binary with debug symbols (release + debug=1)..."
-    (cd "$PROJECT_ROOT" && fastly compute build)
+    (cd "$PROJECT_ROOT" && fastly compute build -C crates/trusted-server-adapter-fastly)
     echo ""
     log_info "Build complete."
 else
@@ -162,7 +162,7 @@ fi
 log_header "START PROFILING SERVER"
 log_info "Starting fastly compute serve --profile-guest..."
 
-(cd "$PROJECT_ROOT" && fastly compute serve --profile-guest 2>&1) &
+(cd "$PROJECT_ROOT" && fastly compute serve -C crates/trusted-server-adapter-fastly --profile-guest 2>&1) &
 SERVER_PID=$!
 log_info "Server PID: $SERVER_PID"
 

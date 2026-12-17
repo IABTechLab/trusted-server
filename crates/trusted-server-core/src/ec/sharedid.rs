@@ -1020,20 +1020,9 @@ mod tests {
     }
 
     #[test]
-    fn consent_hash_matches_prebid_without_consent_data() {
-        assert_eq!(
-            prebid_consent_hash(
-                &ConsentContext::default(),
-                PrebidConsentHashFormat::default()
-            ),
-            CONSENT_HASH,
-            "should match Prebid's hash with no consent data"
-        );
-    }
-
-    #[test]
     fn consent_hash_matches_prebid_for_each_consent_string() {
         let cases = [
+            (ConsentContext::default(), CONSENT_HASH, "no consent data"),
             (
                 ConsentContext {
                     raw_tc_string: Some(EXAMPLE_TC_STRING.to_owned()),
@@ -1072,37 +1061,14 @@ mod tests {
     }
 
     #[test]
-    fn consent_hash_uses_the_cmps_applicable_sections() {
-        let gpp_string = format!("DBABMA~{EXAMPLE_TC_STRING}");
-        let cases = [
-            (Some("0"), "8yh/FQ==", "[0] with a decodable header"),
-            (Some("-1"), "/iN0/Q==", "no applicable section"),
-            (Some("-1,7"), "8HpQbw==", "a sentinel mixed with a section"),
-            (Some("7,2"), "IaAWZA==", "two sections in the CMP's order"),
-            (None, "/lGVqw==", "no __gpp_sid, header section 2"),
-        ];
-
-        for (gpp_sid, expected, label) in cases {
-            let consent = build_context_from_signals(&RawConsentSignals {
-                raw_gpp_string: Some(gpp_string.clone()),
-                raw_gpp_sid: gpp_sid.map(str::to_owned),
-                ..RawConsentSignals::default()
-            });
-
-            assert_eq!(
-                prebid_consent_hash(&consent, PrebidConsentHashFormat::default()),
-                expected,
-                "should match Prebid's hash for {label}"
-            );
-        }
-    }
-
-    #[test]
     fn consent_hash_formats_match_tagged_prebid() {
-        // Prebid.js 11.14 through 11.53 contribute an empty string for each
-        // handler without data, so these vectors differ from 11.54 onward
-        // even where the handler inputs are identical.
-        for (format, expected_tcf, expected_empty) in [
+        let tcf = ConsentContext {
+            raw_tc_string: Some(EXAMPLE_TC_STRING.to_owned()),
+            gdpr_applies: true,
+            ..ConsentContext::default()
+        };
+        let empty = ConsentContext::default();
+        let formats = [
             (PrebidConsentHashFormat::Legacy, "FpjVEA==", "znv0HA=="),
             (PrebidConsentHashFormat::WithCoppa, "S0Rasw==", "166wsg=="),
             (
@@ -1115,27 +1081,21 @@ mod tests {
                 "rW19lA==",
                 "WqQzgg==",
             ),
-        ] {
-            let consent = ConsentContext {
-                raw_tc_string: Some(EXAMPLE_TC_STRING.to_owned()),
-                gdpr_applies: true,
-                ..ConsentContext::default()
-            };
-            assert_eq!(
-                prebid_consent_hash(&consent, format),
-                expected_tcf,
-                "should match tagged Prebid TCF hashing for {format:?}"
-            );
-            assert_eq!(
-                prebid_consent_hash(&ConsentContext::default(), format),
-                expected_empty,
-                "should match tagged Prebid without a TCF handler for {format:?}"
-            );
+        ];
+        for (format, expected_tcf, expected_empty) in formats {
+            for (case, consent, expected) in [
+                ("TCF", &tcf, expected_tcf),
+                ("no data", &empty, expected_empty),
+            ] {
+                assert_eq!(
+                    prebid_consent_hash(consent, format),
+                    expected,
+                    "{case}/{format:?}: should match tagged Prebid"
+                );
+            }
         }
-    }
 
-    #[test]
-    fn consent_hash_formats_preserve_raw_gpp_sections() {
+        let gpp = format!("DBABMA~{EXAMPLE_TC_STRING}");
         for (sections, expected) in [
             (vec![0], ["fTQ4RA==", "cnUHuw==", "AsdswQ==", "bI8SRQ=="]),
             (vec![-1], ["iJXWuA==", "8UabPg==", "8fPaBA==", "uf4Djg=="]),
@@ -1145,58 +1105,59 @@ mod tests {
             ),
         ] {
             let consent = ConsentContext {
-                raw_tc_string: Some(EXAMPLE_TC_STRING.to_owned()),
-                gdpr_applies: true,
-                raw_gpp_string: Some(format!("DBABMA~{EXAMPLE_TC_STRING}")),
-                applicable_sections: Some(sections),
+                raw_gpp_string: Some(gpp.clone()),
+                applicable_sections: Some(sections.clone()),
                 gpp_section_ids: Some(vec![2]),
-                ..ConsentContext::default()
+                ..tcf.clone()
             };
-            for (format, expected) in [
-                PrebidConsentHashFormat::Legacy,
-                PrebidConsentHashFormat::WithCoppa,
-                PrebidConsentHashFormat::WithAddtlConsent,
-                PrebidConsentHashFormat::WithNullHash,
-            ]
-            .into_iter()
-            .zip(expected)
-            {
+            for ((format, _, _), expected) in formats.into_iter().zip(expected) {
                 assert_eq!(
                     prebid_consent_hash(&consent, format),
                     expected,
-                    "should hash CMP sections verbatim for {format:?}"
+                    "raw CMP sections {sections:?}/{format:?}: should hash sections verbatim"
                 );
             }
         }
-    }
 
-    #[test]
-    fn proxy_mode_consent_hash_matches_decode_mode_without_gpp_sid() {
-        // Arrange
-        let gpp_string = format!("DBABMA~{EXAMPLE_TC_STRING}");
-        let jar = parse_cookies_to_jar(&format!("__gpp={gpp_string}"));
         let request = Request::builder()
             .body(EdgeBody::empty())
             .expect("should build request");
-        let config = ConsentConfig {
+        let proxy = ConsentConfig {
             mode: ConsentMode::Proxy,
             ..ConsentConfig::default()
         };
-
-        // Act
-        let consent = build_consent_context(&ConsentPipelineInput {
-            jar: Some(&jar),
-            req: &request,
-            config: &config,
-            geo: None,
-        });
-
-        // Assert
-        assert_eq!(
-            prebid_consent_hash(&consent, PrebidConsentHashFormat::default()),
-            "/lGVqw==",
-            "should hash the GPP header's sections, as Prebid sees the same CMP"
-        );
+        for (sid, expected, case) in [
+            (Some("0"), "8yh/FQ==", "[0] with a decodable header"),
+            (Some("-1"), "/iN0/Q==", "no applicable section"),
+            (Some("-1,7"), "8HpQbw==", "a sentinel mixed with a section"),
+            (Some("7,2"), "IaAWZA==", "two sections in the CMP's order"),
+            (None, "/lGVqw==", "no __gpp_sid, header section 2"),
+        ] {
+            let consent = build_context_from_signals(&RawConsentSignals {
+                raw_gpp_string: Some(gpp.clone()),
+                raw_gpp_sid: sid.map(str::to_owned),
+                ..RawConsentSignals::default()
+            });
+            assert_eq!(
+                prebid_consent_hash(&consent, PrebidConsentHashFormat::default()),
+                expected,
+                "{case}: interpreter should match Prebid's default format"
+            );
+            if sid.is_none() {
+                let jar = parse_cookies_to_jar(&format!("__gpp={gpp}"));
+                let consent = build_consent_context(&ConsentPipelineInput {
+                    jar: Some(&jar),
+                    req: &request,
+                    config: &proxy,
+                    geo: None,
+                });
+                assert_eq!(
+                    prebid_consent_hash(&consent, PrebidConsentHashFormat::default()),
+                    expected,
+                    "{case}: proxy should also hash the header's sections"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1231,15 +1192,6 @@ mod tests {
                 "should not write back with {storage:?}"
             );
         }
-    }
-
-    #[test]
-    fn record_present_and_cookie_absent_sets_both_from_the_record() {
-        assert_eq!(
-            decide(&write_back_request("other=1"), Some(STORED_ID), true, true),
-            SharedIdWriteBack::SetSharedId(STORED_ID.to_owned()),
-            "should set the stored value"
-        );
     }
 
     #[tokio::test]
@@ -1676,108 +1628,174 @@ mod tests {
     }
 
     #[test]
-    fn nothing_stored_sets_nothing() {
-        assert_eq!(
-            decide(&write_back_request("other=1"), None, true, true),
-            SharedIdWriteBack::Unchanged,
-            "should leave creation to the sharedid provider"
-        );
-    }
-
-    #[test]
-    fn equal_cookie_with_consistent_companion_is_unchanged() {
-        let request =
-            write_back_request(&format!("_pubcid={STORED_ID}; _pubcid_cst={CONSENT_HASH}"));
-
-        assert_eq!(
-            decide(&request, Some(STORED_ID), true, true),
-            SharedIdWriteBack::Unchanged,
-            "should set nothing"
-        );
-    }
-
-    #[test]
-    fn equal_cookie_with_missing_or_different_companion_sets_only_the_companion() {
-        for cookies in [
-            format!("_pubcid={STORED_ID}"),
-            format!("_pubcid={STORED_ID}; _pubcid_cst=AAAAAA%3D%3D"),
-        ] {
-            assert_eq!(
-                decide(&write_back_request(&cookies), Some(STORED_ID), true, true),
-                SharedIdWriteBack::SetConsentHash,
-                "should re-set only the companion for `{cookies}`"
-            );
-        }
-    }
-
-    #[test]
-    fn denied_ec_consent_or_opt_out_expires_both() {
-        let present = format!("_pubcid={STORED_ID}; _pubcid_cst={CONSENT_HASH}");
-
-        assert_eq!(
-            decide(&write_back_request(&present), Some(STORED_ID), false, false),
-            SharedIdWriteBack::ExpireBoth,
-            "Purpose 1 denied"
-        );
-        assert_eq!(
-            decide(
-                &write_back_request(&format!("{present}; _pubcid_optout=1")),
-                Some(STORED_ID),
+    fn sharedid_write_back_respects_stored_value_and_consent() {
+        let matching = format!("_pubcid={STORED_ID}; _pubcid_cst={CONSENT_HASH}");
+        let stored = Some(STORED_ID);
+        for (case, cookies, stored, ec_allowed, eids_allowed, expected) in [
+            (
+                "no record",
+                "other=1".to_owned(),
+                None,
                 true,
-                true
-            ),
-            SharedIdWriteBack::ExpireBoth,
-            "opted out"
-        );
-    }
-
-    #[test]
-    fn denied_ec_consent_without_cookies_sets_nothing() {
-        assert_eq!(
-            decide(&write_back_request("other=1"), None, false, false),
-            SharedIdWriteBack::Unchanged,
-            "nothing to expire"
-        );
-    }
-
-    #[test]
-    fn denied_eid_consent_leaves_the_browser_cookie_alone() {
-        for cookies in ["other=1".to_owned(), format!("_pubcid={OTHER_ID}")] {
-            assert_eq!(
-                decide(&write_back_request(&cookies), Some(STORED_ID), true, false),
+                true,
                 SharedIdWriteBack::Unchanged,
-                "Purpose 4 denied should set nothing for `{cookies}`"
+            ),
+            (
+                "no carried ID",
+                "other=1".to_owned(),
+                stored,
+                true,
+                true,
+                SharedIdWriteBack::SetSharedId(STORED_ID.to_owned()),
+            ),
+            (
+                "ID and companion match",
+                matching.clone(),
+                stored,
+                true,
+                true,
+                SharedIdWriteBack::Unchanged,
+            ),
+            (
+                "companion missing",
+                format!("_pubcid={STORED_ID}"),
+                stored,
+                true,
+                true,
+                SharedIdWriteBack::SetConsentHash,
+            ),
+            (
+                "companion differs",
+                format!("_pubcid={STORED_ID}; _pubcid_cst=AAAAAA%3D%3D"),
+                stored,
+                true,
+                true,
+                SharedIdWriteBack::SetConsentHash,
+            ),
+            (
+                "EC denied with carried cookies",
+                matching.clone(),
+                stored,
+                false,
+                false,
+                SharedIdWriteBack::ExpireBoth,
+            ),
+            (
+                "SharedID opted out",
+                format!("{matching}; _pubcid_optout=1"),
+                stored,
+                true,
+                true,
+                SharedIdWriteBack::ExpireBoth,
+            ),
+            (
+                "EC denied with no cookies",
+                "other=1".to_owned(),
+                None,
+                false,
+                false,
+                SharedIdWriteBack::Unchanged,
+            ),
+            (
+                "EIDs denied with no cookie",
+                "other=1".to_owned(),
+                stored,
+                true,
+                false,
+                SharedIdWriteBack::Unchanged,
+            ),
+            (
+                "EIDs denied with different ID",
+                format!("_pubcid={OTHER_ID}"),
+                stored,
+                true,
+                false,
+                SharedIdWriteBack::Unchanged,
+            ),
+            (
+                "stored ID overrides browser",
+                format!("_pubcid={OTHER_ID}; _pubcid_cst={CONSENT_HASH}"),
+                stored,
+                true,
+                true,
+                SharedIdWriteBack::SetSharedId(STORED_ID.to_owned()),
+            ),
+        ] {
+            let request = write_back_request(&cookies);
+            assert_eq!(
+                decide(&request, stored, ec_allowed, eids_allowed),
+                expected,
+                "{case}: should choose the expected write-back action"
             );
         }
     }
 
     #[test]
-    fn stored_value_wins_over_a_different_cookie() {
-        let request =
-            write_back_request(&format!("_pubcid={OTHER_ID}; _pubcid_cst={CONSENT_HASH}"));
-
-        assert_eq!(
-            decide(&request, Some(STORED_ID), true, true),
-            SharedIdWriteBack::SetSharedId(STORED_ID.to_owned()),
-            "should restore the stored value"
-        );
-    }
-
-    #[test]
-    fn storage_reads_the_configured_cookie() {
-        for storage_type in [
-            PrebidUserIdStorageType::Cookie,
-            PrebidUserIdStorageType::CookieAndHtml5,
+    fn sharedid_storage_follows_prebid_module_and_storage_choice() {
+        for (case, entries, expected, unconfigured) in [
+            (
+                "cookie",
+                vec![managed(
+                    "SHAREDID",
+                    Some((PrebidUserIdStorageType::Cookie, "_pubcid")),
+                )],
+                Some("_pubcid"),
+                false,
+            ),
+            (
+                "cookie and local storage",
+                vec![managed(
+                    "SHAREDID",
+                    Some((PrebidUserIdStorageType::CookieAndHtml5, "_pubcid")),
+                )],
+                Some("_pubcid"),
+                false,
+            ),
+            (
+                "legacy module",
+                vec![managed(
+                    "pubCommonId",
+                    Some((PrebidUserIdStorageType::Cookie, "_sharedid")),
+                )],
+                Some("_sharedid"),
+                false,
+            ),
+            (
+                "local storage only",
+                vec![managed(
+                    "sharedId",
+                    Some((PrebidUserIdStorageType::Html5, "_pubcid")),
+                )],
+                None,
+                false,
+            ),
+            ("no modules", vec![], Some(LEGACY_SHAREDID_COOKIE), true),
+            (
+                "no storage configured",
+                vec![managed("sharedId", None)],
+                Some(LEGACY_SHAREDID_COOKIE),
+                true,
+            ),
+            (
+                "only unrelated module",
+                vec![managed(
+                    "id5Id",
+                    Some((PrebidUserIdStorageType::Cookie, "id5")),
+                )],
+                Some(LEGACY_SHAREDID_COOKIE),
+                true,
+            ),
         ] {
-            let storage = SharedIdStorage::from_managed_user_ids(&[managed(
-                "SHAREDID",
-                Some((storage_type, "_pubcid")),
-            )]);
-
+            let storage = SharedIdStorage::from_managed_user_ids(&entries);
+            assert_eq!(
+                storage == SharedIdStorage::Unconfigured,
+                unconfigured,
+                "{case}: should detect unconfigured storage"
+            );
             assert_eq!(
                 storage.cookie_name(),
-                Some("_pubcid"),
-                "should read the cookie Prebid writes for {storage_type:?}"
+                expected,
+                "{case}: should read the expected cookie or none"
             );
         }
     }
@@ -1836,26 +1854,26 @@ mod tests {
 
     #[test]
     fn settings_resolve_the_prebid_sharedid_cookie() {
-        let settings = settings_with_sharedid_storage(
-            &serde_json::json!({ "type": "cookie", "name": "_pubcid" }),
-        );
-
-        assert_eq!(
-            settings.sharedid_storage().cookie_name(),
-            Some("_pubcid"),
-            "should read the cookie named by Prebid's storage.name"
-        );
-    }
-
-    #[test]
-    fn settings_without_prebid_keep_the_legacy_cookie() {
-        let settings = crate::test_support::tests::create_test_settings();
-
-        assert_eq!(
-            settings.sharedid_storage().cookie_name(),
-            Some(LEGACY_SHAREDID_COOKIE),
-            "should keep reading the legacy cookie without Prebid storage"
-        );
+        for (case, settings, expected) in [
+            (
+                "Prebid storage configured",
+                settings_with_sharedid_storage(
+                    &serde_json::json!({ "type": "cookie", "name": "_pubcid" }),
+                ),
+                Some("_pubcid"),
+            ),
+            (
+                "no Prebid storage",
+                crate::test_support::tests::create_test_settings(),
+                Some(LEGACY_SHAREDID_COOKIE),
+            ),
+        ] {
+            assert_eq!(
+                settings.sharedid_storage().cookie_name(),
+                expected,
+                "{case}: should choose the expected SharedID cookie"
+            );
+        }
     }
 
     #[test]
@@ -1882,82 +1900,68 @@ mod tests {
     }
 
     #[test]
-    fn storage_reads_the_legacy_module_name() {
-        let storage = SharedIdStorage::from_managed_user_ids(&[managed(
-            "pubCommonId",
-            Some((PrebidUserIdStorageType::Cookie, "_sharedid")),
-        )]);
-
-        assert_eq!(
-            storage.cookie_name(),
-            Some("_sharedid"),
-            "should accept Prebid's older module name"
-        );
-    }
-
-    #[test]
-    fn local_storage_only_reads_no_cookie() {
-        let storage = SharedIdStorage::from_managed_user_ids(&[managed(
-            "sharedId",
-            Some((PrebidUserIdStorageType::Html5, "_pubcid")),
-        )]);
-
-        assert_eq!(
-            storage.cookie_name(),
-            None,
-            "should read no cookie when Prebid keeps SharedID in local storage"
-        );
-    }
-
-    #[test]
-    fn unconfigured_storage_reads_the_legacy_cookie() {
-        for entries in [
-            vec![],
-            vec![managed("sharedId", None)],
-            vec![managed(
-                "id5Id",
-                Some((PrebidUserIdStorageType::Cookie, "id5")),
-            )],
+    fn request_only_exposes_the_configured_cookie_without_opt_out() {
+        for (case, cookie, header, expected, opted_out) in [
+            (
+                "configured value overrides legacy sibling",
+                Some("_pubcid"),
+                "sharedId=legacy; _pubcid=11111111-2222-4333-8444-555555555555",
+                Some("11111111-2222-4333-8444-555555555555"),
+                false,
+            ),
+            (
+                "URL encoding",
+                Some("_pubcid"),
+                "_pubcid=a%2Db",
+                Some("a-b"),
+                false,
+            ),
+            (
+                "SharedID opt-out",
+                Some("_pubcid"),
+                "_pubcid=example-id; _pubcid_optout=1",
+                None,
+                true,
+            ),
+            (
+                "no cookie name with opt-out",
+                None,
+                "sharedId=example-id; _pubcid_optout=1",
+                None,
+                true,
+            ),
         ] {
-            let storage = SharedIdStorage::from_managed_user_ids(&entries);
-
+            let read = SharedIdRequest::from_request(cookie, &request(header));
             assert_eq!(
-                storage,
-                SharedIdStorage::Unconfigured,
-                "should be unconfigured without SharedID storage"
+                read.readable_value(),
+                expected,
+                "{case}: should expose only a configured, permitted ID"
             );
             assert_eq!(
-                storage.cookie_name(),
-                Some(LEGACY_SHAREDID_COOKIE),
-                "should keep reading the legacy cookie"
+                read.opted_out(),
+                opted_out,
+                "{case}: should recognize opt-out"
             );
         }
-    }
 
-    #[test]
-    fn request_reads_only_the_named_cookie() {
-        let req = request("sharedId=legacy; _pubcid=11111111-2222-4333-8444-555555555555");
-
-        let read = SharedIdRequest::from_request(Some("_pubcid"), &req);
-
-        assert_eq!(
-            read.readable_value(),
-            Some("11111111-2222-4333-8444-555555555555"),
-            "should read the configured cookie and ignore `sharedId`"
-        );
-    }
-
-    #[test]
-    fn request_decodes_the_cookie_value() {
-        let req = request("_pubcid=a%2Db");
-
-        let read = SharedIdRequest::from_request(Some("_pubcid"), &req);
-
-        assert_eq!(
-            read.readable_value(),
-            Some("a-b"),
-            "should URL-decode the value"
-        );
+        for value in ["1", "yes", "0", ""] {
+            let mut req = request("_pubcid=example-id");
+            req.headers_mut().append(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("_pbjs_id_optout={value}"))
+                    .expect("should build opt-out cookie"),
+            );
+            let read = SharedIdRequest::from_request(Some("_pubcid"), &req);
+            assert!(
+                read.opted_out(),
+                "Prebid {value:?}: should treat any value as opt-out"
+            );
+            assert_eq!(
+                read.readable_value(),
+                None,
+                "Prebid {value:?}: should withhold SharedID"
+            );
+        }
     }
 
     #[test]
@@ -2006,47 +2010,12 @@ mod tests {
     }
 
     #[test]
-    fn prebid_user_id_optout_suppresses_sharedid_for_any_cookie_value() {
-        for value in ["1", "yes", "0", ""] {
-            let mut req = request("_pubcid=example-id");
-            req.headers_mut().append(
-                header::COOKIE,
-                HeaderValue::from_str(&format!("_pbjs_id_optout={value}"))
-                    .expect("should build opt-out cookie"),
-            );
-            let read = SharedIdRequest::from_request(Some("_pubcid"), &req);
-            assert!(read.opted_out(), "should honor any opt-out value: {value}");
-            assert_eq!(read.readable_value(), None, "should withhold SharedID");
-        }
-    }
-
-    #[test]
-    fn opted_out_request_reads_no_value() {
-        let req = request("_pubcid=example-id; _pubcid_optout=1");
-
-        let read = SharedIdRequest::from_request(Some("_pubcid"), &req);
-
-        assert!(read.opted_out(), "should report the opt-out");
-        assert_eq!(
-            read.readable_value(),
-            None,
-            "should read no value after an opt-out"
-        );
-    }
-
-    #[test]
-    fn request_without_a_cookie_name_reads_only_the_opt_out() {
-        let req = request("sharedId=example-id; _pubcid_optout=1");
-
-        let read = SharedIdRequest::from_request(None, &req);
-
-        assert_eq!(read.readable_value(), None, "should read no value");
-        assert!(read.opted_out(), "should still report the opt-out");
-    }
-
-    #[test]
-    fn canonicalize_moves_legacy_source_to_pubcid_with_atype_one() {
-        for source in ["sharedid.org", "PUBCID.ORG"] {
+    fn canonicalize_changes_only_sharedid_sources() {
+        for (source, expected, agent_type) in [
+            ("sharedid.org", SHAREDID_SOURCE, SHAREDID_ATYPE),
+            ("PUBCID.ORG", SHAREDID_SOURCE, SHAREDID_ATYPE),
+            ("id5-sync.com", "id5-sync.com", 3),
+        ] {
             let mut eid = Eid::new(
                 source,
                 vec![Uid {
@@ -2059,32 +2028,15 @@ mod tests {
             canonicalize_sharedid_eid(&mut eid);
 
             assert_eq!(
-                eid.source, SHAREDID_SOURCE,
-                "should send `{source}` as pubcid.org"
+                eid.source, expected,
+                "{source}: should canonicalize only SharedID"
             );
             assert_eq!(
                 eid.uids[0].atype,
-                Some(SHAREDID_ATYPE),
-                "should send atype 1"
+                Some(agent_type),
+                "{source}: should use the expected agent type"
             );
         }
-    }
-
-    #[test]
-    fn canonicalize_leaves_other_sources_alone() {
-        let mut eid = Eid::new(
-            "id5-sync.com",
-            vec![Uid {
-                id: "example-id".to_owned(),
-                atype: Some(3),
-                ext: None,
-            }],
-        );
-
-        canonicalize_sharedid_eid(&mut eid);
-
-        assert_eq!(eid.source, "id5-sync.com", "should keep the source");
-        assert_eq!(eid.uids[0].atype, Some(3), "should keep the atype");
     }
 
     #[test]
@@ -2136,61 +2088,59 @@ mod tests {
     }
 
     #[test]
-    fn refile_moves_a_legacy_sharedid_to_pubcid() {
-        let mut entry = live_entry();
-        entry.ids.insert(
-            LEGACY_SHAREDID_SOURCE.to_owned(),
-            KvPartnerId::single("legacy-id"),
-        );
+    fn refile_uses_pubcid_when_configured_without_overwriting_it() {
+        for (case, source, stored, expected, legacy_left) in [
+            (
+                "move legacy ID",
+                SHAREDID_SOURCE,
+                None,
+                Some("legacy-id"),
+                false,
+            ),
+            (
+                "keep existing destination",
+                SHAREDID_SOURCE,
+                Some("stored-id"),
+                Some("stored-id"),
+                false,
+            ),
+            (
+                "keep legacy without destination",
+                LEGACY_SHAREDID_SOURCE,
+                None,
+                None,
+                true,
+            ),
+        ] {
+            let mut entry = live_entry();
+            entry.ids.insert(
+                LEGACY_SHAREDID_SOURCE.to_owned(),
+                KvPartnerId::single("legacy-id"),
+            );
+            if let Some(stored) = stored {
+                entry
+                    .ids
+                    .insert(SHAREDID_SOURCE.to_owned(), KvPartnerId::single(stored));
+            }
 
-        refile_legacy_sharedid(&mut entry, &registry(&[SHAREDID_SOURCE]));
+            refile_legacy_sharedid(&mut entry, &registry(&[source]));
 
-        assert!(
-            !entry.ids.contains_key(LEGACY_SHAREDID_SOURCE),
-            "should remove the legacy source"
-        );
-        assert_eq!(
-            entry.ids.get(SHAREDID_SOURCE).map(|id| id.uid.as_str()),
-            Some("legacy-id"),
-            "should file the ID under pubcid.org"
-        );
-    }
-
-    #[test]
-    fn refile_keeps_the_stored_pubcid_value() {
-        let mut entry = live_entry();
-        entry.ids.insert(
-            LEGACY_SHAREDID_SOURCE.to_owned(),
-            KvPartnerId::single("legacy-id"),
-        );
-        entry
-            .ids
-            .insert(SHAREDID_SOURCE.to_owned(), KvPartnerId::single("stored-id"));
-
-        refile_legacy_sharedid(&mut entry, &registry(&[SHAREDID_SOURCE]));
-
-        assert_eq!(entry.ids.len(), 1, "should keep one SharedID");
-        assert_eq!(
-            entry.ids.get(SHAREDID_SOURCE).map(|id| id.uid.as_str()),
-            Some("stored-id"),
-            "should keep the value already under pubcid.org"
-        );
-    }
-
-    #[test]
-    fn refile_waits_for_a_pubcid_partner() {
-        let mut entry = live_entry();
-        entry.ids.insert(
-            LEGACY_SHAREDID_SOURCE.to_owned(),
-            KvPartnerId::single("legacy-id"),
-        );
-
-        refile_legacy_sharedid(&mut entry, &registry(&[LEGACY_SHAREDID_SOURCE]));
-
-        assert!(
-            entry.ids.contains_key(LEGACY_SHAREDID_SOURCE),
-            "should keep the legacy source while no pubcid.org partner is registered"
-        );
+            assert_eq!(
+                entry.ids.len(),
+                1,
+                "{case}: should keep exactly one SharedID"
+            );
+            assert_eq!(
+                entry.ids.contains_key(LEGACY_SHAREDID_SOURCE),
+                legacy_left,
+                "{case}: should refile only to a configured destination"
+            );
+            assert_eq!(
+                entry.ids.get(SHAREDID_SOURCE).map(|id| id.uid.as_str()),
+                expected,
+                "{case}: should preserve the right ID"
+            );
+        }
     }
 
     #[test]

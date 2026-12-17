@@ -196,112 +196,88 @@ fn a_cookie_personalized_origin_fails_the_cookie_axis() {
 }
 
 #[test]
-fn a_user_agent_varying_origin_fails_unless_it_declares_vary() {
-    let undeclared = FixtureServer::start(|request| {
-        let mobile = request
-            .header("user-agent")
-            .is_some_and(|agent| agent.contains("Phone"));
-        FixtureResponse::html(if mobile {
-            "<html>m</html>"
-        } else {
-            "<html>d</html>"
-        })
-        .with_header("cache-control", "public, max-age=300")
-    });
-    let (ok, report) = probe(&undeclared, json_args(&undeclared));
-    assert!(!ok);
-    assert!(!axis(&report, "user-agent").passed());
-    assert!(
-        !verdict(&report, "vary-coverage").passed,
-        "an undeclared varying axis is exactly what gets cross-served"
-    );
+fn header_dependent_bodies_fail_their_varying_axes() {
+    for (axis_name, header, signal, baseline, variant) in [
+        (
+            "user-agent",
+            "user-agent",
+            Some("Phone"),
+            "<html>d</html>",
+            "<html>m</html>",
+        ),
+        // A crawler document served without Vary can be cached and handed to a reader.
+        (
+            "bot",
+            "user-agent",
+            Some("Googlebot"),
+            "<html>reader document</html>",
+            "<html>crawler document</html>",
+        ),
+        (
+            "prefetch",
+            "sec-purpose",
+            Some("prefetch"),
+            "<html>reader document</html>",
+            "<html>prefetch shell</html>",
+        ),
+        // An undeclared RSC response can end up in the cache instead of the document.
+        (
+            "rsc",
+            "rsc",
+            None,
+            "<html>document</html>",
+            "<html>flight payload</html>",
+        ),
+    ] {
+        let start = |declare_vary| {
+            FixtureServer::start(move |request| {
+                let varied = request
+                    .header(header)
+                    .is_some_and(|value| signal.is_none_or(|signal| value.contains(signal)));
+                let response = FixtureResponse::html(if varied { variant } else { baseline })
+                    .with_header("cache-control", "public, max-age=300");
+                if declare_vary {
+                    response.with_header("vary", "User-Agent")
+                } else {
+                    response
+                }
+            })
+        };
+        let undeclared = start(false);
+        let (ok, report) = probe(&undeclared, json_args(&undeclared));
 
-    let declared = FixtureServer::start(|request| {
-        let mobile = request
-            .header("user-agent")
-            .is_some_and(|agent| agent.contains("Phone"));
-        FixtureResponse::html(if mobile {
-            "<html>m</html>"
-        } else {
-            "<html>d</html>"
-        })
-        .with_header("cache-control", "public, max-age=300")
-        .with_header("vary", "User-Agent")
-    });
-    let (_, declared_report) = probe(&declared, json_args(&declared));
-    assert!(
-        verdict(&declared_report, "vary-coverage").passed,
-        "a declared axis is keyed by the platform cache and is therefore safe"
-    );
-}
+        assert!(
+            !ok,
+            "{axis_name}: an undeclared variant must not be cross-served"
+        );
+        assert!(
+            !axis(&report, axis_name).passed(),
+            "{axis_name}: should detect the body difference"
+        );
 
-#[test]
-fn a_bot_varying_origin_fails_the_bot_axis() {
-    // Bots are excluded from the ad stack but not from shareability, so a crawler or
-    // challenge document an origin serves without Vary can be stored and then handed to a
-    // human navigation.
-    let server = FixtureServer::start(|request| {
-        let bot = request
-            .header("user-agent")
-            .is_some_and(|agent| agent.contains("Googlebot"));
-        FixtureResponse::html(if bot {
-            "<html>crawler document</html>"
-        } else {
-            "<html>reader document</html>"
-        })
-        .with_header("cache-control", "public, max-age=300")
-    });
-    let (ok, report) = probe(&server, json_args(&server));
+        if matches!(axis_name, "user-agent" | "bot") {
+            assert!(
+                !verdict(&report, "vary-coverage").passed,
+                "{axis_name}: should reject the undeclared variation"
+            );
 
-    assert!(!ok, "a crawler-specific document must not be cross-served");
-    assert!(!axis(&report, "bot").passed());
-    assert!(
-        !verdict(&report, "vary-coverage").passed,
-        "the undeclared signal is what gets cross-served"
-    );
-}
-
-#[test]
-fn a_prefetch_varying_origin_fails_the_prefetch_axis() {
-    let server = FixtureServer::start(|request| {
-        let prefetch = request
-            .header("sec-purpose")
-            .is_some_and(|purpose| purpose.contains("prefetch"));
-        FixtureResponse::html(if prefetch {
-            "<html>prefetch shell</html>"
-        } else {
-            "<html>reader document</html>"
-        })
-        .with_header("cache-control", "public, max-age=300")
-    });
-    let (ok, report) = probe(&server, json_args(&server));
-
-    assert!(!ok, "a prefetch-specific document must not be cross-served");
-    assert!(!axis(&report, "prefetch").passed());
-}
-
-#[test]
-fn a_declared_vary_still_excuses_the_bot_axis() {
-    // The axis is named for the classification; the cache keys on the header it varied.
-    let server = FixtureServer::start(|request| {
-        let bot = request
-            .header("user-agent")
-            .is_some_and(|agent| agent.contains("Googlebot"));
-        FixtureResponse::html(if bot {
-            "<html>crawler document</html>"
-        } else {
-            "<html>reader document</html>"
-        })
-        .with_header("cache-control", "public, max-age=300")
-        .with_header("vary", "User-Agent")
-    });
-    let (ok, report) = probe(&server, json_args(&server));
-
-    assert!(
-        ok,
-        "an origin that declares User-Agent is keyed on it: {}",
-        report.render_text()
-    );
+            // Both axes are keyed by User-Agent when the origin declares it.
+            let declared = start(true);
+            let (ok, report) = probe(&declared, json_args(&declared));
+            if axis_name == "bot" {
+                assert!(
+                    ok,
+                    "{axis_name}: a declared User-Agent should pass: {}",
+                    report.render_text()
+                );
+            } else {
+                assert!(
+                    verdict(&report, "vary-coverage").passed,
+                    "{axis_name}: a declared User-Agent should pass vary-coverage"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -337,52 +313,75 @@ fn a_stable_body_with_a_varying_policy_header_is_not_shareable() {
 }
 
 #[test]
-fn a_plain_http_url_is_refused_before_any_cookie_is_sent() {
-    // The probe carries publisher session cookies. Sending them to a non-loopback origin
-    // over HTTP puts them on the wire in the clear.
-    let mut args = json_args(&FixtureServer::start(shareable("<html>stable</html>")));
-    args.url = vec!["http://origin.example.com/article".to_owned()];
+fn invalid_probe_inputs_are_rejected_before_fetching() {
+    enum Input {
+        Url(&'static str),
+        Cookie(&'static str),
+        VaryHeader(&'static str),
+    }
 
-    let mut out = Vec::new();
-    let outcome = run(OriginCommand::ProbeShareability(args), &mut out);
+    for (case, input, expected_error) in [
+        // Non-loopback HTTP could send publisher session cookies in cleartext.
+        (
+            "plain HTTP",
+            Input::Url("http://origin.example.com/article"),
+            Some("HTTPS"),
+        ),
+        // Userinfo can reach logs and shell history.
+        (
+            "URL credentials",
+            Input::Url("https://reader:example-password@origin.example.com/article"),
+            None,
+        ),
+        ("missing cookie value", Input::Cookie("not-a-pair"), None),
+        ("invalid header name", Input::VaryHeader("bad name=A"), None),
+        (
+            "invalid header value",
+            Input::VaryHeader("x-layout=bad\nvalue"),
+            None,
+        ),
+        ("reserved bot axis", Input::VaryHeader("bot=A"), None),
+        (
+            "reserved prefetch axis",
+            Input::VaryHeader("prefetch=A"),
+            None,
+        ),
+        (
+            "reserved fetch-profile axis",
+            Input::VaryHeader("fetch-profile=A"),
+            None,
+        ),
+        (
+            "reserved self-identity axis",
+            Input::VaryHeader("self-identity=A"),
+            None,
+        ),
+    ] {
+        let server = FixtureServer::start(shareable("<html>stable</html>"));
+        let mut args = json_args(&server);
+        match input {
+            Input::Url(url) => args.url = vec![url.to_owned()],
+            Input::Cookie(cookie) => args.cookie = vec![cookie.to_owned()],
+            Input::VaryHeader(header) => args.vary_header = vec![header.to_owned()],
+        }
 
-    let error = outcome.expect_err("plain HTTP must be refused");
-    assert!(
-        error.contains("HTTPS"),
-        "the error must name the requirement, got: {error}"
-    );
-}
-
-#[test]
-fn a_url_carrying_credentials_is_refused() {
-    let mut args = json_args(&FixtureServer::start(shareable("<html>stable</html>")));
-    args.url = vec!["https://reader:example-password@origin.example.com/article".to_owned()];
-
-    let mut out = Vec::new();
-    let outcome = run(OriginCommand::ProbeShareability(args), &mut out);
-
-    assert!(
-        outcome.is_err(),
-        "userinfo reaches proxy logs and shell history"
-    );
-}
-
-#[test]
-fn an_rsc_varying_origin_fails_the_rsc_axis() {
-    // The origin answers an RSC request with a different body and sends no `Vary: rsc`,
-    // so one shared entry could serve either body in place of the other.
-    let server = FixtureServer::start(|request| {
-        let body = if request.header("rsc").is_some() {
-            "<html>flight payload</html>"
-        } else {
-            "<html>document</html>"
+        let mut out = Vec::new();
+        let outcome = run(OriginCommand::ProbeShareability(args), &mut out);
+        let Err(error) = outcome else {
+            panic!("{case}: should reject invalid input");
         };
-        FixtureResponse::html(body).with_header("cache-control", "public, max-age=300")
-    });
-    let (ok, report) = probe(&server, json_args(&server));
-
-    assert!(!ok);
-    assert!(!axis(&report, "rsc").passed());
+        if let Some(expected) = expected_error {
+            assert!(
+                error.contains(expected),
+                "{case}: error should name the {expected} requirement, got: {error}"
+            );
+        }
+        assert_eq!(
+            server.request_count(),
+            0,
+            "{case}: argument validation should happen before the fixture origin is touched"
+        );
+    }
 }
 
 #[test]
@@ -418,57 +417,45 @@ fn gzip_and_identity_are_compared_after_decoding() {
 }
 
 #[test]
-fn an_origin_without_freshness_fails_its_verdict() {
-    let server = FixtureServer::start(|_request| FixtureResponse::html("<html>stable</html>"));
-    let (ok, report) = probe(&server, json_args(&server));
+fn unsafe_response_headers_fail_shareability_verdicts() {
+    for (case, headers, failed_verdict) in [
+        ("no freshness", &[][..], "freshness"),
+        (
+            "private despite max-age",
+            &[("cache-control", "private, max-age=300")][..],
+            "freshness",
+        ),
+        (
+            "Set-Cookie replay",
+            &[
+                ("cache-control", "public, max-age=300"),
+                ("set-cookie", "sid=abc123; Path=/"),
+            ][..],
+            "set-cookie",
+        ),
+        (
+            "CSP nonce",
+            &[
+                ("cache-control", "public, max-age=300"),
+                ("content-security-policy", "script-src 'nonce-r4nd0m'"),
+            ][..],
+            "csp-nonce",
+        ),
+    ] {
+        let server = FixtureServer::start(move |_| {
+            headers.iter().fold(
+                FixtureResponse::html("<html>stable</html>"),
+                |response, &(name, value)| response.with_header(name, value),
+            )
+        });
+        let (ok, report) = probe(&server, json_args(&server));
 
-    assert!(!ok);
-    assert!(
-        !verdict(&report, "freshness").passed,
-        "the template cache declines a response without positive freshness"
-    );
-}
-
-#[test]
-fn a_private_origin_fails_freshness_even_with_a_max_age() {
-    let server = FixtureServer::start(|_request| {
-        FixtureResponse::html("<html>stable</html>")
-            .with_header("cache-control", "private, max-age=300")
-    });
-    let (ok, _) = probe(&server, json_args(&server));
-    assert!(
-        !ok,
-        "an origin that marks HTML private must not be declared shareable"
-    );
-}
-
-#[test]
-fn a_set_cookie_response_fails_its_verdict() {
-    let server = FixtureServer::start(|_request| {
-        FixtureResponse::html("<html>stable</html>")
-            .with_header("cache-control", "public, max-age=300")
-            .with_header("set-cookie", "sid=abc123; Path=/")
-    });
-    let (ok, report) = probe(&server, json_args(&server));
-
-    assert!(!ok);
-    assert!(
-        !verdict(&report, "set-cookie").passed,
-        "a cached Set-Cookie is replayed to every later cookieless reader"
-    );
-}
-
-#[test]
-fn a_csp_nonce_response_fails_its_verdict() {
-    let server = FixtureServer::start(|_request| {
-        FixtureResponse::html("<html>stable</html>")
-            .with_header("cache-control", "public, max-age=300")
-            .with_header("content-security-policy", "script-src 'nonce-r4nd0m'")
-    });
-    let (ok, report) = probe(&server, json_args(&server));
-
-    assert!(!ok);
-    assert!(!verdict(&report, "csp-nonce").passed);
+        assert!(!ok, "{case}: should not be declared shareable");
+        assert!(
+            !verdict(&report, failed_verdict).passed,
+            "{case}: should fail the {failed_verdict} verdict"
+        );
+    }
 }
 
 #[test]
@@ -486,23 +473,6 @@ fn human_output_states_the_limits_and_the_verdict() {
     assert!(
         rendered.contains("one client address"),
         "IP-keyed personalization is invisible to this tool and the output must say so"
-    );
-}
-
-#[test]
-fn a_malformed_cookie_argument_is_rejected_before_any_fetch() {
-    let server = FixtureServer::start(shareable("<html>stable</html>"));
-    let mut args = json_args(&server);
-    args.cookie = vec!["not-a-pair".to_owned()];
-
-    let mut out = Vec::new();
-    let outcome = run(OriginCommand::ProbeShareability(args), &mut out);
-
-    assert!(outcome.is_err());
-    assert_eq!(
-        server.request_count(),
-        0,
-        "argument validation should happen before the origin is touched"
     );
 }
 
@@ -549,52 +519,36 @@ fn a_later_private_directive_is_not_hidden_by_an_earlier_permissive_one() {
 }
 
 #[test]
-fn a_response_served_from_a_fronting_cache_is_not_declared_shareable() {
-    // Every axis compares two fetches. A cache in front of the origin can answer both from
-    // one object, so the axes agree and say nothing about the origin behind it.
-    let server = FixtureServer::start(|_request| {
-        FixtureResponse::html("<html>stable</html>")
-            .with_header("cache-control", "public, max-age=300")
-            .with_header("age", "42")
-    });
-    let (ok, report) = probe(&server, json_args(&server));
+fn fronting_cache_hits_fail_shareability() {
+    for (case, header, value) in [
+        ("positive Age", "age", "42"),
+        ("vendor hit without Age", "x-cache", "HIT"),
+        // Even a hit within the first second can mask origin personalization.
+        ("zero Age", "age", "0"),
+    ] {
+        let server = FixtureServer::start(move |_| {
+            FixtureResponse::html("<html>stable</html>")
+                .with_header("cache-control", "public, max-age=300")
+                .with_header(header, value)
+        });
+        let (ok, report) = probe(&server, json_args(&server));
 
-    assert!(!ok, "a cached answer is not evidence about the origin");
-    assert!(!verdict(&report, "fronting-cache").passed);
-    assert!(
-        report.urls[0]
-            .axes
-            .iter()
-            .all(trusted_server_cli::commands::origin::report::AxisResult::passed),
-        "the axes agreeing is exactly the symptom, so the verdict must be what fails"
-    );
-}
-
-#[test]
-fn a_vendor_cache_hit_header_is_caught_even_without_an_age() {
-    let server = FixtureServer::start(|_request| {
-        FixtureResponse::html("<html>stable</html>")
-            .with_header("cache-control", "public, max-age=300")
-            .with_header("x-cache", "HIT")
-    });
-    let (ok, report) = probe(&server, json_args(&server));
-
-    assert!(!ok);
-    assert!(!verdict(&report, "fronting-cache").passed);
-}
-
-#[test]
-fn an_age_of_zero_cannot_establish_origin_shareability() {
-    // Fresh cache hits can mask origin personalization within the first second.
-    let server = FixtureServer::start(|_request| {
-        FixtureResponse::html("<html>stable</html>")
-            .with_header("cache-control", "public, max-age=300")
-            .with_header("age", "0")
-    });
-    let (ok, report) = probe(&server, json_args(&server));
-
-    assert!(!ok, "should reject a fresh cached response");
-    assert!(!verdict(&report, "fronting-cache").passed);
+        assert!(
+            !ok,
+            "{case}: a cached answer is not evidence about the origin"
+        );
+        assert!(
+            !verdict(&report, "fronting-cache").passed,
+            "{case}: should detect the cache hit"
+        );
+        assert!(
+            report.urls[0]
+                .axes
+                .iter()
+                .all(trusted_server_cli::commands::origin::report::AxisResult::passed),
+            "{case}: the fetches agree, so the cache verdict must be what fails"
+        );
+    }
 }
 
 #[test]
@@ -1414,33 +1368,4 @@ fn every_representative_value_is_checked_after_a_difference_is_found() {
         !verdict(&report, "set-cookie").passed,
         "should inspect all values despite an earlier difference"
     );
-}
-
-#[test]
-fn invalid_representative_headers_are_rejected_before_fetching() {
-    for header in [
-        "bad name=A",
-        "x-layout=bad\nvalue",
-        "bot=A",
-        "prefetch=A",
-        "fetch-profile=A",
-        "self-identity=A",
-    ] {
-        let server = FixtureServer::start(shareable("<html>stable</html>"));
-        let mut args = json_args(&server);
-        args.vary_header = vec![header.to_owned()];
-        let mut out = Vec::new();
-
-        let result = run(OriginCommand::ProbeShareability(args), &mut out);
-
-        assert!(
-            result.is_err(),
-            "should reject malformed or reserved header input"
-        );
-        assert_eq!(
-            server.request_count(),
-            0,
-            "should validate before any network requests"
-        );
-    }
 }

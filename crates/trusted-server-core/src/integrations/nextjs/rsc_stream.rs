@@ -1036,108 +1036,88 @@ mod tests {
     }
 
     #[test]
-    fn classifies_complete_header_with_cross_payload_content_as_rewritable() {
-        let payloads = ["1a:T3,ab", "c\n"];
-
-        assert_eq!(
-            classify_rsc_group(&payloads, usize::MAX),
-            RscGroupStatus::CompleteRewritable,
-            "should rewrite a complete header whose content crosses payloads",
-        );
-    }
-
-    #[test]
-    fn classifies_header_split_across_payloads_as_complete_unrewritable() {
-        let payloads = ["1a:T", "3,abc\n"];
-
-        assert_eq!(
-            classify_rsc_group(&payloads, usize::MAX),
-            RscGroupStatus::CompleteUnrewritable,
-            "should restore a physically split header unchanged",
-        );
-    }
-
-    #[test]
-    fn classifies_every_header_split_as_unrewritable_after_completion() {
-        let header = "1a:T3e,";
-        for split in 1..header.len() {
-            let first = &header[..split];
-            let second = format!("{}{}", &header[split..], "x".repeat(0x3e));
-            let payloads = [first, second.as_str()];
-
-            assert_eq!(
-                classify_rsc_group(&payloads, usize::MAX),
-                RscGroupStatus::CompleteUnrewritable,
-                "should restore a header split at byte {split}",
-            );
-        }
-    }
-
-    #[test]
-    fn classifies_incomplete_content_and_header_candidates_as_needing_more() {
-        for payloads in [vec!["1a:T3,ab"], vec!["prefix1a:T"], vec!["prefix1a"]] {
-            assert_eq!(
-                classify_rsc_group(&payloads, usize::MAX),
-                RscGroupStatus::NeedMore,
-                "should retain an incomplete T-chunk candidate",
-            );
-        }
-    }
-
-    #[test]
-    fn retains_every_incomplete_header_prefix() {
-        let header = "1a:T3e,";
-        for split in 1..header.len() {
-            assert_eq!(
-                classify_rsc_group(&[&header[..split]], usize::MAX),
-                RscGroupStatus::NeedMore,
-                "should retain the header prefix split at byte {split}",
-            );
-        }
-    }
-
-    #[test]
-    fn classifies_disproved_hex_suffix_as_complete() {
-        let payloads = ["ordinary1a", "-suffix"];
-
-        assert_eq!(
-            classify_rsc_group(&payloads, usize::MAX),
-            RscGroupStatus::CompleteRewritable,
-            "should release a trailing hexadecimal run once disproved",
-        );
-    }
-
-    #[test]
-    fn classifies_malformed_and_unreasonable_lengths_as_invalid() {
-        for payload in ["1a:Tzz,value", "1a:T6400001,value"] {
-            assert_eq!(
-                classify_rsc_group(&[payload], usize::MAX),
-                RscGroupStatus::Invalid,
-                "should reject malformed or unreasonable T-chunk lengths",
-            );
-        }
-    }
-
-    #[test]
-    fn counts_javascript_escapes_and_unicode_bytes() {
-        for payload in [r#"1:T3,a\n\""#, r#"1:T4,\ud83d\ude00"#, "1:T3,€"] {
-            assert_eq!(
-                classify_rsc_group(&[payload], usize::MAX),
+    fn classifies_flight_groups_from_header_shape_and_decoded_length() {
+        let cases: [(_, &[&str], _); 12] = [
+            (
+                "split content with whole header",
+                &["1a:T3,ab", "c\n"],
                 RscGroupStatus::CompleteRewritable,
-                "should count decoded JavaScript string bytes",
+            ),
+            (
+                "split header at T",
+                &["1a:T", "3,abc\n"],
+                RscGroupStatus::CompleteUnrewritable,
+            ),
+            (
+                "incomplete content",
+                &["1a:T3,ab"],
+                RscGroupStatus::NeedMore,
+            ),
+            (
+                "incomplete T marker",
+                &["prefix1a:T"],
+                RscGroupStatus::NeedMore,
+            ),
+            (
+                "possible record ID",
+                &["prefix1a"],
+                RscGroupStatus::NeedMore,
+            ),
+            (
+                "disproved record ID",
+                &["ordinary1a", "-suffix"],
+                RscGroupStatus::CompleteRewritable,
+            ),
+            ("non-hex length", &["1a:Tzz,value"], RscGroupStatus::Invalid),
+            (
+                "unreasonable length",
+                &["1a:T6400001,value"],
+                RscGroupStatus::Invalid,
+            ),
+            (
+                "JS escapes",
+                &[r#"1:T3,a\n\""#],
+                RscGroupStatus::CompleteRewritable,
+            ),
+            (
+                "JS surrogate pair",
+                &[r#"1:T4,\ud83d\ude00"#],
+                RscGroupStatus::CompleteRewritable,
+            ),
+            (
+                "multi-byte scalar",
+                &["1:T3,€"],
+                RscGroupStatus::CompleteRewritable,
+            ),
+            (
+                "multiple T records",
+                &["1:T1,a2:T2,bc"],
+                RscGroupStatus::CompleteRewritable,
+            ),
+        ];
+        for (case, payloads, expected) in cases {
+            assert_eq!(
+                classify_rsc_group(payloads, usize::MAX),
+                expected,
+                "{case}: should classify the group from physical boundaries and decoded bytes"
             );
         }
-    }
-
-    #[test]
-    fn classifies_multiple_complete_tchunks() {
-        let payloads = ["1:T1,a2:T2,bc"];
-
-        assert_eq!(
-            classify_rsc_group(&payloads, usize::MAX),
-            RscGroupStatus::CompleteRewritable,
-            "should accept multiple complete T-chunks",
-        );
+        let header = "1a:T3e,";
+        let content = "x".repeat(0x3e);
+        for split in 1..header.len() {
+            let (first, last) = header.split_at(split);
+            assert_eq!(
+                classify_rsc_group(&[first], usize::MAX),
+                RscGroupStatus::NeedMore,
+                "header prefix at byte {split}: should wait for completion"
+            );
+            let next = format!("{last}{content}");
+            assert_eq!(
+                classify_rsc_group(&[first, &next], usize::MAX),
+                RscGroupStatus::CompleteUnrewritable,
+                "header split at byte {split}: should restore split header unchanged"
+            );
+        }
     }
 
     #[test]
