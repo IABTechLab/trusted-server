@@ -6,7 +6,7 @@ Configure at least one reachable provider in `trusted-server.toml`, then start t
 Fastly development server:
 
 ```bash
-fastly compute serve
+fastly compute serve -C crates/trusted-server-adapter-fastly
 ```
 
 Provider endpoints must use HTTPS, except plain HTTP to `127.0.0.1` or `[::1]`,

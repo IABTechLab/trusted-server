@@ -28,7 +28,7 @@ target too, so they remain visible with ordinary logging Off.
 
 ## Prerequisites
 
-Spin 4.1.0 or newer, pinned as `spin` in `.tool-versions`. `spin-sdk` 8 imports
+Spin 4.3.1 or newer, pinned as `spin` in `.tool-versions`. `spin-sdk` 8 imports
 WASI HTTP 0.3, which Spin 4.0.x does not provide, so an older runtime cannot
 start the component. Install or upgrade from the
 [Spin install guide](https://spinframework.dev/install).
@@ -50,7 +50,7 @@ so it fails with a clear message rather than that linker error.
 
 ## Verify the complete local handoff
 
-With Spin 4.1.0 or newer installed, run:
+With Spin 4.3.1 or newer installed, run:
 
 ```bash
 ./scripts/smoke-spin.sh

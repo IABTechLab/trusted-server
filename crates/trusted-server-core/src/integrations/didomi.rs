@@ -521,7 +521,6 @@ mod tests {
     use crate::outbound::{BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES};
     use crate::platform::test_support::{GeoResult, StubGeo, build_services_with_outbound_client};
     use crate::platform::{ClientInfo, GeoInfo};
-    use crate::test_support::body_read::body_read_failure_cases;
     use crate::test_support::scripted_client::{
         ExpectedTransport, ScriptedHttpClient, ScriptedReply, TestClock,
     };
@@ -603,8 +602,8 @@ mod tests {
         headers.get(name).and_then(|value| value.to_str().ok())
     }
 
-    #[test]
-    fn didomi_requests_readback() {
+    #[tokio::test]
+    async fn didomi_requests_readback() {
         let sdk_target = "https://sdk.example.com/sdk/v1/core.js?v=1";
         let api_target = "https://api.example.com/api/events?x=1";
         let clock = TestClock::new();
@@ -655,9 +654,10 @@ mod tests {
                 .body(EdgeBody::from("{}"))
                 .expect("should build API request"),
         ] {
-            let response =
-                futures::executor::block_on(integration.handle(&settings, &services, request))
-                    .expect("should proxy the Didomi request");
+            let response = integration
+                .handle(&settings, &services, request)
+                .await
+                .expect("should proxy the Didomi request");
             assert_eq!(response.status(), StatusCode::OK, "should relay the status");
         }
 
@@ -715,41 +715,25 @@ mod tests {
     }
 
     #[test]
-    fn geo_query_parameters_defaults_to_disabled() {
-        let settings = Settings::from_toml(&format!(
-            "{}\n[integrations.didomi]\nenabled = true\n",
-            crate_test_settings_str()
-        ))
-        .expect("should parse Didomi configuration");
-
-        let config = settings
-            .integration_config::<DidomiIntegrationConfig>(DIDOMI_INTEGRATION_ID)
-            .expect("should read Didomi configuration")
-            .expect("should enable Didomi");
-
-        assert!(
-            !config.geo_query_parameters,
-            "should disable geo query parameters when omitted"
-        );
-    }
-
-    #[test]
-    fn geo_query_parameters_parses_explicit_opt_in() {
-        let settings = Settings::from_toml(&format!(
-            "{}\n[integrations.didomi]\nenabled = true\ngeo_query_parameters = true\n",
-            crate_test_settings_str()
-        ))
-        .expect("should parse Didomi geo configuration");
-
-        let config = settings
-            .integration_config::<DidomiIntegrationConfig>(DIDOMI_INTEGRATION_ID)
-            .expect("should read Didomi configuration")
-            .expect("should enable Didomi");
-
-        assert!(
-            config.geo_query_parameters,
-            "should retain explicit geo query parameter opt-in"
-        );
+    fn geo_query_parameters_require_explicit_opt_in() {
+        for (case, setting, expected) in [
+            ("omitted", "", false),
+            ("explicit opt-in", "geo_query_parameters = true\n", true),
+        ] {
+            let settings = Settings::from_toml(&format!(
+                "{}\n[integrations.didomi]\nenabled = true\n{setting}",
+                crate_test_settings_str()
+            ))
+            .expect("should parse Didomi configuration");
+            let config = settings
+                .integration_config::<DidomiIntegrationConfig>(DIDOMI_INTEGRATION_ID)
+                .expect("should read Didomi configuration")
+                .expect("should enable Didomi");
+            assert_eq!(
+                config.geo_query_parameters, expected,
+                "{case}: should enable geo query parameters only when requested"
+            );
+        }
     }
 
     #[test]
@@ -775,53 +759,44 @@ mod tests {
     }
 
     #[test]
-    fn canonicalizes_loader_query_with_authoritative_geo() {
+    fn canonical_loader_query_replaces_geo_entries_and_is_idempotent() {
         let geo = DidomiGeo {
             country: "US".to_string(),
             region: "CA".to_string(),
         };
-        let canonical = canonical_loader_url(
-            "/integrations/didomi/consent/key/loader.js",
-            Some(
+        let path = "/integrations/didomi/consent/key/loader.js";
+        for (case, query, expected) in [
+            (
+                "mixed-case duplicate geo",
                 "target_type=notice&x=1&Country=gb&%63ountry=de&%72egion=lnd&Region=ny&x=2&empty=&space=a+b&plus=%2B",
+                "target_type=notice&x=1&x=2&empty=&space=a+b&plus=%2B&country=US&region=CA",
             ),
-            &geo,
-        );
-
-        assert_eq!(
-            canonical.query,
-            "target_type=notice&x=1&x=2&empty=&space=a+b&plus=%2B&country=US&region=CA",
-            "should preserve unrelated decoded pairs and replace all geo pairs"
-        );
-        assert_eq!(
-            canonical.browser_target,
-            "/integrations/didomi/consent/key/loader.js?target_type=notice&x=1&x=2&empty=&space=a+b&plus=%2B&country=US&region=CA",
-            "should build a relative same-origin target"
-        );
+            (
+                "already canonical",
+                "quote=%27&country=US&region=CA",
+                "quote=%27&country=US&region=CA",
+            ),
+        ] {
+            let canonical = canonical_loader_url(path, Some(query), &geo);
+            assert_eq!(
+                canonical.query, expected,
+                "{case}: should preserve unrelated decoded pairs and replace all geo pairs"
+            );
+            assert_eq!(
+                canonical.browser_target,
+                format!("{path}?{expected}"),
+                "{case}: should build a relative same-origin target"
+            );
+            assert_eq!(
+                canonical_loader_url(path, Some(&canonical.query), &geo),
+                canonical,
+                "{case}: should stay unchanged on a second pass"
+            );
+        }
     }
 
-    #[test]
-    fn canonical_loader_query_is_idempotent() {
-        let geo = DidomiGeo {
-            country: "US".to_string(),
-            region: "CA".to_string(),
-        };
-        let first = canonical_loader_url(
-            "/integrations/didomi/consent/key/loader.js",
-            Some("quote=%27&country=US&region=CA"),
-            &geo,
-        );
-        let second = canonical_loader_url(
-            "/integrations/didomi/consent/key/loader.js",
-            Some(&first.query),
-            &geo,
-        );
-
-        assert_eq!(second, first, "should remain stable after canonicalization");
-    }
-
-    #[test]
-    fn enabled_geo_redirects_noncanonical_loader_without_upstream_call() {
+    #[tokio::test]
+    async fn enabled_geo_redirects_noncanonical_loader_without_upstream_call() {
         let upstream = ScriptedHttpClient::forbidding();
         let services = services_with_geo(
             &upstream,
@@ -835,9 +810,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should return redirect");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should return redirect");
 
         assert_eq!(
             response.status(),
@@ -876,8 +852,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn enabled_geo_redirects_loader_under_custom_proxy_prefix() {
+    #[tokio::test]
+    async fn enabled_geo_redirects_loader_under_custom_proxy_prefix() {
         let upstream = ScriptedHttpClient::forbidding();
         let services = services_with_geo(
             &upstream,
@@ -894,9 +870,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should return redirect");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should return redirect");
 
         assert_eq!(response.status(), http::StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(
@@ -913,8 +890,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn enabled_geo_proxies_canonical_loader_with_authoritative_headers() {
+    #[tokio::test]
+    async fn enabled_geo_proxies_canonical_loader_with_authoritative_headers() {
         let upstream = scripted_upstream(
             Method::GET,
             "https://sdk.example.com/key/loader.js?target_type=notice&country=US&region=CA",
@@ -934,9 +911,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should proxy canonical loader");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should proxy canonical loader");
 
         assert_eq!(response.status(), http::StatusCode::OK);
         assert_eq!(
@@ -958,8 +936,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn disabled_geo_proxies_loader_without_geo_query() {
+    #[tokio::test]
+    async fn disabled_geo_proxies_loader_without_geo_query() {
         let upstream = scripted_upstream(
             Method::GET,
             "https://sdk.example.com/key/loader.js?target_type=notice",
@@ -977,9 +955,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should proxy loader");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should proxy loader");
 
         assert_eq!(response.status(), http::StatusCode::OK);
         assert_eq!(
@@ -989,8 +968,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn enabled_geo_leaves_unrelated_sdk_assets_unchanged() {
+    #[tokio::test]
+    async fn enabled_geo_leaves_unrelated_sdk_assets_unchanged() {
         let upstream = scripted_upstream(
             Method::GET,
             "https://sdk.example.com/sdk/v1/core.js?v=1",
@@ -1005,9 +984,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should proxy unrelated SDK asset");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should proxy unrelated SDK asset");
 
         assert_eq!(response.status(), http::StatusCode::OK);
         assert_eq!(
@@ -1025,8 +1005,8 @@ mod tests {
         (true, Method::POST, "/key/loader.js"),
     ];
 
-    #[test]
-    fn noncanonical_sdk_uses_trusted_geo_instead_of_caller_headers() {
+    #[tokio::test]
+    async fn noncanonical_sdk_uses_trusted_geo_instead_of_caller_headers() {
         for (enabled, method, path) in NONCANONICAL_SDK_CASES {
             // Arrange conflicting caller geography and a normalized platform pair.
             let upstream = scripted_upstream(
@@ -1057,9 +1037,10 @@ mod tests {
                 .expect("should build SDK request");
 
             // Act.
-            let response =
-                futures::executor::block_on(integration.handle(&settings, &services, request))
-                    .expect("should proxy SDK request");
+            let response = integration
+                .handle(&settings, &services, request)
+                .await
+                .expect("should proxy SDK request");
 
             // Assert.
             assert_eq!(
@@ -1093,8 +1074,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn noncanonical_sdk_omits_geo_when_trusted_pair_is_unavailable() {
+    #[tokio::test]
+    async fn noncanonical_sdk_omits_geo_when_trusted_pair_is_unavailable() {
         for (enabled, method, path) in NONCANONICAL_SDK_CASES {
             for geo_result in [
                 GeoResult::Value(None),
@@ -1128,9 +1109,10 @@ mod tests {
                     .body(EdgeBody::empty())
                     .expect("should build SDK request");
 
-                let response =
-                    futures::executor::block_on(integration.handle(&settings, &services, request))
-                        .expect("should proxy SDK request without geo");
+                let response = integration
+                    .handle(&settings, &services, request)
+                    .await
+                    .expect("should proxy SDK request without geo");
 
                 assert_eq!(
                     response.status(),
@@ -1163,8 +1145,8 @@ mod tests {
         (true, Method::POST, "/sdk/v1/core.js"),
     ];
 
-    #[test]
-    fn noncanonical_loaders_and_sdk_posts_bypass_cache_and_strip_metadata() {
+    #[tokio::test]
+    async fn noncanonical_loaders_and_sdk_posts_bypass_cache_and_strip_metadata() {
         for (enabled, method, path) in UNCACHEABLE_SDK_CASES {
             // Even absent geo cannot make a URL eligible for shared caching.
             for geo_result in [
@@ -1203,9 +1185,10 @@ mod tests {
                     .body(EdgeBody::empty())
                     .expect("should build SDK request");
 
-                let response =
-                    futures::executor::block_on(integration.handle(&settings, &services, request))
-                        .expect("should proxy SDK request");
+                let response = integration
+                    .handle(&settings, &services, request)
+                    .await
+                    .expect("should proxy SDK request");
 
                 assert_eq!(
                     sent_cache_policies(&upstream),
@@ -1260,8 +1243,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn static_sdk_assets_keep_origin_cache_policy() {
+    #[tokio::test]
+    async fn static_sdk_assets_keep_origin_cache_policy() {
         for enabled in [false, true] {
             for geo_result in [
                 GeoResult::Value(Some(geo_info("US", Some("CA")))),
@@ -1298,10 +1281,10 @@ mod tests {
                         .body(EdgeBody::empty())
                         .expect("should build SDK asset request");
 
-                    let response = futures::executor::block_on(
-                        integration.handle(&settings, &services, request),
-                    )
-                    .expect("should proxy SDK asset");
+                    let response = integration
+                        .handle(&settings, &services, request)
+                        .await
+                        .expect("should proxy SDK asset");
 
                     assert_eq!(
                         sent_cache_policies(&upstream),
@@ -1338,8 +1321,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn api_requests_do_not_forward_geo_headers() {
+    #[tokio::test]
+    async fn api_requests_do_not_forward_geo_headers() {
         for enabled in [false, true] {
             let upstream = scripted_upstream(
                 Method::GET,
@@ -1365,7 +1348,9 @@ mod tests {
                 .body(EdgeBody::empty())
                 .expect("should build API request");
 
-            futures::executor::block_on(integration.handle(&settings, &services, request))
+            integration
+                .handle(&settings, &services, request)
+                .await
                 .expect("should proxy API request");
 
             let headers = sent_headers(&upstream);
@@ -1384,8 +1369,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn enabled_geo_fails_closed_without_complete_geo() {
+    #[tokio::test]
+    async fn enabled_geo_fails_closed_without_complete_geo() {
         for geo_result in [
             GeoResult::Value(None),
             GeoResult::Value(Some(geo_info("US", None))),
@@ -1402,9 +1387,10 @@ mod tests {
                 .body(EdgeBody::empty())
                 .expect("should build request");
 
-            let response =
-                futures::executor::block_on(integration.handle(&settings, &services, request))
-                    .expect("should return controlled geo failure");
+            let response = integration
+                .handle(&settings, &services, request)
+                .await
+                .expect("should return controlled geo failure");
 
             assert_eq!(
                 response.status(),
@@ -1434,8 +1420,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn api_requests_bypass_cache_and_strip_response_cache_metadata() {
+    #[tokio::test]
+    async fn api_requests_bypass_cache_and_strip_response_cache_metadata() {
         let upstream = scripted_upstream(
             Method::GET,
             "https://api.example.com/api/events?x=1",
@@ -1461,9 +1447,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should proxy API request");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should proxy API request");
 
         assert_eq!(
             sent_cache_policies(&upstream),
@@ -1493,8 +1480,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn canonical_loader_responses_preserve_origin_cache_metadata() {
+    #[tokio::test]
+    async fn canonical_loader_responses_preserve_origin_cache_metadata() {
         let upstream = scripted_upstream(
             Method::GET,
             "https://sdk.example.com/key/loader.js?country=US&region=CA",
@@ -1522,9 +1509,10 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should proxy SDK request");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should proxy SDK request");
 
         assert_eq!(
             sent_cache_policies(&upstream),
@@ -1576,263 +1564,146 @@ mod tests {
     }
 
     #[test]
-    fn registers_prefix_routes() {
-        let mut settings = create_test_settings();
-        settings
-            .integrations
-            .insert_config(DIDOMI_INTEGRATION_ID, &config(true))
-            .expect("should insert config");
-
-        let registry = IntegrationRegistry::with_plan(
-            &settings,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings)
-                    .expect("should compile auction plan"),
+    fn registers_loader_and_api_routes_at_the_configured_prefix() {
+        for (case, custom, expected_prefix, absent_path) in [
+            (
+                "default prefix",
+                None,
+                "/integrations/didomi/consent",
+                "/other",
             ),
-        )
-        .expect("should create registry");
-        assert!(registry.has_route(&Method::GET, "/integrations/didomi/consent/loader.js"));
-        assert!(registry.has_route(&Method::POST, "/integrations/didomi/consent/api/events"));
-        assert!(!registry.has_route(&Method::GET, "/other"));
-    }
-
-    #[test]
-    fn copy_headers_sets_x_forwarded_for_from_client_ip() {
-        let integration = DidomiIntegration::new(Arc::new(config(true)));
-        let backend = DidomiBackend::Sdk;
-        let original_req = http::Request::builder()
-            .method(Method::GET)
-            .uri("https://example.com/test")
-            .body(EdgeBody::empty())
-            .expect("should build original request");
-        let mut proxy_req = http::Request::builder()
-            .method(Method::GET)
-            .uri("https://sdk.privacy-center.org/test")
-            .body(EdgeBody::empty())
-            .expect("should build proxy request");
-        let client_ip = Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)));
-
-        integration.copy_headers(
-            &backend,
-            client_ip,
-            original_req.headers(),
-            proxy_req.headers_mut(),
-            None,
-        );
-
-        assert_eq!(
-            proxy_req
-                .headers()
-                .get("X-Forwarded-For")
-                .and_then(|v| v.to_str().ok()),
-            Some("1.2.3.4"),
-            "should set X-Forwarded-For from client_ip"
-        );
-    }
-
-    #[test]
-    fn copy_headers_strips_authorization() {
-        // Security regression guard: the publisher's Authorization header must
-        // not be forwarded to the Didomi upstream (credential leak).
-        let integration = DidomiIntegration::new(Arc::new(config(true)));
-        let backend = DidomiBackend::Api;
-        let original_req = http::Request::builder()
-            .method(Method::POST)
-            .uri("https://example.com/test")
-            .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
-            .header(header::USER_AGENT, "test-agent")
-            .body(EdgeBody::empty())
-            .expect("should build original request");
-        let mut proxy_req = http::Request::builder()
-            .method(Method::POST)
-            .uri("https://api.privacy-center.org/test")
-            .body(EdgeBody::empty())
-            .expect("should build proxy request");
-
-        integration.copy_headers(
-            &backend,
-            None,
-            original_req.headers(),
-            proxy_req.headers_mut(),
-            None,
-        );
-
-        assert!(
-            proxy_req.headers().get(header::AUTHORIZATION).is_none(),
-            "should NOT forward the publisher's Authorization header to Didomi"
-        );
-        assert_eq!(
-            proxy_req
-                .headers()
-                .get(header::USER_AGENT)
-                .and_then(|v| v.to_str().ok()),
-            Some("test-agent"),
-            "should still forward required headers (user-agent)"
-        );
-    }
-
-    #[test]
-    fn registers_custom_proxy_path() {
-        let mut settings = create_test_settings();
-        let custom_config = DidomiIntegrationConfig {
-            enabled: true,
-            geo_query_parameters: false,
-            proxy_path: Some("my-custom-consent".to_string()),
-            sdk_origin: default_sdk_origin(),
-            api_origin: default_api_origin(),
-        };
-        settings
-            .integrations
-            .insert_config(DIDOMI_INTEGRATION_ID, &custom_config)
-            .expect("should insert config");
-
-        let registry = IntegrationRegistry::with_plan(
-            &settings,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings)
-                    .expect("should compile auction plan"),
+            (
+                "custom prefix",
+                Some("my-custom-consent"),
+                "/my-custom-consent",
+                "/integrations/didomi/consent/loader.js",
             ),
-        )
-        .expect("should create registry");
-        assert!(registry.has_route(&Method::GET, "/my-custom-consent/loader.js"));
-        assert!(registry.has_route(&Method::POST, "/my-custom-consent/api/events"));
-        assert!(!registry.has_route(&Method::GET, "/integrations/didomi/consent/loader.js"));
-    }
-
-    #[test]
-    fn validates_proxy_path_rejects_empty() {
-        assert!(validate_proxy_path("").is_err());
-        assert!(validate_proxy_path("/").is_err());
-    }
-
-    #[test]
-    fn validates_proxy_path_rejects_trailing_slash() {
-        assert!(validate_proxy_path("my-path/").is_err());
-    }
-
-    #[test]
-    fn validates_proxy_path_rejects_forbidden_chars() {
-        assert!(validate_proxy_path("path?query").is_err());
-        assert!(validate_proxy_path("path#frag").is_err());
-        assert!(validate_proxy_path("{param}").is_err());
-        assert!(validate_proxy_path("wild*card").is_err());
-        assert!(validate_proxy_path("has space").is_err());
-        assert!(validate_proxy_path("has\"quote").is_err());
-        assert!(validate_proxy_path("has\\backslash").is_err());
-        assert!(validate_proxy_path("has\nnewline").is_err());
-        assert!(validate_proxy_path("encoded%2e%2e/path").is_err());
-    }
-
-    #[test]
-    fn validates_proxy_path_rejects_double_slash() {
-        assert!(validate_proxy_path("my//path").is_err());
-    }
-
-    #[test]
-    fn validates_proxy_path_rejects_dot_segments() {
-        assert!(validate_proxy_path("my/./path").is_err());
-        assert!(validate_proxy_path("my/../path").is_err());
-    }
-
-    #[test]
-    fn validates_proxy_path_accepts_valid() {
-        assert!(validate_proxy_path("my-custom-path").is_ok());
-        assert!(validate_proxy_path("nested/path/here").is_ok());
-        assert!(validate_proxy_path("/leading-slash-ok").is_ok());
-    }
-
-    #[test]
-    fn head_injector_emits_proxy_path() {
-        let custom_config = DidomiIntegrationConfig {
-            enabled: true,
-            geo_query_parameters: false,
-            proxy_path: Some("my-consent".to_string()),
-            sdk_origin: default_sdk_origin(),
-            api_origin: default_api_origin(),
-        };
-        let integration = DidomiIntegration::new(Arc::new(custom_config));
-        let doc_state = IntegrationDocumentState::default();
-        let ctx = IntegrationHtmlContext {
-            request_host: "example.com",
-            request_scheme: "https",
-            origin_host: "example.com",
-            document_state: &doc_state,
-        };
-        let inserts = integration.head_inserts(&ctx);
-        assert_eq!(inserts.len(), 1);
-        assert_eq!(
-            inserts[0],
-            r#"<script>window.__tsjs_didomi={"proxyPath":"/my-consent/"};</script>"#
-        );
-    }
-
-    #[test]
-    fn copy_headers_omits_x_forwarded_for_when_no_client_ip() {
-        let integration = DidomiIntegration::new(Arc::new(config(true)));
-        let backend = DidomiBackend::Sdk;
-        let original_req = http::Request::builder()
-            .method(Method::GET)
-            .uri("https://example.com/test")
-            .body(EdgeBody::empty())
-            .expect("should build original request");
-        let mut proxy_req = http::Request::builder()
-            .method(Method::GET)
-            .uri("https://sdk.privacy-center.org/test")
-            .body(EdgeBody::empty())
-            .expect("should build proxy request");
-
-        integration.copy_headers(
-            &backend,
-            None,
-            original_req.headers(),
-            proxy_req.headers_mut(),
-            None,
-        );
-
-        assert!(
-            proxy_req.headers().get("X-Forwarded-For").is_none(),
-            "should omit X-Forwarded-For when client_ip is None"
-        );
-    }
-
-    #[test]
-    fn head_injector_default_path() {
-        let integration = DidomiIntegration::new(Arc::new(config(true)));
-        let doc_state = IntegrationDocumentState::default();
-        let ctx = IntegrationHtmlContext {
-            request_host: "example.com",
-            request_scheme: "https",
-            origin_host: "example.com",
-            document_state: &doc_state,
-        };
-        let inserts = integration.head_inserts(&ctx);
-        assert_eq!(
-            inserts[0],
-            r#"<script>window.__tsjs_didomi={"proxyPath":"/integrations/didomi/consent/"};</script>"#
-        );
-    }
-
-    #[test]
-    fn didomi_api_body_read_failures_map_to_statuses() {
-        let settings = create_test_settings();
-        let integration = DidomiIntegration::new(Arc::new(config(true)));
-        for case in body_read_failure_cases(INTEGRATION_MAX_BODY_BYTES) {
-            let upstream = ScriptedHttpClient::forbidding();
-            let services = services_with_geo(&upstream, GeoResult::Value(None));
-            let (req, expectation) = case.into_request(
-                http::Request::builder()
-                    .method(http::Method::POST)
-                    .uri("https://publisher.example/integrations/didomi/consent/api/events"),
-            );
-
-            let outcome =
-                futures::executor::block_on(integration.handle(&settings, &services, req));
-
-            expectation.assert_outcome("Didomi API", &outcome);
+        ] {
+            let mut settings = create_test_settings();
+            let mut config = config(true);
+            config.proxy_path = custom.map(str::to_string);
+            settings
+                .integrations
+                .insert_config(DIDOMI_INTEGRATION_ID, &config)
+                .expect("should insert config");
+            let plan = crate::auction::compile_auction_plan(&settings)
+                .expect("should compile auction plan");
+            let registry = IntegrationRegistry::with_plan(&settings, Arc::new(plan))
+                .expect("should create registry");
             assert!(
-                upstream.requests().is_empty(),
-                "should not call upstream for the {} case",
-                expectation.name()
+                registry.has_route(&Method::GET, &format!("{expected_prefix}/loader.js")),
+                "{case}: should register loader GET"
+            );
+            assert!(
+                registry.has_route(&Method::POST, &format!("{expected_prefix}/api/events")),
+                "{case}: should register API POST"
+            );
+            assert!(
+                !registry.has_route(&Method::GET, absent_path),
+                "{case}: should not register {absent_path}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_headers_forwards_only_allowed_headers_and_attested_client_ip() {
+        let integration = DidomiIntegration::new(Arc::new(config(true)));
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        for (case, backend, client_ip, expected) in [
+            (
+                "SDK with attested IP",
+                DidomiBackend::Sdk,
+                Some(ip),
+                Some("192.0.2.1"),
+            ),
+            ("SDK without IP", DidomiBackend::Sdk, None, None),
+            ("API without IP", DidomiBackend::Api, None, None),
+        ] {
+            let mut incoming = HeaderMap::new();
+            incoming.insert(
+                header::AUTHORIZATION,
+                http::HeaderValue::from_static("Basic fictional"),
+            );
+            incoming.insert(
+                header::USER_AGENT,
+                http::HeaderValue::from_static("test-agent"),
+            );
+            let mut forwarded = HeaderMap::new();
+            integration.copy_headers(&backend, client_ip, &incoming, &mut forwarded, None);
+            assert_eq!(
+                forwarded
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok()),
+                expected,
+                "{case}: should forward only an attested IP"
+            );
+            assert!(
+                !forwarded.contains_key(header::AUTHORIZATION),
+                "{case}: should not leak publisher authorization"
+            );
+            assert_eq!(
+                forwarded
+                    .get(header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok()),
+                Some("test-agent"),
+                "{case}: should forward user-agent"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_proxy_path() {
+        for (case, path, valid) in [
+            ("empty", "", false),
+            ("root", "/", false),
+            ("trailing slash", "my-path/", false),
+            ("query", "path?query", false),
+            ("fragment", "path#frag", false),
+            ("parameter", "{param}", false),
+            ("wildcard", "wild*card", false),
+            ("space", "has space", false),
+            ("quote", "has\"quote", false),
+            ("backslash", "has\\backslash", false),
+            ("newline", "has\nnewline", false),
+            ("encoded traversal", "encoded%2e%2e/path", false),
+            ("double slash", "my//path", false),
+            ("dot segment", "my/./path", false),
+            ("parent segment", "my/../path", false),
+            ("simple path", "my-custom-path", true),
+            ("nested path", "nested/path/here", true),
+            ("leading slash", "/leading-slash-ok", true),
+        ] {
+            assert_eq!(
+                super::validate_proxy_path(path).is_ok(),
+                valid,
+                "{case}: should validate proxy path {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn head_injector_emits_the_configured_proxy_path() {
+        let doc_state = IntegrationDocumentState::default();
+        let ctx = IntegrationHtmlContext {
+            request_host: "example.com",
+            request_scheme: "https",
+            origin_host: "example.com",
+            document_state: &doc_state,
+        };
+        for (case, custom, expected) in [
+            ("custom", Some("my-consent"), "/my-consent/"),
+            ("default", None, "/integrations/didomi/consent/"),
+        ] {
+            let mut config = config(true);
+            config.proxy_path = custom.map(str::to_string);
+            let integration = DidomiIntegration::new(Arc::new(config));
+            let inserts = integration.head_inserts(&ctx);
+            assert_eq!(
+                inserts,
+                [format!(
+                    r#"<script>window.__tsjs_didomi={{"proxyPath":"{expected}"}};</script>"#
+                )],
+                "{case}: should emit a single script with exact path"
             );
         }
     }

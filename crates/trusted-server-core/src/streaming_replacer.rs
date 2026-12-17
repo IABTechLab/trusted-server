@@ -43,20 +43,6 @@ impl StreamingReplacer {
         }
     }
 
-    /// Creates a new `StreamingReplacer` with a single replacement.
-    ///
-    /// # Arguments
-    ///
-    /// * `find` - The string to find
-    /// * `replace_with` - The string to replace it with
-    #[must_use]
-    pub fn new_single(find: &str, replace_with: &str) -> Self {
-        Self::new(vec![Replacement {
-            find: find.to_owned(),
-            replace_with: replace_with.to_owned(),
-        }])
-    }
-
     /// Process a chunk of data and return the processed output
     pub fn process_chunk(&mut self, chunk: &[u8], is_last_chunk: bool) -> Vec<u8> {
         // Combine overlap buffer with new chunk
@@ -195,7 +181,25 @@ pub fn create_url_replacer(
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
+    use crate::streaming_processor::{Compression, PipelineConfig, StreamingPipeline};
+
     use super::*;
+
+    type LiteralReplacements<'a> = &'a [(&'a str, &'a str)];
+
+    fn build_replacer(pairs: LiteralReplacements<'_>) -> StreamingReplacer {
+        StreamingReplacer::new(
+            pairs
+                .iter()
+                .map(|&(find, replace_with)| Replacement {
+                    find: find.to_owned(),
+                    replace_with: replace_with.to_owned(),
+                })
+                .collect(),
+        )
+    }
 
     fn process_with_fixed_chunk_size(
         mut replacer: StreamingReplacer,
@@ -231,92 +235,76 @@ mod tests {
     }
 
     #[test]
-    fn test_streaming_replacer_basic() {
-        let mut replacer =
-            StreamingReplacer::new_single("https://origin.example.com", "https://test.example.com");
-
-        let input = b"Visit https://origin.example.com for more info";
-        let processed = replacer.process_chunk(input, true);
-        let result = String::from_utf8(processed).expect("output should be valid UTF-8");
-
-        assert_eq!(result, "Visit https://test.example.com for more info");
-    }
-
-    // Note: test_multiple_replacements removed as it's redundant with test_stream_process
-    // which tests the same functionality through StreamingPipeline
-
-    #[test]
-    fn test_streaming_replacer_chunks() {
-        let mut replacer =
-            StreamingReplacer::new_single("https://origin.example.com", "https://test.example.com");
-
-        // Test that patterns split across chunks are handled correctly
-        let chunk1 = b"Visit https://origin.exam";
-        let chunk2 = b"ple.com for more info";
-
-        let processed1 = replacer.process_chunk(chunk1, false);
-        let processed2 = replacer.process_chunk(chunk2, true);
-
-        let result = String::from_utf8([processed1, processed2].concat())
-            .expect("output should be valid UTF-8");
-        assert_eq!(result, "Visit https://test.example.com for more info");
-    }
-
-    #[test]
-    fn test_streaming_replacer_multiple_patterns() {
-        let replacements = vec![
-            Replacement {
-                find: "https://origin.example.com".to_owned(),
-                replace_with: "https://test.example.com".to_owned(),
-            },
-            Replacement {
-                find: "//origin.example.com".to_owned(),
-                replace_with: "//test.example.com".to_owned(),
-            },
+    fn replaces_across_chunk_and_utf8_boundaries() {
+        let make_literal_replacer =
+            || build_replacer(&[("https://origin.example.com", "https://test.example.com")]);
+        let cases: [(_, _, &str, &[usize], _); 7] = [
+            (
+                "single chunk",
+                make_literal_replacer(),
+                "Visit https://origin.example.com for more info",
+                &[],
+                "Visit https://test.example.com for more info",
+            ),
+            (
+                "middle of pattern",
+                make_literal_replacer(),
+                "Visit https://origin.example.com for more info",
+                &[25],
+                "Visit https://test.example.com for more info",
+            ),
+            ("empty final chunk", make_literal_replacer(), "", &[], ""),
+            (
+                "one-byte chunks",
+                make_literal_replacer(),
+                "https://origin.example.com",
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+                "https://test.example.com",
+            ),
+            (
+                "inside two-byte scalar",
+                create_url_replacer("example.com", "https://example.com", "new.example", "https"),
+                "https://example.com/før/bår/test",
+                &[22],
+                "https://new.example/før/bår/test",
+            ),
+            (
+                "inside emoji",
+                create_url_replacer(
+                    "emoji.example",
+                    "https://emoji.example",
+                    "test.example",
+                    "https",
+                ),
+                "🎉🎊🎋 https://emoji.example/more",
+                &[2],
+                "🎉🎊🎋 https://test.example/more",
+            ),
+            (
+                "large chunks",
+                create_url_replacer(
+                    "example.com",
+                    "https://example.com",
+                    "test.example",
+                    "https",
+                ),
+                "Visit https://example.com/page1 and then https://example.com/page2 for more info",
+                &[50],
+                "Visit https://test.example/page1 and then https://test.example/page2 for more info",
+            ),
         ];
-
-        let mut replacer = StreamingReplacer::new(replacements);
-
-        let input =
-            b"<a href='https://origin.example.com'>Link</a> and //origin.example.com/resource";
-        let processed = replacer.process_chunk(input, true);
-        let result = String::from_utf8(processed).expect("output should be valid UTF-8");
-
-        assert!(result.contains("https://test.example.com"));
-        assert!(result.contains("//test.example.com/resource"));
-    }
-
-    #[test]
-    fn test_streaming_replacer_edge_cases() {
-        let mut replacer =
-            StreamingReplacer::new_single("https://origin.example.com", "https://test.example.com");
-
-        // Empty chunk
-        let processed = replacer.process_chunk(b"", true);
-        assert!(processed.is_empty());
-
-        // Very small chunks
-        let chunks = [
-            b"h".as_ref(),
-            b"t".as_ref(),
-            b"t".as_ref(),
-            b"p".as_ref(),
-            b"s".as_ref(),
-            b":".as_ref(),
-            b"/".as_ref(),
-            b"/".as_ref(),
-            b"origin.example.com".as_ref(),
-        ];
-
-        let mut result = Vec::new();
-        for (i, chunk) in chunks.iter().enumerate() {
-            let is_last = i == chunks.len() - 1;
-            let processed = replacer.process_chunk(chunk, is_last);
-            result.extend(processed);
+        for (case, replacer, input, interior_splits, expected) in cases {
+            let splits = interior_splits
+                .iter()
+                .copied()
+                .chain([input.len()])
+                .collect::<Vec<_>>();
+            let output = process_with_explicit_splits(replacer, input.as_bytes(), &splits);
+            assert_eq!(
+                output, expected,
+                "{case}: should preserve every byte outside replaced matches"
+            );
         }
-
-        let result_str = String::from_utf8(result).expect("output should be valid UTF-8");
-        assert_eq!(result_str, "https://test.example.com");
     }
 
     #[test]
@@ -461,283 +449,110 @@ mod tests {
     }
 
     #[test]
-    fn test_process_chunk_boundary_in_multibyte_char() {
-        let content = "https://example.com/f\u{f8}r/b\u{e5}r/test".as_bytes();
-
-        let result = process_with_explicit_splits(
-            create_url_replacer("example.com", "https://example.com", "new.com", "https"),
-            content,
-            &[22, content.len()],
-        );
-
-        assert!(result.contains("https://new.com/f\u{f8}r/b\u{e5}r/test"));
-    }
-
-    #[test]
-    fn test_process_chunk_boundary_in_emoji() {
-        let content = "\u{1f389}\u{1f38a}\u{1f38b} https://emoji.com/more".as_bytes();
-
-        let result = process_with_explicit_splits(
-            create_url_replacer("emoji.com", "https://emoji.com", "test.com", "https"),
-            content,
-            &[2, content.len()],
-        );
-
-        assert!(result.contains("\u{1f389}\u{1f38a}\u{1f38b}"));
-        assert!(result.contains("https://test.com/more"));
-    }
-
-    #[test]
-    fn test_process_chunk_large_chunks() {
-        let mut replacer =
-            create_url_replacer("example.com", "https://example.com", "test.com", "https");
-
-        // Test with content that won't have URLs split across chunks
-        let content =
-            "Visit https://example.com/page1 and then https://example.com/page2 for more info"
-                .as_bytes();
-
-        // Use large chunks to avoid splitting URLs
-        let chunk_size = 50;
-        let mut result = Vec::new();
-
-        for (i, chunk) in content.chunks(chunk_size).enumerate() {
-            let is_last = i == content.chunks(chunk_size).count() - 1;
-            result.extend(replacer.process_chunk(chunk, is_last));
+    fn applies_literal_replacements_in_order() {
+        let cases: [(_, LiteralReplacements<'_>, _, _); 7] = [
+            (
+                "independent literals",
+                &[("color", "colour"), ("gray", "grey")],
+                "The color is gray, not light gray.",
+                "The colour is grey, not light grey.",
+            ),
+            (
+                "absolute and protocol-relative URLs",
+                &[
+                    ("https://origin.example.com", "https://test.example.com"),
+                    ("//origin.example.com", "//test.example.com"),
+                ],
+                "<a href='https://origin.example.com'>Link</a> and //origin.example.com/resource",
+                "<a href='https://test.example.com'>Link</a> and //test.example.com/resource",
+            ),
+            (
+                "longer pattern first",
+                &[("hello world", "greetings universe"), ("hello", "hi")],
+                "Say hello world and hello there!",
+                "Say greetings universe and hi there!",
+            ),
+            (
+                "overlapping matches",
+                &[("abc", "xyz"), ("bcd", "123")],
+                "abcdef",
+                "xyzdef",
+            ),
+            (
+                "empty replacement",
+                &[("REMOVE_ME", "")],
+                "Keep this REMOVE_ME but not this",
+                "Keep this  but not this",
+            ),
+            (
+                "case sensitivity",
+                &[("Hello", "Hi")],
+                "Hello world, hello there, HELLO!",
+                "Hi world, hello there, HELLO!",
+            ),
+            (
+                "literal metacharacters",
+                &[("cost: $10.99", "price: €9.99"), ("[TAG]", "<LABEL>")],
+                "The cost: $10.99 [TAG] is final",
+                "The price: €9.99 <LABEL> is final",
+            ),
+        ];
+        for (case, replacements, input, expected) in cases {
+            let output = build_replacer(replacements).process_chunk(input.as_bytes(), true);
+            assert_eq!(
+                output,
+                expected.as_bytes(),
+                "{case}: should replace exact literal matches"
+            );
         }
-
-        let result_str = String::from_utf8(result).expect("output should be valid UTF-8");
-        assert!(result_str.contains("https://test.com/page1"));
-        assert!(result_str.contains("https://test.com/page2"));
     }
 
     #[test]
-    fn test_generic_replacements() {
-        // Test replacing arbitrary strings
-        let replacements = vec![
-            Replacement {
-                find: "color".to_owned(),
-                replace_with: "colour".to_owned(),
-            },
-            Replacement {
-                find: "gray".to_owned(),
-                replace_with: "grey".to_owned(),
-            },
+    fn stream_pipeline_preserves_content_when_flushing_replacements() {
+        let foo = [("foo", "bar")];
+        let hello = [("hello", "hi")];
+        let repeated_input = "OLD content ".repeat(1000);
+        let repeated_expected = "NEW content ".repeat(1000);
+        let cases: [(_, LiteralReplacements<'_>, &str, _, &str); 4] = [
+            (
+                "one read",
+                &[("foo", "bar"), ("hello", "hi")],
+                "hello world, foo is foo",
+                50,
+                "hi world, bar is bar",
+            ),
+            (
+                "large input",
+                &[("OLD", "NEW")],
+                &repeated_input,
+                1024,
+                &repeated_expected,
+            ),
+            ("empty input", &foo, "", 8192, ""),
+            (
+                "pattern crosses reads",
+                &hello,
+                "hello world",
+                3,
+                "hi world",
+            ),
         ];
-
-        let mut replacer = StreamingReplacer::new(replacements);
-
-        let input = b"The color is gray, not light gray.";
-        let processed = replacer.process_chunk(input, true);
-        let result = String::from_utf8(processed).expect("output should be valid UTF-8");
-
-        assert_eq!(result, "The colour is grey, not light grey.");
-    }
-
-    #[test]
-    fn test_pattern_priority() {
-        // Test that longer patterns are replaced first (order matters)
-        let replacements = vec![
-            Replacement {
-                find: "hello world".to_owned(),
-                replace_with: "greetings universe".to_owned(),
-            },
-            Replacement {
-                find: "hello".to_owned(),
-                replace_with: "hi".to_owned(),
-            },
-        ];
-
-        let mut replacer = StreamingReplacer::new(replacements);
-
-        let input = b"Say hello world and hello there!";
-        let processed = replacer.process_chunk(input, true);
-        let result = String::from_utf8(processed).expect("output should be valid UTF-8");
-
-        // Note: Since we apply replacements in order, "hello world" gets replaced first
-        assert_eq!(result, "Say greetings universe and hi there!");
-    }
-
-    #[test]
-    fn test_overlapping_patterns() {
-        // Test handling of overlapping patterns
-        let replacements = vec![
-            Replacement {
-                find: "abc".to_owned(),
-                replace_with: "xyz".to_owned(),
-            },
-            Replacement {
-                find: "bcd".to_owned(),
-                replace_with: "123".to_owned(),
-            },
-        ];
-
-        let mut replacer = StreamingReplacer::new(replacements);
-
-        let input = b"abcdef";
-        let processed = replacer.process_chunk(input, true);
-        let result = String::from_utf8(processed).expect("output should be valid UTF-8");
-
-        // "abc" gets replaced first, so "bcd" is no longer found
-        assert_eq!(result, "xyzdef");
-    }
-
-    #[test]
-    fn test_empty_replacement() {
-        // Test removing strings (replacing with empty string)
-        let mut replacer = StreamingReplacer::new_single("REMOVE_ME", "");
-
-        let input = b"Keep this REMOVE_ME but not this";
-        let processed = replacer.process_chunk(input, true);
-        let result = String::from_utf8(processed).expect("output should be valid UTF-8");
-
-        assert_eq!(result, "Keep this  but not this");
-    }
-
-    #[test]
-    fn test_case_sensitive_replacement() {
-        // Test that replacements are case-sensitive
-        let mut replacer = StreamingReplacer::new_single("Hello", "Hi");
-
-        let input = b"Hello world, hello there, HELLO!";
-        let processed = replacer.process_chunk(input, true);
-        let result = String::from_utf8(processed).expect("output should be valid UTF-8");
-
-        assert_eq!(result, "Hi world, hello there, HELLO!");
-    }
-
-    #[test]
-    fn test_special_characters_in_pattern() {
-        // Test replacing patterns with special regex characters
-        let replacements = vec![
-            Replacement {
-                find: "cost: $10.99".to_owned(),
-                replace_with: "price: \u{20ac}9.99".to_owned(),
-            },
-            Replacement {
-                find: "[TAG]".to_owned(),
-                replace_with: "<LABEL>".to_owned(),
-            },
-        ];
-
-        let mut replacer = StreamingReplacer::new(replacements);
-
-        let input = b"The cost: $10.99 [TAG] is final";
-        let processed = replacer.process_chunk(input, true);
-        let result = String::from_utf8(processed).expect("output should be valid UTF-8");
-
-        assert_eq!(result, "The price: \u{20ac}9.99 <LABEL> is final");
-    }
-
-    #[test]
-    fn test_stream_process() {
-        use crate::streaming_processor::{Compression, PipelineConfig, StreamingPipeline};
-        use std::io::Cursor;
-
-        let replacements = vec![
-            Replacement {
-                find: "foo".to_owned(),
-                replace_with: "bar".to_owned(),
-            },
-            Replacement {
-                find: "hello".to_owned(),
-                replace_with: "hi".to_owned(),
-            },
-        ];
-
-        let replacer = StreamingReplacer::new(replacements);
-        let input = "hello world, foo is foo";
-        let mut output = Vec::new();
-
-        let config = PipelineConfig {
-            input_compression: Compression::None,
-            output_compression: Compression::None,
-            chunk_size: 50, // Use larger chunk size to ensure patterns aren't split
-        };
-        let mut pipeline = StreamingPipeline::new(config, replacer);
-
-        pipeline
-            .process(Cursor::new(input.as_bytes()), &mut output)
-            .expect("pipeline should process input");
-
-        let result = String::from_utf8(output).expect("output should be valid UTF-8");
-        assert_eq!(result, "hi world, bar is bar");
-    }
-
-    #[test]
-    fn test_stream_process_large_content() {
-        use crate::streaming_processor::{Compression, PipelineConfig, StreamingPipeline};
-        use std::io::Cursor;
-
-        let replacer = StreamingReplacer::new_single("OLD", "NEW");
-
-        // Create large content with repeated patterns
-        let input = "OLD content ".repeat(1000);
-        let expected = "NEW content ".repeat(1000);
-
-        let mut output = Vec::new();
-
-        let config = PipelineConfig {
-            input_compression: Compression::None,
-            output_compression: Compression::None,
-            chunk_size: 1024, // 1KB chunks
-        };
-        let mut pipeline = StreamingPipeline::new(config, replacer);
-
-        pipeline
-            .process(Cursor::new(input.as_bytes()), &mut output)
-            .expect("pipeline should process input");
-
-        let result = String::from_utf8(output).expect("output should be valid UTF-8");
-        assert_eq!(result, expected);
-    }
-
-    #[test]
-    fn test_stream_process_empty_input() {
-        use crate::streaming_processor::{Compression, PipelineConfig, StreamingPipeline};
-        use std::io::Cursor;
-
-        let replacer = StreamingReplacer::new_single("foo", "bar");
-        let mut output = Vec::new();
-
-        let config = PipelineConfig {
-            input_compression: Compression::None,
-            output_compression: Compression::None,
-            chunk_size: 8192,
-        };
-        let mut pipeline = StreamingPipeline::new(config, replacer);
-
-        pipeline
-            .process(Cursor::new(b""), &mut output)
-            .expect("pipeline should process empty input");
-
-        assert!(output.is_empty());
-    }
-
-    #[test]
-    fn test_stream_process_pattern_split_across_chunks() {
-        use crate::streaming_processor::{Compression, PipelineConfig, StreamingPipeline};
-        use std::io::Cursor;
-
-        let replacer = StreamingReplacer::new_single("hello", "hi");
-
-        let input = "hello world";
-        let mut output = Vec::new();
-
-        // Use a chunk size that will split "hello" across chunks
-        // With chunk size 3, we get: "hel", "lo ", "wor", "ld"
-        let config = PipelineConfig {
-            input_compression: Compression::None,
-            output_compression: Compression::None,
-            chunk_size: 3,
-        };
-        let mut pipeline = StreamingPipeline::new(config, replacer);
-
-        pipeline
-            .process(Cursor::new(input.as_bytes()), &mut output)
-            .expect("pipeline should process input");
-
-        let result = String::from_utf8(output).expect("output should be valid UTF-8");
-        assert_eq!(result, "hi world");
+        for (case, replacements, input, chunk_size, expected) in cases {
+            let config = PipelineConfig {
+                input_compression: Compression::None,
+                output_compression: Compression::None,
+                chunk_size,
+            };
+            let mut pipeline = StreamingPipeline::new(config, build_replacer(replacements));
+            let mut output = Vec::new();
+            pipeline
+                .process(Cursor::new(input.as_bytes()), &mut output)
+                .unwrap_or_else(|error| panic!("{case}: should process input: {error:?}"));
+            assert_eq!(
+                output,
+                expected.as_bytes(),
+                "{case}: should flush exact rewritten output"
+            );
+        }
     }
 }

@@ -5,7 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.0]
+## [Unreleased]
+
+### Changed
+
+- **Breaking (bidder-visible):** After upgrade, publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the Edge Cookie from OpenRTB `user.id` by default (#1790). Set `send_to_bidders = true` under `[ec]` to restore forwarding subject to the existing consent and EC record checks. Deploy supporting runtimes before publishing the opt-in. See [Sending the EC to bidders](docs/guide/configuration.md#sending-the-ec-to-bidders) for rollout and rollback.
+
+### Fixed
+
+- An identity provider lookup whose vendor cookies showed an opt-back-in can no longer erase an opt-out the vendor's server reported after the lookup was dispatched (#1723). Dispatch now captures the row's remembered opt-outs alongside its revocations, and a result for a provider whose remembered opt-out changed since dispatch is discarded, also on the after-response retry. A server opt-out that knows a UID an earlier, still-remembered opt-out did not, such as one reported after a renewed cookie ID opted the visitor back in, now restarts the 30-day memory and adds that UID's hash to the remembered ones, so the newer opt-out supersedes earlier lookups and a cookie that only repeats the renewed UID no longer calls the vendor on every navigation. A vendor repeating an opt-out for the same UIDs still does not extend the memory.
+
+## [1.1.0] - 2026-12-17
+
+### Added
+
+- Add `ts keys rotate` and `ts keys deactivate` to drive a deployed service's signing-key admin routes, reading the admin password from `TRUSTED_SERVER_ADMIN_PASSWORD` only. `ts keys deactivate --delete` asks for confirmation first; runs whose stdin or stderr is not a terminal must pass `--yes` (#1430). The shared admin client behind `ts cache purge` and `ts ec` now tells an unreachable service apart from a lost reply, warns that a lost write may have been applied, and gives up on a connection after 10 s.
+
+### Changed
+
+- Upgraded to EdgeZero `v1.0.1` and its toolchain: Rust 1.100.1, Node.js 26.15.0, Fastly CLI 17.3.0, Viceroy 0.23.0, Spin 4.3.1, Wrangler 4.172.1, `worker` 0.9 and `http` 1.6 (#1801). The Cloudflare Worker moves to `compatibility_date = "2026-12-07"`.
+- **Breaking (local development):** `fastly.toml` moved to `crates/trusted-server-adapter-fastly/fastly.toml` (#1801), because EdgeZero `v1.0.1` requires each adapter manifest inside its crate for `config push --local`. Run `fastly compute serve -C crates/trusted-server-adapter-fastly` instead of `fastly compute serve` from the repository root.
+- Publisher-body Brotli coding moved from `brotli` 8 to `brotli` 9, the version EdgeZero `v1.0.1` pins, so the Wasm builds carry one Brotli stack (#1801, #1890). Its decoder is strict (RFC 7932): a publisher `br` body that uses the large-window extension (RFC 9841) now fails to decode on every adapter, as it already did on Cloudflare through EdgeZero.
+
+### Fixed
+
+- The Sourcepoint proxy now sends the reader's location to Sourcepoint and no longer shares its API answers between readers (#1755). Sourcepoint decides `gdpr.applies` and its US state rules from the connecting IP, which for proxied requests is the Fastly POP, so a German reader served from Berlin was told GDPR doesn't apply and a Serbian reader served from Frankfurt that it does. Fastly then cached that answer for every reader at the POP for up to an hour. Dynamic Sourcepoint calls, meaning every proxied path that isn't a static asset (`/unified/*`, or a `.js`, `.mjs`, `.css`, image or font file), now carry Sourcepoint's `geoOverride=<country>-<region>` query parameter from Trusted Server's geo lookup, with `XX` for a missing region outside the US. They skip the platform cache, and their responses always get `Cache-Control: no-store, private`. A `geoOverride` already on the request, as Sourcepoint's `_sp_geo_override` test parameter produces, is forwarded unchanged. Without a usable country, Trusted Server sends no `geoOverride`, logs a warning, and Sourcepoint decides from the POP as before. A US reader without a region also gets no `geoOverride`, because Sourcepoint turns off its US rules for `US-XX`. Static assets keep their cache behavior, and `cache_ttl_seconds` now applies only to them. See [Reader location](docs/guide/integrations/sourcepoint.md#reader-location).
+
+## [1.0.0] - 2026-12-08
 
 ### Added
 
@@ -130,8 +156,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- An identity provider lookup whose vendor cookies showed an opt-back-in can no longer erase an opt-out the vendor's server reported after the lookup was dispatched (#1723). Dispatch now captures the row's remembered opt-outs alongside its revocations, and a result for a provider whose remembered opt-out changed since dispatch is discarded, also on the after-response retry. A server opt-out that knows a UID an earlier, still-remembered opt-out did not, such as one reported after a renewed cookie ID opted the visitor back in, now restarts the 30-day memory and adds that UID's hash to the remembered ones, so the newer opt-out supersedes earlier lookups and a cookie that only repeats the renewed UID no longer calls the vendor on every navigation. A vendor repeating an opt-out for the same UIDs still does not extend the memory.
-- The Sourcepoint proxy now sends the reader's location to Sourcepoint and no longer shares its API answers between readers (#1755). Sourcepoint decides `gdpr.applies` and its US state rules from the connecting IP, which for proxied requests is the Fastly POP, so a German reader served from Berlin was told GDPR doesn't apply and a Serbian reader served from Frankfurt that it does. Fastly then cached that answer for every reader at the POP for up to an hour. Dynamic Sourcepoint calls, meaning every proxied path that isn't a static asset (`/unified/*`, or a `.js`, `.mjs`, `.css`, image or font file), now carry Sourcepoint's `geoOverride=<country>-<region>` query parameter from Trusted Server's geo lookup, with `XX` for a missing region outside the US. They skip the platform cache, and their responses always get `Cache-Control: no-store, private`. A `geoOverride` already on the request, as Sourcepoint's `_sp_geo_override` test parameter produces, is forwarded unchanged. Without a usable country, Trusted Server sends no `geoOverride`, logs a warning, and Sourcepoint decides from the POP as before. A US reader without a region also gets no `geoOverride`, because Sourcepoint turns off its US rules for `US-XX`. Static assets keep their cache behavior, and `cache_ttl_seconds` now applies only to them. See [Reader location](docs/guide/integrations/sourcepoint.md#reader-location).
 - The Prebid shim now selects ad units the way Prebid's `requestBids` does (#1669). `pbjs.requestBids({ adUnitCodes: [] })` selects every ad unit in `pbjs.adUnits`; it used to select none, so those ad units got no `trustedServer` bid. A single `adUnitCodes` string now selects only that code instead of every global ad unit, and `adUnitCodes` also narrows explicit `adUnits`.
 - Honor decoded GPP sharing, targeted-advertising, known-child `NoConsent` and GPC refusals alongside sale opt-outs under configured US-state consent rules (#1695). These refusals block Edge Cookie creation and expire a held EC. Known-child value `1` counts without an independent age check, so publishers should check their CMP's encoding for adult readers before upgrading.
 - Signed S3 image preflights and raw `HEAD` requests to signed S3 routes now bypass Fastly's readthrough cache, preventing method rewrites that invalidate SigV4 signatures on cold cache entries. Raw error-body `GET` fetches also bypass the cache so they reflect the current origin response. Final IO requests, unsigned raw `HEAD` requests, and ordinary raw `GET` requests retain their existing caching behavior. Every S3+IO `GET` or `HEAD` reaching preflight now attempts an uncached S3 `HEAD`, including cached derivatives, adding origin request cost, latency, and availability dependency. See the [asset-routes request flow](docs/guide/asset-routes.md#request-flow).
@@ -152,7 +176,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Add `ts keys rotate` and `ts keys deactivate` to drive a deployed service's signing-key admin routes, reading the admin password from `TRUSTED_SERVER_ADMIN_PASSWORD` only. `ts keys deactivate --delete` asks for confirmation first; runs whose stdin or stderr is not a terminal must pass `--yes` (#1430). The shared admin client behind `ts cache purge` and `ts ec` now tells an unreachable service apart from a lost reply, warns that a lost write may have been applied, and gives up on a connection after 10 s.
 - The Axum dev server reads its listener limits from `EDGEZERO__ADAPTER__INGRESS__MAX_CONNECTIONS` (default 256), `EDGEZERO__ADAPTER__INGRESS__MAX_RAW_HEAD_BYTES` (65536), `EDGEZERO__ADAPTER__INGRESS__MAX_HEADER_COUNT` (100), and `EDGEZERO__ADAPTER__INGRESS__HEAD_READ_TIMEOUT_MS` (10000) (#1506). An invalid value stops startup.
 - Add opt-in mobile ad-render tracing through `[integrations.gpt_diagnostics].trace_page_enabled` (default `false`, requiring GPT diagnostics). The same-tab `/_ts/trace` viewer presents bounded, redacted browser-local request, auction and GPT observations with copy, download, share and independent local/server cleanup controls. See the GPT diagnostics guide for deployment and rollout checks.
 - Add the opt-in `[trusted_forwarder]` section with required `auth_header` and secret-store `shared_secret` reference fields for authenticated public-origin forwarding.
@@ -259,13 +282,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial implementation of Trusted Server
 
-[Unreleased]: https://github.com/IABTechLab/trusted-server/compare/v1.2.0...HEAD
-[1.2.0]: https://github.com/IABTechLab/trusted-server/compare/v1.1.0...v1.2.0
-[1.1.0]: https://github.com/IABTechLab/trusted-server/compare/v1.0.6...v1.1.0
-[1.0.6]: https://github.com/IABTechLab/trusted-server/compare/v1.0.5...v1.0.6
-[1.0.5]: https://github.com/IABTechLab/trusted-server/compare/v1.0.4...v1.0.5
-[1.0.4]: https://github.com/IABTechLab/trusted-server/compare/v1.0.3...v1.0.4
-[1.0.3]: https://github.com/IABTechLab/trusted-server/compare/v1.0.2...v1.0.3
-[1.0.2]: https://github.com/IABTechLab/trusted-server/compare/v1.0.1...v1.0.2
-[1.0.1]: https://github.com/IABTechLab/trusted-server/compare/v1.0.0...v1.0.1
+[Unreleased]: https://github.com/IABTechLab/trusted-server/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/IABTechLab/trusted-server/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/IABTechLab/trusted-server/releases/tag/v1.0.0
