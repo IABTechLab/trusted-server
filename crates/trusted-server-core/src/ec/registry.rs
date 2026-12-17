@@ -72,6 +72,8 @@ pub struct PartnerConfig {
     pub pull_sync_rate_limit: u32,
     /// Outbound bearer token for pull sync requests.
     pub ts_pull_token: Option<Redacted<String>>,
+    /// The partner's own TCF vendor ID ([`EcPartner::tcf_vendor_id`]).
+    pub tcf_vendor_id: Option<NonZeroU16>,
     /// Whether the partner runs pull sync as an identity provider
     /// ([`EcPartner::runs_pull_sync`]). Browser ingest and batch sync still
     /// fill its source.
@@ -120,13 +122,20 @@ impl PartnerConfig {
             .is_some_and(|owner| entry.opted_out(owner, now))
     }
 
+    /// Every TCF vendor that gates this source: the partner's own vendor and
+    /// those of the providers that claim the source.
+    pub fn gating_tcf_vendor_ids(&self) -> impl Iterator<Item = NonZeroU16> + '_ {
+        self.tcf_vendor_id
+            .into_iter()
+            .chain(self.owner_tcf_vendor_ids.iter().copied())
+    }
+
     /// Whether the effective TCF consent denies any vendor that gates this
-    /// source.
+    /// source ([`Self::gating_tcf_vendor_ids`]).
     #[must_use]
     pub fn owner_vendor_consent_denied(&self, consent: &ConsentContext) -> bool {
-        self.owner_tcf_vendor_ids
-            .iter()
-            .any(|vendor| tcf_vendor_consent_denied(consent, *vendor))
+        self.gating_tcf_vendor_ids()
+            .any(|vendor| tcf_vendor_consent_denied(consent, vendor))
     }
 
     /// Whether this source's UIDs are withheld because a provider excludes it
@@ -558,6 +567,23 @@ impl PartnerRegistry {
             .filter_map(|source| self.by_source_domain.get(source))
     }
 
+    /// Partners, in `[[ec.partners]]` order, that set no `tcf_vendor_id` and
+    /// are therefore not withheld for a TCF vendor refusal everywhere.
+    ///
+    /// A partner whose source a provider's vendor already gates is left out,
+    /// unless it runs pull sync: pull sync checks only the partner's own
+    /// vendor. So is a source withheld wherever GDPR applies, and a
+    /// `SharedID` source: the publisher's own first-party ID has no vendor
+    /// to consent to.
+    pub fn partners_without_tcf_vendor(&self) -> impl Iterator<Item = &PartnerConfig> {
+        self.in_config_order().filter(|partner| {
+            partner.tcf_vendor_id.is_none()
+                && !partner.excluded_where_gdpr_applies
+                && !is_sharedid_source(&partner.source_domain)
+                && (partner.owner_tcf_vendor_ids.is_empty() || partner.runs_pull_sync)
+        })
+    }
+
     /// Returns an iterator over all configured partners.
     ///
     /// Iteration order is unspecified; callers that need determinism should
@@ -621,6 +647,7 @@ fn build_partner_config(
         pull_sync_ttl_sec: partner.pull_sync_ttl_sec,
         pull_sync_rate_limit: partner.pull_sync_rate_limit,
         ts_pull_token: partner.ts_pull_token.clone(),
+        tcf_vendor_id: partner.tcf_vendor_id,
         runs_pull_sync: partner.runs_pull_sync(),
         owner_provider_id: None,
         owner_tcf_vendor_ids: Vec::new(),
@@ -783,7 +810,80 @@ mod tests {
             pull_sync_ttl_sec: EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: None,
+            tcf_vendor_id: None,
         }
+    }
+
+    #[test]
+    fn partner_vendor_gates_its_source_without_a_provider() {
+        let mut partner = make_partner("ssp.example.com", &valid_api_token("ssp-partner"));
+        partner.tcf_vendor_id = NonZeroU16::new(9999);
+        let registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
+        let config = registry
+            .get("ssp.example.com")
+            .expect("should find partner");
+
+        assert!(
+            config.owner_vendor_consent_denied(
+                &crate::test_support::tests::consent_granting_vendors(vec![1])
+            ),
+            "should deny the source while the partner's vendor lacks consent"
+        );
+        assert!(
+            !config.owner_vendor_consent_denied(
+                &crate::test_support::tests::consent_granting_vendors(vec![9999])
+            ),
+            "should allow the source once the partner's vendor has consent"
+        );
+    }
+
+    #[test]
+    fn partners_without_tcf_vendor_skip_gated_sources_unless_they_pull() {
+        // Arrange: `vendor` sets its own ID; `owned` is gated by a provider's
+        // vendor; `pull` is gated too but pulls; `bare` has no gate at all;
+        // `first_party` is withheld wherever GDPR applies; the two `SharedID`
+        // sources have no vendor to set.
+        let mut vendor = make_partner("vendor.example.com", &valid_api_token("vendor-partner"));
+        vendor.tcf_vendor_id = NonZeroU16::new(7);
+        let owned = make_partner("owned.example.com", &valid_api_token("owned-partner"));
+        let mut pull = make_partner("pull.example.com", &valid_api_token("pulling-partner"));
+        pull.pull_sync_enabled = true;
+        pull.pull_sync_url = Some("https://sync.example.com/pull".to_owned());
+        pull.pull_sync_allowed_domains = vec!["sync.example.com".to_owned()];
+        pull.ts_pull_token = Some(Redacted::new("example-pull-token".to_owned()));
+        let bare = make_partner("bare.example.com", &valid_api_token("bare-partner"));
+        let first_party = make_partner("first.example.com", &valid_api_token("first-partner"));
+        let sharedid = make_partner(SHAREDID_SOURCE, &valid_api_token("sharedid-partner"));
+        let legacy_sharedid = make_partner(
+            LEGACY_SHAREDID_SOURCE,
+            &valid_api_token("legacy-sharedid-partner"),
+        );
+        let mut registry = PartnerRegistry::from_config(&[
+            vendor,
+            owned,
+            pull,
+            bare,
+            first_party,
+            sharedid,
+            legacy_sharedid,
+        ])
+        .expect("should build");
+        registry.keep_vendor_gate("owned.example.com", NonZeroU16::new(42));
+        registry.keep_vendor_gate("pull.example.com", NonZeroU16::new(42));
+        registry.exclude_where_gdpr_applies("first.example.com");
+
+        // Act
+        let flagged: Vec<&str> = registry
+            .partners_without_tcf_vendor()
+            .map(|partner| partner.source_domain.as_str())
+            .collect();
+
+        // Assert
+        assert_eq!(
+            flagged,
+            vec!["pull.example.com", "bare.example.com"],
+            "should flag only partners that a vendor refusal does not fully withhold"
+        );
     }
 
     #[test]

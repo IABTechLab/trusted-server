@@ -386,9 +386,15 @@ impl IdentityApp {
         else {
             return answer_batch_sync_locally(&request);
         };
-        handle_batch_sync(&graph, &self.partners, self.rate_limiter(), request)
-            .await
-            .unwrap_or_else(|error| http_error(&error))
+        handle_batch_sync(
+            &graph,
+            &self.partners,
+            self.rate_limiter(),
+            &self.settings.consent,
+            request,
+        )
+        .await
+        .unwrap_or_else(|error| http_error(&error))
     }
 
     /// Prepares a compatibility consent update before any lifecycle operation.
