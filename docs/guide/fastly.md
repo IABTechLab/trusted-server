@@ -124,27 +124,46 @@ neither may reuse a Trusted Server internal header name such as
 
 ### Configure the front door
 
-Set both headers in the fronting VCL service, reading the secret from a private
-(write-only) edge dictionary rather than from VCL source:
+Two steps are needed. Remember the reader's address on the first visit to the
+fronting service. Then add the secret on the final hop to Trusted Server,
+reading it from a private (write-only) edge dictionary rather than from VCL
+source.
+
+Add a `recv` snippet:
 
 ```vcl
-sub vcl_recv {
-  # Trusted Server reader-IP handoff.
-  if (fastly.ff.visits_this_service == 0) {
-    # Client-supplied copies never survive, on any route.
-    unset req.http.X-TS-Client-IP;
-    unset req.http.X-TS-Client-IP-Auth;
+# recv snippet
+if (fastly.ff.visits_this_service == 0) {
+  # Client-supplied copies never survive, on any route.
+  unset req.http.X-TS-Client-IP;
+  unset req.http.X-TS-Client-IP-Auth;
 
-    # Stamp only on the Trusted Server route, so the secret never reaches
-    # another backend.
-    if (req.http.host == "www.example.com") {
-      set req.http.X-TS-Client-IP = client.ip;
-      set req.http.X-TS-Client-IP-Auth =
-        table.lookup(ts_private_config, "trusted_client_ip_secret");
-    }
+  # The reader's address, before shielding replaces client.ip.
+  set req.http.X-TS-Client-IP = client.ip;
+}
+```
+
+Add the same body as both a `miss` snippet and a `pass` snippet:
+
+```vcl
+# miss and pass snippets
+if (!req.backend.is_shield) {
+  if (req.backend == F_Trusted_Server) {
+    set bereq.http.X-TS-Client-IP-Auth =
+      table.lookup(ts_private_config, "trusted_client_ip_secret");
+  } else {
+    unset bereq.http.X-TS-Client-IP;
   }
 }
 ```
+
+Replace `F_Trusted_Server` with the VCL name of the backend that reaches the
+Trusted Server Compute service. Most backends created in the web interface, the
+API or the CLI get an `F_` prefix. If the name is another backend's, no error
+appears: Trusted Server receives no secret and falls back to the peer address.
+If requests reach Trusted Server through a director, check which name
+`req.backend` holds in `vcl_miss` and `vcl_pass` before relying on the
+comparison; the same silent fallback follows a mismatch.
 
 Attach an edge dictionary named `ts_private_config` to the fronting service and
 store the secret under the key `trusted_client_ip_secret`. Create the dictionary
@@ -157,27 +176,38 @@ back to the peer address.
 
 Four details in that example carry weight:
 
-- **`fastly.ff.visits_this_service == 0`** restricts the whole block to the
+- **`fastly.ff.visits_this_service == 0`** restricts the capture to the
   first entry into this service. A [shielded](https://www.fastly.com/documentation/guides/concepts/shielding/)
   request enters the same service twice, and on the second entry
   [`client.ip`](https://www.fastly.com/documentation/reference/vcl/variables/client-connection/client-ip/)
   is the first POP rather than the reader. Keeping the `unset` lines inside this
-  guard also lets the values stamped on the first entry survive the second.
+  guard also lets the address remembered on the first entry survive the second.
 - **`unset` before `set`** removes every copy of each header, including one a
   client sent. Trusted Server ignores a forwarded address whenever either
   header carries more than one value, so without the `unset` a reader could
   send its own copy, force the fallback, and keep its real address out of
   geolocation and bot protection.
-- **The route condition wraps only the `set` lines.** Client-supplied values
-  are removed on every route, while the secret is added only on the route that
-  reaches Trusted Server. Match on `req.http.host` or `req.url` rather than on
-  the selected backend: those are available from the start of `vcl_recv` and do
-  not change when other VCL restarts the request.
+- **The final hop decides.** The secret is added in `vcl_miss` and
+  `vcl_pass`, after the backend is chosen, and only for the Trusted Server
+  backend. A hostname often routes some paths or readers elsewhere, such as to
+  the publisher origin; requests that reach those backends through `vcl_miss`
+  or `vcl_pass` carry neither the secret nor the reader address. A request
+  that leaves VCL without either, such as a WebSocket `upgrade`, keeps the
+  address remembered in `vcl_recv` but never receives the secret.
+  [`req.backend.is_shield`](https://www.fastly.com/documentation/reference/vcl/variables/backend-connection/req-backend-is-shield/)
+  is `true` on the hop from the edge to a shield, so the secret is added once,
+  where the request leaves for Compute, and the remembered address travels to
+  the shield with the request.
 - **There is no `req.restarts` guard.** A restart can change which backend a
-  request reaches. Re-running the block on each pass re-evaluates the route
-  condition, so a stamp made before a restart cannot follow the request to a
-  different backend. On the ordinary path the host is unchanged and re-running
-  writes the same values.
+  request reaches. `vcl_miss` or `vcl_pass` runs again for the new backend, so
+  the secret follows the backend the request finally uses. Capturing again on a
+  restart records the same `client.ip`.
+
+Earlier versions of this guide added the secret in `vcl_recv` when the host
+matched. On a hostname that also routes to other backends, that sends the
+secret to them as well. Replace that block with the snippets above, repeat the
+checks in [Verify before trusting it](#verify-before-trusting-it), and rotate
+the secret in both stores if another backend could have received or logged it.
 
 Configure the identical header names and the secret-store key name in Trusted
 Server. Use a cryptographically random value of at least 32 ASCII graphic bytes,
