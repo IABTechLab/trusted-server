@@ -24,6 +24,7 @@ use super::routing::route_auction;
 use super::telemetry::AbandonedProviderCall;
 use super::types::{AuctionContext, AuctionRequest, AuctionResponse, Bid, BidStatus};
 use crate::request_signing::RequestSigner;
+use crate::request_timing::{AuctionWaitPlacement, RequestTimings};
 use crate::trace::{
     TraceAuctionCarry, TraceAuctionTerminalReason, TraceAuctionTerminalStatus,
     TraceProviderObservation, TraceProviderRole,
@@ -40,6 +41,11 @@ use crate::trace::{
 pub struct DispatchedAuction {
     /// The bidder batch, absent when no bidder request was built.
     batch: Option<OutboundBatch>,
+    /// Whether at least one bidder request left the edge.
+    ///
+    /// False when every built request failed to launch while the batch
+    /// started, and for immediate or routing-only outcomes.
+    provider_launched: bool,
     /// The bidder behind each batch slot, at the slot's index, until the slot
     /// is settled.
     slot_providers: Vec<Option<BidderSlot>>,
@@ -91,7 +97,24 @@ pub enum DispatchAuctionOutcome {
     Dispatched(DispatchedAuction),
 }
 
+/// Synchronous execution failure, including outcomes needed by route telemetry.
+pub(crate) struct AuctionExecutionFailure {
+    /// Admission or dispatch error to propagate through the route's error boundary.
+    pub error: Report<TrustedServerError>,
+    /// Provider outcomes materialized before failure, for terminal telemetry.
+    pub provider_responses: Vec<AuctionResponse>,
+    /// Elapsed dispatch time, or execution time when dispatch returned `NotStarted`.
+    /// Excludes the caller's request parsing and targeting preparation.
+    pub elapsed_ms: u64,
+}
+
 impl DispatchedAuction {
+    /// Whether at least one bidder request left the edge during dispatch.
+    #[must_use]
+    pub fn has_provider_launch(&self) -> bool {
+        self.provider_launched
+    }
+
     /// Consume the dispatch token without collecting provider responses.
     ///
     /// Cancels every bidder request still in flight, on the guest side.
@@ -145,6 +168,7 @@ impl DispatchedAuction {
         let auction_start = clock.now();
         Self {
             batch: None,
+            provider_launched: false,
             slot_providers: Vec::new(),
             completed_responses: Vec::new(),
             auction_deadline: clock.deadline_after(Duration::from_millis(u64::from(timeout_ms))),
@@ -157,6 +181,16 @@ impl DispatchedAuction {
             planned_provider_order: HashMap::new(),
             trace: None,
         }
+    }
+
+    /// A token modeling a started bidder request that resolved to no bid.
+    pub(crate) fn launched_no_bid_for_test(request: AuctionRequest, timeout_ms: u32) -> Self {
+        let mut dispatched = Self::empty_for_test(request, timeout_ms);
+        dispatched.provider_launched = true;
+        dispatched
+            .completed_responses
+            .push(AuctionResponse::no_bid("example", 0));
+        dispatched
     }
 
     /// Attaches `trace` to this test auction.
@@ -382,42 +416,73 @@ impl AuctionOrchestrator {
         &self,
         request: &AuctionRequest,
         context: &AuctionContext<'_>,
-    ) -> Result<OrchestrationResult, Report<TrustedServerError>> {
+        timings: Option<&RequestTimings>,
+    ) -> Result<(OrchestrationResult, bool), AuctionExecutionFailure> {
         let trace = context.request.extensions().get::<TraceAuctionCarry>();
         let _trace_guard = trace.map(TraceAuctionCarry::cancellation_guard);
+        let clock = context.services.clock().clone();
+        let started = clock.now();
         match self.dispatch_planned_auction(request, context).await {
-            DispatchAuctionOutcome::Dispatched(dispatched) => Ok(self
-                .collect_dispatched_auction(dispatched, context.services, context)
-                .await),
+            DispatchAuctionOutcome::Dispatched(dispatched) => {
+                if dispatched.has_provider_launch()
+                    && let Some(timings) = timings
+                {
+                    timings.mark_auction_dispatched();
+                }
+                Ok(self
+                    .collect_with_timing(
+                        dispatched,
+                        context.services,
+                        context,
+                        timings.map(|timings| (timings, AuctionWaitPlacement::PreHeader)),
+                    )
+                    .await)
+            }
             DispatchAuctionOutcome::DispatchFailed {
                 fatal_admission_error,
+                provider_responses,
+                elapsed_ms,
                 ..
             } => {
                 if let Some(trace) = trace {
                     trace.finish_dispatch_failed(false);
                 }
-                if let Some(error) = fatal_admission_error {
-                    return Err(error.change_context(TrustedServerError::Auction {
-                        message: "Planned auction admission failed".to_string(),
-                    }));
-                }
-                Err(Report::new(TrustedServerError::Auction {
-                    message: "All eligible planned provider requests failed to launch".to_string(),
-                }))
+                let error = fatal_admission_error.map_or_else(
+                    || {
+                        Report::new(TrustedServerError::Auction {
+                            message: "All eligible planned provider requests failed to launch"
+                                .to_string(),
+                        })
+                    },
+                    |error| {
+                        error.change_context(TrustedServerError::Auction {
+                            message: "Planned auction admission failed".to_string(),
+                        })
+                    },
+                );
+                Err(AuctionExecutionFailure {
+                    error,
+                    provider_responses,
+                    elapsed_ms,
+                })
             }
             DispatchAuctionOutcome::NotStarted => {
                 if self.planned_providers.is_empty() {
                     if let Some(trace) = trace {
                         trace.finish(TraceAuctionTerminalStatus::Completed, None);
                     }
-                    Ok(OrchestrationResult::no_bid())
+                    Ok((OrchestrationResult::no_bid(), false))
                 } else {
                     if let Some(trace) = trace {
                         trace.finish_dispatch_failed(true);
                     }
-                    Err(Report::new(TrustedServerError::Auction {
-                        message: "No planned provider request was started".to_string(),
-                    }))
+                    Err(AuctionExecutionFailure {
+                        error: Report::new(TrustedServerError::Auction {
+                            message: "No planned provider request was started".to_string(),
+                        }),
+                        provider_responses: Vec::new(),
+                        elapsed_ms: elapsed_ms(&clock, started),
+                    })
                 }
             }
         }
@@ -434,6 +499,40 @@ impl AuctionOrchestrator {
         request: &AuctionRequest,
         context: &AuctionContext<'_>,
     ) -> Result<OrchestrationResult, Report<TrustedServerError>> {
+        self.execute_auction(request, context, None)
+            .await
+            .map(|(result, _)| result)
+            .map_err(|failure| failure.error)
+    }
+
+    /// Execute a synchronous route auction and record its collection timing.
+    ///
+    /// Returns the result and whether any bidder or mediator request left the
+    /// edge. The flag stays false for disabled, empty-plan, immediate and
+    /// routing-only results. Only a bidder launch during dispatch stamps the
+    /// dispatch offset; actual upstream work during collection records the
+    /// wait and the collection milestone.
+    ///
+    /// # Errors
+    ///
+    /// Returns admission or dispatch failures with their provider outcomes and
+    /// elapsed time for route telemetry. A failed dispatch records no
+    /// collection timing.
+    pub(crate) async fn run_auction_with_timings(
+        &self,
+        request: &AuctionRequest,
+        context: &AuctionContext<'_>,
+        timings: &RequestTimings,
+    ) -> Result<(OrchestrationResult, bool), AuctionExecutionFailure> {
+        self.execute_auction(request, context, Some(timings)).await
+    }
+
+    async fn execute_auction(
+        &self,
+        request: &AuctionRequest,
+        context: &AuctionContext<'_>,
+        timings: Option<&RequestTimings>,
+    ) -> Result<(OrchestrationResult, bool), AuctionExecutionFailure> {
         if !self.enabled {
             if let Some(trace) = context.request.extensions().get::<TraceAuctionCarry>() {
                 trace.finish(
@@ -441,9 +540,9 @@ impl AuctionOrchestrator {
                     Some(TraceAuctionTerminalReason::PolicySkipped),
                 );
             }
-            return Ok(OrchestrationResult::no_bid());
+            return Ok((OrchestrationResult::no_bid(), false));
         }
-        self.run_planned_auction(request, context).await
+        self.run_planned_auction(request, context, timings).await
     }
 
     /// Select the best decoded-price bid for each slot from all responses.
@@ -726,6 +825,8 @@ impl AuctionOrchestrator {
         // Every bidder request leaves together, after all are built and
         // signed. An auction whose providers were all filtered out starts no
         // batch, so it completes without waiting for the deadline.
+        let bidder_request_count = bidder_requests.len();
+        let mut recorded_launch_failures = 0;
         let batch = if bidder_requests.is_empty() {
             None
         } else {
@@ -741,15 +842,17 @@ impl AuctionOrchestrator {
             // `launch_failed` and does not count toward the all-launch-failed
             // boundary below: an auction whose bidders all fail preparation
             // completes without bids.
-            launch_failure_count += settle_recorded_slots(
+            recorded_launch_failures = settle_recorded_slots(
                 &mut batch,
                 &mut slot_providers,
                 &mut completed_responses,
                 trace.as_ref(),
             )
             .await;
+            launch_failure_count += recorded_launch_failures;
             Some(batch)
         };
+        let provider_launched = bidder_request_count > recorded_launch_failures;
 
         // A pre-launch timeout is a completed provider outcome. Only a set
         // made entirely of launch failures crosses the fatal boundary.
@@ -775,6 +878,7 @@ impl AuctionOrchestrator {
         }
         DispatchAuctionOutcome::Dispatched(DispatchedAuction {
             batch,
+            provider_launched,
             slot_providers,
             completed_responses,
             clock,
@@ -853,8 +957,61 @@ impl AuctionOrchestrator {
         services: &RuntimeServices,
         context: &AuctionContext<'_>,
     ) -> OrchestrationResult {
+        self.collect_with_timing(dispatched, services, context, None)
+            .await
+            .0
+    }
+
+    /// Collect a dispatched auction and record its measured wait.
+    ///
+    /// Returns the result and whether a bidder or mediator request left the
+    /// edge, failures after launch included. The flag stays false for
+    /// immediate and routing-only outcomes. The wait and the collection
+    /// milestone are recorded only when it is true; mediator-only work does
+    /// not fabricate a bidder dispatch offset.
+    pub(crate) async fn collect_dispatched_auction_with_timings(
+        &self,
+        dispatched: DispatchedAuction,
+        services: &RuntimeServices,
+        context: &AuctionContext<'_>,
+        timings: &RequestTimings,
+        placement: AuctionWaitPlacement,
+    ) -> (OrchestrationResult, bool) {
+        self.collect_with_timing(dispatched, services, context, Some((timings, placement)))
+            .await
+    }
+
+    async fn collect_with_timing(
+        &self,
+        dispatched: DispatchedAuction,
+        services: &RuntimeServices,
+        context: &AuctionContext<'_>,
+        timing: Option<(&RequestTimings, AuctionWaitPlacement)>,
+    ) -> (OrchestrationResult, bool) {
+        let clock = dispatched.clock.clone();
+        let wait_started = clock.now();
+        let (result, auction_work_started) = self
+            .collect_dispatched_auction_inner(dispatched, services, context)
+            .await;
+        if auction_work_started && let Some((timings, placement)) = timing {
+            timings.record_auction_wait(
+                placement,
+                clock.now().saturating_duration_since(wait_started),
+            );
+            timings.mark_auction_resolved();
+        }
+        (result, auction_work_started)
+    }
+
+    async fn collect_dispatched_auction_inner(
+        &self,
+        dispatched: DispatchedAuction,
+        services: &RuntimeServices,
+        context: &AuctionContext<'_>,
+    ) -> (OrchestrationResult, bool) {
         let DispatchedAuction {
             batch,
+            provider_launched,
             slot_providers,
             completed_responses,
             clock,
@@ -941,7 +1098,7 @@ impl AuctionOrchestrator {
                 .unwrap_or(usize::MAX)
         });
 
-        let mediated = match &self.mediator {
+        let (mediated, mediator_started) = match &self.mediator {
             Some(mediator) => {
                 self.run_mediator(
                     mediator.as_ref(),
@@ -957,7 +1114,7 @@ impl AuctionOrchestrator {
                 )
                 .await
             }
-            None => None,
+            None => (None, false),
         };
         let winning_bids = match &mediated {
             Some(mediator_response) => {
@@ -985,13 +1142,16 @@ impl AuctionOrchestrator {
         if let Some(trace) = &trace {
             trace.finish(TraceAuctionTerminalStatus::Completed, None);
         }
-        OrchestrationResult {
-            provider_responses: responses,
-            mediator_response: mediated,
-            winning_bids,
-            total_time_ms: elapsed_ms(&clock, auction_start),
-            metadata: routing_metadata(planned_unroutable_bidder_count),
-        }
+        (
+            OrchestrationResult {
+                provider_responses: responses,
+                mediator_response: mediated,
+                winning_bids,
+                total_time_ms: elapsed_ms(&clock, auction_start),
+                metadata: routing_metadata(planned_unroutable_bidder_count),
+            },
+            provider_launched || mediator_started,
+        )
     }
 
     /// Sends the mediator after the bidder batch, bounded by the auction deadline.
@@ -1007,7 +1167,7 @@ impl AuctionOrchestrator {
         mediator: &dyn AuctionProvider,
         responses: &[AuctionResponse],
         run: &MediatorRun<'_>,
-    ) -> Option<AuctionResponse> {
+    ) -> (Option<AuctionResponse>, bool) {
         let remaining = remaining_ms(run.clock, run.auction_deadline);
         let logical_budget_ms = remaining.min(mediator.timeout_ms());
         if logical_budget_ms == 0 {
@@ -1016,7 +1176,7 @@ impl AuctionOrchestrator {
                 mediator.provider_name(),
                 responses.len(),
             );
-            return None;
+            return (None, false);
         }
         // This logs a configured mediator identifier and timeout values, not request data or secrets.
         log::info!(
@@ -1050,6 +1210,7 @@ impl AuctionOrchestrator {
         let mediator_deadline = run
             .clock
             .deadline_after(Duration::from_millis(u64::from(logical_budget_ms)));
+        let mut started = false;
         let mediated = match mediator.request_bids(run.request, &mediator_context).await {
             Ok(ProviderRequestOutcome::Immediate(_))
                 if mediator_deadline.is_expired_at(run.clock.now()) =>
@@ -1071,6 +1232,7 @@ impl AuctionOrchestrator {
                 .await
             {
                 Ok(response) => {
+                    started = true;
                     parse_mediator_response(
                         mediator,
                         response,
@@ -1082,6 +1244,8 @@ impl AuctionOrchestrator {
                     .await
                 }
                 Err(error) => {
+                    // A request that never left the edge is not upstream work.
+                    started = !failed_to_launch(&error);
                     log_request_failure("Mediator", mediator.provider_name(), error);
                     None
                 }
@@ -1111,9 +1275,9 @@ impl AuctionOrchestrator {
                 "Mediator '{}' reported an error response; using local ranking",
                 mediator.provider_name()
             );
-            return None;
+            return (None, started);
         }
-        mediated
+        (mediated, started)
     }
 
     /// Check if orchestrator is enabled.
@@ -1312,12 +1476,118 @@ impl OrchestrationResult {
 }
 
 #[cfg(test)]
+pub(crate) mod timing_test_support {
+    use super::*;
+    use crate::integrations::adserver_mock::{AdServerMockConfig, AdServerMockProvider};
+    use crate::test_support::scripted_client::{ScriptedHttpClient, ScriptedReply};
+    use edgezero_core::error::BadGatewayReason;
+    use edgezero_core::{FastlyFailureCause, ProviderFailureDetail, ProviderFailurePhase};
+    use http::{Method, StatusCode};
+
+    pub(crate) const MEDIATOR_ENDPOINT: &str = "https://mediator.example.com/auction";
+
+    pub(crate) fn backend_registration_error() -> EdgeError {
+        EdgeError::bad_gateway_with_detail(
+            "Fastly failed to register a dynamic backend",
+            BadGatewayReason::Unspecified,
+            ProviderFailureDetail::Fastly {
+                phase: ProviderFailurePhase::BackendRegistration,
+                cause: FastlyFailureCause::BackendHostError { status: 1 },
+            },
+        )
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum MediatorCase {
+        Immediate,
+        BuildError,
+        LaunchFailure,
+        TransportFailure,
+        NoBid,
+    }
+
+    impl MediatorCase {
+        pub(crate) const ALL: [Self; 5] = [
+            Self::Immediate,
+            Self::BuildError,
+            Self::LaunchFailure,
+            Self::TransportFailure,
+            Self::NoBid,
+        ];
+
+        pub(crate) fn provider(self, client: &ScriptedHttpClient) -> Arc<dyn AuctionProvider> {
+            let reply = match self {
+                Self::Immediate | Self::BuildError => return Arc::new(LocalMediator(self)),
+                Self::LaunchFailure => ScriptedReply::error(backend_registration_error()),
+                Self::TransportFailure => ScriptedReply::error(EdgeError::bad_gateway(
+                    "scripted mediator transport failure",
+                )),
+                Self::NoBid => ScriptedReply::status(StatusCode::NO_CONTENT),
+            };
+            client.respond_to(Method::POST, MEDIATOR_ENDPOINT, reply);
+            Arc::new(AdServerMockProvider::new(AdServerMockConfig {
+                enabled: true,
+                endpoint: MEDIATOR_ENDPOINT.to_owned(),
+                ..AdServerMockConfig::default()
+            }))
+        }
+
+        // The scripted client records requests presented to it, including a
+        // registration failure. Only the latter two cases leave the edge.
+        pub(crate) fn reaches_client(self) -> bool {
+            !matches!(self, Self::Immediate | Self::BuildError)
+        }
+
+        pub(crate) fn launched(self) -> bool {
+            matches!(self, Self::TransportFailure | Self::NoBid)
+        }
+    }
+
+    struct LocalMediator(MediatorCase);
+
+    #[async_trait::async_trait(?Send)]
+    impl AuctionProvider for LocalMediator {
+        fn provider_name(&self) -> &str {
+            "local-mediator"
+        }
+
+        async fn request_bids(
+            &self,
+            _: &AuctionRequest,
+            _: &AuctionContext<'_>,
+        ) -> Result<ProviderRequestOutcome, Report<TrustedServerError>> {
+            match self.0 {
+                MediatorCase::Immediate => Ok(ProviderRequestOutcome::Immediate(
+                    AuctionResponse::no_bid(self.provider_name(), 0),
+                )),
+                MediatorCase::BuildError => Err(Report::new(TrustedServerError::Auction {
+                    message: "scripted mediator construction failure".to_owned(),
+                })),
+                _ => unreachable!("only local outcomes construct a local mediator"),
+            }
+        }
+
+        async fn parse_response(
+            &self,
+            _: OutboundResponse,
+            _: u64,
+        ) -> Result<AuctionResponse, Report<TrustedServerError>> {
+            unreachable!("local mediator has no outbound response to parse")
+        }
+
+        fn timeout_ms(&self) -> u32 {
+            500
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::str::FromStr as _;
     use std::time::Duration;
 
     use base64::Engine as _;
-    use edgezero_core::error::{BadGatewayReason, BudgetSource, EdgeError};
+    use edgezero_core::error::{BudgetSource, EdgeError};
     use edgezero_core::outbound::{OutboundResponse, ResponseMode};
     use edgezero_core::{
         CloudflareFailureCause, FastlyFailureCause, ProviderFailureDetail, ProviderFailurePhase,
@@ -1569,17 +1839,7 @@ mod tests {
         }
     }
 
-    /// The error Fastly reports when it cannot register a bidder's backend.
-    fn backend_registration_error() -> EdgeError {
-        EdgeError::bad_gateway_with_detail(
-            "Fastly failed to register a dynamic backend",
-            BadGatewayReason::Unspecified,
-            ProviderFailureDetail::Fastly {
-                phase: ProviderFailurePhase::BackendRegistration,
-                cause: FastlyFailureCause::BackendHostError { status: 1 },
-            },
-        )
-    }
+    use super::timing_test_support::backend_registration_error;
 
     /// The error Fastly reports when a backend registration overruns the
     /// request budget. It carries the registration phase, but it is a timeout.
@@ -1742,6 +2002,139 @@ mod tests {
                     "{failure:?} should send no bid request beyond the failed registrations"
                 );
             }
+        }
+
+        #[tokio::test]
+        async fn has_provider_launch_counts_only_bidders_that_left_the_edge() {
+            // PBS can be routed a slot yet build no impressions when it has
+            // neither a stored request nor usable inline bidder demand.
+            for (immediate, bidder, expected_launch) in [
+                (true, None, false),
+                (false, Some(true), true),
+                (true, Some(false), false),
+            ] {
+                let mut config = planned_prebid_config(&[(
+                    "pbs-a",
+                    serde_json::json!({}),
+                    NotificationConfig::default(),
+                )]);
+                config.bidders.insert(
+                    "alpha".parse().expect("should parse the bidder ID"),
+                    crate::auction::plan::BidderRouteConfig {
+                        provider: "pbs-a".parse().expect("should parse the provider ID"),
+                    },
+                );
+                let mut request = planned_prebid_request();
+                request.slots[0].bidders.insert(
+                    "trustedServer".to_owned(),
+                    serde_json::json!({"storedRequest": false, "bidderParams": {"alpha": {}}}),
+                );
+                if !immediate {
+                    config.providers.clear();
+                    config.bidders.clear();
+                }
+                let clock = TestClock::new();
+                let client = ScriptedHttpClient::new(&clock);
+                if let Some(launched) = bidder {
+                    config.providers.extend(
+                        planned_config(&[("standard", RoutingMode::AllEligible)], false).providers,
+                    );
+                    client.respond_to(
+                        Method::POST,
+                        PLANNED_ENDPOINT,
+                        if launched {
+                            reply(204, Vec::new())
+                        } else {
+                            ScriptedReply::error(backend_registration_error())
+                        },
+                    );
+                }
+                let services = build_services_with_outbound_client(&client, &clock);
+                let settings = create_test_settings();
+                let inbound = http::Request::new(edgezero_core::body::Body::empty());
+                let context = launch_context(&settings, &inbound, &services);
+                let orchestrator = planned_orchestrator(
+                    AuctionPlan::compile(config).expect("should compile the plan"),
+                    None,
+                );
+
+                let DispatchAuctionOutcome::Dispatched(dispatched) =
+                    orchestrator.dispatch_auction(&request, &context).await
+                else {
+                    panic!(
+                        "should retain a dispatch token for immediate={immediate}, bidder={bidder:?}"
+                    );
+                };
+                assert_eq!(
+                    dispatched.has_provider_launch(),
+                    expected_launch,
+                    "launch evidence for immediate={immediate}, bidder={bidder:?}"
+                );
+                assert_eq!(
+                    recorded_uris(&client),
+                    bidder
+                        .map(|_| PLANNED_ENDPOINT)
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                );
+                if immediate {
+                    let response = dispatched
+                        .completed_responses
+                        .iter()
+                        .find(|response| response.provider == "pbs-a")
+                        .expect("should retain the immediate PBS response");
+                    assert_eq!(
+                        response.metadata["routing"]["skipped_no_usable_demand"],
+                        true
+                    );
+                }
+                if bidder == Some(false) {
+                    let response = dispatched
+                        .completed_responses
+                        .iter()
+                        .find(|response| response.provider == "standard")
+                        .expect("should settle registration failure during batch start");
+                    assert_eq!(response.metadata["error_type"], ERROR_TYPE_LAUNCH_FAILED);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn every_bidder_failing_registration_at_batch_start_returns_dispatch_failed() {
+            let clock = TestClock::new();
+            let client = ScriptedHttpClient::new(&clock);
+            let endpoints = [FAILING_BIDDER, SECOND_FAILING_BIDDER];
+            for endpoint in endpoints {
+                client.respond_to(
+                    Method::POST,
+                    endpoint,
+                    ScriptedReply::error(backend_registration_error()),
+                );
+            }
+            let services = build_services_with_outbound_client(&client, &clock);
+            let settings = create_test_settings();
+            let inbound = http::Request::new(edgezero_core::body::Body::empty());
+            let context = launch_context(&settings, &inbound, &services);
+            let orchestrator = planned_orchestrator(
+                launch_plan(&[("first", FAILING_BIDDER), ("second", SECOND_FAILING_BIDDER)]),
+                None,
+            );
+
+            let DispatchAuctionOutcome::DispatchFailed {
+                provider_responses, ..
+            } = orchestrator
+                .dispatch_auction(&planned_request(), &context)
+                .await
+            else {
+                panic!("should fail dispatch when neither bidder leaves the edge");
+            };
+            assert_eq!(recorded_uris(&client), endpoints);
+            assert_eq!(provider_responses.len(), endpoints.len());
+            assert!(
+                provider_responses.iter().all(|response| {
+                    response.metadata["error_type"] == ERROR_TYPE_LAUNCH_FAILED
+                })
+            );
         }
 
         #[test]

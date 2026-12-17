@@ -34,6 +34,7 @@
     )
 )]
 
+pub mod access_telemetry;
 pub(crate) mod asset_image_optimizer;
 pub mod auction;
 pub mod auction_config_types;
@@ -73,6 +74,7 @@ mod proxy_query;
 pub mod publisher;
 pub mod redacted;
 pub mod request_signing;
+pub mod request_timing;
 mod reserved_path;
 pub(crate) mod response_header_rewrite;
 pub mod response_privacy;

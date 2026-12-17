@@ -335,7 +335,8 @@ pub fn cache_control_headers_have_directive(headers: &HeaderMap, directive: &str
         .any(|value| cache_control_value_has_directive(value, directive))
 }
 
-/// Return true when response cache-control contains exact `private` or `no-store`.
+/// Return true when response cache-control contains `private` or `no-store`,
+/// including directives with arguments.
 #[must_use]
 pub fn cache_control_headers_are_private_or_no_store(headers: &HeaderMap) -> bool {
     cache_control_headers_have_directive(headers, "private")

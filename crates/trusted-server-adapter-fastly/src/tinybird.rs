@@ -2,8 +2,9 @@
 //!
 //! During a request, [`QueueingTelemetrySink`] serializes each auction
 //! telemetry batch to NDJSON and queues the body on the request's
-//! [`TelemetryQueue`]. After the response is delivered,
-//! [`send_queued_batches`] sends each queued body as one Events API request.
+//! [`TelemetryQueue`]. After the response is delivered, the entry point
+//! queues the sampled access row, and [`send_queued_batches`] sends each
+//! queued body as one Events API request to its own dataset.
 //! `EdgeZero` cancels an outbound request whose pending handle is dropped, so a
 //! request cannot be left to finish on its own while the response streams.
 
@@ -35,22 +36,50 @@ const TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH: usize = 512;
 /// The Fastly entry point creates one per request and `prepare` inserts a
 /// clone into the request extensions, where the per-request services find it.
 /// Clones share one queue: [`QueueingTelemetrySink`] pushes onto it during
-/// the request, and [`send_queued_batches`] takes the bodies after delivery.
+/// the request, the entry point adds the access row after delivery, and
+/// [`send_queued_batches`] takes the bodies.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct TelemetryQueue(Arc<Mutex<Vec<String>>>);
+pub(crate) struct TelemetryQueue {
+    auction: Arc<Mutex<Vec<String>>>,
+    access: Arc<Mutex<Option<String>>>,
+}
 
 impl TelemetryQueue {
     fn push(&self, body: String) {
-        self.0
+        self.auction
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(body);
     }
 
-    /// Takes every queued body, leaving the queue empty.
+    /// Takes every queued auction body, leaving the queue empty.
     pub(crate) fn take(&self) -> Vec<String> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut *self.auction.lock().unwrap_or_else(PoisonError::into_inner))
     }
+
+    /// Queues this request's one access row, replacing any earlier row.
+    pub(crate) fn set_access_row(&self, row: String) {
+        *self.access.lock().unwrap_or_else(PoisonError::into_inner) = Some(row);
+    }
+
+    /// Takes the queued access row, if any.
+    pub(crate) fn take_access_row(&self) -> Option<String> {
+        self.access
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// Whether a request is sampled into access telemetry.
+///
+/// Compares a uniform `roll` in `[0, 1)` directly against `rate`, so every
+/// positive rate samples with exactly that probability and the emitted
+/// `sample_rate` stays a correct weight for volume estimates. `rate <= 0.0`
+/// never samples and `rate >= 1.0` always does.
+#[must_use]
+pub(crate) fn sampled_in(rate: f64, roll: f64) -> bool {
+    roll < rate
 }
 
 /// Auction telemetry sink that queues each batch as NDJSON instead of sending it.
@@ -107,33 +136,85 @@ impl AuctionTelemetrySink for QueueingTelemetrySink {
 
 /// Sends every body queued on `queue` to `config`'s Events API, one request each.
 ///
-/// Best effort: a failed request is logged, followed by `log_context`, and the
-/// rest are still sent. Each request carries the 2 s Tinybird timeout and
-/// bypasses the cache.
+/// Auction bodies go to the auction dataset with the auction token, then the
+/// access row goes to the access dataset with the access token. Best effort:
+/// a failed request is logged, followed by `log_context`, and the rest are
+/// still sent. Each request carries the 2 s Tinybird timeout and bypasses the
+/// cache.
 pub(crate) async fn send_queued_batches(
     client: &HttpClient,
     config: &TinybirdSettings,
     queue: &TelemetryQueue,
     log_context: &dyn fmt::Display,
 ) {
-    let bodies = queue.take();
-    if bodies.is_empty() {
-        return;
+    let auction = queue.take();
+    if !auction.is_empty() {
+        match config.auction_token_secret.as_ref() {
+            Some(token) => {
+                send_events(
+                    client,
+                    &EventsTarget {
+                        api_host: &config.api_host,
+                        dataset: &config.auction_dataset,
+                        token: token.expose(),
+                        kind: "auction",
+                    },
+                    auction,
+                    log_context,
+                )
+                .await;
+            }
+            None => log::error!(
+                "dropping {} queued auction telemetry batch(es): no Tinybird auction token is resolved{log_context}",
+                auction.len()
+            ),
+        }
     }
-    let Some(token) = config.auction_token_secret.as_ref() else {
-        log::error!(
-            "dropping {} queued auction telemetry batch(es): no Tinybird auction token is resolved{log_context}",
-            bodies.len()
-        );
-        return;
-    };
-    let uri = tinybird_events_uri(&config.api_host, &config.auction_dataset);
+    if let Some(row) = queue.take_access_row() {
+        match config.access_token_secret.as_ref() {
+            Some(token) => {
+                send_events(
+                    client,
+                    &EventsTarget {
+                        api_host: &config.api_host,
+                        dataset: &config.access_dataset,
+                        token: token.expose(),
+                        kind: "access",
+                    },
+                    vec![row],
+                    log_context,
+                )
+                .await;
+            }
+            None => log::error!(
+                "dropping the access telemetry row: no Tinybird access token is resolved{log_context}"
+            ),
+        }
+    }
+}
 
+/// One Events API destination.
+struct EventsTarget<'a> {
+    api_host: &'a str,
+    dataset: &'a str,
+    token: &'a str,
+    /// The telemetry kind, for logs.
+    kind: &'static str,
+}
+
+/// Sends each of `bodies` to `target` as one Events API request.
+async fn send_events(
+    client: &HttpClient,
+    target: &EventsTarget<'_>,
+    bodies: Vec<String>,
+    log_context: &dyn fmt::Display,
+) {
+    let uri = tinybird_events_uri(target.api_host, target.dataset);
     for body in bodies {
         let bytes = body.len();
         let request = outbound_request(Method::POST, &uri)
             .and_then(|request| {
-                request.header(header::AUTHORIZATION, format!("Bearer {}", token.expose()))
+                request.header(header::AUTHORIZATION, format!("Bearer {}", target.token))
             })
             .and_then(|request| request.header(header::CONTENT_TYPE, TINYBIRD_NDJSON_CONTENT_TYPE));
         let request = match request {
@@ -155,22 +236,23 @@ pub(crate) async fn send_queued_batches(
         };
 
         log::info!(
-            "sending auction telemetry to Tinybird dataset={} bytes={bytes} host={}",
-            config.auction_dataset,
-            config.api_host
+            "sending {} telemetry to Tinybird dataset={} bytes={bytes} host={}",
+            target.kind,
+            target.dataset,
+            target.api_host
         );
         match client.send(request).await {
             Ok(response) if response.status().is_success() => {}
             Ok(response) => log::warn!(
                 "Tinybird Events API answered {} for dataset {}{log_context}",
                 response.status(),
-                config.auction_dataset
+                target.dataset
             ),
             Err(error) => log_send_failure(
                 error,
                 format!(
                     "the Events API request for dataset {} failed",
-                    config.auction_dataset
+                    target.dataset
                 ),
                 log_context,
             ),
@@ -268,9 +350,10 @@ pub(crate) mod tests {
             api_host: "api.tinybird.example.com".to_owned(),
             secret_store: None,
             auction_dataset: "auction_events_raw".to_owned(),
+            auction_enabled: true,
             auction_token_secret: Some(Redacted::new("append-token".to_owned())),
             access_enabled: false,
-            access_dataset: "access_logs_raw".to_owned(),
+            access_dataset: "access_logs_v2".to_owned(),
             access_token_secret: None,
             access_sample_rate: 0.0,
             max_body_bytes: 1024 * 1024,
@@ -467,6 +550,89 @@ pub(crate) mod tests {
             2,
             "should still send the second body after the first fails"
         );
+    }
+
+    #[test]
+    fn access_row_goes_to_the_access_dataset_with_the_access_token_after_auction_bodies() {
+        const ACCESS_URI: &str = "https://api.tinybird.example.com/v0/events?name=access_logs_v2";
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        client
+            .respond_to(
+                Method::POST,
+                EVENTS_URI,
+                ScriptedReply::status(StatusCode::ACCEPTED),
+            )
+            .respond_to(
+                Method::POST,
+                ACCESS_URI,
+                ScriptedReply::status(StatusCode::ACCEPTED),
+            );
+        let mut config = enabled_config();
+        config.access_enabled = true;
+        config.access_token_secret = Some(Redacted::new("access-token".to_owned()));
+        let queue = queue_of(&["{\"row\":1}\n"]);
+        queue.set_access_row("{\"access\":1}".to_owned());
+
+        clock.drive(send_queued_batches(
+            &client.http_client(),
+            &config,
+            &queue,
+            &"",
+        ));
+
+        let requests = client.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "should send the auction body and the access row"
+        );
+        assert_events_request(&requests[0], "{\"row\":1}\n");
+        assert_eq!(
+            requests[1].uri.to_string(),
+            ACCESS_URI,
+            "should send the access row last, to the access dataset"
+        );
+        requests[1].assert_headers(&[
+            (header::AUTHORIZATION.as_str(), "Bearer access-token"),
+            (header::CONTENT_TYPE.as_str(), TINYBIRD_NDJSON_CONTENT_TYPE),
+        ]);
+        assert_eq!(requests[1].body.as_ref(), b"{\"access\":1}");
+        assert!(
+            queue.take_access_row().is_none(),
+            "should drain the access row"
+        );
+    }
+
+    #[test]
+    fn access_row_without_an_access_token_is_dropped_without_a_request() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        let queue = TelemetryQueue::default();
+        queue.set_access_row("{\"access\":1}".to_owned());
+
+        clock.drive(send_queued_batches(
+            &client.http_client(),
+            &enabled_config(),
+            &queue,
+            &"",
+        ));
+
+        assert!(
+            client.requests().is_empty(),
+            "should not send an access row without its token"
+        );
+    }
+
+    #[test]
+    fn sampled_in_keeps_exact_probability_at_the_boundaries() {
+        assert!(sampled_in(1.0, 0.999_999), "a full rate always samples in");
+        assert!(!sampled_in(0.0, 0.0), "a zero rate never samples in");
+        assert!(
+            sampled_in(0.000_000_1, 0.000_000_05),
+            "a tiny positive rate still samples proportionally"
+        );
+        assert!(!sampled_in(0.000_000_1, 0.000_000_2));
     }
 
     #[test]

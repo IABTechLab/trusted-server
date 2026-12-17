@@ -29,10 +29,12 @@ use trusted_server_core::health::{
 use trusted_server_core::integrations::RequestFilterEffects;
 use trusted_server_core::platform::ClientInfo;
 use trusted_server_core::proxy::AssetProxyCachePolicy;
+use trusted_server_core::request_timing::{Phase, RequestTimings};
 use trusted_server_core::response_privacy::TerminalPrivateResponse;
 use trusted_server_core::settings::Settings;
 use trusted_server_core::trace::{TraceTerminalResponse, is_trace_path};
 
+mod access;
 mod app;
 mod compat;
 #[cfg(test)]
@@ -53,11 +55,12 @@ mod sandbox;
 mod template_cache;
 mod tinybird;
 
+use crate::access::{AccessCapture, ResponseTiming};
 use crate::app::{
     AppState, EcFinalizeState, RuntimeStoreConfig, TrustedServerApp, assemble_app,
     load_settings_from_config_store,
 };
-use crate::delivery::handle_delivery;
+use crate::delivery::{handle_delivery, handle_delivery_with_report};
 use crate::middleware::{
     HEADER_X_TS_FINALIZED, apply_finalize_headers, per_request_synthesized_headers,
     resolve_geo_for_response,
@@ -293,12 +296,19 @@ fn handle_request(req: FastlyRequest, sandbox: &mut Sandbox, startup: &mut Start
     // transient config-store failure answers this request and the next
     // callback retries assembly. Readiness and a failed assembly on a
     // supported method answer with fixed operational responses instead.
-    let assembled = match initialize_dispatch(sandbox, req.get_method(), req.get_path(), || {
+    // Past the probes, so only requests the application serves are timed.
+    // App build covers this callback's initialization: the cold assembly, or
+    // the warm check that the sandbox already retains an application.
+    let timings = RequestTimings::new();
+    let app_build = timings.span(Phase::AppBuild);
+    let dispatch = initialize_dispatch(sandbox, req.get_method(), req.get_path(), || {
         assemble_app(
             load_settings_from_config_store(&RuntimeStoreConfig::logical()),
             &LogContext::new(ordinal, &request_id),
         )
-    }) {
+    });
+    drop(app_build);
+    let assembled = match dispatch {
         ApplicationDispatch::Operational(response) => {
             native_operational_response(&response).send_to_client();
             return;
@@ -307,7 +317,7 @@ fn handle_request(req: FastlyRequest, sandbox: &mut Sandbox, startup: &mut Start
     };
     let counters = SandboxCounters::capture(sandbox, ordinal, &request_id);
     match assembled.and_then(|()| retained_app(sandbox)) {
-        Ok(retained) => serve(req, retained, &counters, trace_path),
+        Ok(retained) => serve(req, retained, &counters, trace_path, &timings),
         Err(error) => handle_delivery(
             send_assembly_error(req, error, request_start, clock),
             &counters,
@@ -362,10 +372,12 @@ fn serve(
     retained: &RetainedApp,
     counters: &SandboxCounters,
     trace_path: bool,
+    timings: &RequestTimings,
 ) {
     let state = retained.state.as_ref();
     let settings = state.settings.as_ref();
-    let values = ClientRequestValues::read(&mut req, settings, trace_path);
+    let method = req.get_method_str().to_owned();
+    let values = ClientRequestValues::read(&mut req, settings, trace_path, timings);
     // The request's one geo lookup serves `finalize` here and, from the
     // request extensions, every later step that uses geo.
     let request_geo = values.request_geo.clone();
@@ -373,6 +385,13 @@ fn serve(
 
     let prepare = |_req: &mut FastlyRequest, extensions: &mut Extensions| {
         values.prepare(extensions, settings, &queue);
+        extensions.insert(timings.handle().clone());
+    };
+    let response_timing = ResponseTiming {
+        timings,
+        method: &method,
+        settings,
+        geo: request_geo.geo(),
     };
     let inputs = FinalizeInputs {
         state,
@@ -385,12 +404,45 @@ fn serve(
             TrustedServerApp::stores(),
             req,
             prepare,
-            finalize,
+            |response: &mut HttpResponse| {
+                let untouched = is_untouched_response(response);
+                // EC finalization finds the collector here, so its record
+                // store calls add to the KV phase.
+                response.extensions_mut().insert(timings.handle().clone());
+                let ec = finalize(response);
+                // Trace and operational responses keep their exact headers.
+                let access = if untouched {
+                    None
+                } else {
+                    response_timing.freeze(response, rand::random::<f64>)
+                };
+                Finalized { ec, access }
+            },
         )
     });
-    handle_delivery(delivery, counters, |finalized| {
-        run_post_delivery(finalized, &queue, settings, &counters.log_context());
+    handle_delivery_with_report(delivery, counters, |finalized, committed| {
+        if let Some(access) = finalized.access {
+            queue.set_access_row(access.into_row(timings, &committed));
+        }
+        run_post_delivery(finalized.ec, &queue, settings, &counters.log_context());
     });
+}
+
+/// What the `finalize` step hands to post-delivery work.
+struct Finalized {
+    /// The EC state post-delivery identity work needs, if any.
+    ec: Option<FinalizeState>,
+    /// The sampled request's access dimensions, if any.
+    access: Option<AccessCapture>,
+}
+
+/// Whether `response` must pass `finalize` untouched: a trace or an operational response.
+fn is_untouched_response(response: &HttpResponse) -> bool {
+    response
+        .extensions()
+        .get::<TraceTerminalResponse>()
+        .is_some()
+        || response.extensions().get::<OperationalResponse>().is_some()
 }
 
 /// Supplies the production finalization callback to a request lifecycle.
@@ -417,7 +469,12 @@ impl ClientRequestValues {
     /// Reads the client request's values and sanitizes `req` for dispatch.
     ///
     /// A trace path keeps its forwarded and TLS headers.
-    fn read(req: &mut FastlyRequest, settings: &Settings, trace_path: bool) -> Self {
+    fn read(
+        req: &mut FastlyRequest,
+        settings: &Settings,
+        trace_path: bool,
+        timings: &RequestTimings,
+    ) -> Self {
         let trusted_client_ip = settings.trusted_client_ip.as_ref();
 
         // Preserve the public origin before native sanitation removes its source
@@ -468,7 +525,10 @@ impl ClientRequestValues {
         // The request's one geo lookup, for the resolved client IP. The
         // synthesized headers, `finalize`, the finalize middleware, the trace
         // metadata and the per-request services all read it.
-        let request_geo = RequestGeo::lookup_once(client_info.client_ip);
+        let request_geo = {
+            let _span = timings.span(Phase::Geo);
+            RequestGeo::lookup_once(client_info.client_ip)
+        };
         Self {
             forwarder,
             client_info,
@@ -518,12 +578,7 @@ fn finalize_response(
     let settings = inputs.state.settings.as_ref();
     // Trace and operational responses keep their exact hardened headers; no
     // finalizer touches them.
-    if response
-        .extensions()
-        .get::<TraceTerminalResponse>()
-        .is_some()
-        || response.extensions().get::<OperationalResponse>().is_some()
-    {
+    if is_untouched_response(response) {
         return None;
     }
 
@@ -1369,7 +1424,7 @@ mod tests {
             "test precondition: the peer IP should differ from the authenticated one"
         );
 
-        let values = ClientRequestValues::read(&mut req, &settings, false);
+        let values = ClientRequestValues::read(&mut req, &settings, false, &RequestTimings::new());
         let mut extensions = Extensions::new();
         values.prepare(&mut extensions, &settings, &TelemetryQueue::default());
 

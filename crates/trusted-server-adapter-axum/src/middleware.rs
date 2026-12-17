@@ -13,6 +13,7 @@ use trusted_server_core::constants::{
 use trusted_server_core::error::{handler_error_response, http_error};
 use trusted_server_core::http_util::sanitize_trusted_client_ip_headers;
 use trusted_server_core::platform::GeoInfo;
+use trusted_server_core::request_timing::{RequestTimings, append_server_timing_if_private};
 use trusted_server_core::settings::Settings;
 
 use crate::platform::geo_from_outcome;
@@ -115,6 +116,59 @@ pub(crate) fn resolve_geo_for_response<'geo>(
         None
     } else {
         geo
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ServerTimingMiddleware
+// ---------------------------------------------------------------------------
+
+/// The request-timing boundary: installs the request's collector and freezes
+/// it on the response.
+///
+/// Registered directly inside [`SanitizeRequestMiddleware`] and outside
+/// [`FinalizeResponseMiddleware`], so T0 is this middleware's entry and the
+/// freeze sees the final cache policy. Reuses a collector already in the
+/// request extensions, which keeps its origin. On the way back it stamps
+/// headers-ready and appends `Server-Timing` to a conclusively private
+/// response when enabled. `/health` gets no collector.
+///
+/// `EdgeZero` answers an unmatched route without running middleware, so such
+/// a response carries no timing. Trusted Server's catch-all fallback matches
+/// every path on the publisher methods.
+pub struct ServerTimingMiddleware {
+    settings: Arc<Settings>,
+}
+
+impl ServerTimingMiddleware {
+    /// Creates a new [`ServerTimingMiddleware`] with the given settings.
+    #[must_use]
+    pub fn new(settings: Arc<Settings>) -> Self {
+        Self { settings }
+    }
+}
+
+/// The path that never gets a request-timing collector.
+const UNTIMED_PATH: &str = "/health";
+
+#[async_trait(?Send)]
+impl Middleware for ServerTimingMiddleware {
+    async fn handle(&self, mut ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
+        if ctx.uri().path() == UNTIMED_PATH {
+            return next.run(ctx).await;
+        }
+        let timings = RequestTimings::from_extensions(ctx.extensions()).unwrap_or_else(|| {
+            let timings = RequestTimings::new();
+            ctx.extensions_mut().insert(timings.handle().clone());
+            timings
+        });
+        let mut response = next.run(ctx).await?;
+        append_server_timing_if_private(
+            &mut response,
+            &timings,
+            self.settings.observability.server_timing_enabled,
+        );
+        Ok(response)
     }
 }
 

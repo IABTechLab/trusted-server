@@ -413,9 +413,18 @@ describe('tsjs-prebid production artifacts', () => {
     expect(shimCode).not.toContain(analyticsArtifact.manifest.prebidVersion);
     expect(shimCode).not.toContain('_pbjsGlobals');
     expect(analyticsArtifact.bundleCode.length).toBeGreaterThan(200_000);
-    // The shim includes the CMP reporter for the SharedID consent hash.
-    // Keep it below 72 KB to catch accidental imports of the separate runtime.
-    expect(shimCode.length).toBeLessThan(72_000);
+    // The shim includes the CMP reporter for the SharedID consent hash, and
+    // the GPT diagnostics completed-auction bridge adds about 190 bytes (main
+    // measured 71,886). Keep it below 72.5 KB to catch accidental imports of
+    // the separate runtime.
+    expect(shimCode.length).toBeLessThan(72_500);
+    // The optional diagnostics bundle owns subscription, correlation, and
+    // candidate reads. Only its completed-auction bridge remains in the shim.
+    expect(shimCode).not.toContain('bidWon');
+    expect(shimCode).not.toContain('latestTargetedAuctionId');
+    expect(shimCode).not.toContain('recordPrebidAuction');
+    expect(shimCode).not.toContain('recordPrebidWin');
+    expect(shimCode).toContain('recordCompletedPrebidAuction');
     expect(shimCode).toContain('markWinningBidAsUsed');
   });
 

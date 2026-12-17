@@ -59,6 +59,8 @@ macro_rules! runtime_env {
                 b"FASTLY_HOSTNAME" => true,
                 // Fastly server metadata supplies the platform's region.
                 b"FASTLY_REGION" => true,
+                // Fastly service and POP metadata label sampled access rows.
+                b"FASTLY_SERVICE_ID" | b"FASTLY_POP" => true,
                 _ => {
                     let prefix = b"TRUSTED_SERVER__";
                     let bytes = name.as_bytes();
