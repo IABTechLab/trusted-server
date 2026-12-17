@@ -109,51 +109,66 @@ describe('build-prebid-external request parsing', () => {
     });
   });
 
-  it.each([
-    [{}, 'modules.bidder'],
-    [{ bidder: [] }, 'modules.bidder'],
-    [{ bidder: 'rubiconBidAdapter' }, 'modules.bidder'],
-    [{ bidder: ['rubiconBidAdapter'], userId: 'sharedIdSystem' }, 'modules.user_id'],
-    [{ bidder: ['rubiconBidAdapter'], analytics: [42] }, 'modules.analytics'],
-    [{ bidder: ['rubiconBidAdapter'], extra: [] }, 'unsupported field "extra"'],
-    [[], 'JSON object'],
-    [null, 'JSON object'],
-  ])('rejects malformed request %#', (request, expectedMessage) => {
-    expect(() => parseRequest(request)).toThrow(expectedMessage);
-  });
-
-  it.each([
-    '',
-    ' ',
-    'atsAnalyticsAdapter.js',
-    '../atsAnalyticsAdapter',
-    'group/atsAnalyticsAdapter',
-    'group\\atsAnalyticsAdapter',
-    'https://example.com/adapter',
-    "atsAnalyticsAdapter';alert(1)//",
-    'ats\nAnalyticsAdapter',
-  ])('rejects invalid analytics stem %j', (stem) => {
-    expect(() => parseRequest(completeRequest({ analytics: [stem] }))).toThrow(
-      'integrations.prebid.bundle.modules.analytics'
-    );
-  });
-
-  it('rejects duplicates within a kind', () => {
-    expect(() =>
-      parseRequest(completeRequest({ analytics: ['atsAnalyticsAdapter', 'atsAnalyticsAdapter'] }))
-    ).toThrow('duplicate module stem "atsAnalyticsAdapter"');
-  });
-
-  it('rejects a stem repeated across kinds', () => {
-    expect(() => parseRequest({ bidder: ['exampleModule'], analytics: ['exampleModule'] })).toThrow(
-      'already selected by integrations.prebid.bundle.modules.bidder'
-    );
-  });
-
-  it('rejects malformed JSON with the generator prefix', () => {
-    expect(() => parseModuleRequest('{')).toThrow(
-      '[build-prebid-external] --modules-json must contain valid JSON'
-    );
+  it('rejects invalid module requests', () => {
+    const invalidStems = [
+      '',
+      ' ',
+      'atsAnalyticsAdapter.js',
+      '../atsAnalyticsAdapter',
+      'group/atsAnalyticsAdapter',
+      'group\\atsAnalyticsAdapter',
+      'https://example.com/adapter',
+      "atsAnalyticsAdapter';alert(1)//",
+      'ats\nAnalyticsAdapter',
+    ];
+    const invalidRequests = [
+      ['missing bidder', {}, 'modules.bidder'],
+      ['empty bidder list', { bidder: [] }, 'modules.bidder'],
+      ['string bidder list', { bidder: 'rubiconBidAdapter' }, 'modules.bidder'],
+      [
+        'string User ID list',
+        { bidder: ['rubiconBidAdapter'], userId: 'sharedIdSystem' },
+        'modules.user_id',
+      ],
+      [
+        'numeric analytics stem',
+        { bidder: ['rubiconBidAdapter'], analytics: [42] },
+        'modules.analytics',
+      ],
+      [
+        'unsupported field',
+        { bidder: ['rubiconBidAdapter'], extra: [] },
+        'unsupported field "extra"',
+      ],
+      ['array request', [], 'JSON object'],
+      ['null request', null, 'JSON object'],
+      ...invalidStems.map((stem) => [
+        `invalid analytics stem: ${JSON.stringify(stem)}`,
+        completeRequest({ analytics: [stem] }),
+        'integrations.prebid.bundle.modules.analytics',
+      ]),
+      [
+        'duplicate within a kind',
+        completeRequest({ analytics: ['atsAnalyticsAdapter', 'atsAnalyticsAdapter'] }),
+        'duplicate module stem "atsAnalyticsAdapter"',
+      ],
+      [
+        'duplicate across kinds',
+        { bidder: ['exampleModule'], analytics: ['exampleModule'] },
+        'already selected by integrations.prebid.bundle.modules.bidder',
+      ],
+    ];
+    const cases = [
+      ...invalidRequests.map(([label, request, message]) => [
+        label,
+        JSON.stringify(request),
+        message,
+      ]),
+      ['malformed JSON', '{', '[build-prebid-external] --modules-json must contain valid JSON'],
+    ];
+    for (const [label, json, message] of cases) {
+      expect(() => parseModuleRequest(json), label).toThrow(message);
+    }
   });
 
   it('parses both option forms and resolves relative output paths', () => {
@@ -167,24 +182,32 @@ describe('build-prebid-external request parsing', () => {
     ).toEqual(['rubiconBidAdapter']);
   });
 
-  it.each([
-    [[], 'Missing required --modules-json'],
-    [['--adapters', 'rubicon'], 'Unknown option --adapters'],
-    [['--user-id-modules', 'sharedIdSystem'], 'Unknown option --user-id-modules'],
-    [['--unknown', 'value'], 'Unknown option --unknown'],
-    [['positional'], 'Unexpected positional argument'],
-    [['--modules-json'], 'Missing value for --modules-json'],
-    [
+  it('rejects invalid CLI arguments', () => {
+    const cases = [
+      ['missing module request', [], 'Missing required --modules-json'],
+      ['legacy adapters option', ['--adapters', 'rubicon'], 'Unknown option --adapters'],
       [
-        '--modules-json',
-        JSON.stringify({ bidder: ['rubiconBidAdapter'] }),
-        '--modules-json',
-        JSON.stringify({ bidder: ['kargoBidAdapter'] }),
+        'legacy User ID option',
+        ['--user-id-modules', 'sharedIdSystem'],
+        'Unknown option --user-id-modules',
       ],
-      'may only be specified once',
-    ],
-  ])('rejects invalid arguments %#', (argv, expectedMessage) => {
-    expect(() => parseArgs(argv)).toThrow(expectedMessage);
+      ['unknown option', ['--unknown', 'value'], 'Unknown option --unknown'],
+      ['positional argument', ['positional'], 'Unexpected positional argument'],
+      ['missing option value', ['--modules-json'], 'Missing value for --modules-json'],
+      [
+        'repeated module request',
+        [
+          '--modules-json',
+          JSON.stringify({ bidder: ['rubiconBidAdapter'] }),
+          '--modules-json',
+          JSON.stringify({ bidder: ['kargoBidAdapter'] }),
+        ],
+        'may only be specified once',
+      ],
+    ];
+    for (const [label, argv, message] of cases) {
+      expect(() => parseArgs(argv), label).toThrow(message);
+    }
   });
 });
 
