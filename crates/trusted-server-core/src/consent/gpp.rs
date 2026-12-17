@@ -223,10 +223,6 @@ pub(crate) fn decode_gpp_string_with_applicability(
         })
     })?;
 
-    // Extract section IDs as u16 values.
-    // Safety: `SectionId` is a C-like enum with discriminants 1–23 (GPP spec v1).
-    // The `iab_gpp` crate stores them internally as `BTreeSet<u16>`, so every
-    // variant is guaranteed to fit in u16.
     let section_ids: Vec<u16> = parsed.section_ids().map(|id| *id as u16).collect();
 
     let (eu_tcf, us_opt_out) = match applicability {
@@ -268,7 +264,6 @@ pub fn header_section_ids(gpp_string: &str) -> Option<Vec<u16>> {
         return None;
     }
     let parsed = iab_gpp::v1::GPPString::parse_str(gpp_string).ok()?;
-    // `SectionId` discriminants are GPP section IDs 1–23, so each fits in u16.
     Some(parsed.section_ids().map(|id| *id as u16).collect())
 }
 
@@ -295,11 +290,11 @@ fn decode_tcf_from_gpp(parsed: &iab_gpp::v1::GPPString) -> Option<TcfConsent> {
 
 /// GPP section IDs that represent US state/national privacy sections.
 ///
-/// Range 7–23 per the GPP v1 specification:
+/// GPP section IDs 7 through 27:
 /// 7=UsNat, 8=UsCa, 9=UsVa, 10=UsCo, 11=UsUt, 12=UsCt, 13=UsFl,
 /// 14=UsMt, 15=UsOr, 16=UsTx, 17=UsDe, 18=UsIa, 19=UsNe, 20=UsNh,
-/// 21=UsNj, 22=UsTn, 23=UsMn.
-const US_SECTION_ID_RANGE: std::ops::RangeInclusive<u16> = 7..=23;
+/// 21=UsNj, 22=UsTn, 23=UsMn, 24=UsMd, 25=UsIn, 26=UsKy, 27=UsRi.
+const US_SECTION_ID_RANGE: std::ops::RangeInclusive<u16> = 7..=27;
 
 /// Extracts explicit US refusals across the governing National and state sections.
 ///
@@ -545,6 +540,38 @@ fn us_opt_out_from_section(section: &Section) -> Option<bool> {
                 &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
                 &[children],
                 section.gpc,
+            )
+        }
+        Section::UsMd(section) => {
+            let core = &section.core;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[],
+                section.gpc,
+            )
+        }
+        Section::UsIn(section) => {
+            let core = &section.core;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[&core.known_child_sensitive_data_consents],
+                None,
+            )
+        }
+        Section::UsKy(section) => {
+            let core = &section.core;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[&core.known_child_sensitive_data_consents],
+                None,
+            )
+        }
+        Section::UsRi(section) => {
+            let core = &section.core;
+            any_us_opt_out(
+                &[&core.sale_opt_out, &core.targeted_advertising_opt_out],
+                &[&core.known_child_sensitive_data_consents],
+                None,
             )
         }
         _ => return None,
@@ -809,7 +836,7 @@ pub(crate) mod tests {
         let result = decode_gpp_string(GPP_TCF_AND_USP).expect("should decode GPP");
         assert_eq!(
             result.us_opt_out, None,
-            "should return None when no US section (7-23) is present"
+            "should return None when no US section is present"
         );
     }
 
@@ -1089,6 +1116,90 @@ pub(crate) mod tests {
                 fields.push("gpc");
             }
             assert_us_refusals(section_id, 1, &fields);
+        }
+    }
+
+    #[test]
+    fn state_sections_24_to_27_apply_their_reference_consent_signals() {
+        // Sale choices use iabgpp-java's header-bearing sections. The other
+        // fixtures use iabgpp-es, which emits the core first.
+        for (id, state, sale_opt_out, no_sale_opt_out, targeted, child_or_gpc, unrelated) in [
+            (
+                24,
+                "MD",
+                "YBAA.AQBA",
+                "YBAA.AQCA",
+                "BQAQ.QA",
+                "BQAA.YA",
+                "BQAE.QA",
+            ),
+            (
+                25,
+                "IN",
+                "ZBAA.AQBA",
+                "ZBAA.AQCA",
+                "BQAQ.AAA",
+                "BQAE.AAA",
+                "BQAA.QAA",
+            ),
+            (
+                26,
+                "KY",
+                "aBAA.AQBA",
+                "aBAA.AQCA",
+                "BQAQ.AAA",
+                "BQAE.AAA",
+                "BQAA.QAA",
+            ),
+            (
+                27,
+                "RI",
+                "bBAA.AQBA",
+                "bBAA.AQCA",
+                "BQAQ.AAA",
+                "BQAE.AAA",
+                "BQAA.QAA",
+            ),
+        ] {
+            for (section, refusal) in [
+                (sale_opt_out, true),
+                (no_sale_opt_out, false),
+                (targeted, true),
+                (child_or_gpc, true),
+                (unrelated, false),
+            ] {
+                let raw = gpp_with_sections(&[(id, section)]);
+                assert!(valid_posted_gpp_string(&raw), "{state}: {section}");
+                assert_eq!(header_section_ids(&raw), Some(vec![id]));
+                let consent = decode_gpp_string(&raw).expect("should decode reference fixture");
+                assert_eq!(consent.us_opt_out, Some(refusal), "{state}: {section}");
+                let ctx = ConsentContext {
+                    jurisdiction: Jurisdiction::UsState(state.to_owned()),
+                    gpp: Some(consent),
+                    ..ConsentContext::default()
+                };
+                assert_eq!(allows_ec_creation(&ctx), !refusal, "{state}: {section}");
+                assert_eq!(
+                    has_explicit_ec_withdrawal(&ctx),
+                    refusal,
+                    "{state}: {section}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn maryland_refusal_counts_only_when_its_section_applies() {
+        let raw = gpp_with_sections(&[(7, "BVQqAAAAAgA.QA"), (24, "YBAA.AQBA")]);
+        for (applicability, expected) in [
+            (GppApplicability::Explicit(vec![7]), Some(false)),
+            (GppApplicability::Explicit(vec![24]), Some(true)),
+            (GppApplicability::FallbackToHeader, Some(true)),
+            (GppApplicability::NoneApplicable, None),
+        ] {
+            let consent = decode_gpp_string_with_applicability(&raw, &applicability)
+                .expect("should decode national and Maryland sections");
+            assert_eq!(consent.us_opt_out, expected, "{applicability:?}");
         }
     }
 

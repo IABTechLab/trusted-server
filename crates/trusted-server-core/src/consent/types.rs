@@ -319,7 +319,7 @@ pub struct GppConsent {
     pub section_ids: Vec<u16>,
     /// Decoded EU TCF v2.2 section (if present in GPP, section ID 2).
     pub eu_tcf: Option<TcfConsent>,
-    /// Whether any decoded US GPP section (IDs 7–23) contains an explicit
+    /// Whether any decoded US GPP section (IDs 7 through 27) contains an explicit
     /// sale, sharing, targeted-advertising, known-child, or GPC refusal.
     ///
     /// - `Some(true)` — at least one section contains an explicit refusal.

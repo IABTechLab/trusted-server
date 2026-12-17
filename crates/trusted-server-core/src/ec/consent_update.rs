@@ -479,7 +479,11 @@ mod tests {
     #[tokio::test]
     async fn real_opt_out_snapshot_tombstones_the_existing_row_despite_later_grant_cookies() {
         // Synthetic protocol fixtures only, never visitor consent or identities.
-        const OPT_OUT: &str = "DBABRg~BVVVVVVVVWA.AA";
+        assert_snapshot_withdraws_held_ec("DBABRg~BVVVVVVVVWA.AA", 9, "TN").await;
+        assert_snapshot_withdraws_held_ec("DBABEYA~YBAA.AQBA", 24, "MD").await;
+    }
+
+    async fn assert_snapshot_withdraws_held_ec(raw: &str, section_id: u16, state: &str) {
         let settings = create_test_settings();
         let services = noop_services();
         let graph = KvIdentityGraph::in_memory("consent-revoke-test");
@@ -518,7 +522,7 @@ mod tests {
             Method::POST,
             Some("https://publisher.example"),
             serde_json::json!({
-                "gppString": OPT_OUT, "applicableSections": [9]
+                "gppString": raw, "applicableSections": [section_id]
             }),
         );
         req.headers_mut().insert(
@@ -529,7 +533,7 @@ mod tests {
         let req = prepare_consent_update(&services, req)
             .await
             .expect("should accept the opt-out snapshot");
-        let geo = crate::geo::GeoInfo::country_region("US", Some("TN".into()));
+        let geo = crate::geo::GeoInfo::country_region("US", Some(state.into()));
         let mut ec = EcContext::read_from_request_with_geo(&settings, &req, &services, Some(&geo))
             .expect("should build the consent context");
         assert_eq!(
@@ -555,6 +559,18 @@ mod tests {
             response.status(),
             StatusCode::NO_CONTENT,
             "should acknowledge the persisted withdrawal"
+        );
+        assert!(
+            response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .any(|value| {
+                    value.to_str().is_ok_and(|cookie| {
+                        cookie.starts_with("ts-ec=") && cookie.contains("Max-Age=0")
+                    })
+                }),
+            "should expire the held EC cookie for {state}"
         );
         assert!(
             !graph
