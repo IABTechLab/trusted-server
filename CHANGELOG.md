@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+
+- The Fastly front-door recipe for `[trusted_client_ip]` now adds the shared secret in `vcl_miss` and `vcl_pass`, only on the final hop to the Trusted Server backend (#1865). The earlier recipe added it in `vcl_recv` on a host match, which also sent it to any other backend that serves the same hostname. If you used it on such a host, replace it and rotate the secret. See [Configure the front door](docs/guide/fastly.md#configure-the-front-door).
+
 ## [1.0.0]
 
 ### Added
@@ -116,7 +122,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- The Fastly front-door recipe for `[trusted_client_ip]` now adds the shared secret in `vcl_miss` and `vcl_pass`, only on the final hop to the Trusted Server backend. The earlier recipe added it in `vcl_recv` on a host match, which also sent it to any other backend that serves the same hostname. If you used it on such a host, replace it and rotate the secret. See [Configure the front door](docs/guide/fastly.md#configure-the-front-door).
 - **Breaking:** `proxy.certificate_check = false` is no longer supported; origin TLS is always verified on every adapter (#1506). `ts config validate` and `ts config push` reject it. A live config that still sets it keeps loading, logs a warning, and ignores the setting, so an origin with an invalid certificate fails with the route's 502.
 - When a reader grants TCF Purpose 1 but refuses Purpose 4, Trusted Server omits the EC from bid requests it builds for publisher navigation, `/_ts/page-bids`, and `/auction` (#1707). Publisher navigation and `/_ts/page-bids` now use `ts-req-<random>` instead of `ts-<EC>`, so downstream consumers can no longer correlate auctions using that per-visitor request ID. `/auction` keeps its random UUID. The EC in `user.id` follows the same consent rule as partner EIDs: when decoded TCF consent is available, it requires Purposes 1 and 4. When GDPR applies without decoded TCF consent, including proxy consent mode with a TC cookie, Trusted Server omits `user.id`.
 - Prebid Server receives only allowlisted consent cookies in `both` and `cookies_only`, and no Cookie header in `openrtb_only` (#763). Cookie selection matches consent extraction, including last-duplicate selection and GPP section whitespace normalization. If an extracted consent cookie cannot be forwarded safely, `cookies_only` retains only the affected signal in the OpenRTB body; GPP and its section IDs fall back together. Publisher session and identity cookies are excluded in every mode. **Breaking** for deployments that relied on other cookies reaching PBS: Prebid Server's auction endpoint reads its `uids` user-sync cookie and configured host cookie from the request, so when that cookie domain covers the publisher site, those buyer UIDs no longer arrive through Trusted Server.
