@@ -136,12 +136,15 @@ impl KvEntry {
     /// Iterates live entries for registered, `bidstream_enabled` sources in
     /// source order, borrowing from the row.
     ///
-    /// A source whose owning provider has a TCF vendor ID is skipped while
-    /// `consent` withholds that vendor's consent, and a source a provider
-    /// excludes where GDPR applies is skipped for a GDPR visitor. Active owner
+    /// A source is skipped while `consent` withholds consent from a TCF vendor
+    /// that gates it: its partner's own `tcf_vendor_id` or that of a provider
+    /// claiming it ([`gating_tcf_vendor_ids`]). A source a provider excludes
+    /// where GDPR applies is skipped for a GDPR visitor. Active owner
     /// opt-outs also withhold the source. Legacy single-UID records expire as
     /// soon as an enabled provider owns their source.
     /// A stored `SharedID` is viewed under `pubcid.org` with agent type 1.
+    ///
+    /// [`gating_tcf_vendor_ids`]: super::registry::PartnerConfig::gating_tcf_vendor_ids
     pub fn live_eids<'row>(
         &'row self,
         registry: &'row PartnerRegistry,

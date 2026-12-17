@@ -104,8 +104,9 @@ pub fn build_mirror(
     };
     let mut mirror = MirrorBuilder::default();
     // A partner opts in with `mirror_enabled`, and a UID never reaches the
-    // page while a TCF vendor gating its source (that of any configured
-    // provider claiming it, enabled or disabled) is denied consent, or while
+    // page while a TCF vendor gating its source (its partner's own
+    // `tcf_vendor_id`, or that of any configured provider claiming it,
+    // enabled or disabled) is denied consent, or while
     // a provider excludes its source where GDPR applies, as it never reaches
     // the bidstream (`KvEntry::live_eids`). Nor while any enabled owner of
     // the source has an active opt-out in the row, even when another owner

@@ -133,6 +133,7 @@ pub fn s3_sigv4_authorization(
 pub mod tests {
     use std::sync::{Arc, Mutex};
 
+    use base64::Engine as _;
     use bytes::Bytes;
     use edgezero_core::body::Body;
     use edgezero_core::body::Body as EdgeBody;
@@ -153,8 +154,6 @@ pub mod tests {
     /// consent to `vendors`.
     #[must_use]
     pub fn encode_tc_string_at(purposes: &[usize], vendors: &[u16], updated_ds: u64) -> String {
-        use base64::Engine as _;
-
         let max_vendor = vendors.iter().copied().max().unwrap_or(0);
         let mut bits = vec![false; 230 + usize::from(max_vendor)];
         let mut write = |offset: usize, width: usize, value: u64| {
