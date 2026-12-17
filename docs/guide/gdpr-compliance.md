@@ -147,8 +147,9 @@ gates and their fail-closed defaults are built in.
   held EC when jurisdiction is unknown; missing signals alone do not.
 - TCF refusals use the effective decoded consent after expiration checks and
   conflict resolution: expired strings are dropped first, then conflict
-  resolution chooses between the fresh ones. Proxy mode skips decoding, so these decoded refusals cannot
-  be inferred from raw strings in that mode; GPC remains directly available.
+  resolution chooses between the fresh ones. Proxy mode skips decoding, so
+  these decoded refusals cannot be inferred from raw strings in that mode; GPC
+  remains directly available.
 
 ## Best Practices
 

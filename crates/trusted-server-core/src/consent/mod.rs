@@ -539,17 +539,6 @@ fn take_if_expired(
     Some(age_ds / DECISECONDS_PER_DAY)
 }
 
-/// Checks whether a TCF consent string has expired.
-///
-/// Compares `last_updated_ds` (deciseconds since epoch) against the current
-/// time and the configured maximum age. Returns `true` if the consent is
-/// older than `max_age_days`.
-#[must_use]
-pub fn is_consent_expired(tcf: &types::TcfConsent, max_age_days: u32) -> bool {
-    let max_age_ds = u64::from(max_age_days) * DECISECONDS_PER_DAY;
-    now_deciseconds().saturating_sub(tcf.last_updated_ds) > max_age_ds
-}
-
 /// Constructs a US Privacy string from `Sec-GPC` and publisher config defaults.
 ///
 /// Called when `gpc = true` but no explicit `us_privacy` cookie exists and the
@@ -853,7 +842,7 @@ mod tests {
     use http::Request;
 
     use super::{
-        ConsentPipelineInput, allows_ec_creation, allows_eid_persistence,
+        ConsentPipelineInput, TcfConsentLevel, allows_ec_creation, allows_eid_persistence,
         allows_proxy_ec_disclosure, apply_expiration_check, apply_tcf_conflict_resolution,
         build_consent_context, build_context_from_signals, consent_allows_server_side_auction,
         forwarded_gpp_fields, gate_eids_by_consent, has_explicit_ec_withdrawal,
@@ -1709,13 +1698,11 @@ mod tests {
 
     #[test]
     fn tcf_consent_level_orders_every_purpose_combination() {
-        use super::TcfConsentLevel::{RefusesStorage, StorageAndEids, StorageOnly};
-
         let cases = [
-            (false, false, RefusesStorage),
-            (false, true, RefusesStorage),
-            (true, false, StorageOnly),
-            (true, true, StorageAndEids),
+            (false, false, TcfConsentLevel::RefusesStorage),
+            (false, true, TcfConsentLevel::RefusesStorage),
+            (true, false, TcfConsentLevel::StorageOnly),
+            (true, true, TcfConsentLevel::StorageAndEids),
         ];
         for (storage, personalized_ads, expected) in cases {
             assert_eq!(
@@ -1725,7 +1712,8 @@ mod tests {
             );
         }
         assert!(
-            RefusesStorage < StorageOnly && StorageOnly < StorageAndEids,
+            TcfConsentLevel::RefusesStorage < TcfConsentLevel::StorageOnly
+                && TcfConsentLevel::StorageOnly < TcfConsentLevel::StorageAndEids,
             "should order levels from most to least restrictive"
         );
     }
