@@ -2,6 +2,15 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 import { createBeaconGuard, BeaconGuardConfig } from '../../src/shared/beacon_guard';
 
+// Exact host match on the parsed URL, as a real guard should decide.
+function hasHost(url: string, host: string): boolean {
+  try {
+    return new URL(url, window.location.href).hostname === host;
+  } catch {
+    return false;
+  }
+}
+
 describe('Beacon Guard', () => {
   let originalSendBeacon: typeof navigator.sendBeacon;
   let originalFetch: typeof window.fetch;
@@ -23,7 +32,7 @@ describe('Beacon Guard', () => {
 
     config = {
       name: 'Test',
-      isTargetUrl: (url: string) => url.includes('analytics.example.com'),
+      isTargetUrl: (url: string) => hasHost(url, 'analytics.example.com'),
       rewriteUrl: (url: string) =>
         url.replace(/https?:\/\/analytics\.example\.com/, 'http://localhost/proxy'),
     };
@@ -150,7 +159,7 @@ describe('Beacon Guard', () => {
     it('should allow independent guards to coexist', () => {
       const config2: BeaconGuardConfig = {
         name: 'Other',
-        isTargetUrl: (url: string) => url.includes('other-tracker.com'),
+        isTargetUrl: (url: string) => hasHost(url, 'other-tracker.com'),
         rewriteUrl: (url: string) => url.replace(/https?:\/\/other-tracker\.com/, '/other-proxy'),
       };
 
