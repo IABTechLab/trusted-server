@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `--chrome-user-data-dir` and `--chrome-debug-port` to `ts dev proxy --launch chrome` (#1724). Reuse a dedicated test profile across launches or attach automation over loopback. With either option, Chrome startup failures stop the proxy. See [Keep a Chrome profile and attach automation](docs/guide/ts-dev-proxy.md#keep-a-chrome-profile-and-attach-automation).
+
 ### Changed
 
 - **Breaking (bidder-visible):** After upgrade, publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the Edge Cookie from OpenRTB `user.id` by default (#1790). Set `send_to_bidders = true` under `[ec]` to restore forwarding subject to the existing consent and EC record checks. Deploy supporting runtimes before publishing the opt-in. See [Sending the EC to bidders](docs/guide/configuration.md#sending-the-ec-to-bidders) for rollout and rollback.

@@ -21,7 +21,7 @@ use crate::error::CliError;
 pub enum DevCommand {
     /// Run the local production-hostname dev proxy (macOS and Linux).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Proxy(proxy::ProxyArgs),
+    Proxy(Box<proxy::ProxyArgs>),
     /// Measure sandbox reuse from the counters on workload responses.
     #[cfg(not(target_family = "wasm"))]
     SandboxProbe(sandbox_probe::SandboxProbeArgs),

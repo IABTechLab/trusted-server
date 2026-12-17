@@ -96,6 +96,9 @@ http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 rcgen = { workspace = true }
+# Safe hostname and pid liveness checks for Chrome's profile lock; already in
+# the tree through tempfile and gix.
+rustix = { workspace = true, features = ["process", "system"] }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 # Secure (O_EXCL, random-named, 0700) temp dirs for throwaway browser profiles.
@@ -108,6 +111,11 @@ webpki-roots = { workspace = true }
 # Exact NSS subject identity checks; already used transitively by rcgen.
 [target.'cfg(target_os = "linux")'.dependencies]
 x509-parser = { workspace = true }
+
+# Match Chrome's effective macOS UserDataDir policy instead of reading plist files directly.
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 x509-parser = { workspace = true }
