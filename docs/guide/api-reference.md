@@ -574,6 +574,12 @@ Unified proxy for resources referenced by creatives (images, scripts, CSS, etc.)
 | `tsexp`   | integer | No       | Unix expiry carried by newly minted URLs and covered by `tstoken`           |
 | `*`       | any     | No       | Original target URL query parameters (preserved as-is)                      |
 
+`tsurl` must be the first parameter and `tstoken` the last; every parameter
+between them is signed in order. `tsurl` must be exactly the base the signer
+emits (an absolute `http`/`https` URL in canonical form, with no query or
+fragment), and the request URL must not carry a fragment. When several signed
+parameters are named `tsexp`, the last one is the expiry.
+
 **Response:**
 
 - **Content-Type:** Mirrors upstream or inferred from content
@@ -593,8 +599,8 @@ Unified proxy for resources referenced by creatives (images, scripts, CSS, etc.)
 
 **Contract:** Auth: signed query token, not HTTP credentials. Success preserves
 the upstream status and selected headers; HTML and CSS can be rewritten and
-image content type can be inferred. Missing `tsurl`/`tstoken`, malformed or
-expired `tsexp`, and upstream proxy failures currently use the shared `502`
+image content type can be inferred. Missing or misplaced `tsurl`/`tstoken`,
+a non-canonical `tsurl`, malformed or expired `tsexp`, and upstream proxy failures currently use the shared `502`
 proxy-error mapping; a mismatched token or blocked host returns `403`.
 Redirects are followed for 301/302/303/307/308, with at most four hops. Cache
 and CORS are derived from the sanitized upstream response and response
@@ -712,7 +718,7 @@ curl -X POST https://edge.example.com/first-party/sign \
 
 ```json
 {
-  "href": "https://ads.publisher.example/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fpixel.gif&tstoken=abc123...&tsexp=1234567890",
+  "href": "https://ads.publisher.example/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fpixel.gif&tsexp=1234567890&tstoken=abc123...",
   "base": "https://cdn.example.com/pixel.gif"
 }
 ```
@@ -764,7 +770,7 @@ checked. The switch is the same as for
 
 ```json
 {
-  "tsclick": "/first-party/click?tsurl=https%3A%2F%2Fadvertiser.example&campaign=123&tstoken=original...",
+  "tsclick": "/first-party/click?tsurl=https%3A%2F%2Fadvertiser.example%2F&campaign=123&tstoken=original...",
   "add": {
     "utm_source": "banner"
   },
@@ -780,8 +786,8 @@ root-relative signed URLs. The rebuilt `href` is absolute on
 
 ```json
 {
-  "href": "https://ads.publisher.example/first-party/click?tsurl=https%3A%2F%2Fadvertiser.example&campaign=123&utm_source=banner&tstoken=new...",
-  "base": "https://advertiser.example",
+  "href": "https://ads.publisher.example/first-party/click?tsurl=https%3A%2F%2Fadvertiser.example%2F&campaign=123&utm_source=banner&tstoken=new...",
+  "base": "https://advertiser.example/",
   "added": { "utm_source": "banner" },
   "removed": ["old_param"]
 }

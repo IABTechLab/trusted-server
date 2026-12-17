@@ -5358,12 +5358,8 @@ mod tests {
             .insert("etag".to_owned(), "operator-validator".to_owned());
         let identity = format!("{}.Pd1234", "9".repeat(64));
         let target = "https://measurement.example.com/events/impression.gif";
-        let token =
-            trusted_server_core::http_util::compute_encrypted_sha256_token(&settings, target);
-        let path = format!(
-            "/first-party/proxy?tsurl={}&tstoken={token}",
-            urlencoding::encode(target)
-        );
+        let path =
+            trusted_server_core::signed_url::sign(&settings, "/first-party/proxy", target, &[]);
         let expected = format!("{target}?ts-ec={identity}");
         let clock = TestClock::new();
         let origin = ScriptedHttpClient::new(&clock);

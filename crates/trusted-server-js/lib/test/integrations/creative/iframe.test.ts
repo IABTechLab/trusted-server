@@ -16,7 +16,7 @@ describe('creative/iframe.ts', () => {
 
   it('proxies iframe src via signer endpoint', async () => {
     const signed =
-      'https://ads.example.com/first-party/proxy?tsurl=https%3A%2F%2Fframe.example%2Fwidget.html&tstoken=iframe&tsexp=1';
+      'https://ads.example.com/first-party/proxy?tsurl=https%3A%2F%2Fframe.example%2Fwidget.html&tsexp=1&tstoken=iframe';
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       json: async () => ({ href: signed }),
