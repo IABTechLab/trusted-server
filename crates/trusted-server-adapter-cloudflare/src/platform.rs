@@ -207,14 +207,20 @@ impl PlatformGeo for CloudflareGeo {
     }
 }
 
-fn build_geo(ctx: &edgezero_core::context::RequestContext) -> CloudflareGeo {
-    let headers = ctx.headers();
-    let country = headers
+/// Returns `cf-ipcountry` when it names an ISO-assigned country.
+///
+/// The geo lookup, `X-Geo-Info-Available` and trace metadata all use this
+/// check, so they agree that `XX`, `T1` and other unassigned values are absent.
+pub(crate) fn cloudflare_country(headers: &edgezero_core::http::HeaderMap) -> Option<&str> {
+    headers
         .get("cf-ipcountry")
         .and_then(|v| v.to_str().ok())
         .filter(|country| edgezero_core::geo::CountryCode::new(country).is_ok())
-        .unwrap_or("")
-        .to_string();
+}
+
+fn build_geo(ctx: &edgezero_core::context::RequestContext) -> CloudflareGeo {
+    let headers = ctx.headers();
+    let country = cloudflare_country(headers).unwrap_or("").to_string();
     let city = headers
         .get("cf-ipcity")
         .and_then(|v| v.to_str().ok())
