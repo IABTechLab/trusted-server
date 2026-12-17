@@ -132,6 +132,9 @@ pub struct PendingLookups<Pending> {
     /// The row's revocations at dispatch, so a result a newer opt-out
     /// superseded is discarded at the write.
     revocations: BTreeMap<ProviderId, u64>,
+    /// The end times of the row's remembered opt-outs at dispatch, so a
+    /// result a newer remembered opt-out superseded is discarded at the write.
+    opt_outs: BTreeMap<ProviderId, u64>,
     /// Hashes of the UIDs known for each provider sent a request.
     known_uids: Vec<Tagged<Vec<String>>>,
 }
@@ -149,6 +152,7 @@ impl<Pending> Default for PendingLookups<Pending> {
             contexts: Vec::new(),
             from_cookies: Vec::new(),
             revocations: BTreeMap::new(),
+            opt_outs: BTreeMap::new(),
             known_uids: Vec::new(),
         }
     }
@@ -935,6 +939,9 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
         pending.revocations = entry
             .map(|entry| entry.revocations.clone())
             .unwrap_or_default();
+        pending.opt_outs = entry
+            .map(|entry| entry.opt_outs.clone())
+            .unwrap_or_default();
         let consented = ec_consent_granted(lookup.consent)
             && allows_eid_persistence(lookup.consent)
             && entry.is_some_and(|entry| entry.consent.ok);
@@ -1294,6 +1301,7 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
             contexts,
             from_cookies,
             revocations,
+            opt_outs,
             known_uids,
         } = pending;
         let responses = match in_flight {
@@ -1346,7 +1354,9 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
             .into_iter()
             .map(|Tagged { provider, value }| (self.providers[provider.get()].id.clone(), value))
             .collect();
-        let mut results = LookupResults::new(&ec_id, lookups).dispatched_with(revocations);
+        let mut results = LookupResults::new(&ec_id, lookups)
+            .dispatched_with(revocations)
+            .dispatched_with_opt_outs(opt_outs);
         results.set_known_uids(known_uids);
         results
     }
@@ -4503,6 +4513,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn results_carry_the_opt_outs_the_dispatch_saw() {
+        // Arrange
+        let coordinator = coordinator("");
+        let transport = CannedTransport::new(ok_reply);
+        let provider = ProviderId::new("example-provider");
+        let mut entry = KvEntry::tombstone(1000);
+        entry.consent.ok = true;
+        entry.opt_outs.insert(provider.clone(), 1000 + 60);
+
+        // Act
+        let results = run(
+            &coordinator,
+            &transport,
+            &seeded_snapshot(&entry).await,
+            &granting(),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            results.opt_out_at_dispatch(&provider),
+            Some(1000 + 60),
+            "should hand the dispatch's remembered opt-outs to the write"
+        );
+    }
+
+    #[tokio::test]
     async fn an_opted_out_reply_clears_the_sources() {
         let coordinator = coordinator("");
         let transport = CannedTransport::new(optout_reply);
@@ -4866,6 +4903,90 @@ mod tests {
             Duration::from_millis(200),
         )
         .expect("should build coordinator")
+    }
+
+    #[tokio::test]
+    async fn a_server_opt_out_after_an_opt_back_in_supersedes_an_earlier_opt_back_in() {
+        // Arrange: the provider's opt-out is remembered, and two navigations
+        // dispatch against that row with a renewed cookie ID. The cookie
+        // fills the first source and the vendor is asked for the second.
+        // The first navigation's vendor reply finds an ID; the second's,
+        // newer, reports the visitor opted out again.
+        let coordinator = two_source_coordinator(|provider| provider);
+        let provider = ProviderId::new("example-provider");
+        let mut row = KvEntry::tombstone(1000);
+        row.consent.ok = true;
+        row.opt_outs
+            .insert(provider.clone(), 1000 + 29 * 24 * 60 * 60);
+        let dispatched = seeded_snapshot(&row).await;
+        let opted_back_in = run_with_cookies(
+            &coordinator,
+            &CannedTransport::new(ok_reply),
+            &dispatched,
+            &granting(),
+            &Limiter(false),
+            "vendor_id=c-renewed",
+        )
+        .await;
+        let opted_out_again = run_with_cookies(
+            &coordinator,
+            &CannedTransport::new(optout_reply),
+            &dispatched,
+            &granting(),
+            &Limiter(false),
+            "vendor_id=c-renewed",
+        )
+        .await;
+        assert_eq!(
+            opted_back_in
+                .iter()
+                .next()
+                .expect("should report the provider")
+                .opt_out,
+            OptOutMemory::Forget,
+            "should dispatch an opt-back-in"
+        );
+
+        // Act: the newer opt-out is written first, then the opt-back-in
+        // dispatched before it.
+        let Some(crate::ec::page_load::RowChange::Update { entry, .. }) =
+            planned_change(&dispatched, &opted_out_again)
+        else {
+            panic!("should record the newer server opt-out")
+        };
+        let after_opt_out = seeded_snapshot(&entry).await;
+        let stale = planned_change(&after_opt_out, &opted_back_in);
+        let next_transport = CannedTransport::new(ok_reply);
+        let next = run_with_cookies(
+            &coordinator,
+            &next_transport,
+            &after_opt_out,
+            &granting(),
+            &Limiter(false),
+            "vendor_id=c-renewed",
+        )
+        .await;
+
+        // Assert
+        assert!(
+            stale.is_none(),
+            "should not let an opt-back-in dispatched before the newer opt-out erase it"
+        );
+        assert!(
+            entry.opted_out(&provider, UnixSeconds::new(1000))
+                && !entry.ids.contains_key("ids.example.com")
+                && !entry.ids.contains_key(SECOND_SOURCE),
+            "should keep the newer opt-out and store no UID"
+        );
+        assert_eq!(
+            only_status(&next),
+            LookupStatus::Skipped(SkipReason::OptedOut),
+            "should treat the cookie ID the newer opt-out knew as opted out"
+        );
+        assert!(
+            next_transport.sent.borrow().is_empty(),
+            "should not call the vendor again for the opted-out cookie ID"
+        );
     }
 
     /// Plans the row change a navigation's results make, as finalize does.
