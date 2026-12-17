@@ -97,27 +97,28 @@ ts dev proxy \
 `--launch` takes a comma list (`chrome`, `firefox`, or `safari` on macOS) or `all`.
 On Linux, `all` selects Chrome and Firefox; explicit `safari` is rejected. When
 omitted the proxy runs without opening any browser. With multiple `--map` rules,
-every mapping is proxied, but `--launch` opens only the first rule's `FROM`
-hostname — navigate to the others manually.
+every mapping is proxied. `--launch` normally opens the first rule's `FROM`
+hostname. With a kept Chrome profile, open the mapped URL yourself after Chrome
+starts.
 
 ### Keep a Chrome profile and attach automation
 
-Publisher sites behind bot protection challenge every new browser profile. By
-default `--launch chrome` uses a temporary profile that is deleted when Chrome
-exits, so the challenge returns on every launch, and no tool can attach to the
-window. Two Chrome options change that:
+By default, `--launch chrome` uses a fresh temporary profile and no debugging
+port. A site may challenge you again because that profile has no cookies from
+your last visit. Two Chrome options change that:
 
 - `--chrome-user-data-dir <DIR>` uses `DIR` as Chrome's user data directory. The
   proxy creates a missing directory with mode `0700` and never deletes it, so
-  cookies, including a solved challenge, carry over to the next launch.
+  persistent cookies can carry over until they expire or the site rejects them.
 - `--chrome-debug-port <PORT>` opens Chrome's remote debugging port on
   `127.0.0.1:<PORT>`. Pass `0` to let Chrome choose a free port.
 
-Each option works alone. Both require `--launch` to include `chrome`.
+Each option works alone. Both require exactly one `chrome` in `--launch`, or
+`--launch all`. Neither applies to the `ca` subcommands.
 
 ```bash
 ts dev proxy \
-  --map www.example-publisher.com=ts-staging.example.net \
+  --map www.example.com=ts-staging.example.net \
   --rewrite-host \
   --launch chrome \
   --chrome-user-data-dir ~/.local/share/ts-dev-proxy/chrome/example-publisher \
@@ -128,12 +129,13 @@ Once Chrome is ready, the proxy prints:
 
 ```
 Chrome user data dir: /home/you/.local/share/ts-dev-proxy/chrome/example-publisher (kept)
+Open https://www.example.com in the launched Chrome window
 Chrome DevTools listening on http://127.0.0.1:9222 (ws://127.0.0.1:9222/devtools/browser/<id>)
 ```
 
-Solve the challenge once in that window. Later launches with the same directory
-reuse its cookies. To inspect or automate the same browser, attach to the
-printed endpoint:
+Open the printed URL in that window and solve the challenge. Later launches
+with the same directory reuse its cookies. To inspect the browser or open the
+URL from automation, attach to the printed endpoint:
 
 ```js
 // Playwright
@@ -146,10 +148,16 @@ npx chrome-devtools-mcp@latest --browserUrl http://127.0.0.1:9222
 ```
 
 With either option set, a Chrome launch failure stops the proxy with an error
-instead of a warning. This includes a directory that another Chrome is already
-using. A second Chrome on that directory would pass its URL to the running one
-and ignore `--proxy-server`, opening an unproxied window. Close the other
-window, or choose another directory.
+instead of a warning. If another Chrome already uses the directory, quit that
+Chrome instance or choose another directory. Chrome can still hand startup off
+if two launches race for a profile. To avoid sending the mapped URL to an
+unproxied window, the proxy prints it instead of passing it to a kept profile.
+
+Wait for the Chrome output before navigating. The proxy checks that its own
+Chrome has taken the expected directory. With a debug port, it also waits for
+Chrome to announce the endpoint. With only a kept directory, Chrome requests
+a unique startup URL on the proxy. This leaves the tab blank and does not
+enable debugging or contact the mapped site.
 
 ::: warning Debugging port access
 Any local process can control the browser through the debugging port. It can
@@ -163,7 +171,8 @@ test profiles. Chrome binds the port to loopback, and the proxy never adds
 - The proxy rejects Chrome's and Chromium's default user data directories, such
   as `~/.config/google-chrome` or
   `~/Library/Application Support/Google/Chrome`. Chrome 136 and later ignore the
-  debugging port there anyway.
+  debugging port there anyway. On macOS the proxy also refuses either option
+  when a managed `UserDataDir` policy would override the test directory.
 - The dev CA trust from `ts dev proxy ca install` already covers a kept profile.
   The Linux user NSS database and the macOS login keychain apply to every Chrome
   profile.
@@ -568,9 +577,9 @@ it never includes request URLs, headers, credentials, or certificate contents.
 | Browser shows an untrusted-certificate warning             | The dev CA is not trusted in the browser.                                                                                                                                                   | Run `ts dev proxy ca install` for Chrome and Safari. For Firefox, use `--launch firefox` (auto-imports when `certutil` is installed — `brew install nss`) or run `certutil` manually (see above). After `ca regenerate`, re-trust with `ca install`. |
 | Listen address already in use                              | Another process holds port 18080.                                                                                                                                                           | Pass `--listen 127.0.0.1:18081` (or another free port).                                                                                                                                                                                              |
 | `--listen` rejected as non-loopback                        | A non-loopback address was given without the required flag.                                                                                                                                 | Add `--allow-non-loopback`.                                                                                                                                                                                                                          |
-| `Chrome is already using <dir>`                            | Another Chrome window holds the `--chrome-user-data-dir` profile.                                                                                                                           | Close that window, or pass another directory. After a crash the lock clears itself once the old process is gone.                                                                                                                                     |
+| `Chrome is already using <dir>`                            | Another Chrome instance holds the `--chrome-user-data-dir` profile.                                                                                                                         | Quit that Chrome instance or pass another directory. Chrome can reuse a stale lock after the old process is gone.                                                                                                                                    |
 | `--chrome-debug-port <port> is not available`              | Another process listens on that port.                                                                                                                                                       | Choose another port, or pass `--chrome-debug-port 0` and use the printed endpoint.                                                                                                                                                                   |
-| `Chrome exited (...) before ...`                           | Chrome failed to start, for example without a display, or passed its URL to another Chrome that took the same profile first.                                                                | Read Chrome's own output just above the error. Close any other Chrome on that directory and retry.                                                                                                                                                   |
+| `Chrome exited (...) before ...`                           | Chrome failed to start, for example without a display, or deferred to another Chrome that took the same profile first.                                                                      | Read Chrome's own output just above the error. Quit any other Chrome on that directory and retry.                                                                                                                                                    |
 
 ## Isolated Linux browser proof
 
@@ -598,9 +607,9 @@ runs with the `.tool-versions` Node:
 node scripts/test-linux-dev-proxy-launch.mjs --browser chromium
 ```
 
-It verifies the printed DevTools endpoint and a CDP attach, the refusal of a
-profile already in use, cookie persistence across a relaunch, and recovery from
-a stale profile lock after Chrome is killed.
+It opens the local fixture through the printed DevTools endpoint and checks
+that an in-use profile is refused, a cookie survives relaunch, Chrome outlives
+the proxy, and a stale lock does not prevent the next launch.
 
 ### Linux NSS trust regression tests
 

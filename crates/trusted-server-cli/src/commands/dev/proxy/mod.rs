@@ -11,7 +11,8 @@ pub mod upstream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use error_stack::ResultExt as _;
+use error_stack::{Report, ResultExt as _};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::output;
 
@@ -19,6 +20,7 @@ pub struct ProxyState {
     pub config: Arc<config::ResolvedConfig>,
     pub upstream: upstream::UpstreamClient,
     pub metrics: Arc<metrics::ProxyMetrics>,
+    chrome_startup: Option<browser::ChromeStartupPage>,
 }
 
 impl ProxyState {
@@ -34,6 +36,7 @@ impl ProxyState {
     ) -> Arc<Self> {
         let metrics = Arc::new(metrics::ProxyMetrics::default());
         Arc::new(Self {
+            chrome_startup: browser::ChromeStartupPage::for_options(&config.chrome),
             upstream: upstream::UpstreamClient::with_options(
                 Arc::clone(&metrics),
                 config.connect_timeout,
@@ -76,6 +79,10 @@ async fn finish_interrupted_run<Restore, Stop, Drain>(
     restore_system_proxy();
     stop_accept_loop();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), drain_manager).await;
+}
+
+fn interrupt_signal() -> Result<Signal, Report<ProxyError>> {
+    signal(SignalKind::interrupt()).change_context(ProxyError::Server)
 }
 
 /// Default `--listen` address, shared with the `config` tests so they cannot
@@ -206,6 +213,12 @@ pub enum CaCommand {
 pub fn run(args: &ProxyArgs) -> core::result::Result<(), error_stack::Report<ProxyError>> {
     // CA subcommands need only the CA directory — handle them before rule resolution.
     if let Some(ProxySub::Ca { action }) = &args.command {
+        if let Some(flag) = config::chrome_option_flag(args) {
+            return Err(
+                Report::new(config::ConfigError::ChromeOptionWithCa { flag })
+                    .change_context(ProxyError::Config),
+            );
+        }
         let ca_dir = config::ca_dir(args);
         let _lock = trust::lock(&ca_dir).change_context(ProxyError::CertAuthority)?;
         let cert_path = ca::CertAuthority::cert_path(&ca_dir);
@@ -313,6 +326,9 @@ pub fn run(args: &ProxyArgs) -> core::result::Result<(), error_stack::Report<Pro
             state.metrics.record_ca_miss(started.elapsed(), false);
         }
         let pac: Arc<str> = Arc::from(browser::generate_pac(&cfg.rules, cfg.listen).as_str());
+        // Only strict Chrome startup needs early SIGINT handling. Keep the
+        // subscription through serving so a queued interrupt cannot be lost.
+        let mut interrupts = cfg.chrome.is_strict().then(interrupt_signal).transpose()?;
         output::info(&format!("ts dev proxy listening on {}", cfg.listen));
         let mut server = tokio::spawn(server::serve_on_with_state(
             listener,
@@ -323,33 +339,39 @@ pub fn run(args: &ProxyArgs) -> core::result::Result<(), error_stack::Report<Pro
 
         if !cfg.launch.is_empty() {
             // Browser launch spawns processes (blocking) — keep it off the reactor thread.
-            let launch_cfg = Arc::clone(&cfg);
+            let launch_state = Arc::clone(&state);
             let cancel = Arc::new(AtomicBool::new(false));
             let launch_cancel = Arc::clone(&cancel);
-            let mut launch = tokio::task::spawn_blocking(move || {
-                browser::launch(&launch_cfg.launch, &launch_cfg, &launch_cancel)
-            });
+            let mut launch =
+                tokio::task::spawn_blocking(move || browser::launch(&launch_state, &launch_cancel));
             // A strict Chrome launch can wait up to a minute for the browser, so
             // handle Ctrl-C here too, not only once the launch is done.
-            let launched = tokio::select! {
-                result = &mut launch => result.change_context(ProxyError::Browser)?,
-                _ = tokio::signal::ctrl_c() => {
-                    // Let the launch stop waiting and kill the Chrome it was
-                    // waiting on, and let any browser it is configuring finish,
-                    // before restoring the system proxy.
-                    cancel.store(true, Ordering::SeqCst);
-                    let _ = launch.await;
-                    finish_interrupted_run(
-                        || browser::restore_system_proxy_if_pending(&cfg.ca_dir, true),
-                        || server.abort(),
-                        state.upstream.shutdown(),
-                    )
-                    .await;
-                    log::debug!("{}", state.metrics.debug_summary());
-                    return Ok(());
+            let launched = if let Some(interrupts) = &mut interrupts {
+                tokio::select! {
+                    biased;
+                    _ = interrupts.recv() => {
+                        // Let any in-flight browser setup finish (or Chrome's
+                        // readiness wait cancel) before restoring the proxy.
+                        cancel.store(true, Ordering::SeqCst);
+                        let _ = launch.await;
+                        finish_interrupted_run(
+                            || browser::restore_system_proxy_if_pending(&cfg.ca_dir, true),
+                            || server.abort(),
+                            state.upstream.shutdown(),
+                        )
+                        .await;
+                        log::debug!("{}", state.metrics.debug_summary());
+                        return Ok(());
+                    }
+                    result = &mut launch => result,
                 }
+            } else {
+                launch.await
             };
-            if let Err(report) = launched {
+            if let Err(report) = launched
+                .change_context(ProxyError::Browser)
+                .and_then(|result| result)
+            {
                 // A fatal Chrome failure can follow a Safari launch in the same
                 // `--launch` list; restore the system proxy before exiting.
                 finish_interrupted_run(
@@ -364,9 +386,13 @@ pub fn run(args: &ProxyArgs) -> core::result::Result<(), error_stack::Report<Pro
 
         // Race the server against Ctrl-C.  On clean interrupt, restore any
         // system proxy state that was changed for Safari before exiting.
+        let mut interrupts = match interrupts {
+            Some(interrupts) => interrupts,
+            None => interrupt_signal()?,
+        };
         tokio::select! {
             result = &mut server => result.change_context(ProxyError::Server)?,
-            _ = tokio::signal::ctrl_c() => {
+            _ = interrupts.recv() => {
                 // Interactive: the cached sudo credential may have expired during
                 // a long run, so allow `sudo networksetup` to prompt for it.
                 finish_interrupted_run(

@@ -1,18 +1,27 @@
 //! Browser launch/config and PAC generation (spec §9).
 
-use std::io::{BufRead as _, BufReader, Read, Write};
+use std::ffi::OsString;
+use std::io::{self, BufRead as _, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
+#[cfg(target_os = "macos")]
+use core_foundation::base::TCFType as _;
+#[cfg(target_os = "macos")]
+use core_foundation::propertylist::CFPropertyList;
+#[cfg(target_os = "macos")]
+use core_foundation::string::CFString;
+#[cfg(target_os = "macos")]
+use core_foundation_sys::preferences::{CFPreferencesAppValueIsForced, CFPreferencesCopyAppValue};
 use error_stack::Report;
 
-use super::ProxyError;
-use super::config::{self, Browser, ChromeLaunchOptions, ResolvedConfig};
+use super::config::{self, Browser, ChromeDebugPort, ChromeLaunchOptions, ResolvedConfig};
 use super::rewrite::RuleTable;
+use super::{ProxyError, ProxyState};
 use crate::output;
 
 /// Name of the file persisted under `ca_dir` that records the Safari proxy
@@ -67,6 +76,31 @@ fn proxy_connect_ip(listen: SocketAddr) -> IpAddr {
     }
 }
 
+/// A per-launch navigation proves that Chrome got beyond taking its early
+/// singleton lock, without enabling a debugging interface. The URL contains
+/// no publisher information, even if a competing Chrome receives it.
+pub(super) struct ChromeStartupPage {
+    target: String,
+    loaded: AtomicBool,
+}
+
+impl ChromeStartupPage {
+    pub(super) fn for_options(options: &ChromeLaunchOptions) -> Option<Self> {
+        (options.user_data_dir.is_some() && options.debug_port.is_none()).then(|| Self {
+            target: format!("/{}", uuid::Uuid::new_v4()),
+            loaded: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn target(&self) -> &str {
+        &self.target
+    }
+
+    pub(super) fn mark_loaded(&self) {
+        self.loaded.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Launches and configures each requested browser against the proxy (spec §9).
 ///
 /// A browser that cannot be launched or configured logs manual steps and is
@@ -79,13 +113,16 @@ fn proxy_connect_ip(listen: SocketAddr) -> IpAddr {
 /// Returns [`ProxyError::Browser`] when Chrome was requested with explicit
 /// options and could not be launched with them, or the launch was cancelled.
 pub fn launch(
-    browsers: &[Browser],
-    cfg: &ResolvedConfig,
+    state: &ProxyState,
     cancel: &AtomicBool,
 ) -> core::result::Result<(), error_stack::Report<ProxyError>> {
-    for browser in browsers {
+    let cfg = &state.config;
+    for browser in &cfg.launch {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(browser_error("browser launch cancelled".to_string()));
+        }
         match browser {
-            Browser::Chrome => launch_chrome(cfg, cancel)?,
+            Browser::Chrome => launch_chrome(state, cancel)?,
             Browser::Firefox => launch_firefox(cfg),
             #[cfg(target_os = "macos")]
             Browser::Safari => launch_safari(cfg),
@@ -207,7 +244,8 @@ fn try_make_temp_dir(label: &str) -> std::io::Result<tempfile::TempDir> {
 /// depends on this exact browser, so every failure is an error, and the launch
 /// waits until the spawned Chrome is ready. Setting `cancel` stops that wait and
 /// kills the Chrome it was waiting on.
-fn launch_chrome(cfg: &ResolvedConfig, cancel: &AtomicBool) -> Result<(), Report<ProxyError>> {
+fn launch_chrome(state: &ProxyState, cancel: &AtomicBool) -> Result<(), Report<ProxyError>> {
+    let cfg = &state.config;
     let strict = cfg.chrome.is_strict();
     let fail = |fatal: String, warnings: &[String]| {
         if strict {
@@ -249,19 +287,37 @@ fn launch_chrome(cfg: &ResolvedConfig, cancel: &AtomicBool) -> Result<(), Report
             )],
         );
     };
+    let first_host = cfg.rules.0.first().map(|rule| rule.from.as_str());
+    let kept = cfg.chrome.user_data_dir.is_some();
+    // A concurrent Chrome can claim a kept directory after the lock check.
+    // Do not put the mapped URL in a command line Chrome could forward to it.
     configure_chrome(
         &mut cmd,
         &profile,
         &proxy_arg,
         cfg.chrome.debug_port,
-        cfg.rules.0.first().map(|rule| rule.from.as_str()),
+        first_host.filter(|_| !kept),
     );
-    if cfg.chrome.debug_port.is_some() {
-        // Read Chrome's own DevTools announcement; every line is still copied
-        // to the proxy's stderr.
+    if let Some(page) = &state.chrome_startup {
+        cmd.arg(format!("http://{addr}{}", page.target()));
+    } else if cfg.chrome.debug_port.is_some() {
         cmd.stderr(Stdio::piped());
     }
 
+    if strict {
+        check_chrome_profile_policy()?;
+    }
+    let stale_lock = if kept {
+        if profile.canonicalize().ok().as_ref() != Some(&profile) {
+            return Err(browser_error(format!(
+                "Chrome user data directory changed before launch: {}",
+                profile.display()
+            )));
+        }
+        check_profile_lock(&profile, &this_hostname(), may_own_chrome_lock)?
+    } else {
+        None
+    };
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
@@ -277,10 +333,18 @@ fn launch_chrome(cfg: &ResolvedConfig, cancel: &AtomicBool) -> Result<(), Report
     };
 
     if strict {
-        match wait_until_chrome_ready(cfg, &mut child, cancel) {
+        match wait_until_chrome_ready(&profile, stale_lock.as_ref(), state, &mut child, cancel) {
             Ok(endpoint) => {
-                if let Some(dir) = &cfg.chrome.user_data_dir {
-                    output::info(&format!("Chrome user data dir: {} (kept)", dir.display()));
+                if kept {
+                    output::info(&format!(
+                        "Chrome user data dir: {} (kept)",
+                        profile.display()
+                    ));
+                    if let Some(host) = first_host {
+                        output::info(&format!(
+                            "Open https://{host} in the launched Chrome window"
+                        ));
+                    }
                 }
                 if let Some(endpoint) = endpoint {
                     output::info(&format!(
@@ -312,44 +376,53 @@ fn launch_chrome(cfg: &ResolvedConfig, cancel: &AtomicBool) -> Result<(), Report
 /// Waits until the Chrome this proxy spawned is ready, and returns its debugging
 /// endpoint when a debug port was requested.
 ///
-/// Readiness is attributed to the spawned process only. With a debug port it is
-/// that process's own `DevTools listening on` stderr line, which Chrome prints
-/// for fixed and automatic ports alike. With only a kept directory it is the
-/// profile lock naming that process. A Chrome that hands its URL to another
-/// instance already using the profile exits instead, which is reported.
+/// Readiness requires the spawned PID to own the expected profile, even for a
+/// temporary directory. Also require either the startup navigation or that
+/// child's own debugging announcement, for fixed and automatic ports alike.
 fn wait_until_chrome_ready(
-    cfg: &ResolvedConfig,
+    profile: &Path,
+    stale_lock: Option<&std::fs::Metadata>,
+    state: &ProxyState,
     child: &mut Child,
     cancel: &AtomicBool,
 ) -> Result<Option<DevToolsEndpoint>, String> {
-    let requested_port = cfg.chrome.debug_port;
+    let requested_port = state.config.chrome.debug_port;
     let endpoints = child
         .stderr
         .take()
-        .map(|stderr| forward_chrome_stderr(stderr, std::io::stderr()));
-    let lock = cfg
-        .chrome
-        .user_data_dir
-        .as_ref()
-        .map(|dir| dir.join(SINGLETON_LOCK));
+        .map(|stderr| forward_chrome_stderr(stderr, io::stderr()));
+    let lock = profile.join(SINGLETON_LOCK);
     let this_host = this_hostname();
-    let child_pid = i32::try_from(child.id()).ok();
+    let child_pid =
+        i32::try_from(child.id()).map_err(|err| format!("invalid Chrome pid: {err}"))?;
     let waiting_for = if requested_port.is_some() {
-        "reporting a DevTools endpoint"
+        "taking its user data directory and reporting a DevTools endpoint"
     } else {
-        "taking its user data directory"
+        "taking its user data directory and loading the startup page"
     };
 
     let started = std::time::Instant::now();
     let outcome = wait_for_ready(
-        || match requested_port {
-            Some(port) => endpoints
-                .as_ref()?
-                .try_recv()
-                .ok()
-                .filter(|endpoint| port == 0 || endpoint.port == port)
-                .map(Some),
-            None => lock_names(lock.as_deref()?, &this_host, child_pid?).then_some(None),
+        || {
+            if !lock_names(&lock, &this_host, child_pid, stale_lock) {
+                return None;
+            }
+            match requested_port {
+                None => state
+                    .chrome_startup
+                    .as_ref()?
+                    .loaded
+                    .load(Ordering::Relaxed)
+                    .then_some(None),
+                Some(port) => endpoints
+                    .as_ref()?
+                    .try_iter()
+                    .find(|endpoint| match port {
+                        ChromeDebugPort::Auto => true,
+                        ChromeDebugPort::Fixed(port) => endpoint.port == port.get(),
+                    })
+                    .map(Some),
+            }
         },
         || match child.try_wait() {
             Ok(None) => None,
@@ -375,25 +448,37 @@ fn wait_until_chrome_ready(
     }
 }
 
-/// Whether the `SingletonLock` at `lock` names `pid` on `host`.
-fn lock_names(lock: &Path, host: &str, pid: i32) -> bool {
-    std::fs::read_link(lock)
-        .ok()
-        .and_then(|target| target.into_os_string().into_string().ok())
-        .and_then(|target| parse_singleton_lock(&target))
-        .is_some_and(|owner| owner.host == host && owner.pid == pid)
+/// A stale lock can already name the PID the OS assigns to our child.
+/// Require Chrome to replace it, even if the symlink target is identical.
+fn lock_names(lock: &Path, host: &str, pid: i32, stale: Option<&std::fs::Metadata>) -> bool {
+    let identity = |m: &std::fs::Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec());
+    read_profile_lock(lock)
+        .is_ok_and(|owner| owner.is_some_and(|owner| owner.host == host && owner.pid == pid))
+        && stale.is_none_or(|old| {
+            std::fs::symlink_metadata(lock).is_ok_and(|current| identity(&current) != identity(old))
+        })
 }
 
-/// Copies Chrome's stderr to `output` line by line and sends every debugging
-/// endpoint it announces.
-///
-/// The thread keeps draining until Chrome closes stderr, even when `output`
-/// fails, so Chrome never blocks on a full pipe. It ends with the proxy process.
+/// Reads Chrome's `DevTools` announcement without waiting for the log sink.
+/// Other diagnostics are forwarded in order, dropping lines if the queue fills.
+/// Only the validated endpoint is published by the caller.
 fn forward_chrome_stderr(
     input: impl Read + Send + 'static,
     mut output: impl Write + Send + 'static,
 ) -> mpsc::Receiver<DevToolsEndpoint> {
     let (sender, receiver) = mpsc::channel();
+    let (logs, diagnostics) = mpsc::sync_channel::<Vec<u8>>(64);
+    std::thread::spawn(move || {
+        for line in diagnostics {
+            if output
+                .write_all(&line)
+                .and_then(|()| output.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
     std::thread::spawn(move || {
         let mut reader = BufReader::new(input);
         let mut line = Vec::new();
@@ -403,10 +488,11 @@ fn forward_chrome_stderr(
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            let _ = output.write_all(&line);
-            let _ = output.flush();
-            if let Some(endpoint) = parse_devtools_listening_line(&String::from_utf8_lossy(&line)) {
+            let text = String::from_utf8_lossy(&line);
+            if let Some(endpoint) = parse_devtools_listening_line(&text) {
                 let _ = sender.send(endpoint);
+            } else if !text.contains(DEVTOOLS_ANNOUNCEMENT) {
+                let _ = logs.try_send(line.clone());
             }
         }
     });
@@ -417,21 +503,22 @@ fn configure_chrome(
     cmd: &mut Command,
     profile: &Path,
     proxy: &str,
-    debug_port: Option<u16>,
+    debug_port: Option<ChromeDebugPort>,
     first_host: Option<&str>,
 ) {
-    cmd.args([
-        "--no-first-run",
-        "--no-default-browser-check",
-        &format!("--user-data-dir={}", profile.display()),
-        &format!("--proxy-server={proxy}"),
-    ]);
+    let mut user_data_dir = OsString::from("--user-data-dir=");
+    user_data_dir.push(profile);
+    cmd.args(["--no-first-run", "--no-default-browser-check"])
+        .arg(user_data_dir)
+        .arg(format!("--proxy-server={proxy}"));
     // Never add `--remote-debugging-address` or `--remote-allow-origins`:
     // Chrome's defaults keep the port on loopback and refuse WebSocket
     // connections from web pages.
-    if let Some(port) = debug_port {
-        cmd.arg(format!("--remote-debugging-port={port}"));
-    }
+    match debug_port {
+        Some(ChromeDebugPort::Auto) => cmd.arg("--remote-debugging-port=0"),
+        Some(ChromeDebugPort::Fixed(port)) => cmd.arg(format!("--remote-debugging-port={port}")),
+        None => cmd,
+    };
     if let Some(host) = first_host {
         cmd.arg(format!("https://{host}"));
     }
@@ -469,6 +556,25 @@ fn parse_singleton_lock(target: &str) -> Option<LockOwner> {
     })
 }
 
+/// Reads the same lock for both preflight diagnostics and readiness polling.
+fn read_profile_lock(lock: &Path) -> io::Result<Option<LockOwner>> {
+    let target = match std::fs::read_link(lock) {
+        Ok(target) => target,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    target
+        .to_str()
+        .and_then(parse_singleton_lock)
+        .map(Some)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid target {target:?}"),
+            )
+        })
+}
+
 /// Who holds a Chrome user data directory.
 #[derive(Debug, PartialEq, Eq)]
 enum LockState {
@@ -480,20 +586,16 @@ enum LockState {
     InUseHere { pid: i32 },
     /// Chrome on another host holds the directory.
     InUseElsewhere { host: String },
-    /// The lock exists but its target could not be understood.
-    Unreadable { target: String },
 }
 
-/// Decides who holds the profile from the lock target (`None` when there is no
-/// lock), this machine's hostname, and a liveness check for local pids.
-fn lock_state(target: Option<&str>, this_host: &str, is_alive: impl Fn(i32) -> bool) -> LockState {
-    let Some(target) = target else {
-        return LockState::Free;
-    };
-    match parse_singleton_lock(target) {
-        None => LockState::Unreadable {
-            target: target.to_string(),
-        },
+/// Classifies a parsed lock owner using the local hostname and pid liveness.
+fn lock_state(
+    owner: Option<LockOwner>,
+    this_host: &str,
+    is_alive: impl Fn(i32) -> bool,
+) -> LockState {
+    match owner {
+        None => LockState::Free,
         Some(owner) if owner.host != this_host => LockState::InUseElsewhere { host: owner.host },
         Some(owner) if is_alive(owner.pid) => LockState::InUseHere { pid: owner.pid },
         Some(_) => LockState::Stale,
@@ -518,13 +620,14 @@ impl DevToolsEndpoint {
     }
 }
 
+const DEVTOOLS_ANNOUNCEMENT: &str = "DevTools listening on ";
+
 /// Parses Chrome's `DevTools listening on ws://127.0.0.1:<port>/devtools/browser/<id>`
-/// stderr line. Returns `None` for any other line, or an endpoint off loopback.
+/// stderr line. Returns `None` for any other line or endpoint.
 fn parse_devtools_listening_line(line: &str) -> Option<DevToolsEndpoint> {
-    const ANNOUNCEMENT: &str = "DevTools listening on ws://127.0.0.1:";
     const BROWSER_PREFIX: &str = "/devtools/browser/";
-    let start = line.find(ANNOUNCEMENT)? + ANNOUNCEMENT.len();
-    let rest = line.get(start..)?.trim_end();
+    let (_, rest) = line.split_once(DEVTOOLS_ANNOUNCEMENT)?;
+    let rest = rest.strip_prefix("ws://127.0.0.1:")?.trim_end();
     let (port, browser_path) = rest.split_at(rest.find('/')?);
     if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -604,10 +707,14 @@ fn browser_error(message: String) -> Report<ProxyError> {
 pub fn chrome_preflight(
     opts: &ChromeLaunchOptions,
 ) -> Result<ChromeLaunchOptions, Report<ProxyError>> {
+    if !opts.is_strict() {
+        return Ok(opts.clone());
+    }
+    check_chrome_profile_policy()?;
     chrome_preflight_with(
         opts,
         &this_hostname(),
-        process_is_alive,
+        may_own_chrome_lock,
         &config::default_chrome_user_data_dirs_from_env(),
     )
 }
@@ -641,11 +748,11 @@ fn chrome_preflight_with(
         check_profile_lock(&real, this_host, is_alive)?;
         checked.user_data_dir = Some(real);
     }
-    if let Some(port) = opts.debug_port.filter(|port| *port != 0) {
+    if let Some(ChromeDebugPort::Fixed(port)) = opts.debug_port {
         // Chrome still opens a window when its debug port is taken and only
         // logs the bind failure, so check here for an immediate, clear error.
         // The port can still be taken between this check and Chrome's bind.
-        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|err| {
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())).map_err(|err| {
             browser_error(format!(
                 "--chrome-debug-port {port} is not available on 127.0.0.1 ({err}); \
                  choose another port or pass 0"
@@ -653,6 +760,45 @@ fn chrome_preflight_with(
         })?;
     }
     Ok(checked)
+}
+
+/// Rejects macOS policy that would override `--user-data-dir` before Chrome can
+/// open the managed profile or start its `DevTools` listener.
+fn check_chrome_profile_policy() -> Result<(), Report<ProxyError>> {
+    #[cfg(target_os = "macos")]
+    let managed = chrome_user_data_dir_is_managed();
+    #[cfg(target_os = "linux")]
+    let managed = false;
+    require_unmanaged_profile(managed)
+}
+
+fn require_unmanaged_profile(managed: bool) -> Result<(), Report<ProxyError>> {
+    if managed {
+        return Err(browser_error(
+            "Chrome's managed UserDataDir policy overrides --user-data-dir; \
+             strict Chrome launch needs a dedicated test directory"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn chrome_user_data_dir_is_managed() -> bool {
+    let key = CFString::from_static_string("UserDataDir");
+    let domain = CFString::from_static_string("com.google.Chrome");
+    let key = key.as_concrete_TypeRef();
+    let domain = domain.as_concrete_TypeRef();
+    // SAFETY: Both CFString refs are valid during the calls. Copy returns an
+    // owned property-list reference or null; the wrapper releases it once.
+    unsafe {
+        let value = CFPreferencesCopyAppValue(key, domain);
+        if value.is_null() {
+            return false;
+        }
+        let value = CFPropertyList::wrap_under_create_rule(value);
+        CFPreferencesAppValueIsForced(key, domain) != 0 && value.instance_of::<CFString>()
+    }
 }
 
 /// Creates a missing user data directory with mode `0700`. Leaves the mode of
@@ -687,28 +833,22 @@ fn prepare_user_data_dir(dir: &Path) -> Result<(), Report<ProxyError>> {
 fn check_profile_lock(
     dir: &Path,
     this_host: &str,
-    is_alive: impl Fn(i32) -> bool,
-) -> Result<(), Report<ProxyError>> {
+    may_own_lock: impl Fn(i32) -> bool,
+) -> Result<Option<std::fs::Metadata>, Report<ProxyError>> {
     let lock = dir.join(SINGLETON_LOCK);
-    let unreadable = |detail: &str| {
+    let unreadable = |err: io::Error| {
         browser_error(format!(
-            "cannot read Chrome profile lock {} ({detail}); if no Chrome is using this \
+            "cannot read Chrome profile lock {} ({err}); if no Chrome is using this \
              directory, delete the lock file and retry",
             lock.display()
         ))
     };
-    let target = match std::fs::read_link(&lock) {
-        Ok(target) => Some(
-            target
-                .into_os_string()
-                .into_string()
-                .map_err(|raw| unreadable(&format!("non-UTF-8 target {raw:?}")))?,
-        ),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => return Err(unreadable(&err.to_string())),
-    };
-    match lock_state(target.as_deref(), this_host, is_alive) {
-        LockState::Free | LockState::Stale => Ok(()),
+    let owner = read_profile_lock(&lock).map_err(unreadable)?;
+    match lock_state(owner, this_host, may_own_lock) {
+        LockState::Free => Ok(None),
+        LockState::Stale => std::fs::symlink_metadata(&lock)
+            .map(Some)
+            .map_err(unreadable),
         LockState::InUseHere { pid } => Err(browser_error(format!(
             "Chrome is already using {} (pid {pid}); close that Chrome window or choose \
              another --chrome-user-data-dir",
@@ -719,7 +859,6 @@ fn check_profile_lock(
              --chrome-user-data-dir",
             dir.display()
         ))),
-        LockState::Unreadable { target } => Err(unreadable(&format!("target `{target}`"))),
     }
 }
 
@@ -729,6 +868,31 @@ fn this_hostname() -> String {
         .nodename()
         .to_string_lossy()
         .into_owned()
+}
+
+/// A crash can leave a lock whose PID has been recycled. Like Chromium's
+/// `ProcessSingleton`, check the executable, not the command line. If inspection
+/// is denied, treat the profile as busy. Chrome itself removes stale locks.
+fn may_own_chrome_lock(pid: i32) -> bool {
+    if !process_is_alive(pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    let executable = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    #[cfg(target_os = "macos")]
+    let executable = Command::new("/bin/ps")
+        .args(["-ww", "-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|name| PathBuf::from(name.trim()));
+
+    executable
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .is_none_or(|name| name.to_ascii_lowercase().contains("chrom"))
 }
 
 /// Whether `pid` names a running process. Errors other than "no such process"
@@ -1192,6 +1356,7 @@ fn restore_auto_proxy(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
@@ -1242,7 +1407,7 @@ mod tests {
             &mut command,
             Path::new(profile),
             "https=127.0.0.1:18080",
-            debug_port,
+            debug_port.map(ChromeDebugPort::from),
             Some("www.example.com"),
         );
         command
@@ -1281,6 +1446,19 @@ mod tests {
         assert!(
             !args.iter().any(|arg| arg.starts_with("--remote-debugging")),
             "should add no debug port without the option"
+        );
+    }
+
+    #[test]
+    fn chrome_arguments_preserve_non_utf8_path_bytes() {
+        let mut command = Command::new("test-browser");
+        let profile = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/chrome-\xff"));
+        configure_chrome(&mut command, profile, "https=127.0.0.1:18080", None, None);
+        assert!(
+            command
+                .get_args()
+                .any(|arg| arg.as_bytes() == b"--user-data-dir=/tmp/chrome-\xff"),
+            "should pass the checked path bytes without replacement"
         );
     }
 
@@ -1324,28 +1502,21 @@ mod tests {
             "no lock means a free profile"
         );
         assert_eq!(
-            lock_state(Some("box-100"), "box", alive),
+            lock_state(parse_singleton_lock("box-100"), "box", alive),
             LockState::InUseHere { pid: 100 },
             "a live local pid holds the profile"
         );
         assert_eq!(
-            lock_state(Some("box-200"), "box", alive),
+            lock_state(parse_singleton_lock("box-200"), "box", alive),
             LockState::Stale,
             "a dead local pid leaves a stale lock"
         );
         assert_eq!(
-            lock_state(Some("other-box-100"), "box", alive),
+            lock_state(parse_singleton_lock("other-box-100"), "box", alive),
             LockState::InUseElsewhere {
                 host: "other-box".to_string()
             },
             "another host holds the profile"
-        );
-        assert_eq!(
-            lock_state(Some("garbage"), "box", alive),
-            LockState::Unreadable {
-                target: "garbage".to_string()
-            },
-            "an unparseable target is unreadable"
         );
     }
 
@@ -1404,46 +1575,94 @@ mod tests {
         }
     }
 
-    /// A `Write` that tests can read back after the forwarding thread wrote it.
-    #[derive(Clone, Default)]
-    struct SharedOutput(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    struct CaptureOutput {
+        bytes: Vec<u8>,
+        closed: mpsc::Sender<Vec<u8>>,
+    }
 
-    impl Write for SharedOutput {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0
-                .lock()
-                .expect("should lock the output buffer")
-                .extend_from_slice(bytes);
+    impl Write for CaptureOutput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for CaptureOutput {
+        fn drop(&mut self) {
+            let _ = self.closed.send(std::mem::take(&mut self.bytes));
+        }
+    }
+
+    #[test]
+    fn chrome_stderr_forwards_diagnostics_but_does_not_publish_unverified_endpoints() {
+        let stderr = b"[warn] noise\n\
+                       DevTools listening on ws://[::1]:41234/devtools/browser/abc\n\
+                       DevTools listening on ws://127.0.0.1:41234/devtools/browser/abc\n\xff tail";
+        let (closed, output) = mpsc::channel();
+        let endpoints = forward_chrome_stderr(
+            &stderr[..],
+            CaptureOutput {
+                bytes: Vec::new(),
+                closed,
+            },
+        );
+        let endpoint = endpoints
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("should report the endpoint to the readiness check");
+        assert_eq!(endpoint.port, 41234, "should parse the announced port");
+        assert_eq!(
+            output
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("should drain diagnostics"),
+            b"[warn] noise\n\xff tail",
+            "should forward diagnostic bytes but withhold the unverified endpoint"
+        );
+    }
+
+    struct BlockedOutput {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+
+    impl Write for BlockedOutput {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let _ = self.entered.send(());
+            let _ = self.release.recv();
             Ok(bytes.len())
         }
 
-        fn flush(&mut self) -> std::io::Result<()> {
+        fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
     }
 
     #[test]
-    fn chrome_stderr_is_forwarded_verbatim_and_announces_the_endpoint() {
-        let stderr = b"[warn] noise\nDevTools listening on ws://127.0.0.1:41234/devtools/browser/abc\n\xff tail"
-            .to_vec();
-        let output = SharedOutput::default();
-        let endpoints = forward_chrome_stderr(std::io::Cursor::new(stderr.clone()), output.clone());
+    fn chrome_readiness_does_not_wait_for_a_blocked_diagnostic_sink() {
+        let mut stderr = b"[warn] noise\n".repeat(100);
+        stderr.extend_from_slice(
+            b"DevTools listening on ws://127.0.0.1:41234/devtools/browser/abc\n",
+        );
+        let (entered, blocked) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let endpoints = forward_chrome_stderr(
+            io::Cursor::new(stderr),
+            BlockedOutput {
+                entered,
+                release: wait,
+            },
+        );
+        let timeout = std::time::Duration::from_secs(5);
+        blocked
+            .recv_timeout(timeout)
+            .expect("should block a diagnostic write");
         let endpoint = endpoints
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("should announce the endpoint");
+            .recv_timeout(timeout)
+            .expect("should report the endpoint despite a full diagnostic queue");
+        drop(release);
         assert_eq!(endpoint.port, 41234, "should parse the announced port");
-        // The sender drops when the input ends, after the last line is written.
-        assert!(
-            endpoints
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .is_err(),
-            "should announce exactly one endpoint"
-        );
-        assert_eq!(
-            *output.0.lock().expect("should lock the output buffer"),
-            stderr,
-            "should copy every byte to the proxy's stderr"
-        );
     }
 
     /// Drives `wait_for_ready` with a fake clock that advances on sleep.
@@ -1513,12 +1732,33 @@ mod tests {
     fn lock_names_matches_only_the_given_host_and_pid() {
         let root = tempfile::tempdir().expect("should create temp dir");
         let lock = root.path().join(SINGLETON_LOCK);
-        assert!(!lock_names(&lock, "box", 42), "a missing lock names nobody");
-        std::os::unix::fs::symlink("box-42", &lock).expect("should create lock");
-        assert!(lock_names(&lock, "box", 42), "should match host and pid");
-        assert!(!lock_names(&lock, "box", 43), "should reject another pid");
         assert!(
-            !lock_names(&lock, "other", 42),
+            !lock_names(&lock, "box", 42, None),
+            "a missing lock names nobody"
+        );
+        std::os::unix::fs::symlink("box-42", &lock).expect("should create lock");
+        let old = std::fs::symlink_metadata(&lock).expect("should snapshot stale lock");
+        assert!(
+            !lock_names(&lock, "box", 42, Some(&old)),
+            "should not reuse stale PID evidence"
+        );
+        let replacement = root.path().join("new");
+        std::os::unix::fs::symlink("box-42", &replacement).expect("should create fresh lock");
+        std::fs::rename(replacement, &lock).expect("should replace stale lock");
+        assert!(
+            lock_names(&lock, "box", 42, Some(&old)),
+            "should accept a fresh lock for a recycled PID"
+        );
+        assert!(
+            lock_names(&lock, "box", 42, None),
+            "should match host and pid"
+        );
+        assert!(
+            !lock_names(&lock, "box", 43, None),
+            "should reject another pid"
+        );
+        assert!(
+            !lock_names(&lock, "other", 42, None),
             "should reject another host"
         );
     }
@@ -1526,7 +1766,7 @@ mod tests {
     fn strict(dir: Option<&Path>, debug_port: Option<u16>) -> ChromeLaunchOptions {
         ChromeLaunchOptions {
             user_data_dir: dir.map(Path::to_path_buf),
-            debug_port,
+            debug_port: debug_port.map(ChromeDebugPort::from),
         }
     }
 
@@ -1557,6 +1797,16 @@ mod tests {
         let pid = i32::try_from(child.id()).expect("should fit the pid in i32");
         child.wait().expect("should reap `true`");
         pid
+    }
+
+    #[test]
+    fn managed_user_data_dir_prevents_strict_launch() {
+        require_unmanaged_profile(false).expect("should allow unmanaged profiles");
+        let error = require_unmanaged_profile(true).expect_err("should reject an override");
+        assert!(
+            format!("{error:?}").contains("managed UserDataDir"),
+            "should name the policy"
+        );
     }
 
     #[test]
@@ -1654,6 +1904,26 @@ mod tests {
                 && message.contains(&format!("(pid {pid})")),
             "should name the holder, got {message}"
         );
+    }
+
+    #[test]
+    fn preflight_leaves_a_recycled_non_browser_pid_and_lock_alone() {
+        let root = tempfile::tempdir().expect("should create temp dir");
+        let host = this_hostname();
+        let mut other = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("should run sleep");
+        let lock = root.path().join(SINGLETON_LOCK);
+        std::os::unix::fs::symlink(format!("{host}-{}", other.id()), &lock)
+            .expect("should simulate a stale lock");
+        let result = preflight(&strict(Some(root.path()), None), &host, may_own_chrome_lock);
+        let status = other.try_wait().expect("should inspect unrelated child");
+        let _ = other.kill();
+        let _ = other.wait();
+        result.expect("should leave the stale lock to Chrome");
+        assert!(status.is_none(), "should not signal the unrelated process");
+        assert!(lock.is_symlink(), "should not remove Chrome's lock");
     }
 
     #[test]

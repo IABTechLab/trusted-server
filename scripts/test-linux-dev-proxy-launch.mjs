@@ -4,8 +4,9 @@
 //
 // The run uses a disposable HOME, XDG directories, CA and NSS database. It never
 // reads or changes the caller's profiles, trust stores or session bus. A local
-// HTTP fixture stands in for the upstream; the browser reaches it as
-// https://example.com through the proxy with the disposable CA trusted.
+// HTTP fixture stands in for the upstream. After CDP attaches to the launched
+// Chrome, it opens https://example.com through the proxy with the disposable
+// CA trusted.
 //
 // It checks, in order:
 //   1. The launched Chrome reports a DevTools endpoint on 127.0.0.1 that answers
@@ -36,6 +37,7 @@ import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
 const COOKIE = 'ts_launch_proof'
+const FIXTURE_URL = 'https://example.com/'
 const LOOPBACK = '127.0.0.1'.replaceAll('.', '\\.')
 // The proxy's endpoint line; both URLs must be on loopback.
 const ENDPOINT_LINE = new RegExp(
@@ -71,9 +73,6 @@ assert(fs.existsSync(ts), `ts not found at ${ts}; run cargo build_cli_linux`)
 const browser = which(values.browser)
 assert(browser, `${values.browser} not found on PATH`)
 assert(which('certutil'), 'certutil not found on PATH')
-const version = execFileSync(browser, ['--version'], {
-  encoding: 'utf8',
-}).trim()
 const logs = values.logs
   ? path.resolve(values.logs)
   : fs.mkdtempSync(path.join(os.tmpdir(), 'ts-launch-proof-logs-'))
@@ -100,15 +99,6 @@ async function waitFor(description, check, timeoutMs = 30_000) {
   }
 }
 
-function processAlive(pid) {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return error.code === 'EPERM'
-  }
-}
-
 // Disposable HOME and XDG directories. The runtime directory is disposable as
 // well so Chrome cannot reach the caller's session bus or keyring; only the
 // Wayland socket is linked in.
@@ -126,9 +116,11 @@ const env = {
   XDG_CONFIG_HOME: path.join(home, 'config'),
   XDG_CACHE_HOME: path.join(home, 'cache'),
   XDG_RUNTIME_DIR: runtime,
+  // An unset address would let D-Bus rediscover the caller's bus via X11.
+  // Name a nonexistent socket in the disposable runtime to disable autolaunch.
+  DBUS_SESSION_BUS_ADDRESS: `unix:path=${path.join(runtime, 'no-session-bus')}`,
   PATH: `${path.join(home, 'bin')}:${process.env.PATH}`,
 }
-delete env.DBUS_SESSION_BUS_ADDRESS
 delete env.CHROME_CONFIG_HOME
 const wayland = process.env.WAYLAND_DISPLAY
 if (wayland && !path.isAbsolute(wayland) && process.env.XDG_RUNTIME_DIR) {
@@ -137,6 +129,11 @@ if (wayland && !path.isAbsolute(wayland) && process.env.XDG_RUNTIME_DIR) {
     path.join(runtime, wayland)
   )
 }
+
+const version = execFileSync(browser, ['--version'], {
+  env,
+  encoding: 'utf8',
+}).trim()
 
 // The upstream fixture sets a persistent cookie and records Cookie headers.
 const cookieHeaders = []
@@ -191,9 +188,11 @@ function startProxy(label, extra) {
   proxy.exited = new Promise((resolve) =>
     child.on('exit', (code, signal) => {
       proxy.exit = { code, signal }
-      log.end()
       resolve(proxy.exit)
     })
+  )
+  proxy.outputClosed = new Promise((resolve) =>
+    child.once('close', () => log.end(resolve))
   )
   proxies.push(proxy)
   return proxy
@@ -222,6 +221,7 @@ async function waitForEndpoint(proxy) {
   return { http: match[1], ws: match[2] }
 }
 
+const sessions = new Set()
 async function connect(wsUrl) {
   const socket = new WebSocket(wsUrl)
   await new Promise((resolve, reject) => {
@@ -239,11 +239,12 @@ async function connect(wsUrl) {
     else waiter.resolve(message.result)
   }
   socket.onclose = () => {
+    sessions.delete(session)
     for (const waiter of pending.values())
       waiter.reject(new Error('CDP closed'))
     pending.clear()
   }
-  return {
+  const session = {
     send(method, params = {}) {
       const id = ++nextId
       socket.send(JSON.stringify({ id, method, params }))
@@ -258,6 +259,8 @@ async function connect(wsUrl) {
       socket.close()
     },
   }
+  sessions.add(session)
+  return session
 }
 
 async function pageTargets(cdp) {
@@ -278,10 +281,14 @@ async function attachAndCheck(endpoint) {
     await fetch(`${endpoint.http}/json/version`)
   ).json()
   assert.match(versionInfo.Browser, /^(Headless)?Chrome\//)
+  assert.equal(versionInfo.webSocketDebuggerUrl, endpoint.ws)
   const cdp = await connect(endpoint.ws)
-  await waitFor('page on https://example.com/', async () =>
-    (await pageTargets(cdp)).some((target) =>
-      target.url.startsWith('https://example.com/')
+  const { targetId } = await cdp.send('Target.createTarget', {
+    url: FIXTURE_URL,
+  })
+  await waitFor(`page on ${FIXTURE_URL}`, async () =>
+    (await pageTargets(cdp)).some(
+      (target) => target.targetId === targetId && target.url === FIXTURE_URL
     )
   )
   await waitFor(`${COOKIE} cookie in the profile`, () => proofCookie(cdp))
@@ -313,8 +320,38 @@ async function freePort() {
   return port
 }
 
-function lockPid() {
-  return Number(fs.readlinkSync(lockPath).split('-').pop())
+// Only signal a direct child we still own. A PID read from SingletonLock
+// could already have been recycled by the time cleanup runs.
+async function leaveStaleLock() {
+  const child = spawn(
+    browser,
+    [
+      '--no-first-run',
+      '--no-default-browser-check',
+      `--user-data-dir=${profile}`,
+      'about:blank',
+    ],
+    { env, stdio: 'ignore' }
+  )
+  const exited = new Promise((resolve) => child.once('exit', resolve))
+  try {
+    await waitFor('owned browser to take the lock', () => {
+      assert.equal(
+        child.exitCode,
+        null,
+        'browser exited before taking the lock'
+      )
+      return (
+        fs.existsSync(path.join(profile, 'Local State')) &&
+        fs.lstatSync(lockPath, { throwIfNoEntry: false })?.isSymbolicLink() &&
+        fs.readlinkSync(lockPath) === `${os.hostname()}-${child.pid}`
+      )
+    })
+  } finally {
+    child.kill('SIGKILL')
+    await exited
+  }
+  assert(fs.lstatSync(lockPath).isSymbolicLink(), 'stale lock should remain')
 }
 
 const keptArgs = ['--chrome-user-data-dir', profile, '--chrome-debug-port', '0']
@@ -339,8 +376,12 @@ try {
     '--chrome-user-data-dir',
     profile,
   ])
-  const secondExit = await Promise.race([second.exited, delay(15_000)])
-  assert(secondExit, 'second proxy should exit on its own')
+  // A refusal should never have launched Chrome, so its output must close.
+  const secondExit = await Promise.race([
+    Promise.all([second.exited, second.outputClosed]).then(([exit]) => exit),
+    delay(15_000),
+  ])
+  assert(secondExit, 'second proxy should exit and drain output on its own')
   assert.notEqual(secondExit.code, 0, 'second proxy should exit non-zero')
   assert.match(second.output, /Chrome is already using/)
   await delay(1_000)
@@ -383,19 +424,15 @@ try {
 
   // 4. Chrome outlives the proxy and still answers CDP, even though its stderr
   // went through the proxy.
-  const pid = lockPid()
   await stopProxy(third)
   await delay(1_000)
-  assert(processAlive(pid), 'Chrome should outlive the proxy')
   const { product } = await thirdCdp.send('Browser.getVersion')
   assert.match(product, /Chrome\//)
   console.log('proxy stopped: Chrome still running')
 
   // 5. SIGKILL leaves a stale lock; the next launch must still start.
-  process.kill(pid, 'SIGKILL')
-  await waitFor('killed Chrome gone', () => !processAlive(pid), 15_000)
-  thirdCdp.close()
-  assert(fs.lstatSync(lockPath).isSymbolicLink(), 'stale lock should remain')
+  await closeBrowser(thirdCdp)
+  await leaveStaleLock()
   const fourth = startProxy('launch-after-kill', keptArgs)
   const { cdp: fourthCdp } = await attachAndCheck(await waitForEndpoint(fourth))
   await closeBrowser(fourthCdp)
@@ -405,10 +442,10 @@ try {
   console.log(`PASS: ${version}; logs in ${logs}`)
 } finally {
   for (const proxy of proxies) await stopProxy(proxy)
-  try {
-    const pid = lockPid()
-    if (processAlive(pid)) process.kill(pid, 'SIGKILL')
-  } catch {}
+  for (const session of sessions) {
+    await session.send('Browser.close').catch(() => {})
+    session.close()
+  }
   fixture.closeAllConnections?.()
   fixture.close()
   fs.rmSync(home, { recursive: true, force: true })

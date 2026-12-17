@@ -221,6 +221,16 @@ async fn handle_connection(
     if head.is_local_pac_route() {
         return serve_pac(&mut client, pac).await;
     }
+    if head.method == "GET"
+        && let Some(page) = &state.chrome_startup
+        && page.target() == head.target
+    {
+        // A 204 leaves the tab blank. Never redirect to the mapped site:
+        // Chrome may have forwarded this navigation to an existing instance.
+        respond_status_line(&mut client, StatusCode::NO_CONTENT).await?;
+        page.mark_loaded();
+        return Ok(());
+    }
     // Stray absolute-form plain HTTP.
     if is_loopback {
         blind_forward_http(

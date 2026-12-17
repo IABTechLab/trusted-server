@@ -92,6 +92,7 @@ impl ProxyProcess {
     }
 
     /// Waits until the output contains `text`, or the proxy exits, or `timeout`.
+    #[cfg(target_os = "linux")]
     fn wait_for_output(&mut self, text: &str, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -108,6 +109,7 @@ impl ProxyProcess {
         false
     }
 
+    #[cfg(target_os = "linux")]
     fn has_exited(&mut self) -> bool {
         self.child
             .try_wait()
@@ -128,6 +130,7 @@ impl ProxyProcess {
     }
 
     /// Sends SIGINT, as Ctrl-C would.
+    #[cfg(target_os = "linux")]
     fn interrupt(&self) {
         let status = Command::new("kill")
             .args(["-INT", &self.child.id().to_string()])
@@ -241,6 +244,35 @@ fn chrome_preflight_fails_before_the_ca_is_created() {
 }
 
 #[test]
+fn ca_subcommands_reject_chrome_options_before_operating_on_the_ca() {
+    let ca_dir = tempfile::tempdir().expect("should create an isolated CA directory");
+    let ca_path = ca_dir.path().to_str().expect("should encode the CA path");
+    for (flag, value) in [
+        ("--chrome-user-data-dir", "example"),
+        ("--chrome-debug-port", "0"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ts"))
+            .args([
+                "dev", "proxy", "--ca-dir", ca_path, flag, value, "ca", "path",
+            ])
+            .output()
+            .expect("should run the CA subcommand");
+        assert!(!output.status.success(), "should reject {flag}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains(&format!(
+                "{flag} cannot be used with a dev proxy ca subcommand"
+            )),
+            "should name the rejected flag: {error}"
+        );
+    }
+    assert!(
+        !ca_dir.path().join("ca-cert.pem").exists(),
+        "should not create the CA"
+    );
+}
+
+#[test]
 fn dev_proxy_binary_starts_with_unified_tls_features() {
     // Run a fresh process: a provider installed by another test must not hide
     // missing initialization in the operator command.
@@ -322,11 +354,13 @@ impl FakeChrome {
         let dir = tempfile::tempdir().expect("should create a launcher directory");
         let script = dir.path().join("google-chrome");
         let pid_file = dir.path().join("pid");
+        let args_file = dir.path().join("args");
         std::fs::write(
             &script,
             format!(
                 "#!/bin/sh\n\
                  echo $$ > '{}'\n\
+                 printf '%s\\n' \"$@\" > '{}'\n\
                  for arg in \"$@\"; do\n\
                    case \"$arg\" in\n\
                      --user-data-dir=*) user_data_dir=\"${{arg#*=}}\" ;;\n\
@@ -334,7 +368,8 @@ impl FakeChrome {
                    esac\n\
                  done\n\
                  {body}\n",
-                pid_file.display()
+                pid_file.display(),
+                args_file.display()
             ),
         )
         .expect("should write the fake launcher");
@@ -345,6 +380,11 @@ impl FakeChrome {
 
     fn path_env(&self) -> std::ffi::OsString {
         format!("{}:/usr/bin:/bin", self.dir.path().display()).into()
+    }
+
+    fn args(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("args"))
+            .expect("should read the Chrome arguments")
     }
 
     fn pid(&self) -> Option<u32> {
@@ -361,17 +401,13 @@ impl FakeChrome {
     }
 }
 
+// Keep a successful fake alive only while its test owns the directory. Never
+// signal a PID read from a file: an exited launcher may already have lost it.
 #[cfg(target_os = "linux")]
-impl Drop for FakeChrome {
-    fn drop(&mut self) {
-        if let Some(pid) = self.pid() {
-            let _ = Command::new("kill")
-                .args(["-KILL", &pid.to_string()])
-                .stderr(Stdio::null())
-                .status();
-        }
-    }
-}
+const HOLD_BROWSER: &str = r#"
+exec >/dev/null 2>&1
+while test -e "$0"; do sleep 0.1; done
+"#;
 
 /// A loopback port that was free a moment ago.
 #[cfg(target_os = "linux")]
@@ -387,10 +423,12 @@ fn free_port() -> u16 {
 #[cfg(target_os = "linux")]
 fn fixed_debug_port_reports_the_endpoint_chrome_announces() {
     // Chrome announces fixed ports on stderr but writes no DevToolsActivePort.
-    let chrome = FakeChrome::new(
-        "echo \"DevTools listening on ws://127.0.0.1:${debug_port}/devtools/browser/fake\" >&2\n\
-         exec sleep 30",
-    );
+    let chrome = FakeChrome::new(&format!(
+        "echo 'fake Chrome diagnostic' >&2\n\
+         echo \"DevTools listening on ws://127.0.0.1:${{debug_port}}/devtools/browser/fake\" >&2\n\
+         ln -s \"$(uname -n)-$$\" \"$user_data_dir/SingletonLock\"\n\
+         {HOLD_BROWSER}"
+    ));
     let ca_dir = tempfile::tempdir().expect("should create an isolated CA directory");
     // A kept directory owned by the test: killing the proxy would leak a
     // temporary profile (#1725).
@@ -417,21 +455,82 @@ fn fixed_debug_port_reports_the_endpoint_chrome_announces() {
     );
     let ready = proxy.wait_for_output(&expected, Duration::from_secs(20));
     let still_running = !proxy.has_exited();
+    let diagnosed = proxy.wait_for_output("fake Chrome diagnostic", Duration::from_secs(5));
+    if ready && still_running {
+        proxy.interrupt();
+    }
+    let status = proxy.wait_for_exit(Duration::from_secs(5));
     let output = proxy.finish();
     assert!(ready, "should report the fixed-port endpoint: {output}");
     assert!(still_running, "should keep running once ready: {output}");
     assert!(
-        output.contains(&format!(
-            "DevTools listening on ws://127.0.0.1:{port}/devtools/browser/fake"
-        )),
-        "should still show Chrome's own stderr: {output}"
+        diagnosed,
+        "should still show Chrome's own diagnostics: {output}"
+    );
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "should handle the first Ctrl-C after readiness: {output}"
     );
 }
 
 #[test]
 #[cfg(target_os = "linux")]
-fn profile_only_launch_fails_when_chrome_exits_before_taking_the_profile() {
-    let chrome = FakeChrome::new("exit 3");
+fn devtools_announcement_without_the_expected_profile_lock_is_not_published() {
+    let chrome = FakeChrome::new(
+        "echo 'DevTools listening on ws://127.0.0.1:42242/devtools/browser/other' >&2\n\
+         sleep 1\n\
+         exit 3",
+    );
+    let ca_dir = tempfile::tempdir().expect("should create an isolated CA directory");
+    let profile = tempfile::tempdir().expect("should create a profile directory");
+    for extra in [
+        vec![],
+        vec![
+            "--chrome-user-data-dir",
+            profile
+                .path()
+                .to_str()
+                .expect("should encode the profile path"),
+        ],
+    ] {
+        let mut args = vec![
+            "--map",
+            "www.example.com=127.0.0.1:9",
+            "--launch",
+            "chrome",
+            "--chrome-debug-port",
+            "0",
+        ];
+        args.extend(extra);
+        let (status, output) = run_proxy(
+            &args,
+            ca_dir.path(),
+            Some(&chrome.path_env()),
+            Duration::from_secs(10),
+        );
+        assert!(
+            status.is_some_and(|status| !status.success()),
+            "should fail before readiness: {output}"
+        );
+        assert!(
+            output.contains("before taking its user data directory"),
+            "should name the failed readiness check: {output}"
+        );
+        assert!(
+            !output.contains("/devtools/browser/other"),
+            "should not publish an unverified endpoint: {output}"
+        );
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn profile_only_launch_fails_even_if_chrome_took_the_lock_before_exiting() {
+    let chrome = FakeChrome::new(
+        r#"ln -s "$(uname -n)-$$" "$user_data_dir/SingletonLock"
+           sleep 1
+           exit 3"#,
+    );
     let ca_dir = tempfile::tempdir().expect("should create an isolated CA directory");
     let profile = tempfile::tempdir().expect("should create a profile directory");
     let path_env = chrome.path_env();
@@ -451,18 +550,19 @@ fn profile_only_launch_fails_when_chrome_exits_before_taking_the_profile() {
     let status = status.unwrap_or_else(|| panic!("proxy should exit, got: {output}"));
     assert!(!status.success(), "should exit non-zero: {output}");
     assert!(
-        output.contains("Chrome exited (exit status: 3) before taking its user data directory"),
+        !output.contains("Chrome user data dir:")
+            && output.contains("Chrome exited (exit status: 3)"),
         "should report the early exit: {output}"
     );
 }
 
 #[test]
 #[cfg(target_os = "linux")]
-fn profile_only_launch_is_ready_once_chrome_holds_the_profile_lock() {
-    let chrome = FakeChrome::new(
+fn profile_only_launch_requires_navigation_and_lock_without_enabling_debugging() {
+    let chrome = FakeChrome::new(&format!(
         "ln -s \"$(uname -n)-$$\" \"$user_data_dir/SingletonLock\"\n\
-         exec sleep 30",
-    );
+         {HOLD_BROWSER}"
+    ));
     let ca_dir = tempfile::tempdir().expect("should create an isolated CA directory");
     let profile = tempfile::tempdir().expect("should create a profile directory");
     let path_env = chrome.path_env();
@@ -478,6 +578,32 @@ fn profile_only_launch_is_ready_once_chrome_holds_the_profile_lock() {
         ca_dir.path(),
         Some(&path_env),
     );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !profile.path().join("SingletonLock").is_symlink() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let args = chrome.args();
+    assert!(
+        !args.contains("--remote-debugging"),
+        "should not enable CDP"
+    );
+    let url = args
+        .lines()
+        .find_map(|arg| arg.strip_prefix("http://"))
+        .expect("should navigate to a local startup page");
+    let (addr, token) = url.split_once('/').expect("should have a launch token");
+    assert!(addr.starts_with("127.0.0.1:"), "should use loopback");
+    let mut client = TcpStream::connect(addr).expect("should reach the startup page");
+    write!(client, "GET /{token} HTTP/1.1\r\nHost: {addr}\r\n\r\n")
+        .expect("should request startup");
+    let mut response = String::new();
+    client
+        .read_to_string(&mut response)
+        .expect("should finish startup");
+    assert!(
+        response.starts_with("HTTP/1.1 204"),
+        "should leave a blank tab"
+    );
     let expected = format!(
         "Chrome user data dir: {} (kept)",
         profile
@@ -491,9 +617,17 @@ fn profile_only_launch_is_ready_once_chrome_holds_the_profile_lock() {
     let output = proxy.finish();
     assert!(
         ready,
-        "should report the kept profile once locked: {output}"
+        "should report the kept profile after navigation: {output}"
     );
     assert!(still_running, "should keep running once ready: {output}");
+    assert!(
+        !chrome.args().contains("https://www.example.com"),
+        "kept-profile launch should not pass a mapped URL that Chrome could forward"
+    );
+    assert!(
+        output.contains("Open https://www.example.com"),
+        "should tell the user where to navigate after launch: {output}"
+    );
 }
 
 #[test]

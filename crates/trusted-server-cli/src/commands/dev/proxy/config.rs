@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -61,6 +62,12 @@ pub enum ConfigError {
     /// A Chrome-only option was given without Chrome in `--launch`.
     #[display("{flag} requires --launch to include chrome")]
     ChromeOptionWithoutChrome { flag: &'static str },
+    /// A Chrome launch option was given to a CA subcommand.
+    #[display("{flag} cannot be used with a dev proxy ca subcommand")]
+    ChromeOptionWithCa { flag: &'static str },
+    /// One strict Chrome configuration was requested multiple times.
+    #[display("list chrome only once in --launch when using explicit Chrome options")]
+    RepeatedStrictChrome,
     /// `--chrome-user-data-dir` could not be made absolute.
     #[display("invalid --chrome-user-data-dir `{path}`")]
     ChromeUserDataDir { path: String },
@@ -193,14 +200,29 @@ impl Browser {
     }
 }
 
+/// How Chrome chooses the loopback `DevTools` port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChromeDebugPort {
+    /// Let Chrome choose a port.
+    Auto,
+    /// Require a specific port.
+    Fixed(NonZeroU16),
+}
+
+impl From<u16> for ChromeDebugPort {
+    fn from(port: u16) -> Self {
+        NonZeroU16::new(port).map_or(Self::Auto, Self::Fixed)
+    }
+}
+
 /// Chrome-only launch options from `--chrome-user-data-dir` and
 /// `--chrome-debug-port`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChromeLaunchOptions {
     /// Absolute, kept user data directory. `None` uses a temporary profile.
     pub user_data_dir: Option<PathBuf>,
-    /// Remote debugging port on loopback. `Some(0)` lets Chrome choose.
-    pub debug_port: Option<u16>,
+    /// Remote debugging port on loopback, if requested.
+    pub debug_port: Option<ChromeDebugPort>,
 }
 
 impl ChromeLaunchOptions {
@@ -447,6 +469,17 @@ pub fn resolve(args: &ProxyArgs) -> Result<ResolvedConfig, Report<ConfigError>> 
     })
 }
 
+/// Names an explicit Chrome option, preferring the directory flag when both are set.
+pub(super) fn chrome_option_flag(args: &ProxyArgs) -> Option<&'static str> {
+    if args.chrome_user_data_dir.is_some() {
+        Some("--chrome-user-data-dir")
+    } else if args.chrome_debug_port.is_some() {
+        Some("--chrome-debug-port")
+    } else {
+        None
+    }
+}
+
 /// Validates the Chrome-only options against `--launch` and `--listen`.
 ///
 /// Side-effect free apart from read-only canonicalization: creating the
@@ -457,16 +490,15 @@ fn resolve_chrome(
     launch: &[Browser],
     listen: SocketAddr,
 ) -> Result<ChromeLaunchOptions, ConfigError> {
-    if !launch.contains(&Browser::Chrome) {
-        if args.chrome_user_data_dir.is_some() {
-            return Err(ConfigError::ChromeOptionWithoutChrome {
-                flag: "--chrome-user-data-dir",
-            });
-        }
-        if args.chrome_debug_port.is_some() {
-            return Err(ConfigError::ChromeOptionWithoutChrome {
-                flag: "--chrome-debug-port",
-            });
+    if let Some(flag) = chrome_option_flag(args) {
+        match launch
+            .iter()
+            .filter(|browser| **browser == Browser::Chrome)
+            .count()
+        {
+            0 => return Err(ConfigError::ChromeOptionWithoutChrome { flag }),
+            1 => {}
+            _ => return Err(ConfigError::RepeatedStrictChrome),
         }
     }
 
@@ -486,25 +518,24 @@ fn resolve_chrome(
         })
         .transpose()?;
 
-    // Chrome would fail to bind and the launch would wait out its timeout.
-    if let Some(port) = args.chrome_debug_port
-        && port != 0
-        && port == listen.port()
+    let debug_port = args.chrome_debug_port.map(ChromeDebugPort::from);
+    if let Some(ChromeDebugPort::Fixed(port)) = debug_port
+        && port.get() == listen.port()
     {
-        return Err(ConfigError::ChromeDebugPortConflict { port });
+        return Err(ConfigError::ChromeDebugPortConflict { port: port.get() });
     }
 
     Ok(ChromeLaunchOptions {
         user_data_dir,
-        debug_port: args.chrome_debug_port,
+        debug_port,
     })
 }
 
 /// Default Chrome and Chromium user data directories on Linux.
 ///
 /// Chrome reads `CHROME_CONFIG_HOME`, then `XDG_CONFIG_HOME`, then
-/// `~/.config`. Listing the directories under every absolute candidate, not just
-/// the one Chrome would pick, keeps the guard independent of that precedence.
+/// `~/.config`. Check every candidate so a launch with a different environment
+/// still cannot target a regular profile. Chrome also reads relative overrides.
 #[cfg(target_os = "linux")]
 fn default_chrome_user_data_dirs(
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
@@ -514,8 +545,9 @@ fn default_chrome_user_data_dirs(
     roots.extend(
         ["CHROME_CONFIG_HOME", "XDG_CONFIG_HOME"]
             .into_iter()
-            .filter_map(|name| env(name).map(PathBuf::from))
-            .filter(|path| path.is_absolute()),
+            .filter_map(env)
+            .filter(|path| !path.is_empty())
+            .filter_map(|path| std::path::absolute(path).ok()),
     );
     roots
         .iter()
@@ -524,6 +556,8 @@ fn default_chrome_user_data_dirs(
                 "google-chrome",
                 "google-chrome-beta",
                 "google-chrome-unstable",
+                "google-chrome-canary",
+                "google-chrome-for-testing",
                 "chromium",
             ]
             .map(|name| root.join(name))
@@ -541,7 +575,9 @@ fn default_chrome_user_data_dirs(
     [
         "Google/Chrome",
         "Google/Chrome Beta",
+        "Google/Chrome Dev",
         "Google/Chrome Canary",
+        "Google/Chrome for Testing",
         "Chromium",
     ]
     .map(|name| support.join(name))
@@ -1178,12 +1214,35 @@ mod tests {
                 cfg.chrome,
                 ChromeLaunchOptions {
                     user_data_dir: Some(PathBuf::from("/tmp/ts-chrome-profile")),
-                    debug_port: Some(9222),
+                    debug_port: Some(ChromeDebugPort::from(9222)),
                 },
                 "should resolve both options for --launch {launch}"
             );
             assert!(cfg.chrome.is_strict(), "explicit options should be strict");
         }
+    }
+
+    #[test]
+    fn repeated_chrome_is_rejected_only_for_strict_launch() {
+        let cfg = resolve_chrome_argv(&["--launch", "chrome,chrome"])
+            .expect("should preserve the legacy launch list");
+        assert_eq!(
+            cfg.launch,
+            [Browser::Chrome, Browser::Chrome],
+            "should keep the legacy entries"
+        );
+
+        let error = resolve_chrome_argv(&[
+            "--launch",
+            "chrome,firefox,chrome",
+            "--chrome-debug-port",
+            "0",
+        ])
+        .expect_err("should reject a repeated strict Chrome launch");
+        assert!(
+            matches!(error.current_context(), ConfigError::RepeatedStrictChrome),
+            "should explain why Chrome cannot be repeated"
+        );
     }
 
     #[test]
@@ -1252,7 +1311,11 @@ mod tests {
             "0",
         ])
         .expect("should accept port 0 for both");
-        assert_eq!(cfg.chrome.debug_port, Some(0), "should keep port 0");
+        assert_eq!(
+            cfg.chrome.debug_port,
+            Some(ChromeDebugPort::Auto),
+            "should select an automatic port"
+        );
     }
 
     #[test]
@@ -1306,6 +1369,8 @@ mod tests {
             "/home/tester/.config/google-chrome",
             "/home/tester/.config/google-chrome-beta",
             "/home/tester/.config/google-chrome-unstable",
+            "/home/tester/.config/google-chrome-canary",
+            "/home/tester/.config/google-chrome-for-testing",
             "/home/tester/.config/chromium",
             "/chrome-config/google-chrome",
             "/chrome-config/chromium",
@@ -1321,18 +1386,21 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_default_chrome_dirs_ignore_relative_config_overrides() {
+    fn linux_default_chrome_dirs_resolve_relative_config_overrides() {
         let env = |name: &str| match name {
-            "CHROME_CONFIG_HOME" | "XDG_CONFIG_HOME" => Some("relative-config".into()),
+            "CHROME_CONFIG_HOME" => Some("relative-config".into()),
+            "XDG_CONFIG_HOME" => Some("".into()),
             _ => None,
         };
         let dirs = default_chrome_user_data_dirs(env, Path::new("/home/tester"));
+        let relative = std::env::current_dir()
+            .expect("should read the working directory")
+            .join("relative-config/google-chrome-canary");
         assert!(
-            dirs.iter()
-                .all(|dir| dir.starts_with("/home/tester/.config")),
-            "relative overrides should add nothing, got {dirs:?}"
+            dirs.contains(&relative),
+            "should include defaults under the relative root"
         );
-        assert_eq!(dirs.len(), 4, "should list the four home defaults");
+        assert_eq!(dirs.len(), 12, "should skip the empty override");
     }
 
     #[cfg(target_os = "macos")]
@@ -1342,7 +1410,9 @@ mod tests {
         for expected in [
             "/Users/tester/Library/Application Support/Google/Chrome",
             "/Users/tester/Library/Application Support/Google/Chrome Beta",
+            "/Users/tester/Library/Application Support/Google/Chrome Dev",
             "/Users/tester/Library/Application Support/Google/Chrome Canary",
+            "/Users/tester/Library/Application Support/Google/Chrome for Testing",
             "/Users/tester/Library/Application Support/Chromium",
         ] {
             assert!(

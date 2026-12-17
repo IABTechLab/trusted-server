@@ -1,9 +1,7 @@
 # Kept Chrome profile and DevTools port implementation plan
 
-> For agentic workers: implement task by task and run each task's checks before
-> moving on. The design is
+> Implementation record. The design is
 > [`2026-12-02-1724-dev-proxy-chrome-profile-design.md`](../specs/2026-12-02-1724-dev-proxy-chrome-profile-design.md).
-> When the spec and this plan disagree, the spec wins.
 
 **Goal:** Add `--chrome-user-data-dir` and `--chrome-debug-port` to
 `ts dev proxy --launch chrome` for
@@ -11,16 +9,16 @@
 a bot challenge once in a kept profile, and automation attaches through a
 loopback DevTools endpoint.
 
-**Architecture:** `config::resolve` validates the flags without side effects and
-produces `ChromeLaunchOptions`. A Chrome preflight in `browser.rs` runs before CA
-loading and the proxy bind. It creates the directory, checks the profile lock,
-removes a stale endpoint file, and checks the port. `launch_chrome` adds
-`--remote-debugging-port`, waits for `DevToolsActivePort`, and prints the
-endpoint. When either option is set, any Chrome launch failure is fatal.
-Behavior without the options does not change.
+**Architecture:** `config::resolve` validates the flags and produces
+`ChromeLaunchOptions`. Before CA loading and bind, Chrome preflight rejects
+managed overrides, checks and prepares the directory, and checks the port.
+Strict launch requires a fresh lock naming the spawned PID and either a
+DevTools announcement or a startup request to the proxy. A kept launch prints the mapped
+URL instead of passing it to Chrome. With either option, launch failures are
+fatal. Behavior without the options is unchanged.
 
 **Tech stack:** Rust, clap, error-stack, `rustix` (`process` and `system`
-features, already in the lockfile), `tempfile`, and Node 24 for the runtime
+features, already in the lockfile), `tempfile`, macOS Core Foundation, and the repository Node version for the runtime
 proof, using its global `fetch` and `WebSocket`.
 
 **Branch:** `feat/1724-dev-proxy-chrome-profile`, based on `origin/main` at
@@ -34,7 +32,7 @@ Files: `crates/trusted-server-cli/src/commands/dev/proxy/mod.rs` and
 - [x] Add `chrome_user_data_dir: Option<String>` and
       `chrome_debug_port: Option<u16>` to `ProxyArgs`, with the help text from
       the spec's CLI surface section.
-- [x] Add `ChromeLaunchOptions { user_data_dir: Option<PathBuf>, debug_port: Option<u16> }`
+- [x] Add `ChromeLaunchOptions { user_data_dir: Option<PathBuf>, debug_port: Option<ChromeDebugPort> }`
       with `is_strict()`, and a `chrome` field on `ResolvedConfig`. Update every
       `ResolvedConfig` literal in tests and `tests/` support code. Find them with
       `rg -n 'ResolvedConfig \{' crates/trusted-server-cli`.
@@ -50,7 +48,7 @@ Files: `crates/trusted-server-cli/src/commands/dev/proxy/mod.rs` and
         accepted.
   - [x] Default-directory rejection through an injectable helper. Linux cases:
         `CHROME_CONFIG_HOME`, `XDG_CONFIG_HOME`, the `~/.config` fallback, a
-        relative `XDG_CONFIG_HOME` that is ignored, a symlink to a default
+        relative override resolved against the working directory, a symlink to a default
         directory, and a default directory that does not exist yet. macOS entries
         run under `cfg(target_os = "macos")`.
   - [x] Without either flag, `ResolvedConfig.chrome` is all `None` and
@@ -81,26 +79,19 @@ cargo test_cli_linux commands::dev::proxy::config
 Files: `crates/trusted-server-cli/src/commands/dev/proxy/browser.rs`.
 
 - [x] Write the failing tests first:
-  - [x] `configure_chrome` with `debug_port: Some(9222)` puts
-        `--remote-debugging-port=9222` after `--proxy-server=…` and before the
-        URL. A kept directory path appears verbatim in `--user-data-dir=`. With
-        both set, the order matches the spec. The existing argument test keeps
-        its expected arguments and only passes `None` for the new parameter.
+  - [x] `configure_chrome` passes the debug port after the proxy argument. It
+        preserves native profile path bytes. The legacy argument test keeps
+        its first-navigation URL; an explicit kept launch omits it.
   - [x] `parse_singleton_lock("my-host-name-4242")` returns
         `("my-host-name", 4242)`. It returns `None` for `"host"`, `"host-"`,
         `"host-0"`, `"host-abc"`, and `""`.
-  - [x] `lock_state(target, this_host, is_alive)` returns `Free` for an absent
-        lock, `InUseHere(pid)` for a live pid on this host, `Stale` for a dead pid
-        on this host, `InUseElsewhere(host)` for another host, and `Unreadable`
-        for an unparseable target.
-  - [x] `parse_devtools_active_port("9222\n/devtools/browser/abc\n")` returns the
-        port and path. It returns `None` for an empty file, a missing second line,
-        a non-numeric port, port `0`, and a path that does not start with
-        `/devtools/browser/`.
-  - [x] `wait_for_endpoint` with injected closures for reading the file, checking
-        child status, and a fake clock and sleep. It succeeds on the third poll,
-        returns `Exited(status)` when the child exits first, and returns
-        `TimedOut` once 60 s of fake time have passed.
+  - [x] Classify the parsed lock as free, live on this host, stale, or held on
+        another host. Share lock reading and decoding between preflight and
+        readiness; malformed targets fail preflight and cannot satisfy readiness.
+  - [x] Parse Chrome's `DevTools listening on` line for fixed and automatic
+        ports. Reject unsupported hosts, ports, and paths.
+  - [x] Drive `wait_for_ready` with injected readiness, exit, cancellation,
+        clock and sleep. Cover success, early exit, cancellation, and timeout.
 - [x] Implement `configure_chrome(cmd, profile, proxy, debug_port, first_host)`
       and the pure helpers. No I/O inside the pure functions.
 
@@ -124,25 +115,26 @@ and `Cargo.lock`.
   - [x] A missing directory is created recursively with mode `0700`. An existing
         directory keeps its mode. A regular file at the path fails with the
         "not a directory" message.
-  - [x] A `SingletonLock` symlink to `<this host>-<current pid>` fails with
+  - [x] A `SingletonLock` symlink to a simulated live Chrome fails with
         "already using … (pid N)".
   - [x] A symlink to `<this host>-<reaped child pid>` passes. Spawn `true`, wait
         for it, then use its pid.
   - [x] A symlink to `other-host-1` fails with the other-host message. A regular
         file named `SingletonLock` fails with the unreadable-lock message.
-  - [x] A stale `DevToolsActivePort` is removed when a debug port is set, and left
-        alone when it is not.
+  - [x] Do not read or delete Chrome's endpoint file. Read the spawned child's
+        announcement only when a debugging port is requested.
   - [x] A port held by a test `TcpListener` fails with the not-available message.
         Port `0` skips the check.
   - [x] With `is_strict()` false, preflight does nothing.
-- [x] Implement `pub fn chrome_preflight(opts: &ChromeLaunchOptions) -> Result<(), Report<ProxyError>>`.
+- [x] Implement `pub fn chrome_preflight(opts: &ChromeLaunchOptions) -> Result<ChromeLaunchOptions, Report<ProxyError>>`.
       The hostname comes from `rustix::system::uname().nodename()`. Liveness
       comes from `rustix::process::test_kill_process`: `Ok` and `EPERM` mean alive,
-      `ESRCH` means dead, and anything else counts as alive.
+      `ESRCH` means dead, and anything else counts as alive. Check the executable
+      of a live process for PID reuse before declaring the profile busy.
 - [x] In `proxy::run`, call `browser::chrome_preflight(&cfg.chrome)` right after
       `config::resolve` and before `restore_system_proxy_if_pending(…, false)`.
-      Only call it when `cfg.launch` contains `Browser::Chrome`, which
-      `resolve` already guarantees when either option is set.
+      Store the checked options. Strict mode refuses a forced `UserDataDir`
+      policy on macOS, then rechecks policy and the kept lock before spawn.
 
 Run:
 
@@ -152,9 +144,9 @@ cargo test_cli_linux commands::dev::proxy
 
 ## Task 4: Strict launch, endpoint wait, and output
 
-Files: `browser.rs` and `mod.rs`.
+Files: `browser.rs`, `mod.rs`, and `server.rs`.
 
-- [x] Restructure `launch_chrome(cfg) -> Result<(), Report<ProxyError>>`:
+- [x] Restructure `launch_chrome(state, cancel) -> Result<(), Report<ProxyError>>`:
   - [x] Profile: use the kept directory when set, otherwise `make_temp_dir`.
         With a kept directory, no `TempDir` exists and nothing deletes it.
   - [x] Strict mode returns errors with the spec's messages for a temp dir
@@ -162,17 +154,15 @@ Files: `browser.rs` and `mod.rs`.
         today's `output::warn` text and returns `Ok(())`. Factor the shared
         failure points so each one has a strict message and a non-strict
         warning, and do not reword the existing warnings.
-  - [x] After spawn, print `Chrome user data dir: <path> (kept)` when the
-        directory is kept.
-  - [x] With a debug port, run `wait_for_endpoint` over the real file read and
-        `child.try_wait()`, polling every 100 ms for up to 60 s. On success, print
-        `Chrome DevTools listening on http://127.0.0.1:<PORT> (ws://127.0.0.1:<PORT><path>)`.
-        On `Exited` or `TimedOut`, call `child.kill()` and `child.wait()`, drop the
-        temp dir, and return the error.
+  - [x] Wait for a fresh profile lock naming the child, plus the matching
+        DevTools announcement or a unique local startup request. Keep log forwarding separate
+        from readiness. On success, print the kept directory, suggested URL
+        and validated endpoint as applicable. On failure or cancellation,
+        kill and reap Chrome, then drop any temporary profile.
   - [x] Then hand `child` and the optional `TempDir` to the existing reaper
         thread.
 - [x] `browser::launch` propagates `launch_chrome` errors. Firefox and Safari
-      paths are unchanged.
+      launch commands are unchanged. During cancellation do not dispatch later browsers.
 - [x] In `proxy::run`, when the `browser::launch` task returns an error, call
       `browser::restore_system_proxy_if_pending(&cfg.ca_dir, true)` before
       returning it.
@@ -217,7 +207,7 @@ Fold this into commit 2.
 
 Files: `scripts/test-linux-dev-proxy-launch.mjs`, new.
 
-- [x] Write a standalone Node 24 ES module that uses only the standard library.
+- [x] Write a standalone Node ES module that uses only the standard library.
       Start it with a header comment describing purpose, requirements, and usage,
       in the style of `scripts/check-ci-node-pin.mjs`.
 - [x] Arguments: `--browser <google-chrome-stable|chromium|…>` (required),
@@ -225,20 +215,20 @@ Files: `scripts/test-linux-dev-proxy-launch.mjs`, new.
       `--logs <dir>` (default a new directory under `os.tmpdir()`).
 - [x] Fail fast when `DISPLAY` and `WAYLAND_DISPLAY` are both unset, or when
       `certutil`, the browser, or `ts` is missing.
-- [x] Implement the ten steps from the spec's runtime proof section. Notes:
-  - [x] The environment overrides `HOME`, sets an absolute `XDG_DATA_HOME` under
-        it, keeps `XDG_RUNTIME_DIR`, `DISPLAY`, and `WAYLAND_DISPLAY`, and
-        prepends `<home>/bin`, which holds the `google-chrome` symlink, to `PATH`.
+- [x] Implement the steps from the spec's runtime proof section. Notes:
+  - [x] Override `HOME` and XDG paths. Link only the Wayland socket into the
+        disposable runtime directory and explicitly disable session-bus
+        autolaunch. Prepend the browser shim directory to `PATH`.
   - [x] Read proxy stdout and stderr line by line from the child pipes for the
         `ts dev proxy listening on` and `Chrome DevTools listening on` lines.
         Apply a deadline and save full logs under `--logs`.
   - [x] A minimal CDP client: send JSON with incrementing `id`s over the global
         `WebSocket` and resolve on the matching response.
-  - [x] The in-use check asserts a non-zero exit within 15 s and that the output
-        contains `already using`.
-  - [x] The SIGKILL step reads the pid from `readlink(<dir>/SingletonLock)`.
-  - [x] In `finally`, kill any remaining proxy and Chrome processes and close the
-        fixture server.
+  - [x] Open the fixture after CDP attaches. For the in-use case, wait for the
+        process and its output to close within 15 s before checking the error.
+  - [x] Send SIGKILL only to a direct child, never to a PID taken from a lock.
+  - [x] In `finally`, stop proxies, close attached browsers over CDP, and close
+        the fixture server.
 - [x] Run it against Chrome and Chromium on this machine. Keep the logs for the
       PR.
 
@@ -259,8 +249,8 @@ Files: `docs/guide/ts-dev-proxy.md` and `CHANGELOG.md`.
 - [x] Add the "Keep a Chrome profile and attach automation" subsection after
       "Explicit rule and browser launch". It covers:
   - [x] the workflow: solve the challenge once, relaunch, attach
-  - [x] the example command with `example-publisher.com` and `example.net` hosts
-  - [x] both printed lines
+  - [x] the example command with `example.com` and `example.net` hosts
+  - [x] startup output and the manual first navigation for a kept directory
   - [x] a Playwright `chromium.connectOverCDP('http://127.0.0.1:9222')` snippet
   - [x] chrome-devtools-mcp `--browserUrl=http://127.0.0.1:9222`
   - [x] `0` for an automatic port
@@ -317,19 +307,10 @@ git diff --check origin/main
 
 ## Implementation notes
 
-The implementation departed from the first draft of this plan in four places.
-The spec was updated to match.
+Changes from the first draft are recorded in the review rounds below.
+`DevCommand::Proxy` boxes `ProxyArgs` to keep the enum variants balanced.
 
-- On Linux, the default-directory guard lists the Chrome directories under
-  `~/.config` and under absolute `CHROME_CONFIG_HOME` and `XDG_CONFIG_HOME`,
-  instead of copying Chrome's precedence.
-- `ConfigError::ChromeUserDataDir` covers a value `std::path::absolute`
-  rejects, such as an empty string.
-- `DevCommand::Proxy` boxes `ProxyArgs` for Clippy's `large_enum_variant`.
-- The proof script uses a disposable `XDG_RUNTIME_DIR` with only the Wayland
-  socket linked in, so Chrome cannot reach the caller's session bus or keyring.
-
-Task 6 results on this machine:
+Initial task 6 results on this machine:
 
 - `node scripts/test-linux-dev-proxy-launch.mjs --browser chromium` passed on
   Chromium 155.0.8059.84.
@@ -339,13 +320,16 @@ Task 6 results on this machine:
 
 ## Review fixes
 
+### Round 1 (historical)
+
 An independent review of `ab5c24f73..5e6c60619` found these. Each was checked
 against the code before fixing.
 
 - [x] R1: a fixed `--chrome-debug-port` never finished startup, because Chrome
       writes `DevToolsActivePort` only for port `0`. Readiness now comes from the
       spawned Chrome's `DevTools listening on` stderr line, copied through to
-      the proxy's stderr. The stale-file deletion is gone.
+      the proxy's stderr at that stage. Round 2 withholds raw endpoints. The
+      stale-file deletion is gone.
 - [x] R2: `$HOME/not-yet/../.config/google-chrome` passed the default check, and
       preflight then worked inside the real profile. Preflight now canonicalizes
       after creating the directory, checks again, and launches with that path.
@@ -369,6 +353,38 @@ against the code before fixing.
 After the fixes, the updated proof script passed on Chromium 155.0.8059.84 and
 Google Chrome 158.0.8127.36, including the fixed-port relaunch and Chrome
 outliving the proxy.
+
+### Round 2
+
+- [x] Scope the three Linux-only CLI helpers to Linux (R1).
+- [x] Refuse managed macOS profile overrides, require expected lock ownership
+      before reporting an endpoint, and expand the default-directory lists
+      (R2, R3).
+- [x] Recheck the kept lock before starting Chrome and omit the first URL so a
+      losing launch cannot forward it. Keep one SIGINT listener and stop
+      dispatching browsers on cancellation (R4, R5, R7).
+- [x] Drain Chrome's stderr separately from the log sink, preserve native path
+      bytes, and reject a duplicate strict Chrome launch (R6, R8, R9).
+- [x] Disable D-Bus autolaunch in the proof, reject Chrome flags on CA
+      subcommands, and check the refusal after output has drained (R10–R12).
+- [x] Bring the plan in line with the design, resolve the automatic port once,
+      and share lock decoding (R13–R15).
+
+The updated proof passed on headless Chromium 155.0.8059.84 on Linux. macOS
+managed policy, headed browser, and live Playwright and MCP attach were not
+rerun for this round.
+
+### Startup and PID reuse follow-up
+
+- [x] Reproduce an exit after lock acquisition. Require a per-launch startup
+      GET returning 204 when no debug port is requested. No mapped site or
+      debugging interface is needed for this check.
+- [x] Distinguish an unrelated executable using an old PID from a live Chrome.
+      Require replacement of any pre-existing lock even when its target names
+      the newly assigned child PID.
+- [x] Verify profile-only startup and Playwright `connectOverCDP` separately
+      with isolated headless Chromium on Linux. Managed macOS runtime and live
+      publisher validation remain unverified.
 
 ## Acceptance mapping
 
