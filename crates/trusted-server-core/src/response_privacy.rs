@@ -630,183 +630,140 @@ mod tests {
     }
 
     #[test]
-    fn downgrades_inactive_browser_cache_policy_on_cookie_response() {
-        let mut response = response_builder()
-            .header("surrogate-control", "max-age=600")
-            .body(edgezero_core::body::Body::empty())
-            .expect("should build response");
-        apply_inactive_ad_stack_browser_cache_policy(&mut response);
-        response
-            .headers_mut()
-            .insert(header::SET_COOKIE, HeaderValue::from_static("id=abc"));
+    fn cookie_responses_preserve_real_privacy_and_remove_shared_caching() {
+        enum EntryPoint {
+            SetCookiePrivacy,
+            OperatorHeaders(&'static [(&'static str, &'static str)]),
+        }
+        struct Case {
+            name: &'static str,
+            origin_cache_control: Option<&'static str>,
+            generated_inactive_policy: bool,
+            entry_point: EntryPoint,
+            expected_cache_control: &'static str,
+            expected_cookie: &'static str,
+        }
+        let cases = [
+            Case {
+                name: "generated inactive policy",
+                origin_cache_control: None,
+                generated_inactive_policy: true,
+                entry_point: EntryPoint::SetCookiePrivacy,
+                expected_cache_control: "private, max-age=0",
+                expected_cookie: "id=abc",
+            },
+            Case {
+                name: "origin private policy",
+                origin_cache_control: Some("private, max-age=60"),
+                generated_inactive_policy: false,
+                entry_point: EntryPoint::SetCookiePrivacy,
+                expected_cache_control: "private, max-age=60",
+                expected_cookie: "id=abc",
+            },
+            Case {
+                name: "operator public policy with origin cookie",
+                origin_cache_control: None,
+                generated_inactive_policy: false,
+                entry_point: EntryPoint::OperatorHeaders(&[(
+                    "cache-control",
+                    "public, max-age=600",
+                )]),
+                expected_cache_control: "private, max-age=0",
+                expected_cookie: "id=abc",
+            },
+            // Operator headers that add Set-Cookie plus shared-cache directives to
+            // a cookieless response must be re-downgraded after they are applied.
+            Case {
+                name: "operator adds cookie and shared caching",
+                origin_cache_control: None,
+                generated_inactive_policy: false,
+                entry_point: EntryPoint::OperatorHeaders(&[
+                    ("set-cookie", "operator=abc"),
+                    ("cache-control", "public, max-age=600"),
+                    ("surrogate-control", "max-age=600"),
+                    ("cdn-cache-control", "max-age=600"),
+                    ("cloudflare-cdn-cache-control", "max-age=600"),
+                ]),
+                expected_cache_control: "private, max-age=0",
+                expected_cookie: "operator=abc",
+            },
+            Case {
+                name: "pseudo directives",
+                origin_cache_control: Some("public, max-age=600, no-storey, not-private"),
+                generated_inactive_policy: false,
+                entry_point: EntryPoint::OperatorHeaders(&[]),
+                expected_cache_control: "private, max-age=0",
+                expected_cookie: "id=abc",
+            },
+            Case {
+                name: "quoted extension",
+                origin_cache_control: Some(r#"public, max-age=600, ext="a,no-store,b""#),
+                generated_inactive_policy: false,
+                entry_point: EntryPoint::OperatorHeaders(&[]),
+                expected_cache_control: "private, max-age=0",
+                expected_cookie: "id=abc",
+            },
+        ];
+        for case in cases {
+            let label = case.name;
+            let operator_adds_cookie = matches!(
+                case.entry_point,
+                EntryPoint::OperatorHeaders(headers)
+                    if headers.iter().any(|(name, _)| *name == "set-cookie")
+            );
+            let mut builder = response_builder();
+            if let Some(policy) = case.origin_cache_control {
+                builder = builder.header(header::CACHE_CONTROL, policy);
+            }
+            if !operator_adds_cookie {
+                for name in EDGE_CACHE_HEADER_NAMES {
+                    builder = builder.header(*name, "max-age=600");
+                }
+            }
+            let mut response = builder
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build response");
+            if case.generated_inactive_policy {
+                apply_inactive_ad_stack_browser_cache_policy(&mut response);
+            }
+            if !operator_adds_cookie {
+                response
+                    .headers_mut()
+                    .insert(header::SET_COOKIE, HeaderValue::from_static("id=abc"));
+            }
+            match case.entry_point {
+                EntryPoint::SetCookiePrivacy => enforce_set_cookie_cache_privacy(&mut response),
+                EntryPoint::OperatorHeaders(headers) => {
+                    apply_response_headers_with_cache_privacy(
+                        &settings_with_response_headers(headers),
+                        &mut response,
+                    );
+                }
+            }
 
-        enforce_set_cookie_cache_privacy(&mut response);
-
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .and_then(|value| value.to_str().ok()),
-            Some("private, max-age=0"),
-            "inactive browser cache policy should yield to cookie privacy"
-        );
-        assert!(
-            response.headers().get("surrogate-control").is_none(),
-            "cookie privacy should strip CDN cache headers"
-        );
-    }
-
-    #[test]
-    fn preserves_identical_origin_private_policy_on_cookie_response() {
-        let mut response = response_builder()
-            .header(header::SET_COOKIE, "id=abc")
-            .header(header::CACHE_CONTROL, "private, max-age=60")
-            .header("surrogate-control", "max-age=600")
-            .body(edgezero_core::body::Body::empty())
-            .expect("should build response");
-
-        enforce_set_cookie_cache_privacy(&mut response);
-
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .and_then(|value| value.to_str().ok()),
-            Some("private, max-age=60"),
-            "origin private policy should remain unchanged"
-        );
-        assert!(
-            response.headers().get("surrogate-control").is_none(),
-            "cookie privacy should still strip CDN cache headers"
-        );
-    }
-
-    #[test]
-    fn downgrades_public_cache_control_on_cookie_response() {
-        let settings = settings_with_response_headers(&[("cache-control", "public, max-age=600")]);
-        let mut response = response_builder()
-            .header(header::SET_COOKIE, "id=abc")
-            .header("surrogate-control", "max-age=600")
-            .header("cdn-cache-control", "max-age=600")
-            .header("cloudflare-cdn-cache-control", "max-age=600")
-            .body(edgezero_core::body::Body::empty())
-            .expect("should build response");
-
-        apply_response_headers_with_cache_privacy(&settings, &mut response);
-
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("private, max-age=0"),
-            "operator public Cache-Control must not override cookie privacy downgrade"
-        );
-        assert!(
-            !response.headers().contains_key("surrogate-control")
-                && !response.headers().contains_key("cdn-cache-control")
-                && !response
+            assert_eq!(
+                response
                     .headers()
-                    .contains_key("cloudflare-cdn-cache-control"),
-            "edge cache headers must be stripped on cookie responses"
-        );
-    }
-
-    #[test]
-    fn downgrades_operator_configured_set_cookie_with_public_cache_headers() {
-        // Operator headers that add Set-Cookie plus shared-cache directives to
-        // a cookieless response must be re-downgraded after they are applied.
-        let settings = settings_with_response_headers(&[
-            ("set-cookie", "operator=abc"),
-            ("cache-control", "public, max-age=600"),
-            ("surrogate-control", "max-age=600"),
-            ("cdn-cache-control", "max-age=600"),
-            ("cloudflare-cdn-cache-control", "max-age=600"),
-        ]);
-        let mut response = response_builder()
-            .body(edgezero_core::body::Body::empty())
-            .expect("should build response");
-
-        apply_response_headers_with_cache_privacy(&settings, &mut response);
-
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("private, max-age=0"),
-            "operator Set-Cookie plus public Cache-Control must be re-downgraded to private"
-        );
-        assert!(
-            !response.headers().contains_key("surrogate-control")
-                && !response.headers().contains_key("cdn-cache-control")
-                && !response
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some(case.expected_cache_control),
+                "{label}: should preserve the effective private policy"
+            );
+            for name in EDGE_CACHE_HEADER_NAMES {
+                assert!(
+                    !response.headers().contains_key(*name),
+                    "{label}: should remove {name}"
+                );
+            }
+            assert_eq!(
+                response
                     .headers()
-                    .contains_key("cloudflare-cdn-cache-control"),
-            "edge cache headers must be stripped when operator headers add Set-Cookie"
-        );
-        assert!(
-            response.headers().contains_key(header::SET_COOKIE),
-            "the operator Set-Cookie itself should still be applied"
-        );
-    }
-
-    #[test]
-    fn cookie_privacy_does_not_treat_pseudo_directives_as_uncacheable() {
-        let settings = settings_with_response_headers(&[]);
-        let mut response = response_builder()
-            .header(header::SET_COOKIE, "id=abc")
-            .header(
-                header::CACHE_CONTROL,
-                "public, max-age=600, no-storey, not-private",
-            )
-            .header("surrogate-control", "max-age=600")
-            .body(edgezero_core::body::Body::empty())
-            .expect("should build response");
-
-        apply_response_headers_with_cache_privacy(&settings, &mut response);
-
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("private, max-age=0"),
-            "pseudo-directives must not prevent the cookie privacy downgrade"
-        );
-        assert!(
-            !response.headers().contains_key("surrogate-control"),
-            "cookie privacy downgrade should still strip edge-cache headers"
-        );
-    }
-
-    #[test]
-    fn cookie_privacy_ignores_quoted_extension_directives() {
-        let settings = settings_with_response_headers(&[]);
-        let mut response = response_builder()
-            .header(header::SET_COOKIE, "id=abc")
-            .header(
-                header::CACHE_CONTROL,
-                "public, max-age=600, ext=\"a,no-store,b\"",
-            )
-            .header("surrogate-control", "max-age=600")
-            .body(edgezero_core::body::Body::empty())
-            .expect("should build response");
-
-        apply_response_headers_with_cache_privacy(&settings, &mut response);
-
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CACHE_CONTROL)
-                .and_then(|value| value.to_str().ok()),
-            Some("private, max-age=0"),
-            "quoted extension text must not prevent the cookie privacy downgrade"
-        );
-        assert!(
-            !response.headers().contains_key("surrogate-control"),
-            "cookie privacy downgrade should strip edge-cache headers"
-        );
+                    .get(header::SET_COOKIE)
+                    .and_then(|v| v.to_str().ok()),
+                Some(case.expected_cookie),
+                "{label}: should preserve the originating cookie"
+            );
+        }
     }
 
     #[test]

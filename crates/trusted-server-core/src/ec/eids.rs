@@ -263,8 +263,8 @@ mod tests {
     }
 
     #[test]
-    fn encode_eids_header_truncates_when_too_large() {
-        let eids: Vec<Eid> = (0..64)
+    fn encode_eids_header_obeys_the_wire_budget() {
+        let large = (0..64)
             .map(|idx| {
                 header_eid(
                     format!("partner-{idx}.example.com"),
@@ -272,26 +272,25 @@ mod tests {
                 )
             })
             .collect();
-
-        let (encoded, truncated) =
-            encode_eids_header(&eids).expect("should build truncated header");
-
-        assert!(truncated, "should report truncation for large payload");
-        assert!(
-            encoded.len() <= MAX_EIDS_HEADER_BYTES,
-            "should cap encoded header bytes"
-        );
-    }
-
-    #[test]
-    fn encode_eids_header_fits_without_truncation() {
-        let eids = vec![header_eid("ssp.example.com".to_owned(), "u1".to_owned())];
-
-        let (encoded, truncated) =
-            encode_eids_header(&eids).expect("should build header without truncation");
-
-        assert!(!truncated, "should not truncate small payload");
-        assert!(!encoded.is_empty(), "should produce non-empty value");
+        for (case, eids, expected) in [
+            (
+                "within budget",
+                vec![header_eid("ssp.example.com".to_owned(), "u1".to_owned())],
+                false,
+            ),
+            ("over budget", large, true),
+        ] {
+            let (encoded, truncated) = encode_eids_header(&eids).expect("should build EID header");
+            assert_eq!(
+                truncated, expected,
+                "{case}: should report only required truncation"
+            );
+            assert!(!encoded.is_empty(), "{case}: should emit a header");
+            assert!(
+                encoded.len() <= MAX_EIDS_HEADER_BYTES,
+                "{case}: should obey byte cap"
+            );
+        }
     }
 
     fn registry_with(source: &str, bidstream: bool) -> PartnerRegistry {
@@ -322,182 +321,130 @@ mod tests {
     }
 
     #[test]
-    fn live_eids_skip_expired_uids_and_keep_eid_fields() {
+    fn live_eids_preserve_shape_of_live_provider_and_legacy_uids() {
         let registry = registry_with("ids.example.com", true);
-        let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1);
-        entry.ids.insert(
-            "ids.example.com".to_owned(),
-            provider_record(&[
-                ("old", Expiry::At(UnixSeconds::new(10))),
-                ("new", Expiry::Never),
-            ]),
-        );
+        for (case, record, uid, atype, inserter) in [
+            (
+                "provider with one expired UID",
+                provider_record(&[
+                    ("old", Expiry::At(UnixSeconds::new(10))),
+                    ("new", Expiry::Never),
+                ]),
+                "new",
+                1,
+                Some("inserter.example.com"),
+            ),
+            ("legacy single UID", KvPartnerId::single("v"), "v", 3, None),
+        ] {
+            let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1);
+            entry.ids.insert("ids.example.com".to_owned(), record);
+            let eids: Vec<_> = entry
+                .live_eids(&registry, &ConsentContext::default(), UnixSeconds::new(20))
+                .map(Eid::from)
+                .collect();
 
-        let eids: Vec<Eid> = entry
-            .live_eids(&registry, &ConsentContext::default(), UnixSeconds::new(20))
-            .map(Eid::from)
-            .collect();
-
-        assert_eq!(eids.len(), 1, "should emit one entry");
-        assert_eq!(
-            eids[0].inserter.as_deref(),
-            Some("inserter.example.com"),
-            "should keep inserter"
-        );
-        let ids: Vec<&str> = eids[0].uids.iter().map(|uid| uid.id.as_str()).collect();
-        assert_eq!(ids, vec!["new"], "should drop expired uid");
+            assert_eq!(eids.len(), 1, "{case}: should emit one EID");
+            assert_eq!(
+                eids[0].inserter.as_deref(),
+                inserter,
+                "{case}: should preserve EID-level fields"
+            );
+            let ids: Vec<_> = eids[0]
+                .uids
+                .iter()
+                .map(|uid| (uid.id.as_str(), uid.atype))
+                .collect();
+            assert_eq!(
+                ids,
+                [(uid, Some(atype))],
+                "{case}: should emit only the live UID with its agent type"
+            );
+        }
     }
 
     #[test]
-    fn live_eids_withhold_a_source_whose_owner_lacks_vendor_consent() {
-        let mut registry = registry_with("ids.example.com", true);
+    fn live_eids_enforce_visibility_and_provider_ownership() {
+        let source = "ids.example.com";
+        let ordinary = registry_with(source, true);
+        let disabled = registry_with(source, false);
+        let mut vendor = registry_with(source, true);
+        let mut owned = registry_with(source, true);
+        let mut regional = registry_with(source, true);
         assert!(
-            registry.mark_provider_owned(
-                "ids.example.com",
-                crate::ec::eid_types::ProviderId::new("example-provider"),
+            vendor.mark_provider_owned(
+                source,
+                ProviderId::new("example-provider"),
                 NonZeroU16::new(9999)
             ),
-            "should mark the source"
+            "vendor grant cases: should mark source owned"
         );
-        let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1);
-        entry.ids.insert(
-            "ids.example.com".to_owned(),
+        assert!(
+            owned.mark_provider_owned(source, ProviderId::new("example-provider"), None),
+            "legacy tracking cases: should mark source owned"
+        );
+        assert!(
+            regional.exclude_where_gdpr_applies(source),
+            "regional cases: should mark GDPR exclusion"
+        );
+        let legacy = KvEntry::minimal(source, "browser-uid", 1);
+        let mut live = KvEntry::minimal(source, "placeholder", 1);
+        live.ids.insert(
+            source.to_owned(),
             provider_record(&[("p-1", Expiry::Never)]),
         );
-        let denied = consent_granting_vendors(vec![1]);
         let granted = consent_granting_vendors(vec![9999]);
+        let denied = consent_granting_vendors(vec![1]);
+        let default = ConsentContext::default();
 
-        assert_eq!(
-            entry
-                .live_eids(&registry, &denied, UnixSeconds::new(0))
-                .count(),
-            0,
-            "should withhold the provider's UIDs without its vendor consent"
-        );
-        assert_eq!(
-            entry
-                .live_eids(&registry, &granted, UnixSeconds::new(0))
-                .count(),
-            1,
-            "should serve the provider's UIDs with its vendor consent"
-        );
-    }
-
-    #[test]
-    fn live_eids_withhold_a_gdpr_excluded_source_for_a_gdpr_visitor() {
-        // Arrange: a stored UID for a source a provider excludes where GDPR
-        // applies, written while the visitor was outside GDPR.
-        let mut registry = registry_with("ids.example.com", true);
-        assert!(
-            registry.exclude_where_gdpr_applies("ids.example.com"),
-            "should mark the source"
-        );
-        let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1);
-        entry.ids.insert(
-            "ids.example.com".to_owned(),
-            provider_record(&[("p-1", Expiry::Never)]),
-        );
-        let gdpr = consent_granting_vendors(vec![1]);
-
-        // Act
-        let under_gdpr = entry
-            .live_eids(&registry, &gdpr, UnixSeconds::new(0))
-            .count();
-        let elsewhere = entry
-            .live_eids(&registry, &ConsentContext::default(), UnixSeconds::new(0))
-            .count();
-
-        // Assert
-        assert_eq!(
-            under_gdpr, 0,
-            "should withhold the excluded source with TCF Purposes 1 and 4 granted"
-        );
-        assert_eq!(elsewhere, 1, "should serve the source outside GDPR");
-    }
-
-    #[test]
-    fn live_eids_expire_legacy_records_only_in_provider_owned_sources() {
-        // Arrange
-        let mut registry = registry_with("ids.example.com", true);
-        let entry = KvEntry::minimal("ids.example.com", "browser-uid", 1);
-        let consent = ConsentContext::default();
-        assert_eq!(
-            entry
-                .live_eids(&registry, &consent, UnixSeconds::new(20))
-                .count(),
-            1,
-            "should retain legacy IDs without providers"
-        );
-        assert!(
-            registry.mark_provider_owned(
-                "ids.example.com",
-                crate::ec::eid_types::ProviderId::new("example-provider"),
-                None
+        for (case, entry, registry, consent, now, count) in [
+            ("wrong vendor grant", &live, &vendor, &denied, 0, 0),
+            ("matching vendor grant", &live, &vendor, &granted, 0, 1),
+            ("region excluded", &live, &regional, &denied, 0, 0),
+            ("outside GDPR", &live, &regional, &default, 0, 1),
+            (
+                "legacy record without owner",
+                &legacy,
+                &ordinary,
+                &default,
+                20,
+                1,
             ),
-            "should mark source"
-        );
-
-        // Act and assert
-        assert_eq!(
-            entry
-                .live_eids(&registry, &consent, UnixSeconds::new(20))
-                .count(),
-            0,
-            "should expire legacy browser records when a provider owns the source"
-        );
+            (
+                "legacy record owned by provider",
+                &legacy,
+                &owned,
+                &default,
+                20,
+                0,
+            ),
+            ("bidstream disabled", &legacy, &disabled, &default, 0, 0),
+        ] {
+            assert_eq!(
+                entry
+                    .live_eids(registry, consent, UnixSeconds::new(now))
+                    .count(),
+                count,
+                "{case}: should emit only eligible EIDs"
+            );
+        }
     }
 
     #[test]
-    fn live_eids_honor_owner_opt_out_until_its_deadline() {
-        // Arrange
-        let mut ec = crate::test_support::tests::create_test_settings().ec;
-        ec.partners = vec![make_test_partner("ids.example.com")];
-        ec.identity_providers = vec![
-            toml::from_str(
-                "id = \"example-provider\"\nkind = \"test\"\nsources = [\"ids.example.com\"]",
-            )
-            .expect("should parse provider"),
-        ];
-        let registry =
-            PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
-        let mut entry = KvEntry::minimal("ids.example.com", "placeholder", 1);
-        entry.ids.insert(
-            "ids.example.com".to_owned(),
-            provider_record(&[("provider-uid", Expiry::Never)]),
-        );
-        entry
-            .opt_outs
-            .insert(ProviderId::new("example-provider"), 20);
-        let consent = ConsentContext::default();
-
-        // Act and assert
-        assert_eq!(
-            entry
-                .live_eids(&registry, &consent, UnixSeconds::new(19))
-                .count(),
-            0,
-            "should withhold stored IDs during an owner opt-out"
-        );
-        assert_eq!(
-            entry
-                .live_eids(&registry, &consent, UnixSeconds::new(20))
-                .count(),
-            1,
-            "should allow live provider IDs at the opt-out expiry boundary"
-        );
-    }
-
-    #[test]
-    fn live_eids_apply_owned_expiry_and_opt_outs_across_sharedid_aliases() {
-        for (owner, stored) in [
-            ("pubcid.org", "sharedid.org"),
-            ("sharedid.org", "pubcid.org"),
+    fn live_eids_apply_provider_opt_out_at_the_deadline_across_aliases() {
+        for (case, owner, stored) in [
+            ("direct source", "ids.example.com", "ids.example.com"),
+            ("pubcid owns legacy alias", "pubcid.org", "sharedid.org"),
+            ("legacy alias owns pubcid", "sharedid.org", "pubcid.org"),
         ] {
             let mut ec = crate::test_support::tests::create_test_settings().ec;
-            ec.partners = vec![
-                make_test_partner("pubcid.org"),
-                make_test_partner("sharedid.org"),
-            ];
+            ec.partners = if owner == stored {
+                vec![make_test_partner(stored)]
+            } else {
+                vec![
+                    make_test_partner("pubcid.org"),
+                    make_test_partner("sharedid.org"),
+                ]
+            };
             ec.identity_providers = vec![
                 toml::from_str(&format!(
                     "id = \"example-provider\"\nkind = \"test\"\nsources = [\"{owner}\"]"
@@ -506,15 +453,17 @@ mod tests {
             ];
             let registry =
                 PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
-            let consent = ConsentContext::default();
+
             let mut entry = KvEntry::minimal(stored, "legacy-browser-uid", 1);
+            let consent = ConsentContext::default();
             assert_eq!(
                 entry
                     .live_eids(&registry, &consent, UnixSeconds::new(19))
                     .count(),
                 0,
-                "should expire legacy alias records when either emitted-source owner is enabled"
+                "{case}: should withhold a legacy UID from an owned source"
             );
+
             entry.ids.insert(
                 stored.to_owned(),
                 provider_record(&[("provider-uid", Expiry::Never)]),
@@ -522,51 +471,15 @@ mod tests {
             entry
                 .opt_outs
                 .insert(ProviderId::new("example-provider"), 20);
-            assert_eq!(
-                entry
-                    .live_eids(&registry, &consent, UnixSeconds::new(19))
-                    .count(),
-                0,
-                "should withhold an alias during remembered opt-out"
-            );
-            assert_eq!(
-                entry
-                    .live_eids(&registry, &consent, UnixSeconds::new(20))
-                    .count(),
-                1,
-                "should restore live provider alias at expiry"
-            );
+            for (now, expected) in [(19, 0), (20, 1)] {
+                assert_eq!(
+                    entry
+                        .live_eids(&registry, &consent, UnixSeconds::new(now))
+                        .count(),
+                    expected,
+                    "{case}/{now}: should withhold live EIDs until the opt-out deadline"
+                );
+            }
         }
-    }
-
-    #[test]
-    fn live_eids_respect_bidstream_flag() {
-        let registry = registry_with("ids.example.com", false);
-        let mut entry = KvEntry::minimal("ids.example.com", "v", 1);
-        entry
-            .ids
-            .insert("ids.example.com".to_owned(), KvPartnerId::single("v"));
-        assert_eq!(
-            entry
-                .live_eids(&registry, &ConsentContext::default(), UnixSeconds::new(0))
-                .count(),
-            0,
-            "should hide non-bidstream source"
-        );
-    }
-
-    #[test]
-    fn live_eids_emit_legacy_single_uid() {
-        let registry = registry_with("ids.example.com", true);
-        let mut entry = KvEntry::minimal("ids.example.com", "v", 1);
-        entry
-            .ids
-            .insert("ids.example.com".to_owned(), KvPartnerId::single("v"));
-        let eids: Vec<Eid> = entry
-            .live_eids(&registry, &ConsentContext::default(), UnixSeconds::new(0))
-            .map(Eid::from)
-            .collect();
-        assert_eq!(eids[0].uids[0].id, "v", "should emit legacy uid");
-        assert_eq!(eids[0].uids[0].atype, Some(3), "should use partner atype");
     }
 }

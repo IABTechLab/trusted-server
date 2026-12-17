@@ -453,58 +453,45 @@ mod tests {
     }
 
     #[test]
-    fn extract_client_ip_parses_cf_connecting_ip() {
-        let ctx = make_ctx_with_header("cf-connecting-ip", "203.0.113.42");
-        let ip = extract_client_ip(&ctx);
-        assert_eq!(
-            ip,
-            Some("203.0.113.42".parse().expect("should parse test IP")),
-            "should parse cf-connecting-ip header"
-        );
+    fn extract_client_ip_parses_only_valid_cf_connecting_ip() {
+        let ip = "203.0.113.42".parse().expect("should parse test IP");
+        for (case, header, expected) in [
+            ("valid", Some("203.0.113.42"), Some(ip)),
+            ("absent", None, None),
+            ("invalid", Some("not-an-ip"), None),
+        ] {
+            let ctx = match header {
+                Some(value) => make_ctx_with_header("cf-connecting-ip", value),
+                None => make_ctx_without_header(),
+            };
+
+            assert_eq!(
+                extract_client_ip(&ctx),
+                expected,
+                "{case}: should report the expected IP"
+            );
+        }
     }
 
     #[test]
-    fn extract_client_ip_returns_none_when_header_absent() {
-        let ctx = make_ctx_without_header();
-        assert!(
-            extract_client_ip(&ctx).is_none(),
-            "should return None when cf-connecting-ip is not set"
-        );
-    }
+    fn build_geo_reports_missing_or_unknown_country_as_absent() {
+        for (case, ctx) in [
+            ("absent", make_ctx_without_header()),
+            ("unknown", make_ctx_with_header("cf-ipcountry", "XX")),
+        ] {
+            let geo = build_geo(&ctx);
 
-    #[test]
-    fn extract_client_ip_returns_none_for_invalid_ip() {
-        let ctx = make_ctx_with_header("cf-connecting-ip", "not-an-ip");
-        assert!(
-            extract_client_ip(&ctx).is_none(),
-            "should return None for an unparseable IP string"
-        );
-    }
-
-    #[test]
-    fn build_geo_returns_country_from_header() {
-        let ctx = make_ctx_with_header("cf-ipcountry", "US");
-        let geo = build_geo(&ctx);
-        assert_eq!(geo.country, "US", "should extract cf-ipcountry");
-    }
-
-    #[test]
-    fn build_geo_treats_xx_as_absent() {
-        let ctx = make_ctx_with_header("cf-ipcountry", "XX");
-        let geo = build_geo(&ctx);
-        assert!(geo.country.is_empty(), "XX should be treated as absent");
-    }
-
-    #[test]
-    fn build_geo_lookup_returns_none_when_country_absent() {
-        let ctx = make_ctx_without_header();
-        let geo = build_geo(&ctx);
-        assert!(
-            geo.lookup(None)
-                .expect("should perform geo lookup")
-                .is_none(),
-            "should return None when no country header"
-        );
+            assert!(
+                geo.country.is_empty(),
+                "{case}: should have no stored country"
+            );
+            assert!(
+                geo.lookup(None)
+                    .expect("should perform geo lookup")
+                    .is_none(),
+                "{case}: should report no location"
+            );
+        }
     }
 
     #[test]
@@ -575,6 +562,13 @@ mod tests {
                 let geo = build_geo(&ctx)
                     .lookup(None)
                     .expect("should project Cloudflare country into Core GeoInfo");
+                if *country == Some("US") {
+                    assert_eq!(
+                        geo,
+                        Some(GeoInfo::country_region("US", None)),
+                        "US: should preserve country without optional geographic detail"
+                    );
+                }
                 if let Some(geo) = &geo {
                     assert_eq!(
                         geo,
@@ -602,20 +596,6 @@ mod tests {
         assert_eq!(
             actual, expected,
             "should retain baseline jurisdiction, auction admission and EC creation policy for Cloudflare countries"
-        );
-    }
-
-    #[test]
-    fn build_geo_country_only_does_not_invent_detail() {
-        let ctx = make_ctx_with_header("cf-ipcountry", "US");
-        let info = build_geo(&ctx)
-            .lookup(None)
-            .expect("should look up geo")
-            .expect("should have country");
-        assert_eq!(
-            info,
-            GeoInfo::country_region("US", None),
-            "should project a country-only US header without inventing optional Geo detail"
         );
     }
 
