@@ -55,7 +55,7 @@ profile; see [native startup](../../guide/native-rc-demo.md#optional-protected-n
 
 Discovery (`/.well-known/trusted-server.json`) keeps answering 500 without
 JWKS. Cloudflare and Spin answer 500 in the same state, and
-`discovery_route_status_parity` requires Axum to match them. A 501 would be a
+`discovery_route_body_is_json_parity` requires Axum to match them. A 501 would be a
 deliberate cross-adapter divergence for no operator gain, since native startup
 already rejects `request_signing.enabled`.
 
@@ -138,7 +138,7 @@ already rejects `request_signing.enabled`.
 | DataDome with a valid `Host`       | Payload unchanged                                    | Existing tests plus a new control                               |
 | DataDome with valid ingress origin | Payload uses the checked host and scheme             | Existing tests                                                  |
 | Fastly, Cloudflare, Spin           | Only the DataDome invalid-`Host` edge case changes   | Adapter test aliases, parity                                    |
-| Discovery on every adapter         | Same status on Axum, Cloudflare and Spin             | `discovery_route_status_parity`                                 |
+| Discovery on every adapter         | Same status on Axum, Cloudflare and Spin             | `discovery_route_body_is_json_parity`                           |
 | `/verify-signature`                | Still the body-limit probe in `native_acceptance.rs` | Existing test                                                   |
 | Secrets never logged               | Unchanged                                            | Log assertions, extended                                        |
 
@@ -162,7 +162,7 @@ already rejects `request_signing.enabled`.
     `Host` and an absolute-form target.
   - The DataDome change reaches every adapter, because all four attach
     `RequestIngress`. The preservation table had said it did not.
-  - A 501 for discovery would break `discovery_route_status_parity`; the
+  - A 501 for discovery would break `discovery_route_body_is_json_parity`; the
     change was dropped (see Startup and serving).
   - `node --test scripts/tests/` fails on Node 24; the job uses a glob.
   - EdgeZero's logger writes to stdout, so the integration environment

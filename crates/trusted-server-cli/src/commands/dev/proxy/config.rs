@@ -470,67 +470,30 @@ mod tests {
     }
 
     #[test]
-    fn forwarder_secret_file_is_accepted_by_cli() {
+    fn forwarder_secret_configuration_validates_content_and_listener() {
         let dir = tempfile::tempdir().expect("should create temporary directory");
-        let path = dir.path().join("token");
-        std::fs::write(&path, "example-forwarder-token-0123456789\n").expect("should write token");
-        let args = parse_args(&[
+        let token = dir.path().join("token");
+        let token_path = token.to_str().expect("should encode token path");
+        let base = [
             "ts",
             "--map",
             "a.example.com=b.example.com",
             "--forwarder-secret-file",
-            path.to_str().expect("should encode path"),
-        ]);
+            token_path,
+        ];
+
+        std::fs::write(&token, "example-forwarder-token-0123456789\n")
+            .expect("should write valid token");
         assert!(
-            resolve(&args).is_ok(),
-            "should load a valid forwarder secret"
+            resolve(&parse_args(&base)).is_ok(),
+            "valid token file: should resolve"
         );
-    }
-
-    #[test]
-    fn forwarder_secret_files_reject_invalid_contents_without_disclosure() {
-        let dir = tempfile::tempdir().expect("should create temporary directory");
-        let path = dir.path().join("token");
-        for raw in [
-            "",
-            "example-short-token-0123456789",
-            "1234567890123456789012345678901",
-            "example-forwarder-token-0123456789 ",
-            " example-forwarder-token-0123456789",
-            "example-forwarder-token-0123456789\n\n",
-            "example-forwarder-token-0123456789\r",
-            "example-forwarder-token-0123456789\nsecond",
-            "example-forwarder-token-0123456789é",
-        ] {
-            std::fs::write(&path, raw).expect("should write invalid token");
-            let args = parse_args(&[
-                "ts",
-                "--map",
-                "a.example.com=b.example.com",
-                "--forwarder-secret-file",
-                path.to_str().expect("should encode path"),
-            ]);
-            let error = resolve(&args).expect_err("should reject invalid token");
-            if !raw.is_empty() {
-                assert!(
-                    !format!("{error:?}").contains(raw),
-                    "should redact invalid token"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn non_loopback_rejects_forwarder_secret_file() {
-        let dir = tempfile::tempdir().expect("should create temporary directory");
-        let path = dir.path().join("token");
-        std::fs::write(&path, "example-forwarder-token-0123456789").expect("should write token");
         let args = parse_args(&[
             "ts",
             "--map",
             "a.example.com=b.example.com",
             "--forwarder-secret-file",
-            path.to_str().expect("should encode path"),
+            token_path,
             "--listen",
             "0.0.0.0:18080",
             "--allow-non-loopback",
@@ -541,12 +504,8 @@ mod tests {
                 error.current_context(),
                 ConfigError::ForwarderSecretNonLoopback
             ),
-            "should reject credential injection before reading the file"
+            "non-loopback: should reject credential injection before reading the file"
         );
-    }
-
-    #[test]
-    fn forwarder_credentials_are_optional_and_accept_exactly_32_bytes() {
         let args = parse_args(&["ts", "--map", "a.example.com=b.example.com"]);
         assert!(
             resolve(&args)
@@ -558,6 +517,50 @@ mod tests {
         assert!(
             ForwarderSecret::parse(b"12345678901234567890123456789012").is_ok(),
             "should accept the minimum token length"
+        );
+
+        for (case, raw) in [
+            ("empty", ""),
+            ("short token", "example-short-token-0123456789"),
+            ("31 bytes", "1234567890123456789012345678901"),
+            ("trailing space", "example-forwarder-token-0123456789 "),
+            ("leading space", " example-forwarder-token-0123456789"),
+            ("two newlines", "example-forwarder-token-0123456789\n\n"),
+            ("bare CR", "example-forwarder-token-0123456789\r"),
+            ("second line", "example-forwarder-token-0123456789\nsecond"),
+            ("non-ASCII", "example-forwarder-token-0123456789é"),
+        ] {
+            std::fs::write(&token, raw).expect("should write invalid token");
+            let error = resolve(&parse_args(&base)).expect_err("should reject invalid token");
+            if !raw.is_empty() {
+                assert!(
+                    !format!("{error:?}").contains(raw),
+                    "{case}: should redact invalid token"
+                );
+            }
+        }
+
+        let path = dir.path().join("missing");
+        let args = parse_args(&[
+            "ts",
+            "--map",
+            "a.example.com=b.example.com",
+            "--forwarder-secret-file",
+            path.to_str().expect("should encode path"),
+        ]);
+        let error = resolve(&args).expect_err("should reject missing token file");
+        assert!(
+            matches!(
+                error.current_context(),
+                ConfigError::ForwarderSecretFile { .. }
+            ),
+            "should report file error"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(path.to_str().expect("should encode missing token path")),
+            "should identify the unreadable token file without disclosing token contents"
         );
     }
 
@@ -587,45 +590,6 @@ mod tests {
     }
 
     #[test]
-    fn forwarder_secret_file_read_failure_reports_path() {
-        let dir = tempfile::tempdir().expect("should create temporary directory");
-        let path = dir.path().join("missing");
-        let args = parse_args(&[
-            "ts",
-            "--map",
-            "a.example.com=b.example.com",
-            "--forwarder-secret-file",
-            path.to_str().expect("should encode path"),
-        ]);
-        let error = resolve(&args).expect_err("should reject missing token file");
-        assert!(
-            matches!(
-                error.current_context(),
-                ConfigError::ForwarderSecretFile { .. }
-            ),
-            "should report file error"
-        );
-        assert!(
-            error
-                .to_string()
-                .contains(path.to_str().expect("should encode missing token path")),
-            "should identify the unreadable token file without disclosing token contents"
-        );
-    }
-
-    #[test]
-    fn clap_parses_rewrite_host_as_a_bool() {
-        assert!(
-            !parse_args(&["ts", "--from", "a.example.com", "--to", "b.example.com"]).rewrite_host,
-            "absent --rewrite-host is false"
-        );
-        assert!(
-            parse_args(&["ts", "--rewrite-host"]).rewrite_host,
-            "present --rewrite-host is true"
-        );
-    }
-
-    #[test]
     fn clap_applies_the_real_listen_default() {
         let args = parse_args(&["ts", "--rewrite-host"]);
         assert_eq!(
@@ -636,79 +600,81 @@ mod tests {
     }
 
     #[test]
-    fn single_rule_from_to_keeps_from_host_by_default() {
-        let args = parse_args(&[
-            "ts",
-            "--from",
-            "www.example-publisher.com",
-            "--to",
-            "to.edgecompute.app",
-        ]);
-        let cfg = resolve(&args).expect("should resolve");
-        let rule = cfg
-            .rules
-            .first_match("www.example-publisher.com")
-            .expect("rule present");
-        assert_eq!(
-            rewrite_for(rule).host_header,
-            HeaderValue::from_static("www.example-publisher.com"),
-            "default preserves FROM host"
-        );
-        assert_eq!(rule.to.host(), "to.edgecompute.app");
-    }
-
-    #[test]
-    fn rewrite_host_uses_to() {
-        let args = parse_args(&[
-            "ts",
-            "--map",
-            "www.example-publisher.com=to.edgecompute.app",
-            "--rewrite-host",
-        ]);
-        let cfg = resolve(&args).expect("should resolve");
-        assert_eq!(
-            rewrite_for(
-                cfg.rules
-                    .first_match("www.example-publisher.com")
-                    .expect("rule")
-            )
-            .host_header,
-            HeaderValue::from_static("to.edgecompute.app"),
-            "--rewrite-host sends Host: TO"
-        );
+    fn resolved_rule_uses_from_unless_host_rewrite_is_requested() {
+        let from = "www.example-publisher.com";
+        for (case, argv, expected) in [
+            (
+                "single rule",
+                &["ts", "--from", from, "--to", "to.edgecompute.app"][..],
+                from,
+            ),
+            (
+                "mapped rewrite",
+                &[
+                    "ts",
+                    "--map",
+                    "www.example-publisher.com=to.edgecompute.app",
+                    "--rewrite-host",
+                ],
+                "to.edgecompute.app",
+            ),
+        ] {
+            let config = resolve(&parse_args(argv)).expect("should resolve");
+            let rule = config
+                .rules
+                .first_match(from)
+                .expect("should build the configured rule");
+            assert_eq!(
+                rewrite_for(rule).host_header,
+                expected,
+                "{case}: should select the appropriate Host"
+            );
+            assert_eq!(
+                rule.to.host(),
+                "to.edgecompute.app",
+                "{case}: should preserve the TO authority"
+            );
+        }
     }
 
     #[test]
     fn resolve_pins_host_to_ip() {
-        let args = parse_args(&[
-            "ts",
-            "--map",
-            "www.example-publisher.com=ts.edgecompute.app",
-            "--resolve",
-            "TS.EdgeCompute.app:192.0.2.10", // Mixed case to confirm the host key is lowercased.
-        ]);
-        let cfg = resolve(&args).expect("should resolve");
-        assert_eq!(
-            cfg.resolve.get("ts.edgecompute.app"),
-            Some(&"192.0.2.10".parse().expect("should parse ipv4")),
-            "--resolve pins the lowercased host to the address"
-        );
-    }
-
-    #[test]
-    fn resolve_accepts_ipv6_target() {
+        for (case, mapping, pin, host, ip) in [
+            (
+                "mixed case IPv4",
+                "www.example-publisher.com=ts.edgecompute.app",
+                "TS.EdgeCompute.app:192.0.2.10",
+                "ts.edgecompute.app",
+                "192.0.2.10",
+            ),
+            (
+                "IPv6",
+                "a.example.com=b.edgecompute.app",
+                "b.edgecompute.app:::1",
+                "b.edgecompute.app",
+                "::1",
+            ),
+        ] {
+            let args = parse_args(&["ts", "--map", mapping, "--resolve", pin]);
+            let config = resolve(&args).expect("should resolve");
+            let expected = ip.parse().expect("should parse fixture IP");
+            assert_eq!(
+                config.resolve.get(host),
+                Some(&expected),
+                "{case}: should pin the complete IP to the normalized host"
+            );
+        }
         let args = parse_args(&[
             "ts",
             "--map",
             "a.example.com=b.edgecompute.app",
             "--resolve",
-            "b.edgecompute.app:::1", // Split-on-first-colon must keep the colon-bearing IPv6 address intact.
+            "b.edgecompute.app:not-an-ip",
         ]);
-        let cfg = resolve(&args).expect("should resolve");
-        assert_eq!(
-            cfg.resolve.get("b.edgecompute.app"),
-            Some(&"::1".parse().expect("should parse ipv6")),
-            "IPv6 --resolve target is parsed whole"
+        let error = resolve(&args).expect_err("should reject non-IP pin");
+        assert!(
+            matches!(error.current_context(), ConfigError::Resolve { .. }),
+            "non-IP: should report a Resolve error"
         );
     }
 
@@ -731,25 +697,15 @@ mod tests {
     }
 
     #[test]
-    fn resolve_rejects_malformed_value() {
-        let args = parse_args(&[
-            "ts",
-            "--map",
-            "a.example.com=b.edgecompute.app",
-            "--resolve",
-            "b.edgecompute.app:not-an-ip",
-        ]);
-        let err = resolve(&args).expect_err("a non-IP --resolve target should error");
-        assert!(
-            matches!(err.current_context(), ConfigError::Resolve { .. }),
-            "should be a Resolve error for a non-IP target"
-        );
-    }
-
-    #[test]
     fn map_value_must_be_from_equals_to() {
         let args = parse_args(&["ts", "--map", "not-a-map"]);
         assert!(resolve(&args).is_err(), "malformed --map errors");
+        let args = parse_args(&["ts", "--map", "bad\"host=to.edgecompute.app"]);
+        let error = resolve(&args).expect_err("should reject malformed FROM");
+        assert!(
+            matches!(error.current_context(), ConfigError::InvalidFrom { .. }),
+            "invalid FROM: should report host validation error"
+        );
     }
 
     #[test]
@@ -788,17 +744,6 @@ mod tests {
         assert!(
             resolve(&args).is_ok(),
             "non-loopback without --basic-auth is allowed"
-        );
-    }
-
-    #[test]
-    fn invalid_from_host_is_rejected() {
-        // A FROM with characters that would break the PAC JS / Host header.
-        let args = parse_args(&["ts", "--map", "bad\"host=to.edgecompute.app"]);
-        let err = resolve(&args).expect_err("a malformed FROM host should error");
-        assert!(
-            matches!(err.current_context(), ConfigError::InvalidFrom { .. }),
-            "should be InvalidFrom for a hostname with invalid characters"
         );
     }
 
