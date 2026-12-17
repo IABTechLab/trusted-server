@@ -851,38 +851,44 @@ mod tests {
     }
 
     #[test]
-    fn mtls_auction_provider_fails_startup() {
-        let mut settings = aps_profile_settings();
-        let (id, provider) = trusted_server_core::test_support::fixtures::mtls_auction_provider();
-        settings.auction.providers.insert(id, provider);
+    fn unsupported_providers_fail_startup() {
+        for (case, use_mtls, diagnostic) in [
+            (
+                "mTLS auction provider",
+                true,
+                &[
+                    "example-mtls",
+                    "Cloudflare adapter cannot present client certificates",
+                ][..],
+            ),
+            (
+                "identity provider",
+                false,
+                &["example-provider", "Cloudflare"],
+            ),
+        ] {
+            let mut settings = aps_profile_settings();
+            if use_mtls {
+                let (id, provider) =
+                    trusted_server_core::test_support::fixtures::mtls_auction_provider();
+                settings.auction.providers.insert(id, provider);
+            } else {
+                settings.ec.identity_providers =
+                    vec![trusted_server_core::test_support::fixtures::enabled_identity_provider()];
+            }
 
-        let Err(error) = build_state_with_settings(settings) else {
-            panic!("should refuse to start with an mtls auction provider");
-        };
+            let Err(error) = build_state_with_settings(settings) else {
+                panic!("{case}: should reject unsupported provider at startup");
+            };
 
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("example-mtls")
-                && message.contains("Cloudflare adapter cannot present client certificates"),
-            "should name the provider and the adapter: {message}"
-        );
-    }
-
-    #[test]
-    fn enabled_identity_provider_fails_startup() {
-        let mut settings = aps_profile_settings();
-        settings.ec.identity_providers =
-            vec![trusted_server_core::test_support::fixtures::enabled_identity_provider()];
-
-        let Err(error) = build_state_with_settings(settings) else {
-            panic!("should refuse to start with an enabled identity provider");
-        };
-
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("example-provider") && message.contains("Cloudflare"),
-            "should name the provider and the adapter: {message}"
-        );
+            let message = format!("{error:?}");
+            for expected in diagnostic {
+                assert!(
+                    message.contains(expected),
+                    "{case}: should report {expected}: {message}"
+                );
+            }
+        }
     }
 
     fn aps_profile_settings() -> Settings {
@@ -935,17 +941,87 @@ mod tests {
     }
 
     #[test]
-    fn cloudflare_config_prefers_manifest_default_key() {
-        let value = serde_json::json!({
-            LEGACY_CONFIG_BLOB_KEY: "legacy-envelope",
-            CONFIG_BLOB_KEY: "manifest-envelope",
-        });
+    fn cloudflare_config_selects_the_envelope_by_key_precedence() {
+        for (case, value, expected) in [
+            (
+                "both keys",
+                serde_json::json!({
+                    LEGACY_CONFIG_BLOB_KEY: "legacy-envelope",
+                    CONFIG_BLOB_KEY: "manifest-envelope",
+                }),
+                "manifest-envelope",
+            ),
+            (
+                "legacy only",
+                serde_json::json!({ LEGACY_CONFIG_BLOB_KEY: "legacy-envelope" }),
+                "legacy-envelope",
+            ),
+            (
+                "blank primary",
+                serde_json::json!({
+                    CONFIG_BLOB_KEY: "",
+                    LEGACY_CONFIG_BLOB_KEY: "legacy-envelope",
+                }),
+                "legacy-envelope",
+            ),
+        ] {
+            assert_eq!(
+                cloudflare_config_envelope(&value),
+                Ok(expected),
+                "{case}: should load the expected envelope"
+            );
+        }
 
-        assert_eq!(
-            cloudflare_config_envelope(&value),
-            Ok("manifest-envelope"),
-            "manifest-derived key should take precedence"
-        );
+        for (case, value, expected, diagnostic) in [
+            (
+                "missing keys",
+                serde_json::json!({}),
+                CloudflareConfigEnvelopeError::Missing {
+                    primary_key: CONFIG_BLOB_KEY,
+                    legacy_key: LEGACY_CONFIG_BLOB_KEY,
+                },
+                Some(format!(
+                    "Cloudflare TRUSTED_SERVER_CONFIG has no `{CONFIG_BLOB_KEY}` or legacy `{LEGACY_CONFIG_BLOB_KEY}` property"
+                )),
+            ),
+            (
+                "malformed primary beside valid legacy",
+                serde_json::json!({
+                    LEGACY_CONFIG_BLOB_KEY: "legacy-envelope",
+                    CONFIG_BLOB_KEY: true,
+                }),
+                CloudflareConfigEnvelopeError::NonString {
+                    key: CONFIG_BLOB_KEY,
+                },
+                None,
+            ),
+            (
+                "malformed legacy",
+                serde_json::json!({ LEGACY_CONFIG_BLOB_KEY: false }),
+                CloudflareConfigEnvelopeError::NonString {
+                    key: LEGACY_CONFIG_BLOB_KEY,
+                },
+                Some(
+                    "Cloudflare TRUSTED_SERVER_CONFIG value at `app_config` must be a string"
+                        .to_owned(),
+                ),
+            ),
+        ] {
+            let Err(error) = cloudflare_config_envelope(&value) else {
+                panic!("{case}: should reject malformed configuration");
+            };
+            assert_eq!(
+                error, expected,
+                "{case}: should report the matching configuration error"
+            );
+            if let Some(diagnostic) = diagnostic {
+                assert_eq!(
+                    error.to_string(),
+                    diagnostic,
+                    "{case}: should report the affected keys"
+                );
+            }
+        }
     }
 
     #[test]
@@ -999,96 +1075,10 @@ mod tests {
             "should register both configured providers"
         );
     }
-
-    #[test]
-    fn cloudflare_config_accepts_legacy_app_config_key() {
-        let value = serde_json::json!({ LEGACY_CONFIG_BLOB_KEY: "legacy-envelope" });
-
-        assert_eq!(
-            cloudflare_config_envelope(&value),
-            Ok("legacy-envelope"),
-            "legacy app_config key should remain compatible"
-        );
-    }
-
-    #[test]
-    fn cloudflare_config_treats_blank_primary_as_absent() {
-        let value = serde_json::json!({
-            CONFIG_BLOB_KEY: "",
-            LEGACY_CONFIG_BLOB_KEY: "legacy-envelope",
-        });
-
-        assert_eq!(
-            cloudflare_config_envelope(&value),
-            Ok("legacy-envelope"),
-            "blank primary should not shadow a populated legacy property"
-        );
-    }
-
-    #[test]
-    fn cloudflare_config_reports_missing_keys() {
-        let value = serde_json::json!({});
-
-        let error = cloudflare_config_envelope(&value)
-            .expect_err("should reject config without either accepted property");
-
-        assert_eq!(
-            error,
-            CloudflareConfigEnvelopeError::Missing {
-                primary_key: CONFIG_BLOB_KEY,
-                legacy_key: LEGACY_CONFIG_BLOB_KEY,
-            },
-            "missing config should name both accepted keys"
-        );
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "Cloudflare TRUSTED_SERVER_CONFIG has no `{CONFIG_BLOB_KEY}` or legacy `{LEGACY_CONFIG_BLOB_KEY}` property"
-            ),
-            "missing config should report absent properties, not invalid types"
-        );
-    }
-
-    #[test]
-    fn cloudflare_config_does_not_mask_malformed_manifest_value() {
-        let value = serde_json::json!({
-            LEGACY_CONFIG_BLOB_KEY: "legacy-envelope",
-            CONFIG_BLOB_KEY: true,
-        });
-
-        assert_eq!(
-            cloudflare_config_envelope(&value),
-            Err(CloudflareConfigEnvelopeError::NonString {
-                key: CONFIG_BLOB_KEY,
-            }),
-            "malformed manifest-derived value should not fall back"
-        );
-    }
-
-    #[test]
-    fn cloudflare_config_reports_malformed_legacy_value() {
-        let value = serde_json::json!({ LEGACY_CONFIG_BLOB_KEY: false });
-        let error = cloudflare_config_envelope(&value)
-            .expect_err("should reject a malformed legacy config value");
-
-        assert_eq!(
-            error,
-            CloudflareConfigEnvelopeError::NonString {
-                key: LEGACY_CONFIG_BLOB_KEY,
-            },
-            "malformed legacy value should name the legacy key"
-        );
-        assert_eq!(
-            error.to_string(),
-            "Cloudflare TRUSTED_SERVER_CONFIG value at `app_config` must be a string",
-            "configuration error should name the malformed legacy key"
-        );
-    }
 }
 #[cfg(test)]
 mod trace_dispatch_tests {
     use super::*;
-    use futures::executor::block_on;
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::settings::TrustedClientIpConfig;
     use trusted_server_core::trace::TraceTerminalResponse;
@@ -1124,8 +1114,8 @@ mod trace_dispatch_tests {
             .expect("should build adapter routes")
     }
 
-    #[test]
-    fn trace_dispatch_reserves_all_methods_before_ordinary_lifecycle() {
+    #[tokio::test]
+    async fn trace_dispatch_reserves_all_methods_before_ordinary_lifecycle() {
         let router = router(true);
         for (method, path, status) in [
             (Method::GET, "/_ts/trace/state", StatusCode::OK),
@@ -1151,8 +1141,10 @@ mod trace_dispatch_tests {
                 .uri(format!("https://publisher.example.com{path}"))
                 .body(edgezero_core::body::Body::empty())
                 .expect("should build trace request");
-            let response =
-                block_on(router.oneshot(request)).expect("should return local trace policy");
+            let response = router
+                .oneshot(request)
+                .await
+                .expect("should return local trace policy");
             assert_eq!(response.status(), status, "should bypass ordinary dispatch");
             assert!(
                 response
@@ -1177,15 +1169,15 @@ mod trace_dispatch_tests {
                 );
             }
         }
-        let response = block_on(
-            self::router(false).oneshot(
+        let response = self::router(false)
+            .oneshot(
                 edgezero_core::http::request_builder()
                     .uri("/_ts/trace/state")
                     .body(edgezero_core::body::Body::empty())
                     .expect("should build disabled request"),
-            ),
-        )
-        .expect("should reserve disabled namespace");
+            )
+            .await
+            .expect("should reserve disabled namespace");
         assert_eq!(
             response.status(),
             StatusCode::NOT_FOUND,
@@ -1200,8 +1192,8 @@ mod trace_dispatch_tests {
         );
     }
 
-    #[test]
-    fn trace_setup_honors_authenticated_client_ip_and_preserves_runtime_fallback() {
+    #[tokio::test]
+    async fn trace_setup_honors_authenticated_client_ip_and_preserves_runtime_fallback() {
         for (ip_header, auth_header) in [
             ("x-example-client-ip", "x-example-client-auth"),
             ("fastly-client-ip", "x-example-client-auth"),
@@ -1296,8 +1288,10 @@ mod trace_dispatch_tests {
                 request
                     .headers_mut()
                     .insert("cf-ipcountry", HeaderValue::from_static("EX"));
-                let response =
-                    block_on(router.oneshot(request)).expect("should render trace setup");
+                let response = router
+                    .oneshot(request)
+                    .await
+                    .expect("should render trace setup");
                 assert_eq!(
                     response.status(),
                     StatusCode::OK,
@@ -1330,65 +1324,63 @@ mod trace_dispatch_tests {
 mod startup_contract_tests {
     use super::*;
 
-    #[test]
-    fn startup_failure_matrix_preserves_liveness_without_disclosure() {
-        futures::executor::block_on(async {
-            let router = startup_error_router();
-            for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
-                for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
-                    let response = router
-                        .clone()
-                        .oneshot(
-                            edgezero_core::http::request_builder()
-                                .method(method)
-                                .uri(path)
-                                .body(edgezero_core::body::Body::empty())
-                                .expect("should construct startup request"),
-                        )
-                        .await
-                        .expect("should serve startup response");
-                    let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
-                    assert_eq!(
-                        response.status().as_u16(),
-                        if live { 200 } else { 503 },
-                        "should classify {method} {path}"
-                    );
-                    assert_eq!(
-                        response.headers()["cache-control"],
-                        "no-store",
-                        "should prevent startup caching"
-                    );
-                    assert_eq!(
-                        response.headers()["content-type"],
-                        if live {
-                            "text/plain"
-                        } else {
-                            "text/plain; charset=utf-8"
-                        },
-                        "should preserve startup content type"
-                    );
-                    for name in ["set-cookie", "www-authenticate", "retry-after"] {
-                        assert!(!response.headers().contains_key(name), "should omit {name}");
-                    }
-                    let body = response
-                        .into_body()
-                        .into_bytes()
-                        .expect("should read startup body");
-                    let expected: &[u8] = if method == "HEAD" {
-                        b""
-                    } else if live {
-                        b"ok"
+    #[tokio::test]
+    async fn startup_failure_matrix_preserves_liveness_without_disclosure() {
+        let router = startup_error_router();
+        for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
+            for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
+                let response = router
+                    .clone()
+                    .oneshot(
+                        edgezero_core::http::request_builder()
+                            .method(method)
+                            .uri(path)
+                            .body(edgezero_core::body::Body::empty())
+                            .expect("should construct startup request"),
+                    )
+                    .await
+                    .expect("should serve startup response");
+                let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
+                assert_eq!(
+                    response.status().as_u16(),
+                    if live { 200 } else { 503 },
+                    "should classify {method} {path}"
+                );
+                assert_eq!(
+                    response.headers()["cache-control"],
+                    "no-store",
+                    "should prevent startup caching"
+                );
+                assert_eq!(
+                    response.headers()["content-type"],
+                    if live {
+                        "text/plain"
                     } else {
-                        b"Service Unavailable\n"
-                    };
-                    assert_eq!(
-                        body.as_ref(),
-                        expected,
-                        "should emit exact safe body for {method} {path}"
-                    );
+                        "text/plain; charset=utf-8"
+                    },
+                    "should preserve startup content type"
+                );
+                for name in ["set-cookie", "www-authenticate", "retry-after"] {
+                    assert!(!response.headers().contains_key(name), "should omit {name}");
                 }
+                let body = response
+                    .into_body()
+                    .into_bytes()
+                    .expect("should read startup body");
+                let expected: &[u8] = if method == "HEAD" {
+                    b""
+                } else if live {
+                    b"ok"
+                } else {
+                    b"Service Unavailable\n"
+                };
+                assert_eq!(
+                    body.as_ref(),
+                    expected,
+                    "should emit exact safe body for {method} {path}"
+                );
             }
-        });
+        }
     }
 }
 
@@ -1397,13 +1389,12 @@ mod country_only_us_tests {
     use super::*;
     use edgezero_core::http::request_builder;
     use edgezero_core::params::PathParams;
-    use futures::executor::block_on;
     use trusted_server_core::consent::jurisdiction::Jurisdiction;
     use trusted_server_core::platform::HttpClient;
     use trusted_server_core::test_support::scripted_client::ScriptedHttpClient;
 
-    #[test]
-    fn country_only_us_ec_requires_consent() {
+    #[tokio::test]
+    async fn country_only_us_ec_requires_consent() {
         let settings = Settings::from_toml(
             r#"
                 [[handlers]]
@@ -1444,7 +1435,8 @@ mod country_only_us_tests {
                 allowed,
                 "should require a US consent signal for cookie {cookie:?}"
             );
-            block_on(ec.generate_if_needed(&settings, None))
+            ec.generate_if_needed(&settings, None)
+                .await
                 .expect("should evaluate EC generation");
             assert_eq!(
                 ec.ec_value().is_some(),

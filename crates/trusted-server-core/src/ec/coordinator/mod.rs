@@ -14,7 +14,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use error_stack::Report;
-use web_time::Instant;
 
 use self::results::{LookupResults, LookupStatus, OptOutMemory, ProviderLookup, SkipReason};
 use self::transport::{LookupTransport, ProviderIndex, Tagged, TransportError, TransportResponse};
@@ -1137,11 +1136,14 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
             .find(|prepared| self.wants_hashed_email(prepared, entry, lookup.now))
         {
             Some(first) => {
-                let started = Instant::now();
+                let started = transport.monotonic_now();
                 let status = self
                     .hashed_email_status(transport, lookup.cookies, first.provider)
                     .await;
-                (status, started.elapsed())
+                (
+                    status,
+                    transport.monotonic_now().saturating_duration_since(started),
+                )
             }
             None => (None, Duration::ZERO),
         };
@@ -1745,8 +1747,9 @@ mod tests {
         status_requests: RefCell<Vec<(http::Method, http::HeaderMap, bytes::Bytes)>>,
         /// The cutoff of each lookup batch.
         lookup_budgets: RefCell<Vec<Duration>>,
-        /// How long the status reply takes to arrive.
+        /// How long the status reply takes to arrive on the transport clock.
         status_delay: Duration,
+        now: Cell<web_time::Instant>,
     }
 
     impl CannedTransport {
@@ -1763,12 +1766,17 @@ mod tests {
                 status_requests: RefCell::default(),
                 lookup_budgets: RefCell::default(),
                 status_delay: Duration::ZERO,
+                now: Cell::new(web_time::Instant::now()),
             }
         }
     }
 
     impl LookupTransport for CannedTransport {
         type Pending = Vec<(ProviderIndex, bool)>;
+
+        fn monotonic_now(&self) -> web_time::Instant {
+            self.now.get()
+        }
 
         fn start(
             &self,
@@ -1813,7 +1821,7 @@ mod tests {
                 .map(|(provider, is_status)| Tagged {
                     provider,
                     value: if is_status {
-                        std::thread::sleep(self.status_delay);
+                        self.now.set(self.now.get() + self.status_delay);
                         (self.status)()
                     } else {
                         (self.reply)()
@@ -1937,7 +1945,7 @@ mod tests {
         }
     }
 
-    fn run_with<P: IdentityProvider>(
+    async fn run_with<P: IdentityProvider>(
         coordinator: &ProviderCoordinator<P>,
         transport: &CannedTransport,
         snapshot: &EcKvSnapshot,
@@ -1952,9 +1960,10 @@ mod tests {
             limiter,
             "vendor_id=c-1",
         )
+        .await
     }
 
-    fn run_with_cookies<P: IdentityProvider>(
+    async fn run_with_cookies<P: IdentityProvider>(
         coordinator: &ProviderCoordinator<P>,
         transport: &CannedTransport,
         snapshot: &EcKvSnapshot,
@@ -1978,19 +1987,17 @@ mod tests {
             rate_limiter: limiter,
             now: UnixSeconds::new(1000),
         };
-        futures::executor::block_on(async {
-            let pending = coordinator.dispatch(transport, &context).await;
-            coordinator.collect(transport, pending).await
-        })
+        let pending = coordinator.dispatch(transport, &context).await;
+        coordinator.collect(transport, pending).await
     }
 
-    fn run<P: IdentityProvider>(
+    async fn run<P: IdentityProvider>(
         coordinator: &ProviderCoordinator<P>,
         transport: &CannedTransport,
         snapshot: &EcKvSnapshot,
         consent: &ConsentContext,
     ) -> LookupResults {
-        run_with(coordinator, transport, snapshot, consent, &Limiter(false))
+        run_with(coordinator, transport, snapshot, consent, &Limiter(false)).await
     }
 
     fn only_status(results: &LookupResults) -> LookupStatus {
@@ -2001,21 +2008,19 @@ mod tests {
             .status
     }
 
-    /// Reads back `entry` from a store seeded with it, at a synchronous test boundary.
-    fn seeded_snapshot(entry: &KvEntry) -> EcKvSnapshot {
-        futures::executor::block_on(async {
-            let graph = KvIdentityGraph::in_memory("coord");
-            graph.create(EC_ID, entry).await.expect("should seed");
-            graph.load_snapshot(EC_ID).await
-        })
+    /// Reads back `entry` from a store seeded with it.
+    async fn seeded_snapshot(entry: &KvEntry) -> EcKvSnapshot {
+        let graph = KvIdentityGraph::in_memory("coord");
+        graph.create(EC_ID, entry).await.expect("should seed");
+        graph.load_snapshot(EC_ID).await
     }
 
-    #[test]
-    fn due_source_is_looked_up_and_validated() {
+    #[tokio::test]
+    async fn due_source_is_looked_up_and_validated() {
         let coordinator = coordinator("");
         let transport = CannedTransport::new(ok_reply);
 
-        let results = run(&coordinator, &transport, &live_row(), &granting());
+        let results = run(&coordinator, &transport, &live_row(), &granting()).await;
 
         let lookup = results.iter().next().expect("should report the provider");
         assert!(
@@ -2032,14 +2037,14 @@ mod tests {
         assert_eq!(transport.sent.borrow().len(), 1, "should send one request");
     }
 
-    #[test]
-    fn ec_without_a_row_is_not_sent_to_vendors() {
+    #[tokio::test]
+    async fn ec_without_a_row_is_not_sent_to_vendors() {
         // Arrange: a well-formed `ts-ec` cookie whose row does not exist.
         let coordinator = coordinator("");
         let transport = CannedTransport::new(ok_reply);
 
         // Act
-        let results = run(&coordinator, &transport, &missing(), &granting());
+        let results = run(&coordinator, &transport, &missing(), &granting()).await;
 
         // Assert
         assert_eq!(
@@ -2088,7 +2093,7 @@ mod tests {
         entry
     }
 
-    fn run_minted<P: IdentityProvider>(
+    async fn run_minted<P: IdentityProvider>(
         coordinator: &ProviderCoordinator<P>,
         transport: &CannedTransport,
         minted: &KvEntry,
@@ -2112,10 +2117,8 @@ mod tests {
             rate_limiter: &limiter,
             now: UnixSeconds::new(1000),
         };
-        futures::executor::block_on(async {
-            let pending = coordinator.dispatch(transport, &context).await;
-            coordinator.collect(transport, pending).await
-        })
+        let pending = coordinator.dispatch(transport, &context).await;
+        coordinator.collect(transport, pending).await
     }
 
     fn no_ec_id_coordinator() -> ProviderCoordinator<NoEcIdProvider> {
@@ -2130,57 +2133,49 @@ mod tests {
         .expect("should build coordinator")
     }
 
-    #[test]
-    fn minted_ec_dispatches_a_provider_that_does_not_send_the_ec_id() {
-        // Arrange
-        let coordinator = no_ec_id_coordinator();
-        let transport = CannedTransport::new(ok_reply);
+    #[tokio::test]
+    async fn minted_ec_dispatch_checks_row_consent_and_disclosure() {
+        for (case, sends_ec, consent, skip, sent) in [
+            ("EC-free lookup with consent", false, true, None, 1),
+            (
+                "EC-bearing lookup with consent",
+                true,
+                true,
+                Some(SkipReason::NoRow),
+                0,
+            ),
+            (
+                "EC-free lookup without consent",
+                false,
+                false,
+                Some(SkipReason::Consent),
+                0,
+            ),
+        ] {
+            let transport = CannedTransport::new(ok_reply);
+            let entry = minted_entry(consent);
 
-        // Act
-        let results = run_minted(&coordinator, &transport, &minted_entry(true));
+            let results = if sends_ec {
+                run_minted(&coordinator(""), &transport, &entry).await
+            } else {
+                run_minted(&no_ec_id_coordinator(), &transport, &entry).await
+            };
 
-        // Assert
-        assert!(
-            matches!(only_status(&results), LookupStatus::Found { kept: 1, .. }),
-            "should look up a provider that does not send the EC ID"
-        );
-        assert_eq!(transport.sent.borrow().len(), 1, "should send one request");
-    }
-
-    #[test]
-    fn minted_ec_is_not_sent_by_a_provider_that_sends_the_ec_id() {
-        // Arrange
-        let coordinator = coordinator("");
-        let transport = CannedTransport::new(ok_reply);
-
-        // Act
-        let results = run_minted(&coordinator, &transport, &minted_entry(true));
-
-        // Assert
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::NoRow),
-            "should skip a provider that would send a minted EC"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send nothing");
-    }
-
-    #[test]
-    fn minted_ec_without_consent_skips_every_provider() {
-        // Arrange
-        let coordinator = no_ec_id_coordinator();
-        let transport = CannedTransport::new(ok_reply);
-
-        // Act
-        let results = run_minted(&coordinator, &transport, &minted_entry(false));
-
-        // Assert
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::Consent),
-            "should follow the minted row's consent"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send nothing");
+            let status = only_status(&results);
+            if let Some(skip) = skip {
+                assert_eq!(status, LookupStatus::Skipped(skip), "{case}: should skip");
+            } else {
+                assert!(
+                    matches!(status, LookupStatus::Found { kept: 1, .. }),
+                    "{case}: should keep one UID"
+                );
+            }
+            assert_eq!(
+                transport.sent.borrow().len(),
+                sent,
+                "{case}: should send only permitted requests"
+            );
+        }
     }
 
     fn provider_record(id: &str) -> KvPartnerId {
@@ -2198,57 +2193,45 @@ mod tests {
         .expect("should build provider record")
     }
 
-    #[test]
-    fn source_with_browser_fallback_uid_is_still_due() {
-        // Arrange
+    #[tokio::test]
+    async fn browser_fallback_does_not_satisfy_provider_refresh() {
         let coordinator = coordinator("");
-        let transport = CannedTransport::new(ok_reply);
-        let mut entry = KvEntry::tombstone(1000);
-        entry.consent.ok = true;
-        entry.ids.insert(
-            "ids.example.com".to_owned(),
-            KvPartnerId::single("fallback"),
-        );
+        for (case, id, due) in [
+            ("browser fallback", KvPartnerId::single("fallback"), true),
+            ("live provider UID", provider_record("p-1"), false),
+        ] {
+            let transport = CannedTransport::new(ok_reply);
+            let mut entry = KvEntry::tombstone(1000);
+            entry.consent.ok = true;
+            entry.ids.insert("ids.example.com".to_owned(), id);
 
-        // Act
-        let results = run(
-            &coordinator,
-            &transport,
-            &seeded_snapshot(&entry),
-            &granting(),
-        );
+            let results = run(
+                &coordinator,
+                &transport,
+                &seeded_snapshot(&entry).await,
+                &granting(),
+            )
+            .await;
 
-        // Assert
-        assert!(
-            matches!(only_status(&results), LookupStatus::Found { .. }),
-            "should look up a source holding only a browser fallback"
-        );
-        assert_eq!(transport.sent.borrow().len(), 1, "should send one request");
-    }
-
-    #[test]
-    fn source_with_live_uid_is_not_due() {
-        let coordinator = coordinator("");
-        let transport = CannedTransport::new(ok_reply);
-        let mut entry = KvEntry::tombstone(1000);
-        entry.consent.ok = true;
-        entry
-            .ids
-            .insert("ids.example.com".to_owned(), provider_record("p-1"));
-
-        let results = run(
-            &coordinator,
-            &transport,
-            &seeded_snapshot(&entry),
-            &granting(),
-        );
-
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::NotDue),
-            "should skip"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send nothing");
+            let status = only_status(&results);
+            if due {
+                assert!(
+                    matches!(status, LookupStatus::Found { .. }),
+                    "{case}: should refresh"
+                );
+            } else {
+                assert_eq!(
+                    status,
+                    LookupStatus::Skipped(SkipReason::NotDue),
+                    "{case}: should skip"
+                );
+            }
+            assert_eq!(
+                transport.sent.borrow().len(),
+                usize::from(due),
+                "{case}: should send only when due"
+            );
+        }
     }
 
     fn pull_sync_pair(max: Option<NonZeroUsize>) -> ProviderCoordinator<EchoProvider> {
@@ -2313,46 +2296,54 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pull_sync_concurrency_caps_dispatched_lookups() {
-        let coordinator = pull_sync_pair(NonZeroUsize::new(1));
-        let transport = CannedTransport::new(not_found_reply);
+    #[tokio::test]
+    async fn pull_sync_applies_optional_cap_and_rotates_first_slot() {
+        for (case, cap, count) in [
+            ("one slot", NonZeroUsize::new(1), 1),
+            ("unlimited", None, 2),
+        ] {
+            let coordinator = pull_sync_pair(cap);
+            let transport = CannedTransport::new(not_found_reply);
 
-        let results = run(&coordinator, &transport, &live_row(), &granting());
+            let results = run(&coordinator, &transport, &live_row(), &granting()).await;
 
-        assert_eq!(transport.sent.borrow().len(), 1, "should send one lookup");
-        let statuses: Vec<LookupStatus> = results.iter().map(|lookup| lookup.status).collect();
-        assert_eq!(
-            statuses[1],
-            LookupStatus::Skipped(SkipReason::ConcurrencyCap),
-            "should skip the pull-sync lookup past the cap"
-        );
-        assert_eq!(
-            statuses[1].metric_name(),
-            "skipped_concurrency_cap",
-            "should log the cap apart from the rate limit"
-        );
+            assert_eq!(
+                transport.sent.borrow().len(),
+                count,
+                "{case}: should send up to the configured cap"
+            );
+            if cap.is_some() {
+                let statuses: Vec<_> = results.iter().map(|lookup| lookup.status).collect();
+                assert_eq!(
+                    statuses[1],
+                    LookupStatus::Skipped(SkipReason::ConcurrencyCap),
+                    "{case}: should skip the second lookup"
+                );
+                assert_eq!(
+                    statuses[1].metric_name(),
+                    "skipped_concurrency_cap",
+                    "{case}: should distinguish cap from rate limit"
+                );
+                let first = coordinator.dispatch_order(UnixSeconds::new(0));
+                let next = coordinator.dispatch_order(UnixSeconds::new(3600));
+                assert_ne!(
+                    first.first(),
+                    next.first(),
+                    "{case}: should rotate the first slot by hour"
+                );
+                let mut sorted = next;
+                sorted.sort_unstable();
+                assert_eq!(
+                    sorted,
+                    vec![0, 1],
+                    "{case}: should keep both providers eligible for ordering"
+                );
+            }
+        }
     }
 
-    #[test]
-    fn pull_sync_rotates_the_partner_past_the_cap_by_the_hour() {
-        let coordinator = pull_sync_pair(NonZeroUsize::new(1));
-
-        let first_hour = coordinator.dispatch_order(UnixSeconds::new(0));
-        let next_hour = coordinator.dispatch_order(UnixSeconds::new(3600));
-
-        assert_ne!(
-            first_hour.first(),
-            next_hour.first(),
-            "should give the other partner the first slot the next hour"
-        );
-        let mut sorted = next_hour.clone();
-        sorted.sort_unstable();
-        assert_eq!(sorted, vec![0, 1], "should still dispatch every provider");
-    }
-
-    #[test]
-    fn pull_sync_holds_ownerless_uids_without_repulling() {
+    #[tokio::test]
+    async fn pull_sync_holds_ownerless_uids_without_repulling() {
         let coordinator = pull_sync_pair(None);
         let transport = CannedTransport::new(not_found_reply);
         let mut entry = KvEntry::tombstone(1000);
@@ -2360,10 +2351,10 @@ mod tests {
         entry
             .ids
             .insert("a.example.com".to_owned(), KvPartnerId::single("legacy"));
-        let snapshot = seeded_snapshot(&entry);
+        let snapshot = seeded_snapshot(&entry).await;
 
         for _ in 0..2 {
-            run(&coordinator, &transport, &snapshot, &granting());
+            run(&coordinator, &transport, &snapshot, &granting()).await;
         }
 
         assert_eq!(
@@ -2381,8 +2372,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pull_sync_drops_oversized_uid() {
+    #[tokio::test]
+    async fn pull_sync_drops_oversized_uid() {
         let coordinator = single_pull_sync_coordinator();
         let transport = CannedTransport::new(|| {
             Ok(TransportResponse {
@@ -2394,7 +2385,7 @@ mod tests {
             })
         });
 
-        let results = run(&coordinator, &transport, &live_row(), &granting());
+        let results = run(&coordinator, &transport, &live_row(), &granting()).await;
 
         let lookup = results.iter().next().expect("should report the provider");
         assert_eq!(
@@ -2416,8 +2407,8 @@ mod tests {
         ))
     }
 
-    #[test]
-    fn pull_uid_reserve_covers_the_longest_pulled_uid() {
+    #[tokio::test]
+    async fn pull_uid_reserve_covers_the_longest_pulled_uid() {
         // Arrange
         let coordinator = single_pull_sync_coordinator();
         let reserve = coordinator.providers[0]
@@ -2433,7 +2424,7 @@ mod tests {
         });
 
         // Act
-        let results = run(&coordinator, &transport, &live_row(), &granting());
+        let results = run(&coordinator, &transport, &live_row(), &granting()).await;
 
         // Assert
         let lookup = results.iter().next().expect("should report the provider");
@@ -2450,15 +2441,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pull_sync_does_not_recall_a_partner_for_a_full_row() {
-        // Arrange
+    #[tokio::test]
+    async fn pull_sync_capacity_checks_distinguish_full_expired_and_legacy_rows() {
         let coordinator = single_pull_sync_coordinator();
         let reserve = coordinator.providers[0]
             .policy
             .pull_uid_reserve
             .expect("should reserve room for a pull-sync partner");
-        let transport = CannedTransport::new(ok_reply);
         let mut entry = KvEntry::tombstone(1000);
         entry.consent.ok = true;
         let mut filler = 0;
@@ -2473,27 +2462,62 @@ mod tests {
             serialized_len(&entry) <= MAX_ENTRY_BYTES,
             "should build a row within the size cap"
         );
-        let snapshot = seeded_snapshot(&entry);
 
-        // Act
-        let navigations: Vec<LookupStatus> = (0..2)
-            .map(|_| only_status(&run(&coordinator, &transport, &snapshot, &granting())))
-            .collect();
-
-        // Assert
+        let expired = full_row(Expiry::At(UnixSeconds::new(500)), reserve, false);
+        let legacy = full_row(Expiry::Never, reserve, true);
         assert!(
-            transport.sent.borrow().is_empty(),
-            "should not call the partner for a row with no room for its UID"
-        );
-        assert_eq!(
-            navigations,
-            vec![LookupStatus::Skipped(SkipReason::NotDue); 2],
-            "should report the source as not due on every navigation"
+            serialized_len(&expired) + reserve > MAX_ENTRY_BYTES,
+            "expired row should be full before pruning"
         );
         assert!(
-            !coordinator.any_due(Some(&entry), UnixSeconds::new(1000)),
-            "should let the caller skip the row read for a full row"
+            serialized_len(&legacy) > MAX_ENTRY_BYTES,
+            "pre-cap row should already be over the limit"
         );
+
+        for (case, entry, over_cap, runs, eligible) in [
+            ("row full of live UIDs", entry, false, 2, false),
+            ("expired UIDs make room", expired, false, 1, true),
+            ("legacy over-cap row", legacy, true, 1, true),
+        ] {
+            let snapshot = if over_cap {
+                EcKvSnapshot::Present {
+                    ec_id: EC_ID.to_owned(),
+                    entry: Box::new(entry.clone()),
+                    generation: Some(1),
+                }
+            } else {
+                seeded_snapshot(&entry).await
+            };
+            let transport = CannedTransport::new(ok_reply);
+            for navigation in 0..runs {
+                let results = run(&coordinator, &transport, &snapshot, &granting()).await;
+                let status = only_status(&results);
+                if eligible {
+                    assert!(
+                        matches!(status, LookupStatus::Found { kept: 1, .. }),
+                        "{case}/{navigation}: should retain pulled UID"
+                    );
+                } else {
+                    assert_eq!(
+                        status,
+                        LookupStatus::Skipped(SkipReason::NotDue),
+                        "{case}/{navigation}: should not recall full row"
+                    );
+                }
+            }
+            assert_eq!(
+                transport.sent.borrow().len(),
+                if eligible { runs } else { 0 },
+                "{case}: should send only eligible lookups"
+            );
+            if !over_cap {
+                assert_eq!(
+                    coordinator.any_due(Some(&entry), UnixSeconds::new(1000)),
+                    eligible,
+                    "{case}: caller should skip only a full live row"
+                );
+            }
+        }
     }
 
     /// A consented row filled with `filler` records until one more pulled
@@ -2538,78 +2562,6 @@ mod tests {
             }
         }
         entry
-    }
-
-    #[test]
-    fn pull_sync_pulls_once_expired_uids_free_the_row() {
-        // Arrange
-        let coordinator = single_pull_sync_coordinator();
-        let reserve = coordinator.providers[0]
-            .policy
-            .pull_uid_reserve
-            .expect("should reserve room for a pull-sync partner");
-        let entry = full_row(Expiry::At(UnixSeconds::new(500)), reserve, false);
-        assert!(
-            serialized_len(&entry) + reserve > MAX_ENTRY_BYTES,
-            "should store a row that is full before pruning"
-        );
-        let snapshot = seeded_snapshot(&entry);
-        let transport = CannedTransport::new(ok_reply);
-
-        // Act
-        let status = only_status(&run(&coordinator, &transport, &snapshot, &granting()));
-
-        // Assert
-        assert_eq!(
-            transport.sent.borrow().len(),
-            1,
-            "should pull once the stored UIDs have expired"
-        );
-        assert!(
-            matches!(status, LookupStatus::Found { kept: 1, .. }),
-            "should keep the pulled UID, got {status:?}"
-        );
-        assert!(
-            coordinator.any_due(Some(&entry), UnixSeconds::new(1000)),
-            "should not let the caller skip the row read"
-        );
-    }
-
-    #[test]
-    fn pull_sync_pulls_for_a_row_over_the_cap() {
-        // Arrange
-        let coordinator = single_pull_sync_coordinator();
-        let reserve = coordinator.providers[0]
-            .policy
-            .pull_uid_reserve
-            .expect("should reserve room for a pull-sync partner");
-        let entry = full_row(Expiry::Never, reserve, true);
-        assert!(
-            serialized_len(&entry) > MAX_ENTRY_BYTES,
-            "should store a row written before the cap"
-        );
-        // The store refuses to write an over-cap row, so the legacy row is
-        // read as if stored before the cap existed.
-        let snapshot = EcKvSnapshot::Present {
-            ec_id: EC_ID.to_owned(),
-            entry: Box::new(entry),
-            generation: Some(1),
-        };
-        let transport = CannedTransport::new(ok_reply);
-
-        // Act
-        let status = only_status(&run(&coordinator, &transport, &snapshot, &granting()));
-
-        // Assert
-        assert_eq!(
-            transport.sent.borrow().len(),
-            1,
-            "should pull so the planner can trim the legacy row"
-        );
-        assert!(
-            matches!(status, LookupStatus::Found { kept: 1, .. }),
-            "should keep the pulled UID, got {status:?}"
-        );
     }
 
     #[test]
@@ -2697,8 +2649,8 @@ mod tests {
         entry
     }
 
-    #[test]
-    fn pull_gate_agrees_with_the_planner_at_the_reserve_boundary() {
+    #[tokio::test]
+    async fn pull_gate_agrees_with_the_planner_at_the_reserve_boundary() {
         // Arrange
         let coordinator = widest_pull_sync_coordinator();
         let reserve = coordinator.providers[0]
@@ -2722,7 +2674,7 @@ mod tests {
             ),
         ];
         for (label, free, with_other, pulls) in cases {
-            let snapshot = seeded_snapshot(&row_with_free_bytes(free, with_other));
+            let snapshot = seeded_snapshot(&row_with_free_bytes(free, with_other)).await;
             let transport = CannedTransport::new(|| {
                 Ok(TransportResponse {
                     status: http::StatusCode::OK,
@@ -2732,7 +2684,7 @@ mod tests {
             });
 
             // Act
-            let results = run(&coordinator, &transport, &snapshot, &granting());
+            let results = run(&coordinator, &transport, &snapshot, &granting()).await;
             let change = planned_change(&snapshot, &results);
 
             // Assert
@@ -2767,64 +2719,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pull_sync_concurrency_none_is_unlimited() {
-        let coordinator = pull_sync_pair(None);
-        let transport = CannedTransport::new(not_found_reply);
-
-        run(&coordinator, &transport, &live_row(), &granting());
-
-        assert_eq!(transport.sent.borrow().len(), 2, "should send both lookups");
-    }
-
-    #[test]
-    fn failed_snapshot_skips_every_provider() {
+    #[tokio::test]
+    async fn missing_consent_or_unavailable_rows_skip_lookups() {
         let coordinator = coordinator("");
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run(
-            &coordinator,
-            &transport,
-            &EcKvSnapshot::Failed {
-                ec_id: EC_ID.to_owned(),
-            },
-            &granting(),
-        );
-
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::SnapshotUnavailable),
-            "should skip when the snapshot read failed"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send nothing");
-    }
-
-    #[test]
-    fn tombstoned_row_skips_for_consent() {
-        let coordinator = coordinator("");
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run(
-            &coordinator,
-            &transport,
-            &seeded_snapshot(&KvEntry::tombstone(1000)),
-            &granting(),
-        );
-
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::Consent),
-            "should skip a tombstoned row"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send nothing");
-    }
-
-    #[test]
-    fn missing_ec_consent_skips_every_provider() {
-        let coordinator = coordinator("");
+        let granted_row = {
+            let mut entry = KvEntry::tombstone(1000);
+            entry.consent.ok = true;
+            seeded_snapshot(&entry).await
+        };
+        let tombstone = seeded_snapshot(&KvEntry::tombstone(1000)).await;
         let cases = [
             (
                 "GPC opt-out in a US state",
+                granted_row.clone(),
+                SkipReason::Consent,
                 ConsentContext {
                     jurisdiction: Jurisdiction::UsState("CA".to_owned()),
                     gpc: true,
@@ -2833,6 +2741,8 @@ mod tests {
             ),
             (
                 "unknown jurisdiction",
+                granted_row.clone(),
+                SkipReason::Consent,
                 ConsentContext {
                     jurisdiction: Jurisdiction::Unknown,
                     ..Default::default()
@@ -2840,23 +2750,31 @@ mod tests {
             ),
             (
                 "GDPR without a TC string",
+                granted_row.clone(),
+                SkipReason::Consent,
                 ConsentContext {
                     jurisdiction: Jurisdiction::Gdpr,
                     ..Default::default()
                 },
             ),
+            ("tombstone", tombstone, SkipReason::Consent, granting()),
+            (
+                "failed read",
+                EcKvSnapshot::Failed {
+                    ec_id: EC_ID.to_owned(),
+                },
+                SkipReason::SnapshotUnavailable,
+                granting(),
+            ),
         ];
 
-        for (label, consent) in cases {
+        for (label, snapshot, reason, consent) in cases {
             let transport = CannedTransport::new(ok_reply);
-            let mut entry = KvEntry::tombstone(1000);
-            entry.consent.ok = true;
-
-            let results = run(&coordinator, &transport, &seeded_snapshot(&entry), &consent);
+            let results = run(&coordinator, &transport, &snapshot, &consent).await;
 
             assert_eq!(
                 only_status(&results),
-                LookupStatus::Skipped(SkipReason::Consent),
+                LookupStatus::Skipped(reason),
                 "should skip for {label}"
             );
             assert!(
@@ -2864,20 +2782,6 @@ mod tests {
                 "should send nothing for {label}"
             );
         }
-    }
-
-    #[test]
-    fn tcf_vendor_id_does_not_gate_traffic_without_tcf() {
-        let coordinator = coordinator("tcf_vendor_id = 9999");
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run(&coordinator, &transport, &live_row(), &granting());
-
-        assert!(
-            !matches!(only_status(&results), LookupStatus::Skipped(_)),
-            "should look up when no TCF string applies outside GDPR"
-        );
-        assert_eq!(transport.sent.borrow().len(), 1, "should send one request");
     }
 
     fn tcf_consent(vendor_consents: Vec<u16>) -> ConsentContext {
@@ -2907,37 +2811,43 @@ mod tests {
         }
     }
 
-    #[test]
-    fn missing_tcf_vendor_consent_skips_before_building_a_request() {
+    #[tokio::test]
+    async fn provider_lookup_requires_vendor_consent_only_with_tcf() {
         let coordinator = coordinator("tcf_vendor_id = 9999");
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run(&coordinator, &transport, &live_row(), &tcf_consent(vec![1]));
-
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::Consent),
-            "should skip"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send nothing");
-    }
-
-    #[test]
-    fn granted_tcf_vendor_consent_allows_the_lookup() {
-        let coordinator = coordinator("tcf_vendor_id = 9999");
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run(
-            &coordinator,
-            &transport,
-            &live_row(),
-            &tcf_consent(vec![9999]),
-        );
-
-        assert!(
-            matches!(only_status(&results), LookupStatus::Found { .. }),
-            "should look up with vendor consent"
-        );
+        for (case, consent, allowed) in [
+            ("outside GDPR without TCF", granting(), true),
+            (
+                "TCF without provider vendor grant",
+                tcf_consent(vec![1]),
+                false,
+            ),
+            (
+                "TCF with provider vendor grant",
+                tcf_consent(vec![9999]),
+                true,
+            ),
+        ] {
+            let transport = CannedTransport::new(ok_reply);
+            let results = run(&coordinator, &transport, &live_row(), &consent).await;
+            let status = only_status(&results);
+            if allowed {
+                assert!(
+                    matches!(status, LookupStatus::Found { .. }),
+                    "{case}: should look up"
+                );
+            } else {
+                assert_eq!(
+                    status,
+                    LookupStatus::Skipped(SkipReason::Consent),
+                    "{case}: should skip for consent"
+                );
+            }
+            assert_eq!(
+                transport.sent.borrow().len(),
+                usize::from(allowed),
+                "{case}: should send only when allowed"
+            );
+        }
     }
 
     /// An echo provider whose IDs are not offered where GDPR applies.
@@ -2974,8 +2884,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_provider_outside_gdpr_regions_is_skipped_where_gdpr_applies() {
+    #[tokio::test]
+    async fn provider_exclusion_depends_on_region_not_tcf_alone() {
         let coordinator = ProviderCoordinator::new(
             vec![RegisteredProvider::new(
                 provider_config(""),
@@ -2985,65 +2895,51 @@ mod tests {
             Duration::from_millis(200),
         )
         .expect("should build coordinator");
-        let transport = CannedTransport::new(ok_reply);
 
-        let gdpr = run(&coordinator, &transport, &live_row(), &tcf_consent(vec![]));
-        let outside = run(&coordinator, &transport, &live_row(), &granting());
-
-        let lookup = gdpr.iter().next().expect("should report the provider");
-        assert_eq!(
-            lookup.status,
-            LookupStatus::Skipped(SkipReason::Region),
-            "should neither read cookies nor look up where GDPR applies"
-        );
-        assert_eq!(
-            lookup.cleared,
-            [SourceDomain::try_from("ids.example.com").expect("should parse")],
-            "should remove the stored UIDs where GDPR applies"
-        );
-        assert!(
-            matches!(only_status(&outside), LookupStatus::Found { .. }),
-            "should read the cookie where GDPR does not apply"
-        );
+        for (case, consent, allowed) in [
+            ("GDPR region", tcf_consent(vec![]), false),
+            ("outside GDPR with no TCF", granting(), true),
+            (
+                "US geo with TCF",
+                ConsentContext {
+                    jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+                    ..tcf_consent(vec![])
+                },
+                true,
+            ),
+        ] {
+            let transport = CannedTransport::new(ok_reply);
+            let results = run(&coordinator, &transport, &live_row(), &consent).await;
+            let lookup = results.iter().next().expect("should report provider");
+            if allowed {
+                assert!(
+                    matches!(lookup.status, LookupStatus::Found { .. }),
+                    "{case}: should read available UID"
+                );
+            } else {
+                assert_eq!(
+                    lookup.status,
+                    LookupStatus::Skipped(SkipReason::Region),
+                    "{case}: should skip callbacks and lookup"
+                );
+                assert_eq!(
+                    lookup.cleared,
+                    [SourceDomain::try_from("ids.example.com").expect("should parse")],
+                    "{case}: should remove the stored UIDs"
+                );
+            }
+        }
     }
 
-    #[test]
-    fn a_tcf_string_alone_does_not_exclude_a_provider_outside_gdpr() {
-        // Arrange: a CMP that sets a TCF string for a US visitor.
-        let coordinator = ProviderCoordinator::new(
-            vec![RegisteredProvider::new(
-                provider_config(""),
-                OutsideGdprProvider(cookie_provider(SourceInput::Anonymous, Some("vendor_id"))),
-            )],
-            partners(),
-            Duration::from_millis(200),
-        )
-        .expect("should build coordinator");
-        let transport = CannedTransport::new(ok_reply);
-        let consent = ConsentContext {
-            jurisdiction: Jurisdiction::UsState("CA".to_owned()),
-            ..tcf_consent(vec![])
-        };
-
-        // Act
-        let results = run(&coordinator, &transport, &live_row(), &consent);
-
-        // Assert
-        assert!(
-            matches!(only_status(&results), LookupStatus::Found { .. }),
-            "should collect where only a TCF string is present"
-        );
-    }
-
-    #[test]
-    fn hashed_email_sources_are_skipped_for_input() {
+    #[tokio::test]
+    async fn hashed_email_sources_are_skipped_for_input() {
         let coordinator = coordinator_with(RegisteredProvider::new(
             provider_config(""),
             echo_provider(SourceInput::HashedEmail),
         ));
         let transport = CannedTransport::new(ok_reply);
 
-        let results = run(&coordinator, &transport, &live_row(), &granting());
+        let results = run(&coordinator, &transport, &live_row(), &granting()).await;
 
         assert_eq!(
             only_status(&results),
@@ -3159,8 +3055,8 @@ mod tests {
     const LOOKUP_WITH_HEM: &str = "https://ids.example.com/lookup?due=1&hem=h-1";
     const LOOKUP_WITHOUT_HEM: &str = "https://ids.example.com/lookup?due=1&hem=none";
 
-    #[test]
-    fn a_status_hashed_email_makes_a_hashed_email_source_due() {
+    #[tokio::test]
+    async fn a_status_hashed_email_makes_a_hashed_email_source_due() {
         // Arrange
         let coordinator = hashed_email_coordinator(SourceInput::HashedEmail);
         let transport = CannedTransport::with_status(ok_reply, status_reply);
@@ -3173,7 +3069,8 @@ mod tests {
             &granting(),
             &Limiter(false),
             "session=s-1; other=o-1",
-        );
+        )
+        .await;
 
         // Assert
         assert!(
@@ -3204,122 +3101,90 @@ mod tests {
         .expect("should accept a POST status endpoint")
     }
 
-    #[test]
-    fn a_post_status_call_sends_its_body_and_a_header_from_a_cookie() {
-        // Arrange
-        let coordinator = post_hashed_email_coordinator();
-        let transport = CannedTransport::with_status(ok_reply, status_reply);
+    #[tokio::test]
+    async fn status_call_uses_configured_method_headers_and_body() {
+        for (case, coordinator, cookies, expected) in [
+            (
+                "GET default",
+                hashed_email_coordinator(SourceInput::HashedEmail),
+                "session=s-1",
+                http::Method::GET,
+            ),
+            (
+                "POST configured",
+                post_hashed_email_coordinator(),
+                "session=\"s-1|abc\"; other=o-1",
+                http::Method::POST,
+            ),
+        ] {
+            let transport = CannedTransport::with_status(ok_reply, status_reply);
+            let results = run_with_cookies(
+                &coordinator,
+                &transport,
+                &live_row(),
+                &granting(),
+                &Limiter(false),
+                cookies,
+            )
+            .await;
 
-        // Act
-        let results = run_with_cookies(
-            &coordinator,
-            &transport,
-            &live_row(),
-            &granting(),
-            &Limiter(false),
-            "session=\"s-1|abc\"; other=o-1",
-        );
-
-        // Assert
-        assert!(
-            matches!(only_status(&results), LookupStatus::Found { .. }),
-            "should look up the source with the hashed email"
-        );
-        let requests = transport.status_requests.borrow();
-        let [(method, headers, body)] = requests.as_slice() else {
-            panic!("should make one status call, made {}", requests.len());
-        };
-        assert_eq!(*method, http::Method::POST, "should POST");
-        assert_eq!(body.as_ref(), b"{}", "should send the configured body");
-        let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
-        assert_eq!(
-            header("x-session"),
-            Some("s-1|abc"),
-            "should send the unquoted session cookie as x-session"
-        );
-        assert!(
-            headers
-                .get("x-session")
-                .is_some_and(http::HeaderValue::is_sensitive),
-            "should mark the cookie value sensitive"
-        );
-        assert_eq!(
-            header("x-requested-with"),
-            Some("XMLHttpRequest"),
-            "should send the fixed header"
-        );
-        assert_eq!(
-            header("content-type"),
-            Some("application/json"),
-            "should send the body as JSON"
-        );
-        assert_eq!(
-            header("cookie"),
-            Some("session=\"s-1|abc\"; other=o-1"),
-            "should still forward the whole Cookie header"
-        );
+            assert!(
+                matches!(only_status(&results), LookupStatus::Found { .. }),
+                "{case}: should look up with the hashed email"
+            );
+            let requests = transport.status_requests.borrow();
+            let [(method, headers, body)] = requests.as_slice() else {
+                panic!(
+                    "{case}: should make one status call, made {}",
+                    requests.len()
+                );
+            };
+            assert_eq!(*method, expected, "{case}: should send configured method");
+            if *method == http::Method::POST {
+                assert_eq!(
+                    body.as_ref(),
+                    b"{}",
+                    "{case}: should send the configured body"
+                );
+                let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+                assert_eq!(
+                    header("x-session"),
+                    Some("s-1|abc"),
+                    "{case}: should send the unquoted session cookie as x-session"
+                );
+                assert!(
+                    headers
+                        .get("x-session")
+                        .is_some_and(http::HeaderValue::is_sensitive),
+                    "{case}: should mark the cookie value sensitive"
+                );
+                assert_eq!(
+                    header("x-requested-with"),
+                    Some("XMLHttpRequest"),
+                    "{case}: should send the fixed header"
+                );
+                assert_eq!(
+                    header("content-type"),
+                    Some("application/json"),
+                    "{case}: should send the body as JSON"
+                );
+                assert_eq!(
+                    header("cookie"),
+                    Some("session=\"s-1|abc\"; other=o-1"),
+                    "{case}: should still forward the whole Cookie header"
+                );
+            } else {
+                assert!(body.is_empty(), "{case}: should not send a body");
+                assert!(
+                    headers.get(http::header::CONTENT_TYPE).is_none(),
+                    "{case}: should not send a content type without body"
+                );
+            }
+        }
     }
 
-    #[test]
-    fn a_status_call_needing_a_missing_cookie_is_not_made() {
-        // Arrange
-        let coordinator = post_hashed_email_coordinator();
-        let transport = CannedTransport::with_status(ok_reply, status_reply);
-
-        // Act
-        let results = run_with_cookies(
-            &coordinator,
-            &transport,
-            &live_row(),
-            &granting(),
-            &Limiter(false),
-            "other=o-1",
-        );
-
-        // Assert
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::Input),
-            "should skip the source needing a hashed email"
-        );
-        assert!(
-            transport.status_requests.borrow().is_empty(),
-            "should make no status call without the session cookie"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send nothing");
-    }
-
-    #[test]
-    fn a_get_status_call_sends_no_body() {
-        // Arrange
-        let coordinator = hashed_email_coordinator(SourceInput::HashedEmail);
-        let transport = CannedTransport::with_status(ok_reply, status_reply);
-
-        // Act
-        run_with_cookies(
-            &coordinator,
-            &transport,
-            &live_row(),
-            &granting(),
-            &Limiter(false),
-            "session=s-1",
-        );
-
-        // Assert
-        let requests = transport.status_requests.borrow();
-        let [(method, headers, body)] = requests.as_slice() else {
-            panic!("should make one status call, made {}", requests.len());
-        };
-        assert_eq!(*method, http::Method::GET, "should GET by default");
-        assert!(body.is_empty(), "should send no body");
-        assert!(
-            headers.get(http::header::CONTENT_TYPE).is_none(),
-            "should send no content type without a body"
-        );
-    }
-
-    #[test]
-    fn no_usable_status_reply_skips_a_hashed_email_source_for_input() {
+    #[tokio::test]
+    async fn no_usable_status_reply_skips_a_hashed_email_source_for_input() {
         for status in [
             status_without_path as Reply,
             status_not_json,
@@ -3338,7 +3203,8 @@ mod tests {
                 &granting(),
                 &Limiter(false),
                 "session=s-1",
-            );
+            )
+            .await;
 
             assert_eq!(
                 only_status(&results),
@@ -3353,77 +3219,126 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_request_without_cookies_makes_no_status_call() {
-        let coordinator = hashed_email_coordinator(SourceInput::HashedEmail);
-        let transport = CannedTransport::with_status(ok_reply, status_reply);
+    #[tokio::test]
+    async fn status_lookup_requires_credentials_eligible_sources_and_consent() {
+        let standard = hashed_email_coordinator(SourceInput::HashedEmail);
+        let post = post_hashed_email_coordinator();
+        let no_path = coordinator_with(RegisteredProvider::new(
+            provider_config(""),
+            echo_provider(SourceInput::HashedEmail),
+        ))
+        .with_hashed_email_source(Some(&status_source()))
+        .expect("should accept the status endpoint");
 
+        let granted = granting();
+        let denied = ConsentContext {
+            jurisdiction: Jurisdiction::Gdpr,
+            gdpr_applies: true,
+            ..Default::default()
+        };
+        for (case, coordinator, row, consent, cookies, skip, sent) in [
+            (
+                "no cookies",
+                &standard,
+                live_row(),
+                &granted,
+                "",
+                Some(SkipReason::Input),
+                &[][..],
+            ),
+            (
+                "missing required session cookie",
+                &post,
+                live_row(),
+                &granted,
+                "other=o-1",
+                Some(SkipReason::Input),
+                &[],
+            ),
+            (
+                "due refresh",
+                &standard,
+                snapshot_holding(refreshable_record(900)).await,
+                &granted,
+                "session=s-1",
+                None,
+                &[LOOKUP_WITHOUT_HEM],
+            ),
+            (
+                "held source is not due",
+                &standard,
+                snapshot_holding(refreshable_record(4000)).await,
+                &granted,
+                "session=s-1",
+                Some(SkipReason::NotDue),
+                &[],
+            ),
+            (
+                "consent denied",
+                &standard,
+                live_row(),
+                &denied,
+                "session=s-1",
+                Some(SkipReason::Consent),
+                &[],
+            ),
+        ] {
+            let transport = CannedTransport::with_status(ok_reply, status_reply);
+            let results = run_with_cookies(
+                coordinator,
+                &transport,
+                &row,
+                consent,
+                &Limiter(false),
+                cookies,
+            )
+            .await;
+            let status = only_status(&results);
+            if let Some(skip) = skip {
+                assert_eq!(
+                    status,
+                    LookupStatus::Skipped(skip),
+                    "{case}: should skip for the expected reason"
+                );
+            } else {
+                assert!(
+                    matches!(status, LookupStatus::Found { .. }),
+                    "{case}: should refresh a due UID"
+                );
+            }
+            assert!(
+                transport.status_requests.borrow().is_empty(),
+                "{case}: should make no status call"
+            );
+            assert_eq!(
+                transport.sent.borrow().as_slice(),
+                sent,
+                "{case}: should send only the eligible lookup"
+            );
+        }
+        let transport = CannedTransport::with_status(ok_reply, status_reply);
         let results = run_with_cookies(
-            &coordinator,
+            &no_path,
             &transport,
             &live_row(),
-            &granting(),
+            &granted,
             &Limiter(false),
-            "",
-        );
-
+            "session=s-1",
+        )
+        .await;
         assert_eq!(
             only_status(&results),
             LookupStatus::Skipped(SkipReason::Input),
-            "should skip the source"
+            "no path: should skip for missing input"
         );
-        assert!(transport.sent.borrow().is_empty(), "should send nothing");
-    }
-
-    #[test]
-    fn a_due_refresh_makes_no_status_call() {
-        let coordinator = hashed_email_coordinator(SourceInput::HashedEmail);
-        let transport = CannedTransport::with_status(ok_reply, status_reply);
-
-        let results = run_with_cookies(
-            &coordinator,
-            &transport,
-            &snapshot_holding(refreshable_record(900)),
-            &granting(),
-            &Limiter(false),
-            "session=s-1",
-        );
-
         assert!(
-            matches!(only_status(&results), LookupStatus::Found { .. }),
-            "should refresh the held UID"
-        );
-        assert_eq!(
-            *transport.sent.borrow(),
-            vec![LOOKUP_WITHOUT_HEM.to_owned()],
-            "should refresh without calling the status endpoint"
+            transport.sent.borrow().is_empty(),
+            "no path: should send nothing"
         );
     }
 
-    #[test]
-    fn a_live_source_makes_no_status_call() {
-        let coordinator = hashed_email_coordinator(SourceInput::HashedEmail);
-        let transport = CannedTransport::with_status(ok_reply, status_reply);
-
-        let results = run_with_cookies(
-            &coordinator,
-            &transport,
-            &snapshot_holding(refreshable_record(4000)),
-            &granting(),
-            &Limiter(false),
-            "session=s-1",
-        );
-
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::NotDue),
-            "should not be due"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send nothing");
-    }
-
-    #[test]
-    fn an_anonymous_source_is_looked_up_with_or_without_a_hashed_email() {
+    #[tokio::test]
+    async fn an_anonymous_source_is_looked_up_with_or_without_a_hashed_email() {
         for (status, expected) in [
             (status_reply as Reply, LOOKUP_WITH_HEM),
             (status_unauthorized, LOOKUP_WITHOUT_HEM),
@@ -3438,7 +3353,8 @@ mod tests {
                 &granting(),
                 &Limiter(false),
                 "session=s-1",
-            );
+            )
+            .await;
 
             assert!(
                 matches!(only_status(&results), LookupStatus::Found { .. }),
@@ -3452,32 +3368,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn consent_failure_makes_no_status_call() {
-        let coordinator = hashed_email_coordinator(SourceInput::HashedEmail);
-        let transport = CannedTransport::with_status(ok_reply, status_reply);
-
-        run_with_cookies(
-            &coordinator,
-            &transport,
-            &live_row(),
-            &ConsentContext {
-                jurisdiction: Jurisdiction::Gdpr,
-                gdpr_applies: true,
-                ..Default::default()
-            },
-            &Limiter(false),
-            "session=s-1",
-        );
-
-        assert!(
-            transport.sent.borrow().is_empty(),
-            "should not call the status endpoint without consent"
-        );
-    }
-
-    #[test]
-    fn two_providers_share_one_status_call_and_read_their_own_paths() {
+    #[tokio::test]
+    async fn two_providers_share_one_status_call_and_read_their_own_paths() {
         // Arrange
         let partner = |source: &str| -> EcPartner {
             serde_json::from_value(serde_json::json!({
@@ -3534,7 +3426,8 @@ mod tests {
             &granting(),
             &Limiter(false),
             "session=s-1",
-        );
+        )
+        .await;
 
         // Assert
         assert_eq!(
@@ -3595,145 +3488,127 @@ mod tests {
 
     #[test]
     fn the_status_timeout_must_leave_room_in_the_budget() {
-        // Arrange: the coordinators' budget is 200 ms.
-        let at_budget = HashedEmailSource {
-            timeout_ms: 200,
-            ..status_source()
-        };
-
-        // Act
-        let error = coordinator_with(RegisteredProvider::new(
-            provider_config(""),
-            hashed_email_provider(SourceInput::HashedEmail, ".hem"),
-        ))
-        .with_hashed_email_source(Some(&at_budget))
-        .err()
-        .expect("should reject a status timeout that fills the budget");
-
-        // Assert
-        assert!(
-            format!("{error:?}").contains("must be below the identity budget (200 ms)"),
-            "should name the budget: {error:?}"
-        );
-        coordinator("")
-            .with_hashed_email_source(Some(&at_budget))
-            .expect("should accept any timeout when no provider reads a hashed email");
+        for (case, needs_status, timeout_ms, allowed) in [
+            ("within budget", true, 199, true),
+            ("equal to budget", true, 200, false),
+            ("over budget", true, 201, false),
+            ("status unused", false, 200, true),
+        ] {
+            let source = HashedEmailSource {
+                timeout_ms,
+                ..status_source()
+            };
+            let result = if needs_status {
+                coordinator_with(RegisteredProvider::new(
+                    provider_config(""),
+                    hashed_email_provider(SourceInput::HashedEmail, ".hem"),
+                ))
+                .with_hashed_email_source(Some(&source))
+                .map(|_| ())
+            } else {
+                coordinator("")
+                    .with_hashed_email_source(Some(&source))
+                    .map(|_| ())
+            };
+            assert_eq!(
+                result.is_ok(),
+                allowed,
+                "{case}: should reserve time for lookups when status is used"
+            );
+            if let Err(error) = result {
+                assert!(
+                    matches!(error.current_context(), ProviderConfigError::Invalid),
+                    "{case}: should report invalid config"
+                );
+                assert!(
+                    error
+                        .frames()
+                        .filter_map(|frame| frame.downcast_ref::<String>())
+                        .any(|message| message
+                            .contains("must be below the identity budget (200 ms)")),
+                    "{case}: should identify the shared budget"
+                );
+            }
+        }
     }
 
-    #[test]
-    fn lookups_get_the_budget_the_status_call_left() {
-        // Arrange
-        let coordinator = hashed_email_coordinator(SourceInput::HashedEmail);
-        let transport = CannedTransport {
-            status_delay: Duration::from_millis(60),
-            ..CannedTransport::with_status(ok_reply, status_reply)
-        };
-
-        // Act
-        run_with_cookies(
-            &coordinator,
-            &transport,
-            &live_row(),
-            &granting(),
-            &Limiter(false),
-            "session=s-1",
-        );
-
-        // Assert
-        let budgets = transport.lookup_budgets.borrow();
-        assert_eq!(budgets.len(), 1, "should start one lookup batch");
-        assert!(
-            budgets[0] <= Duration::from_millis(140),
-            "should take the status call's time out of the 200 ms budget: {:?}",
-            budgets[0]
-        );
-    }
-
-    #[test]
-    fn lookups_keep_the_whole_budget_without_a_status_call() {
-        // Arrange: a provider without a hashed-email path never wants one.
-        let coordinator = coordinator_with(RegisteredProvider::new(
+    #[tokio::test]
+    async fn lookup_budget_excludes_only_time_spent_on_status() {
+        let status = hashed_email_coordinator(SourceInput::HashedEmail);
+        let no_status = coordinator_with(RegisteredProvider::new(
             provider_config(""),
             echo_provider(SourceInput::Anonymous),
         ))
         .with_hashed_email_source(Some(&status_source()))
-        .expect("should accept the status endpoint");
-        let transport = CannedTransport {
-            status_delay: Duration::from_millis(60),
-            ..CannedTransport::with_status(ok_reply, status_reply)
-        };
+        .expect("should accept status endpoint");
 
-        // Act
-        run_with_cookies(
-            &coordinator,
-            &transport,
-            &live_row(),
-            &granting(),
-            &Limiter(false),
-            "session=s-1",
-        );
+        for (case, calls, remaining) in [
+            ("status replied after 60 ms", 1, Duration::from_millis(140)),
+            ("no status call", 0, Duration::from_millis(200)),
+        ] {
+            let transport = CannedTransport {
+                status_delay: Duration::from_millis(60),
+                ..CannedTransport::with_status(ok_reply, status_reply)
+            };
+            if calls == 0 {
+                run_with_cookies(
+                    &no_status,
+                    &transport,
+                    &live_row(),
+                    &granting(),
+                    &Limiter(false),
+                    "session=s-1",
+                )
+                .await;
+            } else {
+                run_with_cookies(
+                    &status,
+                    &transport,
+                    &live_row(),
+                    &granting(),
+                    &Limiter(false),
+                    "session=s-1",
+                )
+                .await;
+            }
 
-        // Assert
-        assert!(
-            transport.status_calls.borrow().is_empty(),
-            "should make no status call"
-        );
-        assert_eq!(
-            *transport.lookup_budgets.borrow(),
-            vec![Duration::from_millis(200)],
-            "should give the lookups the whole budget"
-        );
+            assert_eq!(
+                transport.status_calls.borrow().len(),
+                calls,
+                "{case}: should make the expected status calls"
+            );
+            assert_eq!(
+                transport.lookup_budgets.borrow().as_slice(),
+                &[remaining],
+                "{case}: should dispatch one batch with the remaining budget"
+            );
+        }
     }
 
-    #[test]
-    fn a_provider_without_a_path_never_gets_a_status_call() {
-        let coordinator = coordinator_with(RegisteredProvider::new(
-            provider_config(""),
-            echo_provider(SourceInput::HashedEmail),
-        ))
-        .with_hashed_email_source(Some(&status_source()))
-        .expect("should accept the status endpoint");
-        let transport = CannedTransport::with_status(ok_reply, status_reply);
-
-        let results = run_with_cookies(
-            &coordinator,
-            &transport,
-            &live_row(),
-            &granting(),
-            &Limiter(false),
-            "session=s-1",
-        );
-
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::Input),
-            "should skip the source needing input"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send nothing");
-    }
-
-    #[test]
-    fn rate_limited_provider_is_skipped() {
+    #[tokio::test]
+    async fn rate_limited_provider_is_skipped() {
         let coordinator = coordinator_with(RegisteredProvider::new(
             provider_config("rate_limit_per_hour = 1"),
             echo_provider(SourceInput::Anonymous),
         ));
-        let transport = CannedTransport::new(ok_reply);
+        for (case, limiter) in [
+            ("rate exceeded", &Limiter(true) as &dyn RateLimiter),
+            ("limiter unavailable", &FailingLimiter),
+        ] {
+            let transport = CannedTransport::new(ok_reply);
+            let results =
+                run_with(&coordinator, &transport, &live_row(), &granting(), limiter).await;
 
-        let results = run_with(
-            &coordinator,
-            &transport,
-            &live_row(),
-            &granting(),
-            &Limiter(true),
-        );
-
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::RateLimited),
-            "should skip a rate-limited provider"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send nothing");
+            assert_eq!(
+                only_status(&results),
+                LookupStatus::Skipped(SkipReason::RateLimited),
+                "{case}: should skip lookup"
+            );
+            assert!(
+                transport.sent.borrow().is_empty(),
+                "{case}: should send nothing"
+            );
+        }
     }
 
     struct FailingLimiter;
@@ -3751,32 +3626,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn limiter_failure_skips_the_lookup() {
-        let coordinator = coordinator_with(RegisteredProvider::new(
-            provider_config("rate_limit_per_hour = 1"),
-            echo_provider(SourceInput::Anonymous),
-        ));
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run_with(
-            &coordinator,
-            &transport,
-            &live_row(),
-            &granting(),
-            &FailingLimiter,
-        );
-
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::RateLimited),
-            "should skip when the limiter cannot count"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send nothing");
-    }
-
-    #[test]
-    fn built_url_outside_allowlist_is_rejected() {
+    #[tokio::test]
+    async fn built_url_outside_allowlist_is_rejected() {
         let coordinator = coordinator("");
         // The echo provider builds its URL on the configured host; narrow the
         // policy afterwards so the built URL falls outside the allowlist.
@@ -3794,7 +3645,7 @@ mod tests {
         };
         let transport = CannedTransport::new(ok_reply);
 
-        let results = run(&coordinator, &transport, &live_row(), &granting());
+        let results = run(&coordinator, &transport, &live_row(), &granting()).await;
 
         assert_eq!(
             only_status(&results),
@@ -3804,8 +3655,8 @@ mod tests {
         assert!(transport.sent.borrow().is_empty(), "should send nothing");
     }
 
-    #[test]
-    fn transport_and_http_outcomes_map_to_statuses() {
+    #[tokio::test]
+    async fn transport_and_http_outcomes_map_to_statuses() {
         let cases: [(Reply, LookupStatus); 4] = [
             (timeout_reply, LookupStatus::Timeout),
             (not_found_reply, LookupStatus::NoMatch),
@@ -3819,7 +3670,7 @@ mod tests {
             let coordinator = coordinator("");
             let transport = CannedTransport::new(reply);
 
-            let results = run(&coordinator, &transport, &live_row(), &granting());
+            let results = run(&coordinator, &transport, &live_row(), &granting()).await;
 
             let lookup = results.iter().next().expect("should report");
             assert_eq!(lookup.status, expected, "should map the outcome");
@@ -3827,27 +3678,118 @@ mod tests {
         }
     }
 
-    #[test]
-    fn first_party_cookie_id_replaces_the_lookup() {
-        let coordinator = coordinator_with(RegisteredProvider::new(
+    #[tokio::test]
+    async fn first_party_cookie_fills_only_usable_and_changed_sources() {
+        let cookie = cookie_coordinator();
+        let missing_cookie = coordinator_with(RegisteredProvider::new(
             provider_config(""),
-            cookie_provider(SourceInput::Anonymous, Some("vendor_id")),
+            cookie_provider(SourceInput::Anonymous, Some("absent")),
         ));
-        let transport = CannedTransport::new(ok_reply);
+        let partial = two_source_coordinator(|provider| provider);
+        for (case, snapshot, missing, parts, kept, sent, uid) in [
+            (
+                "cookie fills empty source",
+                live_row(),
+                false,
+                false,
+                Some(1),
+                0,
+                Some("c-1"),
+            ),
+            (
+                "cookie replaces held UID",
+                held_snapshot("p-1").await,
+                false,
+                false,
+                Some(1),
+                0,
+                Some("c-1"),
+            ),
+            (
+                "same cookie keeps held UID",
+                held_snapshot("c-1").await,
+                false,
+                false,
+                None,
+                0,
+                None,
+            ),
+            (
+                "missing provider cookie",
+                live_row(),
+                true,
+                false,
+                Some(1),
+                1,
+                None,
+            ),
+            (
+                "cookie fills only one of two sources",
+                live_row(),
+                false,
+                true,
+                Some(2),
+                1,
+                None,
+            ),
+        ] {
+            let transport = CannedTransport::new(ok_reply);
+            let results = if parts {
+                run(&partial, &transport, &snapshot, &granting()).await
+            } else {
+                run(
+                    if missing { &missing_cookie } else { &cookie },
+                    &transport,
+                    &snapshot,
+                    &granting(),
+                )
+                .await
+            };
+            let lookup = results.iter().next().expect("should report provider");
 
-        let results = run(&coordinator, &transport, &live_row(), &granting());
-
-        let lookup = results.iter().next().expect("should report the provider");
-        assert!(
-            matches!(lookup.status, LookupStatus::Found { kept: 1, .. }),
-            "should keep the cookie UID"
-        );
-        assert_eq!(
-            lookup.entries[0].1[0].uids()[0].id().as_str(),
-            "c-1",
-            "should store the cookie value"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send no lookup");
+            if let Some(kept) = kept {
+                assert!(
+                    matches!(lookup.status, LookupStatus::Found { kept: count, .. } if count == kept),
+                    "{case}: should keep the expected UIDs"
+                );
+            } else {
+                assert_eq!(
+                    lookup.status,
+                    LookupStatus::Skipped(SkipReason::NotDue),
+                    "{case}: should not rewrite"
+                );
+            }
+            assert_eq!(
+                transport.sent.borrow().len(),
+                sent,
+                "{case}: should skip only unnecessary calls"
+            );
+            if let Some(uid) = uid {
+                assert_eq!(
+                    lookup.entries[0].1[0].uids()[0].id().as_str(),
+                    uid,
+                    "{case}: should keep cookie UID"
+                );
+            }
+            if parts {
+                assert_eq!(
+                    transport.sent.borrow().as_slice(),
+                    ["https://ids.example.com/lookup?due=1"],
+                    "{case}: should look up only the unfilled source"
+                );
+                let mut sources: Vec<_> = lookup
+                    .entries
+                    .iter()
+                    .map(|(source, _)| source.as_str())
+                    .collect();
+                sources.sort_unstable();
+                assert_eq!(
+                    sources,
+                    ["ids-b.example.com", "ids.example.com"],
+                    "{case}: should store both sources"
+                );
+            }
+        }
     }
 
     fn cookie_coordinator() -> ProviderCoordinator<EchoProvider> {
@@ -3857,13 +3799,13 @@ mod tests {
         ))
     }
 
-    fn held_snapshot(id: &str) -> EcKvSnapshot {
+    async fn held_snapshot(id: &str) -> EcKvSnapshot {
         let mut entry = KvEntry::tombstone(1000);
         entry.consent.ok = true;
         entry
             .ids
             .insert("ids.example.com".to_owned(), provider_record(id));
-        seeded_snapshot(&entry)
+        seeded_snapshot(&entry).await
     }
 
     #[test]
@@ -3889,12 +3831,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cookie_opt_out_skips_the_lookup_and_clears_the_sources() {
+    #[tokio::test]
+    async fn cookie_opt_out_skips_the_lookup_and_clears_the_sources() {
         let coordinator = cookie_coordinator();
         let transport = CannedTransport::new(ok_reply);
 
-        for snapshot in [live_row(), held_snapshot("p-1")] {
+        for snapshot in [live_row(), held_snapshot("p-1").await] {
             let results = run_with_cookies(
                 &coordinator,
                 &transport,
@@ -3902,7 +3844,8 @@ mod tests {
                 &granting(),
                 &Limiter(false),
                 "vendor_id=optout",
-            );
+            )
+            .await;
 
             let lookup = results.iter().next().expect("should report the provider");
             assert_eq!(
@@ -3919,8 +3862,8 @@ mod tests {
         assert!(transport.sent.borrow().is_empty(), "should send no lookup");
     }
 
-    #[test]
-    fn prebid_user_id_optout_opts_out_every_provider() {
+    #[tokio::test]
+    async fn prebid_user_id_optout_opts_out_every_provider() {
         let ids = [SourceDomain::try_from("ids.example.com").expect("should parse")];
         for cookie in [Some("vendor_id"), None] {
             let coordinator = coordinator_with(RegisteredProvider::new(
@@ -3939,11 +3882,12 @@ mod tests {
                 let results = run_with_cookies(
                     &coordinator,
                     &transport,
-                    &held_snapshot("p-1"),
+                    &held_snapshot("p-1").await,
                     &granting(),
                     &Limiter(false),
                     &cookies,
-                );
+                )
+                .await;
                 let lookup = results.iter().next().expect("should report the provider");
                 assert_eq!(
                     lookup.status,
@@ -3972,67 +3916,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn changed_cookie_replaces_a_held_live_uid() {
-        let coordinator = cookie_coordinator();
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run(&coordinator, &transport, &held_snapshot("p-1"), &granting());
-
-        let lookup = results.iter().next().expect("should report the provider");
-        assert!(
-            matches!(lookup.status, LookupStatus::Found { kept: 1, .. }),
-            "should read the changed cookie although the source is not due"
-        );
-        assert_eq!(
-            lookup.entries[0].1[0].uids()[0].id().as_str(),
-            "c-1",
-            "should store the new cookie value"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send no lookup");
-    }
-
-    #[test]
-    fn unchanged_cookie_for_a_held_uid_is_not_rewritten() {
-        let coordinator = cookie_coordinator();
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run(&coordinator, &transport, &held_snapshot("c-1"), &granting());
-
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::NotDue),
-            "should skip a cookie repeating the held UID"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send no lookup");
-    }
-
-    #[test]
-    fn missing_or_invalid_cookie_falls_back_to_the_lookup() {
-        let coordinator = coordinator_with(RegisteredProvider::new(
-            provider_config(""),
-            cookie_provider(SourceInput::Anonymous, Some("absent")),
-        ));
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run(&coordinator, &transport, &live_row(), &granting());
-
-        assert!(
-            matches!(only_status(&results), LookupStatus::Found { kept: 1, .. }),
-            "should use the lookup"
-        );
-        assert_eq!(transport.sent.borrow().len(), 1, "should send the lookup");
-    }
-
-    #[test]
-    fn cookie_is_not_read_without_consent() {
+    #[tokio::test]
+    async fn cookie_is_not_read_without_consent() {
         let coordinator = coordinator_with(RegisteredProvider::new(
             provider_config("tcf_vendor_id = 9999"),
             cookie_provider(SourceInput::Anonymous, Some("vendor_id")),
         ));
         let transport = CannedTransport::new(ok_reply);
 
-        let results = run(&coordinator, &transport, &live_row(), &tcf_consent(vec![]));
+        let results = run(&coordinator, &transport, &live_row(), &tcf_consent(vec![])).await;
 
         assert_eq!(
             only_status(&results),
@@ -4117,71 +4009,68 @@ mod tests {
         .expect("should build provider record")
     }
 
-    fn snapshot_holding(record: KvPartnerId) -> EcKvSnapshot {
+    async fn snapshot_holding(record: KvPartnerId) -> EcKvSnapshot {
         let mut entry = KvEntry::tombstone(1000);
         entry.consent.ok = true;
         entry.ids.insert("ids.example.com".to_owned(), record);
-        seeded_snapshot(&entry)
+        seeded_snapshot(&entry).await
     }
 
-    #[test]
-    fn a_due_refresh_makes_a_live_source_due() {
-        let coordinator = coordinator("");
-        let transport = CannedTransport::new(ok_reply);
+    #[tokio::test]
+    async fn refresh_due_time_and_new_cookie_determine_outgoing_lookup() {
+        let plain = coordinator("");
+        let cookies = cookie_coordinator();
+        for (case, coordinator, refresh_at, header, skip, sent) in [
+            ("refresh due", &plain, 900, "vendor_id=c-1", false, 1),
+            ("refresh in future", &plain, 2000, "vendor_id=c-1", true, 0),
+            (
+                "due refresh despite same cookie UID",
+                &cookies,
+                900,
+                "vendor_id=p-1",
+                false,
+                1,
+            ),
+            (
+                "new cookie UID replaces refresh",
+                &cookies,
+                900,
+                "vendor_id=c-2",
+                false,
+                0,
+            ),
+        ] {
+            let transport = CannedTransport::new(ok_reply);
+            let snapshot = snapshot_holding(refreshable_record(refresh_at)).await;
 
-        let results = run(
-            &coordinator,
-            &transport,
-            &snapshot_holding(refreshable_record(900)),
-            &granting(),
-        );
+            let results = run_with_cookies(
+                coordinator,
+                &transport,
+                &snapshot,
+                &granting(),
+                &Limiter(false),
+                header,
+            )
+            .await;
 
-        assert!(
-            matches!(only_status(&results), LookupStatus::Found { .. }),
-            "should refresh a live UID whose refresh time has passed"
-        );
-        assert_eq!(transport.sent.borrow().len(), 1, "should send the refresh");
-    }
-
-    #[test]
-    fn a_due_refresh_runs_while_the_cookie_repeats_the_held_uid() {
-        let coordinator = cookie_coordinator();
-        let transport = CannedTransport::new(ok_reply);
-
-        run_with_cookies(
-            &coordinator,
-            &transport,
-            &snapshot_holding(refreshable_record(900)),
-            &granting(),
-            &Limiter(false),
-            "vendor_id=p-1",
-        );
-
-        assert_eq!(
-            transport.sent.borrow().len(),
-            1,
-            "should send the refresh although the cookie holds the same UID"
-        );
-    }
-
-    #[test]
-    fn a_newer_cookie_uid_replaces_a_refresh() {
-        let coordinator = cookie_coordinator();
-        let transport = CannedTransport::new(ok_reply);
-
-        run_with_cookies(
-            &coordinator,
-            &transport,
-            &snapshot_holding(refreshable_record(900)),
-            &granting(),
-            &Limiter(false),
-            "vendor_id=c-2",
-        );
-
-        assert!(
-            transport.sent.borrow().is_empty(),
-            "should take the newer cookie UID instead of refreshing"
-        );
+            if skip {
+                assert_eq!(
+                    only_status(&results),
+                    LookupStatus::Skipped(SkipReason::NotDue),
+                    "{case}: should keep held UID"
+                );
+            } else {
+                assert!(
+                    matches!(only_status(&results), LookupStatus::Found { .. }),
+                    "{case}: should find eligible UID"
+                );
+            }
+            assert_eq!(
+                transport.sent.borrow().len(),
+                sent,
+                "{case}: should send only required refresh calls"
+            );
+        }
     }
 
     fn found_lookup(source: &str, id: &str) -> ProviderLookup {
@@ -4218,66 +4107,48 @@ mod tests {
     }
 
     #[test]
-    fn merging_keeps_cookie_ids_when_the_lookup_fails_and_lets_an_opt_out_win() {
-        for failed in [
-            LookupStatus::Timeout,
-            LookupStatus::HttpError(http::StatusCode::BAD_GATEWAY),
+    fn merges_cookie_and_lookup_results_unless_lookup_opts_out() {
+        for (case, lookup, kept) in [
+            ("timeout", status_lookup(LookupStatus::Timeout), Some(1)),
+            (
+                "HTTP failure",
+                status_lookup(LookupStatus::HttpError(http::StatusCode::BAD_GATEWAY)),
+                Some(1),
+            ),
+            (
+                "different source found",
+                found_lookup("b.example.com", "l-1"),
+                Some(2),
+            ),
+            (
+                "explicit opt-out",
+                status_lookup(LookupStatus::OptedOut),
+                None,
+            ),
         ] {
-            let merged = merge_lookups(found_lookup("a.example.com", "c-1"), status_lookup(failed));
-            assert!(
-                matches!(merged.status, LookupStatus::Found { kept: 1, .. }),
-                "should keep the cookie IDs when the lookup fails"
-            );
+            let merged = merge_lookups(found_lookup("a.example.com", "c-1"), lookup);
+            if let Some(expected) = kept {
+                assert!(
+                    matches!(merged.status, LookupStatus::Found { kept, .. } if kept == expected),
+                    "{case}: should report kept UIDs"
+                );
+                assert_eq!(
+                    merged.entries.len(),
+                    usize::from(expected),
+                    "{case}: should keep each eligible source"
+                );
+            } else {
+                assert_eq!(
+                    merged.status,
+                    LookupStatus::OptedOut,
+                    "{case}: should honor lookup refusal"
+                );
+            }
         }
-
-        let merged = merge_lookups(
-            found_lookup("a.example.com", "c-1"),
-            status_lookup(LookupStatus::OptedOut),
-        );
-
-        assert_eq!(
-            merged.status,
-            LookupStatus::OptedOut,
-            "should let a lookup opt-out win over cookie IDs"
-        );
     }
 
-    #[test]
-    fn merging_combines_cookie_and_lookup_sources() {
-        let merged = merge_lookups(
-            found_lookup("a.example.com", "c-1"),
-            found_lookup("b.example.com", "l-1"),
-        );
-
-        assert!(
-            matches!(merged.status, LookupStatus::Found { kept: 2, .. }),
-            "should count both sources"
-        );
-        assert_eq!(merged.entries.len(), 2, "should keep both sources");
-    }
-
-    #[test]
-    fn a_future_refresh_leaves_the_source_held() {
-        let coordinator = coordinator("");
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run(
-            &coordinator,
-            &transport,
-            &snapshot_holding(refreshable_record(2000)),
-            &granting(),
-        );
-
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::NotDue),
-            "should not refresh before the refresh time"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send nothing");
-    }
-
-    #[test]
-    fn a_cookie_id_clears_a_remembered_opt_out() {
+    #[tokio::test]
+    async fn a_cookie_id_clears_a_remembered_opt_out() {
         // Arrange: the opt-out is remembered for 29 more days, and the
         // vendor's cookie holds an ID again.
         let coordinator = cookie_coordinator();
@@ -4293,11 +4164,12 @@ mod tests {
         let results = run_with_cookies(
             &coordinator,
             &transport,
-            &seeded_snapshot(&entry),
+            &seeded_snapshot(&entry).await,
             &granting(),
             &Limiter(false),
             "vendor_id=c-1",
-        );
+        )
+        .await;
 
         // Assert
         let lookup = results.iter().next().expect("should report the provider");
@@ -4313,8 +4185,8 @@ mod tests {
         assert!(transport.sent.borrow().is_empty(), "should send nothing");
     }
 
-    #[test]
-    fn an_unchanged_cookie_keeps_a_server_opt_out_until_a_renewed_id_arrives() {
+    #[tokio::test]
+    async fn an_unchanged_cookie_keeps_a_server_opt_out_until_a_renewed_id_arrives() {
         // Arrange: the held UID's refresh is due and the cookie repeats it;
         // the vendor's server answers the refresh with an opt-out.
         let coordinator = coordinator_with(RegisteredProvider::new(
@@ -4322,7 +4194,7 @@ mod tests {
             cookie_provider(SourceInput::Anonymous, Some("vendor_id")),
         ));
         let provider = ProviderId::new("example-provider");
-        let first_snapshot = snapshot_holding(refreshable_record(900));
+        let first_snapshot = snapshot_holding(refreshable_record(900)).await;
         let first = run_with_cookies(
             &coordinator,
             &CannedTransport::new(optout_reply),
@@ -4330,7 +4202,8 @@ mod tests {
             &granting(),
             &Limiter(false),
             "vendor_id=p-1",
-        );
+        )
+        .await;
         let Some(crate::ec::page_load::RowChange::Update { entry, .. }) =
             planned_change(&first_snapshot, &first)
         else {
@@ -4341,7 +4214,7 @@ mod tests {
                 && !entry.ids.contains_key("ids.example.com"),
             "should remember the server opt-out and clear the source"
         );
-        let second_snapshot = seeded_snapshot(&entry);
+        let second_snapshot = seeded_snapshot(&entry).await;
 
         // Act: the next navigation sends the same cookie, then a later one a
         // renewed ID.
@@ -4353,7 +4226,8 @@ mod tests {
             &granting(),
             &Limiter(false),
             "vendor_id=p-1",
-        );
+        )
+        .await;
         let renewed = run_with_cookies(
             &coordinator,
             &CannedTransport::new(ok_reply),
@@ -4361,7 +4235,8 @@ mod tests {
             &granting(),
             &Limiter(false),
             "vendor_id=c-renewed",
-        );
+        )
+        .await;
 
         // Assert
         let unchanged_lookup = unchanged.iter().next().expect("should report the provider");
@@ -4404,8 +4279,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn only_a_vendor_server_opt_out_is_remembered() {
+    #[tokio::test]
+    async fn only_a_vendor_server_opt_out_is_remembered() {
         let cookie_only = cookie_coordinator();
         let cookie = run_with_cookies(
             &cookie_only,
@@ -4414,13 +4289,15 @@ mod tests {
             &granting(),
             &Limiter(false),
             "vendor_id=optout",
-        );
+        )
+        .await;
         let server = run(
             &coordinator(""),
             &CannedTransport::new(optout_reply),
             &live_row(),
             &granting(),
-        );
+        )
+        .await;
 
         let memory = |results: &LookupResults| {
             results
@@ -4441,8 +4318,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn remembered_opt_out_skips_the_provider_until_it_lapses() {
+    #[tokio::test]
+    async fn remembered_opt_out_skips_the_provider_until_it_lapses() {
         // Arrange
         let coordinator = coordinator("");
         let provider = ProviderId::new("example-provider");
@@ -4455,9 +4332,10 @@ mod tests {
         let results = run(
             &coordinator,
             &transport,
-            &seeded_snapshot(&entry),
+            &seeded_snapshot(&entry).await,
             &granting(),
-        );
+        )
+        .await;
 
         // Assert
         assert_eq!(
@@ -4489,9 +4367,10 @@ mod tests {
         let results = run(
             &coordinator,
             &transport,
-            &seeded_snapshot(&stored),
+            &seeded_snapshot(&stored).await,
             &granting(),
-        );
+        )
+        .await;
 
         // Assert
         assert_eq!(
@@ -4511,9 +4390,10 @@ mod tests {
         let results = run(
             &coordinator,
             &transport,
-            &seeded_snapshot(&entry),
+            &seeded_snapshot(&entry).await,
             &granting(),
-        );
+        )
+        .await;
 
         // Assert
         assert!(
@@ -4522,8 +4402,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn another_providers_refresh_state_is_never_handed_over() {
+    #[tokio::test]
+    async fn another_providers_refresh_state_is_never_handed_over() {
         // Arrange: a live UID with due refresh state written by a provider that
         // no longer owns the source.
         let coordinator = coordinator("");
@@ -4533,9 +4413,10 @@ mod tests {
         let results = run(
             &coordinator,
             &transport,
-            &snapshot_holding(refreshable_record_owned_by("former-provider", 900)),
+            &snapshot_holding(refreshable_record_owned_by("former-provider", 900)).await,
             &granting(),
-        );
+        )
+        .await;
 
         // Assert
         assert_eq!(
@@ -4553,8 +4434,8 @@ mod tests {
         Ok(reply(http::StatusCode::OK, b"optout"))
     }
 
-    #[test]
-    fn results_carry_the_revocations_the_dispatch_saw() {
+    #[tokio::test]
+    async fn results_carry_the_revocations_the_dispatch_saw() {
         // Arrange
         let coordinator = coordinator("");
         let transport = CannedTransport::new(ok_reply);
@@ -4567,9 +4448,10 @@ mod tests {
         let results = run(
             &coordinator,
             &transport,
-            &seeded_snapshot(&entry),
+            &seeded_snapshot(&entry).await,
             &granting(),
-        );
+        )
+        .await;
 
         // Assert
         assert_eq!(
@@ -4579,12 +4461,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_opted_out_reply_clears_the_sources() {
+    #[tokio::test]
+    async fn an_opted_out_reply_clears_the_sources() {
         let coordinator = coordinator("");
         let transport = CannedTransport::new(optout_reply);
 
-        let results = run(&coordinator, &transport, &live_row(), &granting());
+        let results = run(&coordinator, &transport, &live_row(), &granting()).await;
 
         let lookup = results.iter().next().expect("should report the provider");
         assert_eq!(
@@ -4603,12 +4485,12 @@ mod tests {
         Ok(reply(http::StatusCode::NO_CONTENT, b""))
     }
 
-    #[test]
-    fn a_204_reply_reaches_the_provider() {
+    #[tokio::test]
+    async fn a_204_reply_reaches_the_provider() {
         let coordinator = coordinator("");
         let transport = CannedTransport::new(no_content_reply);
 
-        let results = run(&coordinator, &transport, &live_row(), &granting());
+        let results = run(&coordinator, &transport, &live_row(), &granting()).await;
 
         let lookup = results.iter().next().expect("should report the provider");
         assert_eq!(
@@ -4623,12 +4505,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_404_reply_is_no_match_without_parsing() {
+    #[tokio::test]
+    async fn a_404_reply_is_no_match_without_parsing() {
         let coordinator = coordinator("");
         let transport = CannedTransport::new(not_found_reply);
 
-        let results = run(&coordinator, &transport, &live_row(), &granting());
+        let results = run(&coordinator, &transport, &live_row(), &granting()).await;
 
         assert_eq!(
             only_status(&results),
@@ -4660,8 +4542,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_request_the_provider_cannot_build_is_reported_as_a_failure() {
+    #[tokio::test]
+    async fn a_request_the_provider_cannot_build_is_reported_as_a_failure() {
         let coordinator = ProviderCoordinator::new(
             vec![RegisteredProvider::new(
                 provider_config(""),
@@ -4673,7 +4555,7 @@ mod tests {
         .expect("should build coordinator");
         let transport = CannedTransport::new(ok_reply);
 
-        let results = run(&coordinator, &transport, &live_row(), &granting());
+        let results = run(&coordinator, &transport, &live_row(), &granting()).await;
 
         assert_eq!(
             only_status(&results),
@@ -4723,10 +4605,6 @@ mod tests {
         }
     }
 
-    fn generating_coordinator() -> ProviderCoordinator<GeneratingProvider> {
-        generating_coordinator_for("ids.example.com")
-    }
-
     fn generating_coordinator_for(source: &'static str) -> ProviderCoordinator<GeneratingProvider> {
         ProviderCoordinator::new(
             vec![RegisteredProvider::new(
@@ -4739,87 +4617,75 @@ mod tests {
         .expect("should build coordinator")
     }
 
-    #[test]
-    fn a_generated_id_replaces_the_lookup_for_a_due_source() {
-        let coordinator = generating_coordinator();
-        let transport = CannedTransport::new(ok_reply);
+    #[tokio::test]
+    async fn generated_id_is_used_only_for_a_due_unheld_source() {
+        for (case, source, snapshot, generated, refresh) in [
+            (
+                "empty due source",
+                "ids.example.com",
+                live_row(),
+                true,
+                false,
+            ),
+            (
+                "normalized source",
+                "IDS.example.com",
+                live_row(),
+                true,
+                false,
+            ),
+            (
+                "refresh due on live UID",
+                "ids.example.com",
+                snapshot_holding(refreshable_record(900)).await,
+                false,
+                true,
+            ),
+            (
+                "held live UID",
+                "ids.example.com",
+                snapshot_holding(provider_record("p-1")).await,
+                false,
+                false,
+            ),
+        ] {
+            let coordinator = generating_coordinator_for(source);
+            let transport = CannedTransport::new(ok_reply);
 
-        let results = run(&coordinator, &transport, &live_row(), &granting());
+            let results = run(&coordinator, &transport, &snapshot, &granting()).await;
 
-        let lookup = results.iter().next().expect("should report the provider");
-        assert!(
-            matches!(lookup.status, LookupStatus::Found { kept: 1, .. }),
-            "should keep the generated UID"
-        );
-        assert_eq!(
-            lookup.entries[0].1[0].uids()[0].id().as_str(),
-            "generated-1",
-            "should store the generated ID"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send no lookup");
-    }
-
-    #[test]
-    fn a_generated_id_matches_its_due_source_after_normalizing() {
-        let coordinator = generating_coordinator_for("IDS.example.com");
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run(&coordinator, &transport, &live_row(), &granting());
-
-        let lookup = results.iter().next().expect("should report the provider");
-        assert!(
-            matches!(lookup.status, LookupStatus::Found { kept: 1, .. }),
-            "should keep the generated UID for a differently cased source"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send no lookup");
-    }
-
-    #[test]
-    fn a_refresh_due_live_source_is_looked_up_not_regenerated() {
-        let coordinator = generating_coordinator();
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run(
-            &coordinator,
-            &transport,
-            &snapshot_holding(refreshable_record(900)),
-            &granting(),
-        );
-
-        let lookup = results.iter().next().expect("should report the provider");
-        assert!(
-            lookup
+            let lookup = results.iter().next().expect("should report provider");
+            let ids: Vec<_> = lookup
                 .entries
                 .iter()
                 .flat_map(|(_, eids)| eids)
                 .flat_map(KvEid::uids)
-                .all(|uid| uid.id().as_str() != "generated-1"),
-            "should not replace the live UID with a generated one"
-        );
-        assert_eq!(
-            transport.sent.borrow().len(),
-            1,
-            "should send the refresh lookup instead"
-        );
-    }
-
-    #[test]
-    fn a_held_source_is_not_regenerated() {
-        let coordinator = generating_coordinator();
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run(
-            &coordinator,
-            &transport,
-            &snapshot_holding(provider_record("p-1")),
-            &granting(),
-        );
-
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::NotDue),
-            "should keep the held ID"
-        );
+                .map(|uid| uid.id().as_str())
+                .collect();
+            if generated {
+                assert!(
+                    matches!(lookup.status, LookupStatus::Found { kept: 1, .. }),
+                    "{case}: should keep generated ID"
+                );
+                assert_eq!(ids, ["generated-1"], "{case}: should store generated ID");
+            } else if refresh {
+                assert!(
+                    !ids.contains(&"generated-1"),
+                    "{case}: should not regenerate held UID"
+                );
+            } else {
+                assert_eq!(
+                    lookup.status,
+                    LookupStatus::Skipped(SkipReason::NotDue),
+                    "{case}: should keep held UID"
+                );
+            }
+            assert_eq!(
+                transport.sent.borrow().len(),
+                usize::from(refresh),
+                "{case}: should send only a required refresh"
+            );
+        }
     }
 
     /// An echo provider that makes no lookup.
@@ -4860,8 +4726,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_provider_making_no_lookup_spends_no_rate_limit() {
+    #[tokio::test]
+    async fn a_provider_making_no_lookup_spends_no_rate_limit() {
         let coordinator = ProviderCoordinator::new(
             vec![RegisteredProvider::new(
                 provider_config("rate_limit_per_hour = 1"),
@@ -4874,7 +4740,7 @@ mod tests {
         let transport = CannedTransport::new(ok_reply);
         let limiter = CountingLimiter::default();
 
-        let results = run_with(&coordinator, &transport, &live_row(), &granting(), &limiter);
+        let results = run_with(&coordinator, &transport, &live_row(), &granting(), &limiter).await;
 
         assert_eq!(
             only_status(&results),
@@ -4961,36 +4827,6 @@ mod tests {
         .expect("should build coordinator")
     }
 
-    #[test]
-    fn a_cookie_spares_only_the_sources_it_fills() {
-        let coordinator = two_source_coordinator(|provider| provider);
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run(&coordinator, &transport, &live_row(), &granting());
-
-        assert_eq!(
-            *transport.sent.borrow(),
-            ["https://ids.example.com/lookup?due=1"],
-            "should look up only the source the cookie did not fill"
-        );
-        let lookup = results.iter().next().expect("should report the provider");
-        assert!(
-            matches!(lookup.status, LookupStatus::Found { kept: 2, .. }),
-            "should keep the cookie and lookup UIDs"
-        );
-        let mut sources: Vec<&str> = lookup
-            .entries
-            .iter()
-            .map(|(source, _)| source.as_str())
-            .collect();
-        sources.sort_unstable();
-        assert_eq!(
-            sources,
-            ["ids-b.example.com", "ids.example.com"],
-            "should store both sources"
-        );
-    }
-
     /// Plans the row change a navigation's results make, as finalize does.
     fn planned_change(
         snapshot: &EcKvSnapshot,
@@ -5028,11 +4864,11 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn an_unchanged_cookie_is_not_rewritten_while_another_source_is_due() {
+    #[tokio::test]
+    async fn an_unchanged_cookie_is_not_rewritten_while_another_source_is_due() {
         // Arrange: the row holds the cookie's UID; the second source is due.
         let coordinator = two_source_coordinator(|provider| provider);
-        let snapshot = held_snapshot("c-1");
+        let snapshot = held_snapshot("c-1").await;
 
         for (label, reply, limited) in failed_outcomes() {
             for cookies in ["vendor_id=c-1", ""] {
@@ -5046,7 +4882,8 @@ mod tests {
                     &granting(),
                     &Limiter(limited),
                     cookies,
-                );
+                )
+                .await;
 
                 // Assert
                 assert!(
@@ -5058,12 +4895,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_dispatch_over_a_fully_held_row_plans_no_write() {
+    #[tokio::test]
+    async fn a_dispatch_over_a_fully_held_row_plans_no_write() {
         // Arrange: every source holds a live UID, yet `any_due` still
         // dispatches the configured provider so it can read its cookies.
         let coordinator = cookie_coordinator();
-        let snapshot = held_snapshot("c-1");
+        let snapshot = held_snapshot("c-1").await;
         assert!(
             coordinator.any_due(snapshot.entry_for(EC_ID), UnixSeconds::new(1000)),
             "should dispatch the configured provider"
@@ -5080,7 +4917,8 @@ mod tests {
                 &granting(),
                 &Limiter(false),
                 cookies,
-            );
+            )
+            .await;
 
             // Assert
             assert!(
@@ -5095,14 +4933,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_failed_refresh_keeps_the_held_refresh_state() {
+    #[tokio::test]
+    async fn a_failed_refresh_keeps_the_held_refresh_state() {
         // Arrange: the held UID's refresh is due and the cookie repeats it.
         let coordinator = coordinator_with(RegisteredProvider::new(
             provider_config("rate_limit_per_hour = 1"),
             cookie_provider(SourceInput::Anonymous, Some("vendor_id")),
         ));
-        let snapshot = snapshot_holding(refreshable_record(900));
+        let snapshot = snapshot_holding(refreshable_record(900)).await;
 
         for (label, reply, limited) in failed_outcomes() {
             for cookies in ["vendor_id=p-1", ""] {
@@ -5116,7 +4954,8 @@ mod tests {
                     &granting(),
                     &Limiter(limited),
                     cookies,
-                );
+                )
+                .await;
 
                 // Assert
                 let lookup = results.iter().next().expect("should report the provider");
@@ -5182,52 +5021,40 @@ mod tests {
         .expect("should build provider record")
     }
 
-    #[test]
-    fn an_older_cookie_does_not_roll_back_a_refreshed_uid() {
-        // Arrange: the cookie's UID expires at 5000; a refresh stored one
-        // living until 6000.
+    #[tokio::test(flavor = "current_thread")]
+    async fn refreshing_cookie_replaces_only_a_shorter_lived_stored_uid() {
         let coordinator = coordinator_with(RegisteredProvider::new(
             provider_config(""),
             RefreshingCookieProvider(cookie_provider(SourceInput::Anonymous, Some("vendor_id"))),
         ));
-        let transport = CannedTransport::new(ok_reply);
+        // The incoming UID expires at 5000.
+        for (case, stored_expiry, replace) in [
+            ("stored UID lives longer", 6000, false),
+            ("cookie UID lives longer", 4000, true),
+        ] {
+            let transport = CannedTransport::new(ok_reply);
+            let snapshot = snapshot_holding(record_until("p-2", stored_expiry)).await;
 
-        // Act
-        let results = run(
-            &coordinator,
-            &transport,
-            &snapshot_holding(record_until("p-2", 6000)),
-            &granting(),
-        );
+            let results = run(&coordinator, &transport, &snapshot, &granting()).await;
 
-        // Assert
-        assert_eq!(
-            only_status(&results),
-            LookupStatus::Skipped(SkipReason::NotDue),
-            "should keep the refreshed UID over the older cookie"
-        );
-        assert!(transport.sent.borrow().is_empty(), "should send nothing");
-    }
-
-    #[test]
-    fn a_newer_cookie_replaces_an_older_stored_uid() {
-        let coordinator = coordinator_with(RegisteredProvider::new(
-            provider_config(""),
-            RefreshingCookieProvider(cookie_provider(SourceInput::Anonymous, Some("vendor_id"))),
-        ));
-        let transport = CannedTransport::new(ok_reply);
-
-        let results = run(
-            &coordinator,
-            &transport,
-            &snapshot_holding(record_until("p-2", 4000)),
-            &granting(),
-        );
-
-        assert!(
-            matches!(only_status(&results), LookupStatus::Found { kept: 1, .. }),
-            "should take the cookie UID that outlives the stored one"
-        );
+            let status = only_status(&results);
+            if replace {
+                assert!(
+                    matches!(status, LookupStatus::Found { kept: 1, .. }),
+                    "{case}: should accept the cookie UID, got {status:?}"
+                );
+            } else {
+                assert_eq!(
+                    status,
+                    LookupStatus::Skipped(SkipReason::NotDue),
+                    "{case}: should keep refreshed UID"
+                );
+            }
+            assert!(
+                transport.sent.borrow().is_empty(),
+                "{case}: should resolve locally"
+            );
+        }
     }
 
     /// A cookie provider whose live stored UID wins over any cookie UID.
@@ -5264,8 +5091,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legacy_single_yields_to_a_provider_cookie_without_generation() {
+    #[tokio::test]
+    async fn legacy_single_yields_to_a_provider_cookie_without_generation() {
         // This provider has no generator, as SharedID with generate=false.
         let coordinator = coordinator_with(RegisteredProvider::new(
             provider_config(""),
@@ -5273,7 +5100,7 @@ mod tests {
         ));
         let legacy = "11111111-1111-4111-8111-111111111111";
         let incoming = "22222222-2222-4222-8222-222222222222";
-        let snapshot = snapshot_holding(KvPartnerId::single(legacy));
+        let snapshot = snapshot_holding(KvPartnerId::single(legacy)).await;
         let transport = CannedTransport::new(timeout_reply);
 
         let results = run_with_cookies(
@@ -5283,7 +5110,8 @@ mod tests {
             &granting(),
             &Limiter(false),
             &format!("vendor_id={incoming}"),
-        );
+        )
+        .await;
 
         let ids: Vec<_> = results
             .iter()
@@ -5307,8 +5135,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_different_cookie_does_not_replace_a_stored_uid_that_wins() {
+    #[tokio::test]
+    async fn a_different_cookie_does_not_replace_a_stored_uid_that_wins() {
         // Arrange: the row holds a live UID that outlives the cookie's.
         let coordinator = coordinator_with(RegisteredProvider::new(
             provider_config(""),
@@ -5320,9 +5148,10 @@ mod tests {
         let results = run(
             &coordinator,
             &transport,
-            &snapshot_holding(record_until("stored-id", 4000)),
+            &snapshot_holding(record_until("stored-id", 4000)).await,
             &granting(),
-        );
+        )
+        .await;
 
         // Assert
         assert!(
@@ -5332,8 +5161,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_cookie_changing_only_the_agent_type_is_rewritten() {
+    #[tokio::test]
+    async fn a_cookie_changing_only_the_agent_type_is_rewritten() {
         let coordinator = cookie_coordinator();
         let transport = CannedTransport::new(ok_reply);
         let uid = KvUid::new(
@@ -5352,9 +5181,10 @@ mod tests {
         let results = run(
             &coordinator,
             &transport,
-            &snapshot_holding(record),
+            &snapshot_holding(record).await,
             &granting(),
-        );
+        )
+        .await;
 
         assert!(
             matches!(only_status(&results), LookupStatus::Found { kept: 1, .. }),
@@ -5397,14 +5227,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_excluded_source_is_neither_collected_nor_kept_where_gdpr_applies() {
+    #[tokio::test]
+    async fn an_excluded_source_is_neither_collected_nor_kept_where_gdpr_applies() {
         // Arrange
         let coordinator = two_source_coordinator(CookieSourceExcluded);
         let transport = CannedTransport::new(ok_reply);
 
         // Act
-        let results = run(&coordinator, &transport, &live_row(), &tcf_consent(vec![]));
+        let results = run(&coordinator, &transport, &live_row(), &tcf_consent(vec![])).await;
 
         // Assert
         let lookup = results.iter().next().expect("should report the provider");

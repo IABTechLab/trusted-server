@@ -396,118 +396,87 @@ mod tests {
     }
 
     #[test]
-    fn parse_prebid_eids_cookie_parses_legacy_flat_payload() {
-        let eids = vec![
-            json!({"source": "id5-sync.com", "id": "ID5_abc", "atype": 1}),
-            json!({"source": "liveramp.com", "id": "LR_xyz", "atype": 3}),
-            json!({"source": "google.com", "id": "pair-id", "atype": 571187}),
-        ];
-        let encoded = BASE64.encode(serde_json::to_vec(&eids).expect("should serialize"));
-
-        let decoded = parse_prebid_eids_cookie(&encoded).expect("should decode valid payload");
-        assert_eq!(decoded.len(), 3, "should parse all EIDs");
-        assert_eq!(decoded[0].source, "id5-sync.com");
-        assert_eq!(decoded[0].uids[0].id, "ID5_abc");
-        assert_eq!(decoded[1].source, "liveramp.com");
-        assert_eq!(decoded[1].uids[0].id, "LR_xyz");
-        assert_eq!(
-            decoded[2].source, "google.com",
-            "should preserve PAIR source"
-        );
-        assert_eq!(
-            decoded[2].uids[0].atype,
-            Some(571187),
-            "should preserve PAIR vendor-specific atype"
-        );
-    }
-
-    #[test]
-    fn parse_prebid_eids_cookie_parses_structured_payload() {
-        let eids = vec![json!({
-            "source": "sharedid.org",
-            "uids": [
-                {"id": "shared_123", "atype": 3},
-                {"id": "shared_456", "ext": {"provider": "example"}},
-                {"id": "shared_invalid", "atype": -1}
-            ]
-        })];
-        let encoded = BASE64.encode(serde_json::to_vec(&eids).expect("should serialize"));
-
-        let decoded = parse_prebid_eids_cookie(&encoded).expect("should decode valid payload");
-        assert_eq!(decoded.len(), 1, "should parse one structured EID entry");
-        assert_eq!(decoded[0].source, "sharedid.org");
-        assert_eq!(decoded[0].uids.len(), 3, "should preserve multiple UIDs");
-        assert_eq!(decoded[0].uids[0].id, "shared_123");
-        assert_eq!(decoded[0].uids[0].atype, Some(3));
-        assert_eq!(
-            decoded[0].uids[1].ext,
-            Some(json!({"provider": "example"})),
-            "should preserve UID ext objects"
-        );
-        assert_eq!(
-            decoded[0].uids[2].atype, None,
-            "should drop negative atype values"
-        );
-    }
-
-    #[test]
-    fn parse_prebid_eids_cookie_preserves_pair_atype() {
-        let encoded = encode_json(&json!([
-            {
-                "source": "google.com",
-                "uids": [{ "id": "pair-id", "atype": 571187 }]
-            }
-        ]));
-
-        let decoded = parse_prebid_eids_cookie(&encoded).expect("should decode PAIR EID");
-
-        assert_eq!(
-            decoded[0].uids[0].atype,
-            Some(571187),
-            "should preserve PAIR's vendor-specific atype"
-        );
-    }
-
-    #[test]
-    fn parse_prebid_eids_cookie_drops_uids_over_the_browser_limit() {
-        // Arrange
+    fn parses_structured_and_legacy_eids_with_bounded_uids() {
         let long = "x".repeat(MAX_UID_LENGTH + 1);
         let at_limit = "y".repeat(MAX_UID_LENGTH);
-        let structured = BASE64.encode(
-            json!([{ "source": "ids.example.com", "uids": [
-                { "id": long, "atype": 1 },
-                { "id": at_limit, "atype": 1 }
-            ]}])
-            .to_string(),
-        );
-        let legacy = BASE64
-            .encode(json!([{ "source": "ids.example.com", "id": long, "atype": 1 }]).to_string());
+        for (case, payload, expected) in [
+            (
+                "legacy flat",
+                json!([
+                    {"source": "id5-sync.com", "id": "ID5_abc", "atype": 1},
+                    {"source": "liveramp.com", "id": "LR_xyz", "atype": 3},
+                    {"source": "google.com", "id": "pair-id", "atype": 571187},
+                ]),
+                vec![
+                    ("id5-sync.com", vec![("ID5_abc", Some(1), None)]),
+                    ("liveramp.com", vec![("LR_xyz", Some(3), None)]),
+                    ("google.com", vec![("pair-id", Some(571187), None)]),
+                ],
+            ),
+            (
+                "structured UIDs",
+                json!([{"source": "sharedid.org", "uids": [
+                    {"id": "shared_123", "atype": 3},
+                    {"id": "shared_456", "ext": {"provider": "example"}},
+                    {"id": "shared_invalid", "atype": -1},
+                ]}]),
+                vec![(
+                    "sharedid.org",
+                    vec![
+                        ("shared_123", Some(3), None),
+                        ("shared_456", None, Some(json!({"provider": "example"}))),
+                        ("shared_invalid", None, None),
+                    ],
+                )],
+            ),
+            (
+                "structured PAIR",
+                json!([{"source": "google.com", "uids": [{"id": "pair-id", "atype": 571187}]}]),
+                vec![("google.com", vec![("pair-id", Some(571187), None)])],
+            ),
+            (
+                "structured size cap",
+                json!([{"source": "ids.example.com", "uids": [
+                    {"id": long, "atype": 1}, {"id": at_limit, "atype": 1},
+                ]}]),
+                vec![("ids.example.com", vec![(at_limit.as_str(), Some(1), None)])],
+            ),
+            (
+                "over-limit legacy UID",
+                json!([{"source": "ids.example.com", "id": long, "atype": 1}]),
+                vec![],
+            ),
+        ] {
+            let eids = parse_prebid_eids_cookie(&encode_json(&payload))
+                .expect("should decode valid payload");
+            let projected: Vec<_> = eids
+                .iter()
+                .map(|eid| {
+                    (
+                        eid.source.as_str(),
+                        eid.uids
+                            .iter()
+                            .map(|uid| (uid.id.as_str(), uid.atype, uid.ext.clone()))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
 
-        // Act
-        let structured = parse_prebid_eids_cookie(&structured).expect("should decode");
-        let legacy = parse_prebid_eids_cookie(&legacy).expect("should decode");
+            assert_eq!(
+                projected, expected,
+                "{case}: should preserve exact eligible sources and UIDs"
+            );
+        }
 
-        // Assert
-        let ids: Vec<usize> = structured[0].uids.iter().map(|uid| uid.id.len()).collect();
-        assert_eq!(
-            ids,
-            vec![MAX_UID_LENGTH],
-            "should keep only the UID within the limit"
-        );
-        assert!(legacy.is_empty(), "should drop an over-limit legacy UID");
-    }
-
-    #[test]
-    fn parse_prebid_eids_cookie_rejects_invalid_base64() {
-        let result = parse_prebid_eids_cookie("not-valid-base64!!!");
-        assert!(result.is_err(), "should reject invalid base64");
-    }
-
-    #[test]
-    fn parse_prebid_eids_cookie_rejects_invalid_json() {
-        let encoded = BASE64.encode(b"not json");
-        let result = parse_prebid_eids_cookie(&encoded);
-        assert!(result.is_err(), "should reject invalid JSON");
+        for (case, input) in [
+            ("malformed base64", "not-valid-base64!!!".to_owned()),
+            ("malformed JSON", BASE64.encode(b"not json")),
+        ] {
+            assert!(
+                parse_prebid_eids_cookie(&input).is_err(),
+                "{case}: should reject malformed cookie"
+            );
+        }
     }
 
     #[test]
@@ -541,104 +510,78 @@ mod tests {
     }
 
     #[test]
-    fn prebid_eid_uid_rejects_values_larger_than_uid_limit() {
+    fn first_valid_uid_skips_blank_and_oversized_values() {
         let oversized = "x".repeat(MAX_UID_LENGTH + 1);
-        let exact_limit = "x".repeat(MAX_UID_LENGTH);
-
+        let limit = "x".repeat(MAX_UID_LENGTH);
         assert!(
             eid_id_exceeds_size_limit(&oversized),
-            "should reject EID values larger than MAX_UID_LENGTH"
+            "over limit: should reject by length"
         );
         assert!(
-            !eid_id_exceeds_size_limit(&exact_limit),
-            "should allow EID values exactly at MAX_UID_LENGTH"
+            !eid_id_exceeds_size_limit(&limit),
+            "at limit: should accept by length"
         );
+        for (case, ids, expected) in [
+            (
+                "later usable UID",
+                &[oversized.as_str(), "valid-uid"][..],
+                Some("valid-uid"),
+            ),
+            ("oversized only", &[oversized.as_str()], None),
+            ("blank only", &["   "], None),
+            ("exact cap", &[limit.as_str()], Some(limit.as_str())),
+        ] {
+            let uids: Vec<_> = ids
+                .iter()
+                .map(|&id| Uid {
+                    id: id.to_owned(),
+                    atype: Some(1),
+                    ext: None,
+                })
+                .collect();
+            assert_eq!(
+                first_valid_uid(&uids).map(|uid| uid.id.as_str()),
+                expected,
+                "{case}: should keep the first usable UID"
+            );
+        }
     }
 
     #[test]
-    fn first_valid_uid_skips_oversized_and_uses_later_valid_uid() {
-        let oversized = "x".repeat(MAX_UID_LENGTH + 1);
-        let uids = vec![
-            Uid {
-                id: oversized,
-                atype: Some(1),
-                ext: None,
-            },
-            Uid {
-                id: "valid-uid".to_owned(),
-                atype: Some(1),
-                ext: None,
-            },
-        ];
-
-        let uid = first_valid_uid(&uids).expect("should find later valid UID");
-        assert_eq!(uid.id, "valid-uid", "should skip oversized first UID");
-    }
-
-    #[test]
-    fn first_valid_uid_rejects_whitespace_only_ids() {
-        let uids = vec![Uid {
-            id: "   ".to_owned(),
-            atype: Some(1),
-            ext: None,
-        }];
-
-        assert!(
-            first_valid_uid(&uids).is_none(),
-            "should reject whitespace UID"
-        );
-    }
-
-    #[test]
-    fn collect_prebid_eid_updates_collects_multiple_partner_matches() {
+    fn collect_prebid_updates_selects_configured_sources_and_first_usable_uid() {
         let registry = make_registry(vec![("id5", "id5-sync.com"), ("liveramp", "liveramp.com")]);
-        let cookie = encode_json(&json!([
-            {"source": "id5-sync.com", "uids": [{"id": "ID5_abc", "atype": 1}]},
-            {"source": "liveramp.com", "uids": [{"id": "LR_xyz", "atype": 3}]}
-        ]));
+        for (case, payload, expected) in [
+            (
+                "two partners",
+                json!([
+                    {"source": "id5-sync.com", "uids": [{"id": "ID5_abc", "atype": 1}]},
+                    {"source": "liveramp.com", "uids": [{"id": "LR_xyz", "atype": 3}]}
+                ]),
+                vec![
+                    PartnerIdUpdate::new("id5-sync.com", "ID5_abc"),
+                    PartnerIdUpdate::new("liveramp.com", "LR_xyz"),
+                ],
+            ),
+            (
+                "unknown source",
+                json!([{"source": "unknown.example", "uids": [{"id": "unknown", "atype": 1}]}]),
+                vec![],
+            ),
+            (
+                "oversized first UID",
+                json!([{"source": "id5-sync.com", "uids": [
+                    {"id": "x".repeat(MAX_UID_LENGTH + 1), "atype": 1}, {"id": "ID5_valid", "atype": 1}
+                ]}]),
+                vec![PartnerIdUpdate::new("id5-sync.com", "ID5_valid")],
+            ),
+        ] {
+            let updates = collect_prebid_eid_updates(&encode_json(&payload), &registry);
 
-        let updates = collect_prebid_eid_updates(&cookie, &registry);
-
-        assert_eq!(updates.len(), 2, "should collect both partner matches");
-        assert_eq!(updates[0], PartnerIdUpdate::new("id5-sync.com", "ID5_abc"));
-        assert_eq!(updates[1], PartnerIdUpdate::new("liveramp.com", "LR_xyz"));
-    }
-
-    #[test]
-    fn collect_prebid_eid_updates_skips_unknown_sources() {
-        let registry = make_registry(vec![("id5", "id5-sync.com")]);
-        let cookie = encode_json(&json!([
-            {"source": "unknown.example", "uids": [{"id": "unknown", "atype": 1}]}
-        ]));
-
-        let updates = collect_prebid_eid_updates(&cookie, &registry);
-
-        assert!(
-            updates.is_empty(),
-            "should skip EIDs without configured source-domain partners"
-        );
-    }
-
-    #[test]
-    fn collect_prebid_eid_updates_uses_later_valid_uid_candidate() {
-        let registry = make_registry(vec![("id5", "id5-sync.com")]);
-        let oversized = "x".repeat(MAX_UID_LENGTH + 1);
-        let cookie = encode_json(&json!([
-            {
-                "source": "id5-sync.com",
-                "uids": [
-                    {"id": oversized, "atype": 1},
-                    {"id": "ID5_valid", "atype": 1}
-                ]
-            }
-        ]));
-
-        let updates = collect_prebid_eid_updates(&cookie, &registry);
-
-        assert_eq!(
-            updates,
-            vec![PartnerIdUpdate::new("id5-sync.com", "ID5_valid")]
-        );
+            assert_eq!(
+                updates, expected,
+                "{case}: should collect precisely the configured usable updates"
+            );
+        }
     }
 
     #[test]
@@ -655,21 +598,99 @@ mod tests {
     }
 
     #[test]
-    fn collect_eid_updates_merges_prebid_and_sharedid_without_kv() {
-        let registry = make_registry(vec![("id5", "id5-sync.com"), ("sharedid", "sharedid.org")]);
-        let eids_cookie = encode_json(&json!([
-            {"source": "id5-sync.com", "uids": [{"id": "ID5_abc", "atype": 1}]}
-        ]));
+    fn collects_configured_prebid_and_sharedid_cookie_updates() {
+        let id5 = ("id5", "id5-sync.com");
+        let liveramp = ("liveramp", "liveramp.com");
+        let sharedid = ("sharedid", "sharedid.org");
+        let pubcid = ("pubcid", "pubcid.org");
+        let id5_cookie =
+            json!([{"source": "id5-sync.com", "uids": [{"id": "ID5_abc", "atype": 1}]}]);
+        let shared_cookie =
+            json!([{"source": "sharedid.org", "uids": [{"id": "prebid-shared", "atype": 3}]}]);
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        for (case, partners, payload, sharedid_cookie, expected) in [
+            (
+                "trim direct SharedID beside Prebid EID",
+                vec![id5, sharedid],
+                Some(id5_cookie.clone()),
+                Some(" shared-1 "),
+                vec![
+                    PartnerIdUpdate::new("id5-sync.com", "ID5_abc"),
+                    PartnerIdUpdate::new("sharedid.org", "shared-1"),
+                ],
+            ),
+            (
+                "empty registry",
+                vec![],
+                Some(id5_cookie),
+                Some("shared-1"),
+                vec![],
+            ),
+            (
+                "merge both Prebid EIDs and direct cookie",
+                vec![id5, liveramp, sharedid],
+                Some(json!([
+                    {"source": "id5-sync.com", "uids": [{"id": "ID5_abc", "atype": 1}]},
+                    {"source": "liveramp.com", "uids": [{"id": "LR_xyz", "atype": 3}]}
+                ])),
+                Some("shared-cookie-id"),
+                vec![
+                    PartnerIdUpdate::new("id5-sync.com", "ID5_abc"),
+                    PartnerIdUpdate::new("liveramp.com", "LR_xyz"),
+                    PartnerIdUpdate::new("sharedid.org", "shared-cookie-id"),
+                ],
+            ),
+            (
+                "direct cookie overrides EID",
+                vec![sharedid],
+                Some(shared_cookie.clone()),
+                Some("cookie-shared"),
+                vec![PartnerIdUpdate::new("sharedid.org", "cookie-shared")],
+            ),
+            (
+                "legacy EID filed under pubcid",
+                vec![pubcid, sharedid],
+                Some(shared_cookie),
+                None,
+                vec![PartnerIdUpdate::new("pubcid.org", "prebid-shared")],
+            ),
+            (
+                "direct cookie filed under pubcid",
+                vec![pubcid, sharedid],
+                None,
+                Some("cookie-shared"),
+                vec![PartnerIdUpdate::new("pubcid.org", "cookie-shared")],
+            ),
+            (
+                "duplicate SharedID aliases and cookie",
+                vec![pubcid],
+                Some(json!([
+                    {"source": "pubcid.org", "uids": [{"id": uuid, "atype": 1}]},
+                    {"source": "sharedid.org", "uids": [{"id": uuid, "atype": 3}]}
+                ])),
+                Some(uuid),
+                vec![PartnerIdUpdate::new("pubcid.org", uuid)],
+            ),
+            (
+                "unmatched source",
+                vec![id5],
+                Some(
+                    json!([{"source": "unknown.example", "uids": [{"id": "unknown", "atype": 1}]}]),
+                ),
+                None,
+                vec![],
+            ),
+        ] {
+            let registry = make_registry(partners);
+            let eids = payload.as_ref().map(encode_json);
 
-        let updates = collect_eid_updates(Some(&eids_cookie), Some(" shared-1 "), None, &registry);
+            let updates = collect_eid_updates(eids.as_deref(), sharedid_cookie, None, &registry);
 
-        assert_eq!(
-            updates.len(),
-            2,
-            "should collect prebid and sharedId matches"
-        );
-        assert!(updates.contains(&PartnerIdUpdate::new("id5-sync.com", "ID5_abc")));
-        assert!(updates.contains(&PartnerIdUpdate::new("sharedid.org", "shared-1")));
+            assert_eq!(
+                updates, expected,
+                "{case}: should collect exact eligible updates"
+            );
+        }
     }
 
     #[test]
@@ -716,21 +737,6 @@ mod tests {
     }
 
     #[test]
-    fn collect_eid_updates_empty_registry_returns_no_updates() {
-        let registry = PartnerRegistry::empty();
-        let eids_cookie = encode_json(&json!([
-            {"source": "id5-sync.com", "uids": [{"id": "ID5_abc", "atype": 1}]}
-        ]));
-
-        let updates = collect_eid_updates(Some(&eids_cookie), Some("shared-1"), None, &registry);
-
-        assert!(
-            updates.is_empty(),
-            "an empty registry matches no partners and touches no KV"
-        );
-    }
-
-    #[test]
     fn dedupe_partner_updates_uses_last_partner_value() {
         let updates = vec![
             PartnerIdUpdate::new("sharedid.org", "prebid-shared"),
@@ -752,31 +758,6 @@ mod tests {
     }
 
     #[test]
-    fn collect_eid_updates_combines_cookie_sources() {
-        let registry = make_registry(vec![
-            ("id5", "id5-sync.com"),
-            ("liveramp", "liveramp.com"),
-            ("sharedid", "sharedid.org"),
-        ]);
-        let cookie = encode_json(&json!([
-            {"source": "id5-sync.com", "uids": [{"id": "ID5_abc", "atype": 1}]},
-            {"source": "liveramp.com", "uids": [{"id": "LR_xyz", "atype": 3}]}
-        ]));
-
-        let updates = collect_eid_updates(Some(&cookie), Some("shared-cookie-id"), None, &registry);
-
-        assert_eq!(
-            updates,
-            vec![
-                PartnerIdUpdate::new("id5-sync.com", "ID5_abc"),
-                PartnerIdUpdate::new("liveramp.com", "LR_xyz"),
-                PartnerIdUpdate::new("sharedid.org", "shared-cookie-id"),
-            ],
-            "should collect every matched update in one batch"
-        );
-    }
-
-    #[test]
     fn collect_liveramp_eid_cookie_updates_preserves_the_opaque_envelope() {
         let registry = make_registry(vec![("liveramp", "liveramp.com")]);
         let cookie = encode_json(&json!([
@@ -792,77 +773,6 @@ mod tests {
             updates,
             vec![PartnerIdUpdate::new("liveramp.com", "opaque-test-envelope")],
             "should preserve the opaque envelope without decoding it"
-        );
-    }
-
-    #[test]
-    fn collect_eid_updates_prefers_direct_sharedid_cookie() {
-        let registry = make_registry(vec![("sharedid", "sharedid.org")]);
-        let cookie = encode_json(&json!([
-            {"source": "sharedid.org", "uids": [{"id": "prebid-shared", "atype": 3}]}
-        ]));
-
-        let updates = collect_eid_updates(Some(&cookie), Some("cookie-shared"), None, &registry);
-
-        assert_eq!(
-            updates,
-            vec![PartnerIdUpdate::new("sharedid.org", "cookie-shared")],
-            "should apply the direct sharedId cookie after Prebid EIDs"
-        );
-    }
-
-    #[test]
-    fn collect_eid_updates_files_sharedid_under_pubcid() {
-        let registry = make_registry(vec![("pubcid", "pubcid.org"), ("sharedid", "sharedid.org")]);
-        let cookie = encode_json(&json!([
-            {"source": "sharedid.org", "uids": [{"id": "prebid-shared", "atype": 3}]}
-        ]));
-
-        let from_eids = collect_eid_updates(Some(&cookie), None, None, &registry);
-        let from_cookie = collect_eid_updates(None, Some("cookie-shared"), None, &registry);
-
-        assert_eq!(
-            from_eids,
-            vec![PartnerIdUpdate::new("pubcid.org", "prebid-shared")],
-            "should file a sharedid.org EID under pubcid.org"
-        );
-        assert_eq!(
-            from_cookie,
-            vec![PartnerIdUpdate::new("pubcid.org", "cookie-shared")],
-            "should file the SharedID cookie under pubcid.org"
-        );
-    }
-
-    #[test]
-    fn collect_eid_updates_keeps_one_sharedid_from_cookie_and_eids() {
-        let registry = make_registry(vec![("pubcid", "pubcid.org")]);
-        let uuid = "11111111-2222-4333-8444-555555555555";
-        let cookie = encode_json(&json!([
-            {"source": "pubcid.org", "uids": [{"id": uuid, "atype": 1}]},
-            {"source": "sharedid.org", "uids": [{"id": uuid, "atype": 3}]}
-        ]));
-
-        let updates = collect_eid_updates(Some(&cookie), Some(uuid), None, &registry);
-
-        assert_eq!(
-            updates,
-            vec![PartnerIdUpdate::new("pubcid.org", uuid)],
-            "should store one SharedID under pubcid.org"
-        );
-    }
-
-    #[test]
-    fn collect_eid_updates_ignores_unknown_sources() {
-        let registry = make_registry(vec![("id5", "id5-sync.com")]);
-        let cookie = encode_json(&json!([
-            {"source": "unknown.example", "uids": [{"id": "unknown", "atype": 1}]}
-        ]));
-
-        let updates = collect_eid_updates(Some(&cookie), None, None, &registry);
-
-        assert!(
-            updates.is_empty(),
-            "should ignore unmatched partner updates"
         );
     }
 }
