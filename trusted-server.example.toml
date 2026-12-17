@@ -95,6 +95,9 @@ proxy_secret = "publisher_proxy_secret"
 # max_age_days = 365
 # Same-value renewal on each eligible visit (DEC-13), off by default.
 # sliding_refresh = false
+# Send an eligible EC to bidders as OpenRTB user.id, off by default.
+# Consent and EC record checks still apply when enabled.
+# send_to_bidders = false
 # Secret Store key for the secret used to derive EC identifiers.
 passphrase = "ec_passphrase"
 # Max partners pulled per navigation (0 = no limit).

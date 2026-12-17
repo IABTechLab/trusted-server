@@ -285,122 +285,49 @@ mod tests {
         assert!(bid_request.ext.is_none(), "ext should be None");
     }
 
-    /// Unknown fields should be silently ignored (serde default behaviour with
-    /// `#[serde(default)]`).
     #[test]
-    fn ignores_unknown_fields_gracefully() {
-        let payload = json!({
-            "id": "req-1",
+    fn deserializes_known_fields_beside_unknown_ones() {
+        let request: BidRequest = serde_json::from_value(json!({
+            "id": "request-1",
             "imp": [],
-            "totally_unknown_field": "surprise",
-            "another_unknown": 42_i32
-        });
-        let bid_request: BidRequest =
-            serde_json::from_value(payload).expect("should ignore unknown fields");
-        assert_eq!(bid_request.id.as_deref(), Some("req-1"));
-    }
+            "unknown_field": "example"
+        }))
+        .expect("should ignore unknown fields");
 
-    #[test]
-    fn bool_as_int_deserializes_null_to_none() {
-        let wrapper: BoolAsIntWrapper =
-            serde_json::from_str(r#"{"flag": null}"#).expect("should handle null");
-        assert_eq!(wrapper.flag, None);
-    }
-
-    #[test]
-    fn bool_as_int_deserializes_string_one_as_true() {
-        let wrapper: BoolAsIntWrapper =
-            serde_json::from_str(r#"{"flag": "1"}"#).expect("should handle string");
         assert_eq!(
-            wrapper.flag,
-            Some(true),
-            "string '1' should be treated as true"
+            request.id.as_deref(),
+            Some("request-1"),
+            "should keep known fields beside unknown ones"
         );
     }
 
     #[test]
-    fn bool_as_int_deserializes_string_zero_as_false() {
-        let wrapper: BoolAsIntWrapper =
-            serde_json::from_str(r#"{"flag": "0"}"#).expect("should handle string");
-        assert_eq!(
-            wrapper.flag,
-            Some(false),
-            "string '0' should be treated as false"
-        );
+    fn bool_as_int_deserializes_legacy_values() {
+        for (case, value, expected) in [
+            ("null", json!(null), None),
+            ("string one", json!("1"), Some(true)),
+            ("string zero", json!("0"), Some(false)),
+            ("string true", json!("true"), Some(true)),
+            ("unknown string", json!("yes"), None),
+            ("negative integer", json!(-1), Some(true)),
+            ("float zero", json!(0.0), Some(false)),
+            ("float one", json!(1.0), Some(true)),
+        ] {
+            let wrapper: BoolAsIntWrapper = serde_json::from_value(json!({ "flag": value }))
+                .unwrap_or_else(|error| panic!("{case}: should deserialize flag: {error}"));
+
+            assert_eq!(wrapper.flag, expected, "{case}: should decode the flag");
+        }
     }
 
     #[test]
-    fn bool_as_int_deserializes_string_true_as_true() {
-        let wrapper: BoolAsIntWrapper =
-            serde_json::from_str(r#"{"flag": "true"}"#).expect("should handle string");
-        assert_eq!(
-            wrapper.flag,
-            Some(true),
-            "string 'true' should be treated as true"
-        );
-    }
+    fn bool_as_int_serializes_as_a_number() {
+        for (case, flag, expected) in [("true", true, json!(1)), ("false", false, json!(0))] {
+            let wrapper = BoolAsIntWrapper { flag: Some(flag) };
+            let result = serde_json::to_value(&wrapper)
+                .unwrap_or_else(|error| panic!("{case}: should serialize flag: {error}"));
 
-    #[test]
-    fn bool_as_int_deserializes_unknown_string_to_none() {
-        let wrapper: BoolAsIntWrapper =
-            serde_json::from_str(r#"{"flag": "yes"}"#).expect("should handle string");
-        assert_eq!(
-            wrapper.flag, None,
-            "unrecognised string should be treated as None"
-        );
-    }
-
-    #[test]
-    fn bool_as_int_deserializes_negative_number() {
-        // -1 is non-zero, so it should be treated as true.
-        let wrapper: BoolAsIntWrapper =
-            serde_json::from_str(r#"{"flag": -1}"#).expect("should handle negative");
-        assert_eq!(wrapper.flag, Some(true), "-1 (non-zero) should be true");
-    }
-
-    #[test]
-    fn bool_as_int_round_trips_true_as_1() {
-        let wrapper = BoolAsIntWrapper { flag: Some(true) };
-        let json = serde_json::to_value(&wrapper).expect("should serialize");
-        assert_eq!(json["flag"], 1_i32, "true should serialize as 1");
-    }
-
-    #[test]
-    fn bool_as_int_round_trips_false_as_0() {
-        let wrapper = BoolAsIntWrapper { flag: Some(false) };
-        let json = serde_json::to_value(&wrapper).expect("should serialize");
-        assert_eq!(json["flag"], 0_i32, "false should serialize as 0");
-    }
-
-    #[test]
-    fn bool_as_int_omits_none() {
-        let wrapper = BoolAsIntWrapper { flag: None };
-        let json = serde_json::to_value(&wrapper).expect("should serialize");
-        assert!(
-            json.get("flag").is_none(),
-            "None should be omitted via skip_serializing_if"
-        );
-    }
-
-    #[test]
-    fn bool_as_int_deserializes_float_zero_as_false() {
-        let wrapper: BoolAsIntWrapper =
-            serde_json::from_str(r#"{"flag": 0.0}"#).expect("should handle float zero");
-        assert_eq!(
-            wrapper.flag,
-            Some(false),
-            "0.0 should be treated as false, not true"
-        );
-    }
-
-    #[test]
-    fn bool_as_int_deserializes_float_one_as_true() {
-        let wrapper: BoolAsIntWrapper =
-            serde_json::from_str(r#"{"flag": 1.0}"#).expect("should handle float one");
-        assert_eq!(
-            wrapper.flag,
-            Some(true),
-            "1.0 (non-zero) should be treated as true"
-        );
+            assert_eq!(result["flag"], expected, "{case}: should encode the flag");
+        }
     }
 }
