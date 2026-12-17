@@ -785,58 +785,53 @@ mod tests {
     }
 
     #[test]
-    fn ignores_non_gampad_requests() {
-        let discovered = from_requests(&[
-            request("https://securepubads.g.doubleclick.net/tag/js/gpt.js"),
-            request("https://cdn.example.com/app.js"),
-            request("https://analytics.example.com/collect?iu_parts=1%2Cfoo&dids=x"),
-        ]);
+    fn skips_requests_without_a_usable_gampad_slot() {
+        for (case, urls) in [
+            (
+                "not gampad/ads",
+                &[
+                    "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
+                    "https://cdn.example.com/app.js",
+                    "https://analytics.example.com/collect?iu_parts=1%2Cfoo&dids=x",
+                ][..],
+            ),
+            (
+                "missing sizes",
+                &[
+                    "https://securepubads.g.doubleclick.net/gampad/ads?iu_parts=123%2Cslot&dids=div-gpt-ad-x",
+                ][..],
+            ),
+            (
+                "bare network id without a unit path",
+                &[
+                    "https://securepubads.g.doubleclick.net/gampad/ads?iu_parts=123&dids=div-gpt-ad-x&prev_iu_szs=300x250",
+                ][..],
+            ),
+            (
+                "non-numeric network id cannot enter generated TOML",
+                &[
+                    "https://securepubads.g.doubleclick.net/gampad/ads?iu_parts=123%22evil%2Cslot&dids=div-gpt-ad-x&prev_iu_szs=300x250",
+                ][..],
+            ),
+            (
+                "comma-joined SRA dids are not one element",
+                &[
+                    "https://securepubads.g.doubleclick.net/gampad/ads?iu_parts=123%2Cnews%2Catf&dids=ad-a%2Cad-b&prev_iu_szs=300x250",
+                ][..],
+            ),
+        ] {
+            let requests: Vec<_> = urls.iter().map(|url| request(url)).collect();
+            let discovered = from_requests(&requests);
 
-        assert!(
-            discovered.slots.is_empty(),
-            "only doubleclick gampad/ads requests should yield slots"
-        );
-        assert_eq!(discovered.gam_network_id, None);
-    }
-
-    #[test]
-    fn skips_requests_missing_sizes() {
-        let discovered = from_requests(&[request(
-            "https://securepubads.g.doubleclick.net/gampad/ads?iu_parts=123%2Cslot&dids=div-gpt-ad-x",
-        )]);
-
-        assert!(
-            discovered.slots.is_empty(),
-            "a slot with no usable size should be skipped"
-        );
-    }
-
-    #[test]
-    fn skips_requests_with_only_network_id() {
-        // iu_parts with just the network id yields no unit path segment.
-        let discovered = from_requests(&[request(
-            "https://securepubads.g.doubleclick.net/gampad/ads?iu_parts=123&dids=div-gpt-ad-x&prev_iu_szs=300x250",
-        )]);
-
-        assert!(
-            discovered.slots.is_empty(),
-            "a bare network id is not a usable ad-unit path"
-        );
-    }
-
-    #[test]
-    fn skips_requests_with_non_numeric_network_id() {
-        // A page-controlled iu_parts value must not smuggle a non-numeric
-        // network id (it gets spliced into generated TOML).
-        let discovered = from_requests(&[request(
-            "https://securepubads.g.doubleclick.net/gampad/ads?iu_parts=123%22evil%2Cslot&dids=div-gpt-ad-x&prev_iu_szs=300x250",
-        )]);
-
-        assert!(
-            discovered.slots.is_empty(),
-            "a non-numeric network id should be rejected"
-        );
-        assert_eq!(discovered.gam_network_id, None);
+            assert!(
+                discovered.slots.is_empty(),
+                "{case}: should skip the request"
+            );
+            assert_eq!(
+                discovered.gam_network_id, None,
+                "{case}: should not report a network id"
+            );
+        }
     }
 
     #[test]
@@ -1068,43 +1063,42 @@ mod tests {
     }
 
     #[test]
-    fn leaves_clean_div_ids_unchanged() {
-        assert_eq!(
-            normalize_div_stem("div-gpt-ad-leaderboard-1"),
-            "div-gpt-ad-leaderboard-1"
-        );
-    }
+    fn derives_safe_runtime_slot_ids_without_changing_matching_div_ids() {
+        for (case, path, div_id, size, expected_id) in [
+            (
+                "punctuation and spaces",
+                "/123456789/homepage/header",
+                "div-gpt-ad-header.main: 1",
+                (728, 90),
+                "header-main-1",
+            ),
+            (
+                "no safe characters",
+                "/123456789/homepage/fallback",
+                "div-gpt-ad-...",
+                (300, 250),
+                "slot",
+            ),
+        ] {
+            let registry = [registry_slot(path, div_id, &[size])];
+            let discovered = discover_gpt_slots(&registry, &[], false);
 
-    #[test]
-    fn sanitizes_page_controlled_div_ids_for_runtime_slot_ids() {
-        let registry = vec![registry_slot(
-            "/123456789/homepage/header",
-            "div-gpt-ad-header.main: 1",
-            &[(728, 90)],
-        )];
-
-        let discovered = discover_gpt_slots(&registry, &[], false);
-
-        assert_eq!(discovered.slots[0].id, "header-main-1");
-        assert_eq!(
-            discovered.slots[0].div_id, "div-gpt-ad-header.main: 1",
-            "matching should retain the original normalized div stem"
-        );
-        trusted_server_core::creative_opportunities::validate_slot_id(&discovered.slots[0].id)
-            .expect("generated id should pass runtime validation");
-    }
-
-    #[test]
-    fn uses_fallback_for_div_id_without_safe_slot_id_characters() {
-        let registry = vec![registry_slot(
-            "/123456789/homepage/fallback",
-            "div-gpt-ad-...",
-            &[(300, 250)],
-        )];
-
-        let discovered = discover_gpt_slots(&registry, &[], false);
-
-        assert_eq!(discovered.slots[0].id, "slot");
+            let slot = discovered
+                .slots
+                .first()
+                .unwrap_or_else(|| panic!("{case}: should discover a slot"));
+            assert_eq!(
+                slot.id, expected_id,
+                "{case}: should derive a safe runtime id"
+            );
+            assert_eq!(
+                slot.div_id, div_id,
+                "{case}: matching should retain the original normalized div stem"
+            );
+            trusted_server_core::creative_opportunities::validate_slot_id(&slot.id).unwrap_or_else(
+                |error| panic!("{case}: generated id should pass runtime validation: {error}"),
+            );
+        }
     }
 
     #[test]
@@ -1133,52 +1127,47 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_react_and_hex_hashes_to_stable_prefixes() {
-        assert_eq!(
-            normalize_div_stem("ad-header-0-_R_9slinpflik6lb_-container"),
-            "ad-header-0"
-        );
-        let stem =
-            normalize_div_stem("ad-in_content-de669245b2ea4b05826dc96f07a36272-in_content-0");
-        assert_eq!(stem, "ad-in_content");
-        assert!(
-            "ad-in_content-de669245b2ea4b05826dc96f07a36272-in_content-0".starts_with(&stem),
-            "stem must prefix-match any re-rendered hex variant"
-        );
-    }
+    fn normalizes_div_stems_only_for_ephemeral_segments() {
+        for (case, div_id, expected) in [
+            (
+                "clean id",
+                "div-gpt-ad-leaderboard-1",
+                "div-gpt-ad-leaderboard-1",
+            ),
+            (
+                "React hash and container",
+                "ad-header-0-_R_9slinpflik6lb_-container",
+                "ad-header-0",
+            ),
+            (
+                "hex hash in a repeated placement",
+                "ad-in_content-de669245b2ea4b05826dc96f07a36272-in_content-0",
+                "ad-in_content",
+            ),
+            (
+                "hex hash bounded by hyphens",
+                "ad-x-de669245b2ea4b05826dc96f07a36272-y",
+                "ad-x",
+            ),
+            (
+                "hex prefix without a segment boundary",
+                "ad-de669245b2ea4b05z",
+                "ad-de669245b2ea4b05z",
+            ),
+            (
+                "long numeric segment",
+                "ad-slot-1234567890123456-tail",
+                "ad-slot-1234567890123456-tail",
+            ),
+        ] {
+            let stem = normalize_div_stem(div_id);
 
-    #[test]
-    fn hex_hash_truncation_requires_a_segment_boundary() {
-        // Hex UUID bounded by `-` → truncated to the stem.
-        assert_eq!(
-            normalize_div_stem("ad-x-de669245b2ea4b05826dc96f07a36272-y"),
-            "ad-x"
-        );
-        // A token that merely starts with 16 hex chars (no boundary) is left intact.
-        assert_eq!(
-            normalize_div_stem("ad-de669245b2ea4b05z"),
-            "ad-de669245b2ea4b05z"
-        );
-    }
-
-    #[test]
-    fn long_numeric_segments_are_stable_ids_not_hex_hashes() {
-        assert_eq!(
-            normalize_div_stem("ad-slot-1234567890123456-tail"),
-            "ad-slot-1234567890123456-tail"
-        );
-    }
-
-    #[test]
-    fn comma_separated_sra_dids_are_ignored() {
-        let discovered = from_requests(&[request(
-            "https://securepubads.g.doubleclick.net/gampad/ads?iu_parts=123%2Cnews%2Catf&dids=ad-a%2Cad-b&prev_iu_szs=300x250",
-        )]);
-
-        assert!(
-            discovered.slots.is_empty(),
-            "a comma-joined SRA did list is not one element"
-        );
+            assert_eq!(stem, expected, "{case}: should produce the expected stem");
+            assert!(
+                div_id.starts_with(&stem),
+                "{case}: stem must prefix-match the div id"
+            );
+        }
     }
 
     #[test]

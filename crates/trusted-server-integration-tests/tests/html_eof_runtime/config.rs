@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use error_stack::{Report, ResultExt as _};
 use toml::Value;
 
@@ -221,50 +219,11 @@ pub(super) fn validate_fixture(
     Ok(())
 }
 
-pub(super) fn fixture_manifest(
-    template: &str,
-    root: &Path,
-    workspace: &Path,
-) -> HarnessResult<String> {
-    let mut value = parse(template)?;
-    let entry = value
-        .get("app")
-        .and_then(|v| v.get("entry"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| invalid("app.entry"))?;
-    let entry = root.join(entry);
-    replace(
-        &mut value,
-        &["app", "entry"],
-        Value::String(entry.to_string_lossy().into_owned()),
-    )?;
-    for (name, adapter) in table(&mut value, &["adapters"])? {
-        let adapter = table(adapter, &["adapter"])?;
-        for key in ["crate", "manifest"] {
-            let old = adapter
-                .get(key)
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid(key))?;
-            let path = if key == "manifest" && matches!(name.as_str(), "fastly" | "spin") {
-                workspace.join(format!("{name}.toml"))
-            } else {
-                root.join(old)
-            };
-            adapter.insert(
-                key.to_owned(),
-                Value::String(path.to_string_lossy().into_owned()),
-            );
-        }
-    }
-    serialize(&value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const CONFIG: &str = include_str!("../../../../trusted-server.example.toml");
-    const MANIFEST: &str = include_str!("../../../../edgezero.toml");
 
     #[test]
     fn fixture_config_is_loopback_only_with_explicit_permission() {
@@ -347,25 +306,6 @@ mod tests {
         assert!(
             validate_fixture(&value, "auction", 12345, 12346, 12347).is_err(),
             "should reject non-loopback auction endpoints"
-        );
-    }
-
-    #[test]
-    fn fixture_manifest_round_trips_paths() {
-        let root = Path::new("/tmp/example 🚀 \"quoted\"\\path\nnext");
-        let workspace = root.join("workspace");
-        let manifest =
-            fixture_manifest(MANIFEST, root, &workspace).expect("should isolate manifests");
-        let parsed: toml::Value = toml::from_str(&manifest).expect("should parse quoted paths");
-        assert_eq!(
-            parsed["app"]["entry"].as_str(),
-            root.join("crates/trusted-server-core").to_str(),
-            "should preserve all path characters"
-        );
-        assert_eq!(
-            parsed["adapters"]["spin"]["adapter"]["manifest"].as_str(),
-            workspace.join("spin.toml").to_str(),
-            "should use an isolated runtime manifest"
         );
     }
 }

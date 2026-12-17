@@ -403,15 +403,6 @@ mod tests {
     use crate::test_support::body_read::{body_read_failure_cases, streamed_over};
     use crate::test_support::logging::LogCapture;
 
-    // EC ID validation tests are in generation.rs (is_valid_ec_id).
-    // Verify the import works here with a basic smoke test.
-    #[test]
-    fn is_valid_ec_id_smoke_test() {
-        let valid = format!("{}.ABC123", "a".repeat(64));
-        assert!(is_valid_ec_id(&valid));
-        assert!(!is_valid_ec_id(&"a".repeat(64)));
-    }
-
     #[test]
     fn batch_sync_not_supported_returns_501() {
         let response = batch_sync_not_supported();
@@ -583,56 +574,49 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_batch_sync_rejects_oversized_content_length_before_body_parse() {
-        let writer = MockWriter::new(vec![]);
+    async fn handle_batch_sync_enforces_advertised_and_actual_body_limits() {
         let registry = test_registry();
         let limiter = MockRateLimiter {
             should_exceed: false,
         };
-        let req = Request::builder()
-            .method("POST")
-            .uri("https://edge.example.com/_ts/api/v1/batch-sync")
-            .header("authorization", "Bearer test-token-32-bytes-minimum-value")
-            .header("content-length", "2097153")
-            .body(EdgeBody::from("not-json"))
-            .expect("should build test request");
+        for (case, length, body) in [
+            ("advertised over cap", "2097153", EdgeBody::from("not-json")),
+            (
+                "malformed length and over-cap body",
+                "not-a-number",
+                EdgeBody::from("{".repeat(MAX_BODY_SIZE + 1)),
+            ),
+            (
+                "stream beyond declared length and cap",
+                "2",
+                streamed_over(MAX_BODY_SIZE),
+            ),
+        ] {
+            let writer = MockWriter::new(vec![]);
+            let request = authorized_batch_builder()
+                .header("content-length", length)
+                .body(body)
+                .expect("should build request");
 
-        let response = handle_batch_sync_with_writer(&writer, &registry, &limiter, req)
-            .await
-            .expect("should return oversized response");
+            let response = handle_batch_sync_with_writer(&writer, &registry, &limiter, request)
+                .await
+                .expect("should return oversized response");
 
-        assert_eq!(
-            response.status(),
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "should reject from content-length before parsing body"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_batch_sync_uses_post_read_limit_for_malformed_content_length() {
-        let writer = MockWriter::new(vec![]);
-        let registry = test_registry();
-        let limiter = MockRateLimiter {
-            should_exceed: false,
-        };
-        let oversized_body = "{".repeat((2 * 1024 * 1024) + 1);
-        let req = Request::builder()
-            .method("POST")
-            .uri("https://edge.example.com/_ts/api/v1/batch-sync")
-            .header("authorization", "Bearer test-token-32-bytes-minimum-value")
-            .header("content-length", "not-a-number")
-            .body(EdgeBody::from(oversized_body))
-            .expect("should build test request");
-
-        let response = handle_batch_sync_with_writer(&writer, &registry, &limiter, req)
-            .await
-            .expect("should return oversized response");
-
-        assert_eq!(
-            response.status(),
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "should reject oversized body even when content-length is malformed"
-        );
+            assert_eq!(
+                response.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{case}: should reject request"
+            );
+            assert_eq!(
+                response_json(response),
+                serde_json::json!({ "error": "body_too_large" }),
+                "{case}: should keep wire error"
+            );
+            assert!(
+                writer.calls().is_empty(),
+                "{case}: should not write mappings"
+            );
+        }
     }
 
     /// Returns an authorized batch-sync request builder with no body yet.
@@ -643,8 +627,8 @@ mod tests {
             .header("authorization", "Bearer test-token-32-bytes-minimum-value")
     }
 
-    #[test]
-    fn batch_sync_body_read_failures_map_to_statuses() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn batch_sync_body_read_failures_map_to_statuses() {
         let registry = test_registry();
         let limiter = MockRateLimiter {
             should_exceed: false,
@@ -655,9 +639,7 @@ mod tests {
             let (req, expectation) = case.into_request(authorized_batch_builder());
 
             let capture = LogCapture::start();
-            let outcome = futures::executor::block_on(handle_batch_sync_with_writer(
-                &writer, &registry, &limiter, req,
-            ));
+            let outcome = handle_batch_sync_with_writer(&writer, &registry, &limiter, req).await;
 
             expectation.assert_outcome("batch sync", &outcome);
             assert!(
@@ -686,38 +668,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn batch_sync_stream_past_declared_length_and_cap_returns_413() {
-        let writer = MockWriter::new(vec![]);
-        let registry = test_registry();
-        let limiter = MockRateLimiter {
-            should_exceed: false,
-        };
-        // The declared length is valid and small, so only the bounded read can
-        // stop a stream that runs past both it and the cap.
-        let req = authorized_batch_builder()
-            .header("content-length", "2")
-            .body(streamed_over(MAX_BODY_SIZE))
-            .expect("should build test request");
-
-        let response = futures::executor::block_on(handle_batch_sync_with_writer(
-            &writer, &registry, &limiter, req,
-        ))
-        .expect("should return oversized response");
-
-        assert_eq!(
-            response.status(),
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "should reject a stream past its declared length and the cap"
-        );
-        assert_eq!(
-            response_json(response),
-            serde_json::json!({ "error": "body_too_large" }),
-            "should keep the body_too_large error body"
-        );
-        assert!(writer.calls().is_empty(), "should not write any mapping");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -840,25 +790,35 @@ mod tests {
     }
 
     #[test]
-    fn batch_sync_request_deserializes_correctly() {
-        let json = r#"{"mappings": [{"ec_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ABC123", "partner_uid": "u1", "timestamp": 100}]}"#;
+    fn batch_sync_wire_format_requires_a_timestamp() {
+        let complete = serde_json::json!({"mappings": [{
+            "ec_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ABC123",
+            "partner_uid": "u1", "timestamp": 100,
+        }]});
         let parsed: BatchSyncRequest =
-            serde_json::from_str(json).expect("should deserialize batch sync request");
-        assert_eq!(parsed.mappings.len(), 1);
+            serde_json::from_value(complete).expect("should deserialize batch sync request");
+
+        assert_eq!(parsed.mappings.len(), 1, "should decode one mapping");
         assert_eq!(
             parsed.mappings[0].ec_id,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ABC123"
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ABC123",
+            "should preserve EC ID"
         );
-        assert_eq!(parsed.mappings[0].partner_uid, "u1");
-        assert_eq!(parsed.mappings[0].timestamp, 100);
-    }
+        assert_eq!(
+            parsed.mappings[0].partner_uid, "u1",
+            "should preserve partner UID"
+        );
+        assert_eq!(
+            parsed.mappings[0].timestamp, 100,
+            "should preserve timestamp"
+        );
 
-    #[test]
-    fn batch_sync_request_rejects_missing_timestamp() {
-        let json = r#"{"mappings": [{"ec_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ABC123", "partner_uid": "u2"}]}"#;
-        let result = serde_json::from_str::<BatchSyncRequest>(json);
+        let missing = serde_json::json!({"mappings": [{
+            "ec_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.ABC123",
+            "partner_uid": "u2",
+        }]});
         assert!(
-            result.is_err(),
+            serde_json::from_value::<BatchSyncRequest>(missing).is_err(),
             "should reject mapping without required timestamp"
         );
     }
@@ -907,19 +867,57 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn process_mappings_fans_out_unchanged_to_group_members() {
-        let writer = MockWriter::new(vec![Ok(UpsertResult::Unchanged)]);
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let mappings = vec![mapping(&ec_id, "uid-1", 100), mapping(&ec_id, "uid-1", 101)];
+    async fn process_mappings_fans_out_success_and_ineligibility_to_group_members() {
+        let a = format!("{}.ABC123", "a".repeat(64));
+        let b = format!("{}.ABC123", "b".repeat(64));
+        for (case, outcomes, mappings, expected_accepted, rejected_indices) in [
+            (
+                "unchanged",
+                vec![Ok(UpsertResult::Unchanged)],
+                vec![mapping(&a, "uid-1", 100), mapping(&a, "uid-1", 101)],
+                2,
+                vec![],
+            ),
+            (
+                "missing and withdrawn groups",
+                vec![
+                    Ok(UpsertResult::NotFound),
+                    Ok(UpsertResult::ConsentWithdrawn),
+                ],
+                vec![
+                    mapping(&a, "a-1", 1),
+                    mapping(&b, "b-1", 2),
+                    mapping(&a, "a-2", 3),
+                    mapping(&b, "b-2", 4),
+                ],
+                0,
+                vec![0, 1, 2, 3],
+            ),
+        ] {
+            let groups = outcomes.len();
+            let writer = MockWriter::new(outcomes);
 
-        let (accepted, errors) = process_mappings(&writer, "partner", &mappings).await;
+            let (accepted, errors) = process_mappings(&writer, "partner", &mappings).await;
 
-        assert_eq!(accepted, 2, "should accept every unchanged group member");
-        assert!(
-            errors.is_empty(),
-            "should report no errors for unchanged mappings"
-        );
-        assert_eq!(writer.calls().len(), 1, "should call once for the group");
+            assert_eq!(
+                accepted, expected_accepted,
+                "{case}: should count each accepted input"
+            );
+            assert_eq!(
+                errors.iter().map(|error| error.index).collect::<Vec<_>>(),
+                rejected_indices,
+                "{case}: should report one error per rejected input in input order"
+            );
+            assert!(
+                errors.iter().all(|error| error.reason == REASON_INELIGIBLE),
+                "{case}: should report each rejection as ineligible"
+            );
+            assert_eq!(
+                writer.calls().len(),
+                groups,
+                "{case}: should write once per group"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1065,41 +1063,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn process_mappings_fans_out_ineligible_outcomes_to_group_members() {
-        let writer = MockWriter::new(vec![
-            Ok(UpsertResult::NotFound),
-            Ok(UpsertResult::ConsentWithdrawn),
-        ]);
-        let ec_id_a = format!("{}.ABC123", "a".repeat(64));
-        let ec_id_b = format!("{}.ABC123", "b".repeat(64));
-        let mappings = vec![
-            mapping(&ec_id_a, "a-1", 1),
-            mapping(&ec_id_b, "b-1", 2),
-            mapping(&ec_id_a, "a-2", 3),
-            mapping(&ec_id_b, "b-2", 4),
-        ];
-
-        let (accepted, errors) = process_mappings(&writer, "partner", &mappings).await;
-
-        assert_eq!(accepted, 0, "should reject all ineligible group members");
-        assert_eq!(
-            errors.len(),
-            mappings.len(),
-            "should account for every input"
-        );
-        assert_eq!(
-            errors.iter().map(|error| error.index).collect::<Vec<_>>(),
-            vec![0, 1, 2, 3],
-            "should sort errors by input index"
-        );
-        assert!(
-            errors.iter().all(|error| error.reason == REASON_INELIGIBLE),
-            "should fan out ineligible outcomes"
-        );
-        assert_eq!(writer.calls().len(), 2, "should call once per group");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn process_mappings_aborts_by_group_and_preserves_sorted_accounting() {
         let writer = MockWriter::new(vec![
             Ok(UpsertResult::Written),
@@ -1152,144 +1115,117 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn handle_batch_sync_accepts_mappings_for_a_pull_sync_owned_source() {
-        // Arrange: pull sync runs for the source, but no configured provider owns it.
+    async fn handle_batch_sync_only_accepts_pull_sync_owned_sources() {
+        let limiter = MockRateLimiter {
+            should_exceed: false,
+        };
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+        let body =
+            serde_json::json!({"mappings": [{"ec_id": ec_id,"partner_uid":"one","timestamp":1}]})
+                .to_string();
+        for (case, provider_owned, status, accepted) in [
+            ("pull sync", false, StatusCode::OK, 1),
+            ("configured provider", true, StatusCode::MULTI_STATUS, 0),
+        ] {
+            let mut registry = test_registry();
+            if provider_owned {
+                assert!(
+                    registry.mark_provider_owned(
+                        "ssp.example.com",
+                        crate::ec::eid_types::ProviderId::new("example-provider"),
+                        None
+                    ),
+                    "{case}: should mark configured provider ownership"
+                );
+            }
+            let writer = MockWriter::new(vec![Ok(UpsertResult::Written)]);
+
+            let response = handle_batch_sync_with_writer(
+                &writer,
+                &registry,
+                &limiter,
+                authorized_batch_request(&body),
+            )
+            .await
+            .expect("should return batch result");
+
+            assert_eq!(
+                response.status(),
+                status,
+                "{case}: should reflect source eligibility"
+            );
+            let json = response_json(response);
+            assert_eq!(
+                json["accepted"], accepted,
+                "{case}: should count accepted mappings"
+            );
+            if provider_owned {
+                assert_eq!(
+                    json["errors"][0]["reason"], REASON_PROVIDER_OWNED,
+                    "{case}: should explain rejection"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn handle_batch_sync_accounts_for_every_member_of_each_group() {
         let registry = test_registry();
         let limiter = MockRateLimiter {
             should_exceed: false,
         };
         let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let writer = MockWriter::new(vec![Ok(UpsertResult::Written)]);
-        let body =
-            format!(r#"{{"mappings":[{{"ec_id":"{ec_id}","partner_uid":"one","timestamp":1}}]}}"#);
-
-        // Act
-        let response = handle_batch_sync_with_writer(
-            &writer,
-            &registry,
-            &limiter,
-            authorized_batch_request(&body),
-        )
-        .await
-        .expect("should return success response");
-
-        // Assert
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "should accept batch mappings for a pull-sync partner"
-        );
-        assert_eq!(
-            response_json(response)["accepted"],
-            1,
-            "should accept the mapping"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_batch_sync_rejects_mappings_for_a_configured_provider_source() {
-        let mut registry = test_registry();
-        assert!(
-            registry.mark_provider_owned(
-                "ssp.example.com",
-                crate::ec::eid_types::ProviderId::new("example-provider"),
-                None
+        let body = serde_json::json!({"mappings": [
+            {"ec_id": ec_id, "partner_uid": "one", "timestamp": 1},
+            {"ec_id": ec_id, "partner_uid": "two", "timestamp": 2}
+        ]})
+        .to_string();
+        for (case, outcome, status, accepted) in [
+            ("written group", UpsertResult::Written, StatusCode::OK, 2),
+            (
+                "ineligible group",
+                UpsertResult::NotFound,
+                StatusCode::MULTI_STATUS,
+                0,
             ),
-            "should mark the configured provider source"
-        );
-        let limiter = MockRateLimiter {
-            should_exceed: false,
-        };
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let writer = MockWriter::new(vec![Ok(UpsertResult::Written)]);
-        let body =
-            format!(r#"{{"mappings":[{{"ec_id":"{ec_id}","partner_uid":"one","timestamp":1}}]}}"#);
+        ] {
+            let writer = MockWriter::new(vec![Ok(outcome)]);
 
-        let response = handle_batch_sync_with_writer(
-            &writer,
-            &registry,
-            &limiter,
-            authorized_batch_request(&body),
-        )
-        .await
-        .expect("should return response");
+            let response = handle_batch_sync_with_writer(
+                &writer,
+                &registry,
+                &limiter,
+                authorized_batch_request(&body),
+            )
+            .await
+            .expect("should return batch result");
 
-        let json = response_json(response);
-        assert_eq!(json["accepted"], 0, "should accept nothing");
-        assert_eq!(
-            json["errors"][0]["reason"], REASON_PROVIDER_OWNED,
-            "should report provider_owned"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_batch_sync_accepts_every_member_of_a_written_group() {
-        let registry = test_registry();
-        let limiter = MockRateLimiter {
-            should_exceed: false,
-        };
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let writer = MockWriter::new(vec![Ok(UpsertResult::Written)]);
-        let body = format!(
-            r#"{{"mappings":[{{"ec_id":"{ec_id}","partner_uid":"one","timestamp":1}},{{"ec_id":"{ec_id}","partner_uid":"two","timestamp":2}}]}}"#
-        );
-
-        let response = handle_batch_sync_with_writer(
-            &writer,
-            &registry,
-            &limiter,
-            authorized_batch_request(&body),
-        )
-        .await
-        .expect("should return success response");
-
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "should return success when every mapping is accepted"
-        );
-        let json = response_json(response);
-        assert_eq!(json["accepted"], 2, "should accept both group members");
-        assert_eq!(json["rejected"], 0, "should reject no group members");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn handle_batch_sync_rejects_every_member_of_an_ineligible_group() {
-        let registry = test_registry();
-        let limiter = MockRateLimiter {
-            should_exceed: false,
-        };
-        let ec_id = format!("{}.ABC123", "b".repeat(64));
-        let writer = MockWriter::new(vec![Ok(UpsertResult::NotFound)]);
-        let body = format!(
-            r#"{{"mappings":[{{"ec_id":"{ec_id}","partner_uid":"one","timestamp":1}},{{"ec_id":"{ec_id}","partner_uid":"two","timestamp":2}}]}}"#
-        );
-
-        let response = handle_batch_sync_with_writer(
-            &writer,
-            &registry,
-            &limiter,
-            authorized_batch_request(&body),
-        )
-        .await
-        .expect("should return multi-status response");
-
-        assert_eq!(
-            response.status(),
-            StatusCode::MULTI_STATUS,
-            "should return multi-status when every mapping is ineligible"
-        );
-        let json = response_json(response);
-        assert_eq!(json["accepted"], 0, "should accept no group members");
-        assert_eq!(json["rejected"], 2, "should reject both group members");
-        assert_eq!(
-            json["errors"],
-            serde_json::json!([
-                {"index": 0, "reason": REASON_INELIGIBLE},
-                {"index": 1, "reason": REASON_INELIGIBLE},
-            ]),
-            "should report one ineligible error per group member"
-        );
+            assert_eq!(
+                response.status(),
+                status,
+                "{case}: should report group outcome"
+            );
+            let json = response_json(response);
+            assert_eq!(
+                json["accepted"], accepted,
+                "{case}: should count accepted mappings"
+            );
+            assert_eq!(
+                json["rejected"],
+                2 - accepted,
+                "{case}: should count rejected mappings"
+            );
+            if accepted == 0 {
+                assert_eq!(
+                    json["errors"],
+                    serde_json::json!([
+                        {"index": 0, "reason": REASON_INELIGIBLE},
+                        {"index": 1, "reason": REASON_INELIGIBLE},
+                    ]),
+                    "{case}: should report each rejected member"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

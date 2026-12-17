@@ -101,7 +101,8 @@ if [[ "$build_target" == *-linux-gnu ]]; then
   docker build --build-arg "BASE_IMAGE=$builder_base" --iidfile "$RUNNER_TEMP/phase1-builder-id" - <<'DOCKERFILE'
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
-RUN dnf install -y gcc gcc-c++ glibc-devel git-core cmake make perl && dnf clean all
+# The mounted Node 26 runtime links libatomic.so.1, which UBI does not ship by default.
+RUN dnf install -y gcc gcc-c++ glibc-devel git-core cmake make perl libatomic && dnf clean all
 DOCKERFILE
   builder=$(cat "$RUNNER_TEMP/phase1-builder-id")
   echo "GNU builder: $builder_base $builder"
