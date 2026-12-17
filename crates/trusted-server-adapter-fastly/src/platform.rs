@@ -346,7 +346,12 @@ pub(crate) fn resolve_client_ip(
         return peer_ip;
     };
     if !config.authenticates(auth_candidate) {
-        log::debug!("Trusted client IP: auth header did not match the configured shared secret");
+        log::debug!(
+            "Trusted client IP: auth header did not match the configured shared secret; \
+             auth_header_empty={} auth_length_matches={}",
+            auth_candidate.is_empty(),
+            auth_candidate.len() == config.shared_secret.expose().len(),
+        );
         return peer_ip;
     }
     let Some(ip_candidate) = single_utf8_header(req, &config.ip_header) else {
