@@ -21,6 +21,7 @@ on:
       - scripts/native-record-verification.mjs
       - scripts/tests/native-record-verification.test.mjs
       - .github/workflows/native-container.yml
+      - .github/workflows/release.yml
   workflow_dispatch:
 
 permissions:

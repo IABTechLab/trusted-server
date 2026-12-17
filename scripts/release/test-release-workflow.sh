@@ -25,15 +25,41 @@ run_block() {
   ' "$workflow"
 }
 
+job_section() {
+  awk -v name="$2" '
+    $0 == "  " name ":" { job = 1; next }
+    job && /^  [[:alnum:]_-]+:$/ { exit }
+    job
+  ' "$1"
+}
+
+job_permissions() {
+  awk '
+    /^    permissions:$/ { permissions = 1; next }
+    permissions && /^      [a-z-]+: / { print substr($0, 7); next }
+    permissions { exit }
+  ' | sort
+}
+
+checkout_paths() {
+  awk '
+    /^          sparse-checkout: \|$/ { paths = 1; next }
+    paths && /^            / { print substr($0, 13); next }
+    paths { exit }
+  '
+}
+
 validate=$(run_block 'Validate signing inputs and retain their digests')
 retain=$(run_block "Retain only this run's real bundles and signed-input digests")
 [[ -n "$validate" && -n "$retain" ]] || fail 'Missing inline signer'
-sign=$(sed -n '/^  sign:$/,$p' "$workflow")
-release=$(sed -n '/^  release:$/,$p' "$caller")
+sign=$(job_section "$workflow" sign)
+release=$(job_section "$caller" release)
+packages=$(job_section "$caller" packages)
+image=$(job_section "$caller" axum-image)
 if grep -Eq '(checkout@|setup-node@|cargo |npm |contents: write)' <<< "$sign"; then
   fail 'The signing job must use fixed code and signing permissions only'
 fi
-if grep -Eq '(setup-node@|node |cargo |npm |phase1-build)' <<< "$release"; then
+if grep -Eq '(setup-node@|node |cargo |npm |phase1-build)' <<< "$release"$'\n'"$packages"; then
   fail 'Publication must run without build tools'
 fi
 grep -Fxq '    needs: [checks, build, fastly-comparison]' <<< "$sign"
@@ -41,6 +67,29 @@ grep -Fxq '    needs: build' <<< "$release"
 for job in "$sign" "$release"; do
   grep -Fq "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.RELEASE_PUBLICATION_ENABLED == 'true'" <<< "$job"
 done
+for job in "$packages" "$image"; do
+  grep -Fxq '    needs: release' <<< "$job"
+  grep -Fq "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.PACKAGE_PUBLICATION_ENABLED == 'true'" <<< "$job"
+done
+for job in "$release" "$packages" "$image"; do
+  [[ $(grep -c 'uses: actions/checkout@' <<< "$job") == 1 ]]
+  grep -Fxq '          persist-credentials: false' <<< "$job"
+done
+for job in "$release" "$packages"; do
+  grep -Fxq '          sparse-checkout-cone-mode: false' <<< "$job"
+  grep -Eq 'GH_SHA256: [a-f0-9]{64}$' <<< "$job"
+  grep -Fq 'sha256sum --check' <<< "$job"
+done
+[[ $(job_permissions <<< "$release") == 'contents: write' ]]
+[[ $(job_permissions <<< "$packages") == $'contents: read\npackages: write' ]]
+[[ $(job_permissions <<< "$image") == $'attestations: write\ncontents: read\nid-token: write\npackages: write' ]]
+[[ $(checkout_paths <<< "$release") == $'scripts/release/publish.sh\nscripts/release/release-tag.sh\nscripts/release/release-notes.md' ]]
+[[ $(checkout_paths <<< "$packages") == $'scripts/release/packages.sh\nscripts/release/release-tag.sh' ]]
+grep -Fxq '          bash publisher/scripts/release/publish.sh' <<< "$release"
+grep -Fxq '          bash publisher/scripts/release/packages.sh' <<< "$packages"
+grep -Eq 'ORAS_SHA256: [a-f0-9]{64}$' <<< "$packages"
+grep -Fq -- '--file Dockerfile' <<< "$image"
+grep -Fq -- "--build-arg \"TRUSTED_SERVER__GIT_VERSION=\$SOURCE_COMMIT\"" <<< "$image"
 [[ $(grep -c 'uses: actions/attest@' <<< "$sign") == 2 ]]
 grep -Fq 'actions: read' "$workflow"
 

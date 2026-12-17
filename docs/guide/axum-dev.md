@@ -119,6 +119,14 @@ is closed without a response, and so is a connection whose request head does
 not arrive within the head read timeout, which also bounds an idle keep-alive
 connection.
 
+## Run the container image
+
+The Axum image listens on port `8787` on all container interfaces. For example,
+publish host port `8080` with `--publish 8080:8787`. Follow the
+[native container guide](./native-container) for the prepared configuration,
+runtime secrets and writable data directory. The same runtime setup applies to
+the image from GitHub Packages.
+
 ## Logging
 
 EdgeZero's Axum production startup installs the logger, and Trusted Server
