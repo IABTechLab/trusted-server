@@ -1211,9 +1211,20 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                 .provider
                 .hashed_email_path()
                 .zip(status.as_ref())
-                .and_then(|(path, body)| path.read(body))
+                .and_then(|(path, body)| path.find(body))
                 .and_then(|value| {
                     let hash = self.hashed_email.as_ref().and_then(|endpoint| endpoint.hash);
+                    let Some(value) = value.as_str() else {
+                        // A present non-string value is an endpoint problem
+                        // worth naming when hashing; the value is not logged.
+                        if hash == Some(HashedEmailHash::Sha256) {
+                            log::warn!(
+                                "Identity lookup: provider={} ignores the status endpoint's value at its hashed email path: it is not a string",
+                                registered.id
+                            );
+                        }
+                        return None;
+                    };
                     let hashed_email = match hash {
                         None => HashedEmail::new(value),
                         Some(HashedEmailHash::Sha256) => HashedEmail::from_plain_email(value),
@@ -1691,6 +1702,7 @@ mod tests {
     };
     use crate::error::TrustedServerError;
     use crate::settings::EcPartner;
+    use crate::test_support::logging::LogCapture;
     use std::borrow::Cow;
     use std::cell::{Cell, RefCell};
     use std::num::NonZeroUsize;
@@ -1790,13 +1802,13 @@ mod tests {
     /// The hashed-email status endpoint the tests configure.
     const STATUS_URL: &str = "https://status.example.com/user";
 
-    /// Answers every request with a canned result, recording the URLs sent.
-    /// Requests to [`STATUS_URL`] get the status reply instead.
     /// Whether `url` is [`STATUS_URL`], with or without a query.
     fn is_status_url(url: &url::Url) -> bool {
         url.as_str().split('?').next() == Some(STATUS_URL)
     }
 
+    /// Answers every request with a canned result, recording the URLs sent.
+    /// Requests to [`STATUS_URL`] get the status reply instead.
     struct CannedTransport {
         reply: Reply,
         status: Reply,
@@ -3484,6 +3496,49 @@ mod tests {
             only_status(&results),
             LookupStatus::Skipped(SkipReason::Input),
             "should skip the source when the value is not an email"
+        );
+    }
+
+    fn status_email_object() -> Result<TransportResponse, Report<TransportError>> {
+        Ok(reply(
+            http::StatusCode::OK,
+            br#"{"email":{"address":"visitor@example.com"}}"#,
+        ))
+    }
+
+    #[test]
+    fn a_non_string_email_warns_without_the_value_when_hashing() {
+        // Arrange
+        let coordinator = plain_email_coordinator();
+        let transport = CannedTransport::with_status(ok_reply, status_email_object);
+        let capture = LogCapture::start();
+
+        // Act
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &live_row(),
+            &granting(),
+            &Limiter(false),
+            "session=s-1",
+        );
+
+        // Assert
+        assert_eq!(
+            only_status(&results),
+            LookupStatus::Skipped(SkipReason::Input),
+            "should skip the source when the value is not a string"
+        );
+        let warnings = capture.take_warnings();
+        assert_eq!(warnings.len(), 1, "should warn once");
+        let message = &warnings[0].message;
+        assert!(
+            message.contains("it is not a string"),
+            "should name the problem: {message}"
+        );
+        assert!(
+            !message.contains("visitor@example.com"),
+            "should not log the returned value: {message}"
         );
     }
 

@@ -679,6 +679,16 @@ impl HashedEmailPath {
     /// missing or the value is not a string.
     #[must_use]
     pub fn read<'value>(&self, value: &'value serde_json::Value) -> Option<&'value str> {
+        self.find(value)?.as_str()
+    }
+
+    /// Finds the JSON value at this path, of any type, or `None` when a
+    /// member or element is missing.
+    #[must_use]
+    pub fn find<'value>(
+        &self,
+        value: &'value serde_json::Value,
+    ) -> Option<&'value serde_json::Value> {
         let mut current = value;
         for segment in &self.segments {
             current = match segment {
@@ -686,7 +696,7 @@ impl HashedEmailPath {
                 PathSegment::Index(index) => current.as_array()?.get(*index)?,
             };
         }
-        current.as_str()
+        Some(current)
     }
 }
 
