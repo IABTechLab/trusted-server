@@ -21,10 +21,14 @@
 //! - [IAB GPP specification](https://github.com/InteractiveAdvertisingBureau/Global-Privacy-Platform)
 //! - [`iab_gpp` crate docs](https://docs.rs/iab_gpp)
 
+mod posted_tcf;
+
+use std::collections::HashSet;
+
 use error_stack::Report;
-use iab_gpp::sections::Section;
 use iab_gpp::sections::us_common::{Consent, OptOut};
 use iab_gpp::sections::usnat::Core as UsNatCore;
+use iab_gpp::sections::{Section, SectionId};
 
 use super::types::{ConsentDecodeError, GppConsent, TcfConsent};
 
@@ -72,12 +76,26 @@ pub(crate) fn valid_posted_gpp_string(value: &str) -> bool {
     let Ok(parsed) = iab_gpp::v1::GPPString::parse_str(value) else {
         return false;
     };
+    // Repeated IDs resolve to the same last mapped value in GPPString.
+    let mut seen = HashSet::new();
+    for &id in parsed.section_ids() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let valid = match id {
+            SectionId::TcfEuV1 | SectionId::TcfEuV2 | SectionId::TcfCaV1 => parsed
+                .section(id)
+                .and_then(|section| posted_tcf::validate(id, section))
+                .is_some(),
+            _ => parsed.decode_section(id).is_ok(),
+        };
+        if !valid {
+            return false;
+        }
+    }
     parsed
-        .section_ids()
-        .all(|id| parsed.decode_section(*id).is_ok())
-        && parsed
-            .section(iab_gpp::sections::SectionId::TcfEuV2)
-            .is_none_or(|tcf| super::tcf::decode_tc_string(tcf).is_ok())
+        .section(SectionId::TcfEuV2)
+        .is_none_or(|tcf| super::tcf::decode_tc_string(tcf).is_ok())
 }
 
 /// Whether `applicableSections` posted by a browser CMP snapshot may replace
