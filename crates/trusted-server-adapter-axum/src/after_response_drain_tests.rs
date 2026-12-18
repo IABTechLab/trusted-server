@@ -1243,36 +1243,62 @@ fn client_disconnect_still_releases_registered_work() {
 }
 
 #[tokio::test]
-async fn no_work_does_not_reach_scheduler_despite_a_valid_permit() {
-    let fixture = registration_case(true).await;
-    assert!(
-        fixture.context.has_after_response_permit(),
-        "should hold the original permit so only work is missing"
-    );
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let handle = edgezero_core::after_response::AfterResponseHandle::new(RejectingScheduler(
-        Arc::clone(&calls),
-    ));
-    assert!(
-        !fixture.identity.schedule_after_response(
-            fixture.context,
-            None,
-            Some(handle),
-            fixture.client.http_client()
-        ),
-        "should not register a no-op task"
-    );
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        0,
-        "should not call the scheduler for absent work"
-    );
-    fixture.client.assert_no_requests();
-    for marker in ["task-started", "probe", "lookup", "writing", "written"] {
-        assert!(
-            !fixture.root.path().join(marker).exists(),
-            "should not produce {marker} without follow-up work"
+async fn ineligible_or_rejected_follow_up_never_executes() {
+    for (case, permitted, work, scheduler, clone_context, attempts) in [
+        ("no work", true, false, true, false, 0),
+        ("no permit", false, true, true, false, 0),
+        ("no scheduler", true, true, false, false, 0),
+        ("cloned context", true, true, true, true, 0),
+        ("rejected registration", true, true, true, false, 1),
+    ] {
+        let fixture = registration_case(permitted).await;
+        assert_eq!(
+            fixture.context.has_after_response_permit(),
+            permitted,
+            "{case}: should start with the expected permit"
         );
+        let (context, original) = if clone_context {
+            (fixture.context.clone(), Some(fixture.context))
+        } else {
+            (fixture.context, None)
+        };
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handle = scheduler.then(|| {
+            edgezero_core::after_response::AfterResponseHandle::new(RejectingScheduler(Arc::clone(
+                &calls,
+            )))
+        });
+
+        let scheduled = fixture.identity.schedule_after_response(
+            context,
+            work.then_some(fixture.work),
+            handle,
+            fixture.client.http_client(),
+        );
+
+        assert!(!scheduled, "{case}: should not register work");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            attempts,
+            "{case}: should make the expected registration attempts"
+        );
+        if let Some(mut original) = original {
+            assert!(
+                original.take_after_response_permit().is_some(),
+                "{case}: should retain the original permit"
+            );
+            assert!(
+                original.take_after_response_permit().is_none(),
+                "{case}: should consume the permit once"
+            );
+        }
+        fixture.client.assert_no_requests();
+        for marker in ["task-started", "probe", "lookup", "writing", "written"] {
+            assert!(
+                !fixture.root.path().join(marker).exists(),
+                "{case}: should not produce {marker}"
+            );
+        }
     }
 }
 
@@ -1402,109 +1428,4 @@ impl edgezero_core::after_response::AfterResponseScheduler for RejectingSchedule
         self.0.fetch_add(1, Ordering::SeqCst);
         Err(EdgeError::validation("fixture registration refused"))
     }
-}
-
-#[tokio::test]
-async fn work_without_a_permit_registers_nothing() {
-    let fixture = registration_case(false).await;
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let handle = edgezero_core::after_response::AfterResponseHandle::new(RejectingScheduler(
-        Arc::clone(&calls),
-    ));
-    assert!(
-        !fixture.identity.schedule_after_response(
-            fixture.context,
-            Some(fixture.work),
-            Some(handle),
-            fixture.client.http_client()
-        ),
-        "should not register unauthorized work"
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 0, "should not call scheduler");
-    fixture.client.assert_no_requests();
-}
-
-#[tokio::test]
-async fn eligible_work_without_a_scheduler_is_dropped_without_running() {
-    let fixture = registration_case(true).await;
-    assert!(
-        fixture.context.has_after_response_permit(),
-        "should hold a follow-up permit, so only the scheduler is missing"
-    );
-    assert!(
-        !fixture.identity.schedule_after_response(
-            fixture.context,
-            Some(fixture.work),
-            None,
-            fixture.client.http_client()
-        ),
-        "should not register eligible work without a scheduler"
-    );
-    fixture.client.assert_no_requests();
-    assert!(
-        !fixture.root.path().join("probe").exists(),
-        "should not poll work that was never registered"
-    );
-}
-
-#[tokio::test]
-async fn cloning_a_context_does_not_duplicate_a_follow_up_permit() {
-    let fixture = registration_case(true).await;
-    let cloned = fixture.context.clone();
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let handle = edgezero_core::after_response::AfterResponseHandle::new(RejectingScheduler(
-        Arc::clone(&calls),
-    ));
-    assert!(
-        !fixture.identity.schedule_after_response(
-            cloned,
-            Some(fixture.work),
-            Some(handle),
-            fixture.client.http_client()
-        ),
-        "should never authorize the cloned context"
-    );
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        0,
-        "should skip the cloned context before reaching the scheduler"
-    );
-    let mut original = fixture.context;
-    assert!(
-        original.take_after_response_permit().is_some(),
-        "should retain original single-use permit"
-    );
-    assert!(
-        original.take_after_response_permit().is_none(),
-        "should consume permit once"
-    );
-    fixture.client.assert_no_requests();
-}
-
-#[tokio::test]
-async fn rejected_registration_drops_work_without_executing_it() {
-    let fixture = registration_case(true).await;
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let handle = edgezero_core::after_response::AfterResponseHandle::new(RejectingScheduler(
-        Arc::clone(&calls),
-    ));
-    assert!(
-        !fixture.identity.schedule_after_response(
-            fixture.context,
-            Some(fixture.work),
-            Some(handle),
-            fixture.client.http_client()
-        ),
-        "should report rejected registration as not registered"
-    );
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        1,
-        "should attempt registration only once"
-    );
-    fixture.client.assert_no_requests();
-    assert!(
-        !fixture.root.path().join("probe").exists(),
-        "should not poll rejected work"
-    );
 }

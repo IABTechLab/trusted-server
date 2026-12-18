@@ -1032,77 +1032,50 @@ mod tests {
     }
 
     #[test]
-    fn lookup_by_source_domain_returns_configured_partner() {
-        let partners = vec![make_partner("ssp.example.com", &valid_api_token("token-a"))];
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
-
-        let found = registry.get("ssp.example.com");
-        assert!(found.is_some(), "should find partner by source domain");
-        assert_eq!(
-            found.expect("should exist").source_domain,
-            "ssp.example.com",
-            "should match source domain"
-        );
+    fn lookup_by_source_domain_normalizes_configuration_and_query() {
+        for (configured, query) in [
+            ("ssp.example.com", "ssp.example.com"),
+            ("SSP.Example.Com.", "ssp.example.com"),
+            ("ssp.example.com", "SSP.Example.Com."),
+        ] {
+            let partners = [make_partner(configured, &valid_api_token("token-a"))];
+            let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
+            let found = registry.find_by_source_domain(query);
+            assert_eq!(
+                found.map(|partner| partner.source_domain.as_str()),
+                Some("ssp.example.com"),
+                "{configured}/{query}: should find partner by normalized source domain"
+            );
+        }
     }
 
     #[test]
-    fn lookup_by_api_key_hash_returns_partner() {
-        let partners = vec![make_partner(
-            "ssp.example.com",
-            &valid_api_token("my-secret"),
-        )];
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
+    fn api_index_includes_only_partners_with_a_token() {
+        let token = valid_api_token("my-secret");
+        let hash = hash_api_key(&token);
+        for (case, has_token) in [("token configured", true), ("token omitted", false)] {
+            let mut partner = make_partner("ssp.example.com", &token);
+            if !has_token {
+                partner.api_token = None;
+            }
+            let registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
 
-        let hash = hash_api_key(&valid_api_token("my-secret"));
-        let found = registry.find_by_api_key_hash(&hash);
-        assert!(found.is_some(), "should find partner by API key hash");
-        assert_eq!(
-            found.expect("should exist").source_domain,
-            "ssp.example.com",
-            "should match source domain"
-        );
-    }
-
-    #[test]
-    fn partner_without_api_token_is_only_indexed_by_source_domain() {
-        let mut partner = make_partner("ssp.example.com", &valid_api_token("unused"));
-        partner.api_token = None;
-        let registry =
-            PartnerRegistry::from_config(&[partner]).expect("should build registry without token");
-
-        let found = registry
-            .find_by_source_domain("ssp.example.com")
-            .expect("should find partner by source domain");
-        assert!(
-            found.api_key_hash.is_none(),
-            "should not assign an API key hash"
-        );
-        assert!(
-            registry
-                .find_by_api_key_hash(&hash_api_key(&valid_api_token("unused")))
-                .is_none(),
-            "should not authenticate omitted API token"
-        );
-    }
-
-    #[test]
-    fn lookup_by_source_domain_normalizes_input() {
-        let partners = vec![make_partner(
-            "SSP.Example.Com.",
-            &valid_api_token("token-a"),
-        )];
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
-
-        let found = registry.find_by_source_domain("ssp.example.com");
-        assert!(
-            found.is_some(),
-            "should find partner by normalized source domain"
-        );
-        assert_eq!(
-            found.expect("should exist").source_domain,
-            "ssp.example.com",
-            "should store normalized source domain"
-        );
+            let source = registry
+                .find_by_source_domain("ssp.example.com")
+                .expect("should find both partners by source");
+            assert_eq!(
+                source.api_key_hash.is_some(),
+                has_token,
+                "{case}: should hash only a configured token"
+            );
+            assert_eq!(
+                registry
+                    .find_by_api_key_hash(&hash)
+                    .map(|partner| partner.source_domain.as_str()),
+                has_token.then_some("ssp.example.com"),
+                "{case}: should authenticate only configured credentials"
+            );
+        }
     }
 
     #[test]
@@ -1129,10 +1102,7 @@ mod tests {
 
         assert!(message.contains("first.example.com"));
         assert!(message.contains("second.example.com"));
-    }
 
-    #[test]
-    fn deploy_validation_allows_distinct_api_tokens_and_shared_pull_token_references() {
         let mut first = make_partner("first.example.com", "first_partner_api_token");
         first.pull_sync_enabled = true;
         first.pull_sync_url = Some("https://first.example.com/sync".to_owned());
@@ -1170,7 +1140,13 @@ mod tests {
         let error = PartnerRegistry::from_config(std::slice::from_ref(&pull_partner))
             .expect_err("should reject a pull token that is not a valid header value");
         assert!(
-            format!("{error:?}").contains("Authorization header"),
+            error
+                .frames()
+                .filter_map(|frame| frame.downcast_ref::<TrustedServerError>())
+                .any(
+                    |cause| matches!(cause, TrustedServerError::Configuration { message }
+                    if message.contains("Authorization header"))
+                ),
             "should name the header problem"
         );
 
@@ -1317,82 +1293,78 @@ mod tests {
     }
 
     #[test]
-    fn empty_api_token_is_rejected() {
-        let partner = make_partner("ssp.example.com", "   ");
-
-        let result = PartnerRegistry::from_config(&[partner]);
-        assert!(result.is_err(), "should reject empty api_token");
-    }
-
-    #[test]
-    fn short_api_token_is_rejected() {
-        let partner = make_partner("ssp.example.com", "short-token");
-
-        let result = PartnerRegistry::from_config(&[partner]);
-        assert!(result.is_err(), "should reject short api_token");
-    }
-
-    #[test]
-    fn api_token_at_minimum_length_is_accepted() {
-        let token = "x".repeat(MIN_API_TOKEN_LENGTH);
-        let partners = vec![make_partner("ssp.example.com", &token)];
-
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
-        assert!(
-            registry.get("ssp.example.com").is_some(),
-            "should accept minimum-length token"
-        );
-    }
-
-    #[test]
-    fn mirror_without_bidstream_is_rejected() {
-        let mut partner = make_partner("ids.example.com", &valid_api_token("token-m"));
-        partner.mirror_enabled = true;
-
-        let runtime = PartnerRegistry::from_config(std::slice::from_ref(&partner))
-            .expect_err("should reject mirror_enabled without bidstream_enabled at startup");
-        let deploy = PartnerRegistry::validate_config_for_deploy(std::slice::from_ref(&partner))
-            .expect_err("should reject mirror_enabled without bidstream_enabled at push");
-
-        for error in [runtime, deploy] {
-            assert!(
-                format!("{error:?}").contains("mirror_enabled without bidstream_enabled"),
-                "should name the misconfiguration: {error:?}"
+    fn api_token_must_meet_the_minimum_nonblank_length() {
+        let minimum = "x".repeat(MIN_API_TOKEN_LENGTH);
+        for (case, token, accepted) in [
+            ("blank", "   ", false),
+            ("short", "short-token", false),
+            ("minimum", minimum.as_str(), true),
+        ] {
+            let result = PartnerRegistry::from_config(&[make_partner("ssp.example.com", token)]);
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "{case}: should validate token length"
             );
+            if let Ok(registry) = result {
+                assert!(
+                    registry.get("ssp.example.com").is_some(),
+                    "{case}: should register partner"
+                );
+            }
         }
     }
 
     #[test]
-    fn mirror_with_bidstream_is_accepted() {
-        let mut partner = make_partner("ids.example.com", &valid_api_token("token-m"));
-        partner.mirror_enabled = true;
-        partner.bidstream_enabled = true;
+    fn mirror_configuration_requires_bidstream_at_deploy_and_runtime() {
+        for (case, bidstream) in [("bidstream enabled", true), ("bidstream disabled", false)] {
+            let mut partner = make_partner("ids.example.com", &valid_api_token("token-m"));
+            partner.mirror_enabled = true;
+            partner.bidstream_enabled = bidstream;
+            let partners = [partner];
 
-        PartnerRegistry::from_config(std::slice::from_ref(&partner))
-            .expect("should accept mirror_enabled with bidstream_enabled");
-        PartnerRegistry::validate_config_for_deploy(std::slice::from_ref(&partner))
-            .expect("should accept mirror_enabled with bidstream_enabled at push");
+            for (phase, result) in [
+                (
+                    "startup",
+                    PartnerRegistry::from_config(&partners).map(|_| ()),
+                ),
+                (
+                    "deploy",
+                    PartnerRegistry::validate_config_for_deploy(&partners),
+                ),
+            ] {
+                assert_eq!(
+                    result.is_ok(),
+                    bidstream,
+                    "{case}/{phase}: should accept mirroring only for bidstream"
+                );
+                if let Err(error) = result {
+                    assert!(
+                        matches!(error.current_context(), TrustedServerError::Configuration { message }
+                        if message.contains("mirror_enabled without bidstream_enabled")),
+                        "{case}/{phase}: should identify the exact configuration conflict"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn zero_batch_rate_limit_is_rejected() {
-        let mut partner = make_partner("ssp.example.com", &valid_api_token("token-a"));
-        partner.batch_rate_limit = 0;
+    fn registry_rejects_zero_batch_and_pull_rate_limits() {
+        let mut batch = make_partner("ssp.example.com", &valid_api_token("token-a"));
+        batch.batch_rate_limit = 0;
+        let mut pull = make_partner("pull.example.com", &valid_api_token("token-p"));
+        pull.pull_sync_enabled = true;
+        pull.pull_sync_url = Some("https://pull.example.com/sync".to_owned());
+        pull.pull_sync_allowed_domains = vec!["pull.example.com".to_owned()];
+        pull.pull_sync_rate_limit = 0;
+        pull.ts_pull_token = Some(Redacted::new("outbound-token".to_owned()));
 
-        let result = PartnerRegistry::from_config(&[partner]);
-        assert!(result.is_err(), "should reject zero batch_rate_limit");
-    }
-
-    #[test]
-    fn zero_pull_sync_rate_limit_is_rejected() {
-        let mut partner = make_partner("pull.example.com", &valid_api_token("token-p"));
-        partner.pull_sync_enabled = true;
-        partner.pull_sync_url = Some("https://pull.example.com/sync".to_owned());
-        partner.pull_sync_allowed_domains = vec!["pull.example.com".to_owned()];
-        partner.pull_sync_rate_limit = 0;
-        partner.ts_pull_token = Some(Redacted::new("outbound-token".to_owned()));
-
-        let result = PartnerRegistry::from_config(&[partner]);
-        assert!(result.is_err(), "should reject zero pull_sync_rate_limit");
+        for (case, partner) in [("batch_rate_limit", batch), ("pull_sync_rate_limit", pull)] {
+            assert!(
+                PartnerRegistry::from_config(&[partner]).is_err(),
+                "{case}: should reject zero"
+            );
+        }
     }
 }
