@@ -1474,16 +1474,19 @@ transport error, a timeout or a body that is not JSON means no provider gets a
 hashed email, and TS logs the outcome at debug level without the body.
 
 **The value.** The string at a provider's path must be non-empty and at most
-512 bytes; otherwise the provider gets none. Without `hash`, it is passed on
+512 bytes as returned, before any trimming; otherwise the provider gets none. Without `hash`, it is passed on
 as it is: TS does not normalise or hash it, so the publisher returns what the
 vendor expects (for LiveRamp and ID5, the lowercase hex SHA-256 of the
 normalised email), and a value holding `@` or whitespace is refused as a
 likely plain email. With `hash = "sha256"`, the value must be a plain email:
 TS trims surrounding whitespace, lowercases it and passes on the lowercase
-hex SHA-256 of the result; a value without exactly one `@`, or with
-whitespace inside it after trimming, is refused as not an email. A refused
-value means no hashed email for that provider, with a warning that names the
-provider, never the value. The plain email is held only while it is hashed;
+hex SHA-256 of the result; a value without exactly one `@`, with nothing
+before or after the `@`, or with whitespace inside it after trimming, is
+refused as not an email, and so is a value at the path that is not a JSON
+string (an object, say). A refused string value means no hashed email for
+that provider, with a warning that names the provider, never the value; so
+does a non-string value when hashing. Without `hash`, a non-string value is
+treated as absent, without a warning, as before this amendment. The plain email is held only while it is hashed;
 it is never passed to a provider, stored or logged. `hash` serves publishers
 whose session endpoint returns the signed-in visitor's email but no hash of
 it.
@@ -2202,3 +2205,29 @@ combinations, adapter differences and privacy leaks.
   exist only on Fastly; other adapters build the mirror from rows without
   provider UIDs, so it stays unset there (§12.3 "On Fastly"). Superseded by
   the shared Fastly/Axum identity app; both now support provider-written mirrors.
+
+### Round 11 (2026-12-18, PR #1817, Claude Code (Opus 5.5) review agent)
+
+Angle: the §8.7 amendment (status call `query` parameters and
+`hash = "sha256"`) checked claim by claim against the source.
+
+- No blocking findings. Validation, form-encoded query appending, the
+  missing-cookie rule, hashing and the logs without the value or URL match
+  the code.
+- Fixed: the spec now says the 512-byte cap applies before trimming, that an
+  email with nothing on one side of the `@` is refused, and that a non-string
+  value warns only when hashing (silent without `hash`, as before).
+
+### Round 12 (2026-12-18, PR #1817, Claude Code (Sonnet) review agent)
+
+Angle: adversarial. Malformed status replies, query parameters colliding
+with the endpoint, empty cookies, and leaks of the plain email or a session
+token through logs, `Debug` output or errors; guide and example config
+agreement.
+
+- No blocking findings. No log, error or `Debug` output carries the email or
+  the status URL; the guide and `trusted-server.example.toml` agree.
+- Non-blocking, no change: the collision check between `query` names and the
+  endpoint's own parameters is case-sensitive, matching how servers usually
+  treat parameter names; `hash` applies to every capability-enabled provider,
+  since there is one status endpoint whose reply shape the publisher chooses.
