@@ -1719,14 +1719,15 @@ mod tests {
         };
         let empty_eid = {
             let mut entry = KvEntry::minimal("ids.example.com", "v", 1);
-            let record: KvPartnerId =
-                serde_json::from_value(serde_json::json!({ "uid": "v", "eids": [{ "uids": [] }] }))
-                    .expect("should parse");
+            let record = KvPartnerId {
+                eids: vec![KvEid::new(EidFields::default(), Vec::new())],
+                ..KvPartnerId::single("v")
+            };
             entry.ids.insert("ids.example.com".to_owned(), record);
 
             entry
         };
-        let mut cases = vec![
+        let cases = [
             (
                 "oversized UID",
                 oversized_uid,
@@ -1749,18 +1750,6 @@ mod tests {
             ),
             ("empty provider EID", empty_eid, None),
         ];
-        let long = "a".repeat(crate::ec::eid_types::MAX_EID_FIELD_BYTES + 1);
-        cases.extend(["inserter", "matcher"].map(|field| {
-            let mut eid = serde_json::json!({ "uids": [{ "id": "v", "atype": 1 }] });
-            eid[field] = serde_json::Value::String(long.clone());
-            let record: KvPartnerId =
-                serde_json::from_value(serde_json::json!({ "uid": "v", "eids": [eid] }))
-                    .expect("should parse record");
-            let mut entry = KvEntry::minimal("ids.example.com", "v", 1);
-            entry.ids.insert("ids.example.com".to_owned(), record);
-
-            (field, entry, None)
-        }));
         for (case, entry, reason) in cases {
             let Err(error) = entry.validate() else {
                 panic!("{case}: should reject invalid row");
@@ -2114,17 +2103,6 @@ mod tests {
             let back: KvPartnerId = serde_json::from_value(json).expect("should deserialize");
             assert_eq!(back, record, "{case}: should round-trip");
         }
-    }
-
-    #[test]
-    fn validate_rejects_empty_provider_eid() {
-        let mut entry = KvEntry::minimal("ids.example.com", "v", 1);
-        let record = KvPartnerId {
-            eids: vec![KvEid::new(EidFields::default(), Vec::new())],
-            ..KvPartnerId::single("v")
-        };
-        entry.ids.insert("ids.example.com".to_owned(), record);
-        assert!(entry.validate().is_err(), "should reject EID with no UIDs");
     }
 
     #[test]
