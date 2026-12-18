@@ -183,9 +183,9 @@ pub struct LookupResults {
     /// The end times of the row's remembered opt-outs when the lookups were
     /// dispatched.
     opt_outs: BTreeMap<ProviderId, u64>,
-    /// The row's `created` time when the lookups were dispatched; `None`
-    /// when no row was read.
-    row_created: Option<u64>,
+    /// The row's revival marker when the lookups were dispatched; `None` for
+    /// a row never revived.
+    revival: Option<u64>,
     /// Hashes of the UIDs known for each looked-up provider at dispatch, kept
     /// with an opt-out its server reports.
     known_uids: BTreeMap<ProviderId, Vec<String>>,
@@ -201,7 +201,7 @@ impl LookupResults {
             lookups,
             revocations: BTreeMap::new(),
             opt_outs: BTreeMap::new(),
-            row_created: None,
+            revival: None,
             known_uids: BTreeMap::new(),
         }
     }
@@ -230,26 +230,25 @@ impl LookupResults {
         self
     }
 
-    /// Records the `created` time of the row the lookups' dispatch read.
+    /// Records the [`revival`](crate::ec::kv_types::KvConsent::revival)
+    /// marker of the row the lookups' dispatch read.
     ///
-    /// A withdrawal followed by a revive writes a fresh row whose `created`
-    /// differs, so results dispatched under the earlier consent are
-    /// discarded at the write.
+    /// A withdrawal followed by a revive writes a new marker, so results
+    /// dispatched under the earlier consent are discarded at the write.
     #[must_use]
-    pub fn dispatched_for_row(mut self, created: Option<u64>) -> Self {
-        self.row_created = created;
+    pub fn dispatched_for_revival(mut self, revival: Option<u64>) -> Self {
+        self.revival = revival;
         self
     }
 
-    /// Whether these results were dispatched against the row generation
-    /// created at `created`, or against no recorded row.
+    /// Whether these results were dispatched against a row whose revival
+    /// marker was `revival`.
     ///
-    /// A row created at another time was withdrawn and revived since
-    /// dispatch, and previous consent's results must not be restored to it.
+    /// A row with another marker was withdrawn and revived since dispatch,
+    /// and previous consent's results must not be restored to it.
     #[must_use]
-    pub fn dispatched_against(&self, created: u64) -> bool {
-        self.row_created
-            .is_none_or(|at_dispatch| at_dispatch == created)
+    pub fn dispatched_against(&self, revival: Option<u64>) -> bool {
+        self.revival == revival
     }
 
     /// The revocation of `provider` the row held when its lookup was

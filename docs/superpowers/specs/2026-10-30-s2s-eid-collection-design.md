@@ -231,10 +231,14 @@ browser             TS (navigation)                          providers   KV
   never resending the stale plan: results superseded by a provider opt-out
   recorded since dispatch are discarded, and a row missing or withdrawn at the
   re-read is skipped. Results of lookups dispatched before a withdrawal that
-  the row has since been revived from are discarded on either attempt: the
-  dispatch records the row's `created` time, a revive always gives the row a
-  `created` time after its tombstone's, and the planner writes no results to
-  a row created at another time (D9, §5.7). The bounded re-read, re-plan and
+  the row has since been revived from are discarded on either attempt, an
+  opt-out included, as the tombstone already dropped any remembered one. Each
+  revive writes a new random `consent.revival` marker that every other write
+  keeps. The dispatch records the marker of the row it read, and the planner
+  writes no results to a row whose marker differs (D9, §5.7). The marker is
+  not a time, so a second revival within the same second, or one after a
+  tombstone stamped by a node whose clock runs behind, still changes it. The
+  page-load write applies the same check. The bounded re-read, re-plan and
   conditional write is EdgeZero's `RecordHandle::update`, which
   `KvIdentityGraph` calls through `EcKvStore::update` with its own planner.
   The graph spends the `AfterResponseWrite` permit before that call and makes
@@ -356,7 +360,8 @@ permit, and the navigation's own write is unchanged. The `/auction` request's
   tombstone that loses its CAS to such a write retries, so the withdrawal still
   wins.
 - After fresh consent, the existing revive path creates a new row; previous IDs
-  are not restored.
+  are not restored. The row gets a new revival marker, so lookups dispatched
+  before the withdrawal write nothing to it (§5.2.1).
 
 ## 6. Type design
 
@@ -550,15 +555,17 @@ which that provider's opt-out is remembered (30 days, §8.3), `opt_out_uids`,
 hashes of the UIDs known when that opt-out was recorded (§8.3), and
 `revocations`, a map from provider ID to the Unix time of the latest opt-out
 the provider reported that removed its sources from the row (kept for one day,
-§8.3).
+§8.3). A row revived on the same EC ID (§5.7) also carries `consent.revival`,
+the random marker the revive wrote (§5.2.1).
 
 `uid` is rewritten on every write to the first live UID of `eids`, and new code
 ignores it when `eids` is non-empty. A known limitation of staying on `v: 1`
 (D12): during a rollout or rollback, older code reads only `uid`, so it can
 serve that UID after its `exp`, and an older writer that re-saves the row drops
-`eids`, `opt_outs`, `opt_out_uids` and `revocations`. A UID served past its `exp` and dropped `eids` end at the
+`eids`, `opt_outs`, `opt_out_uids`, `revocations` and `consent.revival`. A UID served past its `exp` and dropped `eids` end at the
 next write by new code; a dropped opt-out is lost, so that provider is called
-again. Stored values are built only by validation
+again. A dropped revival marker lets results of lookups dispatched before that
+revive be written, as before the marker existed. Stored values are built only by validation
 (§8.2) or by deserializing rows TS wrote, so `KvEid` and `KvUid` fields are
 private to the `ec` module and exposed through accessors.
 

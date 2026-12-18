@@ -707,6 +707,11 @@ impl KvIdentityGraph {
     /// generated EC's row is created by the navigation's page-load write
     /// ([`Self::commit_page_load`]).
     ///
+    /// Every row it writes carries a new random
+    /// [`revival`](super::kv_types::KvConsent::revival) marker, so results of
+    /// lookups dispatched against an earlier live row of `ec_id` are
+    /// discarded at their write.
+    ///
     /// # Errors
     ///
     /// Returns [`TrustedServerError::KvStore`] on store error or CAS
@@ -716,8 +721,12 @@ impl KvIdentityGraph {
         ec_id: &str,
         entry: &KvEntry,
     ) -> Result<(), Report<TrustedServerError>> {
+        // A new marker on each call, so a revival differs from every earlier
+        // live row of this key, even one written within the same second.
+        let mut revived = entry.clone();
+        revived.consent.revival = Some(rand::random());
         // Serialize once and reuse across the fast path and CAS loop.
-        let (body, meta_str) = Self::serialize_entry(entry, self.store_name())?;
+        let (body, meta_str) = Self::serialize_entry(&revived, self.store_name())?;
 
         // Try create first — fast path for new entries.
         if self
@@ -732,7 +741,7 @@ impl KvIdentityGraph {
         let (existing, generation) = match self.get(ec_id).await? {
             Some(pair) => pair,
             // Raced with a delete — try create again.
-            None => return self.create(ec_id, entry).await,
+            None => return self.create(ec_id, &revived).await,
         };
 
         // Live entry — nothing to do.
@@ -751,12 +760,7 @@ impl KvIdentityGraph {
         );
 
         let mut current_gen = generation;
-        let mut tombstone_created = existing.created;
         for attempt in 0..MAX_CAS_RETRIES {
-            // The revived row's `created` always moves past the tombstone's,
-            // which is no earlier than the withdrawn row's, so results of
-            // lookups dispatched before the withdrawal never match it.
-            let (body, meta_str) = Self::revived_body(entry, tombstone_created, self.store_name())?;
             // A completion marker belongs to the tombstone generation. Remove
             // it before making this key live so a later withdrawal cannot be
             // suppressed by stale fallback state.
@@ -788,9 +792,8 @@ impl KvIdentityGraph {
                                 return Ok(());
                             }
                             current_gen = generation;
-                            tombstone_created = refreshed.created;
                         }
-                        None => return self.create(ec_id, entry).await,
+                        None => return self.create(ec_id, &revived).await,
                     }
                 }
             }
@@ -800,22 +803,6 @@ impl KvIdentityGraph {
             "CAS conflict after {MAX_CAS_RETRIES} retries reviving tombstone for '{}'",
             log_id(ec_id),
         )))
-    }
-
-    /// Serializes `entry` as the row reviving a tombstone created at
-    /// `tombstone_created`, moving its `created` past the tombstone's.
-    fn revived_body(
-        entry: &KvEntry,
-        tombstone_created: u64,
-        store_name: &str,
-    ) -> Result<(String, String), Report<TrustedServerError>> {
-        let floor = tombstone_created.saturating_add(1);
-        if entry.created >= floor {
-            return Self::serialize_entry(entry, store_name);
-        }
-        let mut revived = entry.clone();
-        revived.created = floor;
-        Self::serialize_entry(&revived, store_name)
     }
 
     /// Atomically merges a partner ID into the existing entry.
@@ -2036,29 +2023,43 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn create_or_revive_moves_created_past_the_tombstone() {
-        // Arrange: the revived entry claims the tombstone's creation second.
-        let graph = KvIdentityGraph::in_memory("revive_created");
+    async fn create_or_revive_marks_each_revival_with_a_new_marker() {
+        // Arrange: the same entry revives the key twice.
+        let graph = KvIdentityGraph::in_memory("revival_marker");
         graph
             .create("ec-1", &KvEntry::tombstone(1000))
             .await
             .expect("should seed tombstone");
+        let mut markers = Vec::new();
 
         // Act
-        graph
-            .create_or_revive("ec-1", &live_entry())
-            .await
-            .expect("should revive tombstone");
+        for round in 0..2 {
+            if round > 0 {
+                graph
+                    .overwrite_withdrawal_tombstone("ec-1")
+                    .await
+                    .expect("should withdraw the revived row");
+            }
+            graph
+                .create_or_revive("ec-1", &live_entry())
+                .await
+                .expect("should revive tombstone");
+            let (entry, _) = graph
+                .get("ec-1")
+                .await
+                .expect("should read entry")
+                .expect("entry should exist");
+            markers.push(entry.consent.revival);
+        }
 
         // Assert
-        let (entry, _) = graph
-            .get("ec-1")
-            .await
-            .expect("should read entry")
-            .expect("entry should exist");
-        assert_eq!(
-            entry.created, 1001,
-            "should give the revived row a creation time after the tombstone's"
+        assert!(
+            markers.iter().all(Option::is_some),
+            "should mark every revived row"
+        );
+        assert_ne!(
+            markers[0], markers[1],
+            "should give each revival a different marker"
         );
     }
 

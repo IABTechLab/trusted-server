@@ -72,26 +72,27 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
     let pruned = entry.clone();
 
     let for_ec = input.lookups.is_for(input.ec_id);
-    // A row created at another time than the dispatch saw was withdrawn and
-    // revived since, and IDs return only after consent is granted again, so
-    // results dispatched under the earlier consent are never restored.
-    let same_row = input.lookups.dispatched_against(entry.created);
-    if for_ec && !same_row {
-        log::info!(
-            "EC write planner: discarding lookups dispatched before '{}' was withdrawn and revived",
-            super::log_id(input.ec_id)
-        );
-    }
-    let lookups_apply = for_ec && same_row;
+    // A row withdrawn and granted consent again since dispatch carries a new
+    // revival marker. IDs return only after that new grant (D9, §5.7), so
+    // results dispatched under the earlier consent, an opt-out included, are
+    // never written to it.
+    let same_grant = input.lookups.dispatched_against(entry.consent.revival);
     let ingested = apply_browser_ingest(&mut entry, input.browser_ingest, input.registry);
-    let written = if lookups_apply {
+    let written = if for_ec && same_grant {
         apply_lookups(&mut entry, input.lookups, input.now)
     } else {
-        if !for_ec && !input.lookups.is_empty() {
-            log::info!(
-                "EC write planner: discarding lookups made for another EC ID than '{}'",
-                super::log_id(input.ec_id)
-            );
+        if !input.lookups.is_empty() {
+            if for_ec {
+                log::info!(
+                    "EC write planner: discarding lookups dispatched before '{}' was withdrawn and revived",
+                    super::log_id(input.ec_id)
+                );
+            } else {
+                log::info!(
+                    "EC write planner: discarding lookups made for another EC ID than '{}'",
+                    super::log_id(input.ec_id)
+                );
+            }
         }
         Vec::new()
     };
@@ -1628,28 +1629,40 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn found_result_dispatched_before_a_withdrawal_and_revive_is_discarded() {
-        // Arrange: the row was withdrawn and revived after dispatch, so it
-        // carries a newer creation time than the dispatch read.
+    async fn results_dispatched_before_a_withdrawal_and_revive_are_discarded() {
+        // Arrange: the row was withdrawn and revived after the stale dispatch,
+        // which saw no revival marker, and holds a UID from the new grant.
         let registry = registry(&["ids.example.com"]);
-        let mut entry = live_entry();
-        let stale =
-            found("ids.example.com", &["late-result"]).dispatched_for_row(Some(entry.created));
-        entry.created += 1;
-        let fresh = found("ids.example.com", &["new-id"]).dispatched_for_row(Some(entry.created));
+        let mut entry = provider_entry(&["p-1"]);
+        entry.consent.revival = Some(7);
+        let snapshot = present(&entry).await;
 
-        // Act
-        let stale_change = plan_write(&input(&present(&entry).await, None, &[], &stale, &registry));
-        let fresh_change = plan_write(&input(&present(&entry).await, None, &[], &fresh, &registry));
+        for (case, lookups, written) in [
+            (
+                "stale found UID",
+                found("ids.example.com", &["late-result"]),
+                false,
+            ),
+            (
+                "stale opt-out",
+                lookup_with_memory(LookupStatus::OptedOut, OptOutMemory::Remember),
+                false,
+            ),
+            (
+                "found UID dispatched against the revived row",
+                found("ids.example.com", &["new-id"]).dispatched_for_revival(Some(7)),
+                true,
+            ),
+        ] {
+            // Act
+            let change = plan_write(&input(&snapshot, None, &[], &lookups, &registry));
 
-        // Assert
-        assert!(
-            stale_change.is_none(),
-            "should not restore results dispatched under the earlier consent"
-        );
-        assert!(
-            fresh_change.is_some(),
-            "should write results dispatched against the revived row"
-        );
+            // Assert
+            assert_eq!(
+                change.is_some(),
+                written,
+                "{case}: should write only results dispatched against the revived row"
+            );
+        }
     }
 }
