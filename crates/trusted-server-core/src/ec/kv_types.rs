@@ -193,10 +193,8 @@ pub struct KvPartnerId {
 /// The next write of the row persists it without the skipped values.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReadSkips {
-    /// Partner records removed: unreadable, or left without a UID this build
-    /// can hold.
-    pub records: usize,
-    /// Source domains of the removed partner records, in key order.
+    /// Source domains of the partner records removed, in key order: each was
+    /// unreadable, or left without a UID this build can hold.
     pub removed: Vec<String>,
     /// Provider EID entries that could not be read or arrived with no UIDs.
     /// An entry left empty because every UID in it was skipped is removed
@@ -215,6 +213,12 @@ impl ReadSkips {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Number of partner records removed.
+    #[must_use]
+    pub fn records(&self) -> usize {
+        self.removed.len()
     }
 }
 
@@ -842,7 +846,6 @@ impl KvEntry {
             }
             kept
         });
-        skipped.records = skipped.removed.len();
         skipped
     }
 
@@ -2089,7 +2092,6 @@ mod tests {
         assert_eq!(
             skipped,
             ReadSkips {
-                records: 1,
                 removed: vec!["long.example.com".to_owned()],
                 ..ReadSkips::default()
             },
@@ -2130,7 +2132,6 @@ mod tests {
         assert_eq!(
             skipped,
             ReadSkips {
-                records: 1,
                 removed: vec!["gone.example.com".to_owned()],
                 uids: 2,
                 ..ReadSkips::default()
@@ -2360,7 +2361,6 @@ mod tests {
             assert_eq!(
                 skipped,
                 ReadSkips {
-                    records: 1,
                     removed: vec!["bad.example.com".to_owned()],
                     eids,
                     ..ReadSkips::default()

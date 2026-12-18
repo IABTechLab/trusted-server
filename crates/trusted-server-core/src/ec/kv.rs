@@ -336,7 +336,7 @@ impl KvIdentityGraph {
                 "Skipped unreadable stored values loading key '{}': {} partner records, \
                  {} EID entries, {} fields",
                 log_id(ec_id),
-                skipped.records,
+                skipped.records(),
                 skipped.eids,
                 skipped.fields
             );
