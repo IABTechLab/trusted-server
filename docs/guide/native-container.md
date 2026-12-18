@@ -8,7 +8,7 @@ docker build \
   -t ts-native:local .
 ```
 
-The multi-stage build uses pinned Rust 1.98.1 and Node 24.20.0 images. The build checks both versions against `.tool-versions`. It installs JS dependencies with `npm ci` and builds fresh bundles through Cargo. Host `target`, `node_modules` and `dist` directories never enter the build context.
+The multi-stage build uses pinned Rust 1.100.1 and Node 26.15.0 images. The build checks both versions against `.tool-versions`. It installs JS dependencies with `npm ci` and builds fresh bundles through Cargo. Host `target`, `node_modules` and `dist` directories never enter the build context.
 
 ```mermaid
 flowchart TD

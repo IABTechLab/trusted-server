@@ -942,24 +942,34 @@ mod tests {
     }
 
     #[test]
-    fn shared_freshness_overrides_browser_freshness() {
-        for value in [
-            "public, s-maxage=0, max-age=300",
-            "public, max-age=300, s-maxage=0",
-            "public, s-maxage=0",
-            "max-age=300, s-maxage=invalid",
+    fn shareability_requires_positive_shared_freshness_without_private_directives() {
+        for (value, expected) in [
+            ("public, s-maxage=0, max-age=300", false),
+            ("public, max-age=300, s-maxage=0", false),
+            ("public, s-maxage=0", false),
+            ("max-age=300, s-maxage=invalid", false),
+            ("s-maxage=60, max-age=300", true),
+            ("max-age=300", true),
+            ("s-maxage=\"60\"", true),
+            ("public, max-age=300", true),
+            ("max-age=0", false),
+            ("private, max-age=300", false),
+            ("no-store, max-age=300", false),
         ] {
-            assert!(
-                !freshness_verdict(&fetched(&[("cache-control", value)])).passed,
-                "should reject shared freshness in {value}"
+            let verdict = freshness_verdict(&fetched(&[("cache-control", value)]));
+            assert_eq!(
+                verdict.passed, expected,
+                "{value}: should apply shared freshness and private-cache directives"
             );
         }
-        for value in ["s-maxage=60, max-age=300", "max-age=300", "s-maxage=\"60\""] {
-            assert!(
-                freshness_verdict(&fetched(&[("cache-control", value)])).passed,
-                "should accept {value}"
-            );
-        }
+        assert!(
+            !freshness_verdict(&fetched(&[])).passed,
+            "no freshness metadata: should reject"
+        );
+        assert!(
+            freshness_verdict(&fetched(&[("surrogate-control", "max-age=60")])).passed,
+            "Surrogate-Control positive freshness: should accept"
+        );
     }
 
     #[test]
@@ -996,34 +1006,6 @@ mod tests {
     }
 
     #[test]
-    fn absent_cache_control_fails_freshness() {
-        assert!(
-            !freshness_verdict(&fetched(&[])).passed,
-            "the template cache declines a response without positive freshness"
-        );
-    }
-
-    #[test]
-    fn positive_max_age_passes_freshness() {
-        assert!(freshness_verdict(&fetched(&[("cache-control", "public, max-age=300")])).passed);
-        assert!(freshness_verdict(&fetched(&[("surrogate-control", "max-age=60")])).passed);
-    }
-
-    #[test]
-    fn zero_max_age_is_not_positive_freshness() {
-        assert!(!freshness_verdict(&fetched(&[("cache-control", "max-age=0")])).passed);
-    }
-
-    #[test]
-    fn private_or_no_store_fails_freshness_even_with_a_max_age() {
-        assert!(
-            !freshness_verdict(&fetched(&[("cache-control", "private, max-age=300")])).passed,
-            "an origin that marks HTML private must not be declared shareable"
-        );
-        assert!(!freshness_verdict(&fetched(&[("cache-control", "no-store, max-age=300")])).passed);
-    }
-
-    #[test]
     fn set_cookie_fails_its_verdict() {
         assert!(set_cookie_verdict(&fetched(&[])).passed);
         assert!(
@@ -1051,82 +1033,83 @@ mod tests {
     }
 
     #[test]
-    fn a_varying_axis_must_be_declared_in_vary() {
-        let axes = vec![failing_axis("user-agent")];
-        assert!(
-            !vary_coverage_verdict(&fetched(&[]), &axes).passed,
-            "varying on User-Agent without declaring it is cross-served"
-        );
-        assert!(
-            vary_coverage_verdict(&fetched(&[("vary", "User-Agent")]), &axes).passed,
-            "a declared axis is keyed by the platform cache and is therefore safe"
-        );
+    fn declared_vary_headers_must_cover_each_varying_axis() {
+        for (case, headers, failed_axes, covered) in [
+            ("undeclared user agent", &[][..], &["user-agent"][..], false),
+            (
+                "declared user agent",
+                &[("vary", "User-Agent")],
+                &["user-agent"],
+                true,
+            ),
+            (
+                "wildcard",
+                &[("vary", "*")],
+                &["user-agent", "cookie"],
+                false,
+            ),
+            (
+                "self identity is not a header axis",
+                &[],
+                &["self-identity"],
+                true,
+            ),
+        ] {
+            let axes: Vec<_> = failed_axes.iter().map(|name| failing_axis(name)).collect();
+            assert_eq!(
+                vary_coverage_verdict(&fetched(headers), &axes).passed,
+                covered,
+                "{case}: should report whether Vary covers header differences"
+            );
+        }
     }
 
     #[test]
-    fn vary_star_refuses_sharing() {
-        let axes = vec![failing_axis("user-agent"), failing_axis("cookie")];
-        assert!(
-            !vary_coverage_verdict(&fetched(&[("vary", "*")]), &axes).passed,
-            "should refuse wildcard Vary"
-        );
-    }
-
-    #[test]
-    fn self_identity_failure_is_not_blamed_on_vary() {
-        let axes = vec![failing_axis("self-identity")];
-        assert!(
-            vary_coverage_verdict(&fetched(&[]), &axes).passed,
-            "an unstable origin is a self-identity failure; Vary cannot express it and the \
-             operator must not be sent looking for a header"
-        );
-    }
-
-    #[test]
-    fn a_stable_body_with_a_different_policy_header_is_a_difference() {
-        // Fastly stores response headers with the body, so a per-audience CSP is
-        // cross-served exactly as a per-audience document would be.
-        let strict = fetched(&[("content-security-policy", "default-src 'self'")]);
-        let weak = fetched(&[("content-security-policy", "default-src *")]);
-        assert_eq!(
-            strict.body, weak.body,
-            "the bodies are identical on purpose"
-        );
-        assert!(
-            first_difference(&strict.canonical(), &weak.canonical()).is_some(),
-            "a weaker policy served to one audience must not be storable for another"
-        );
-    }
-
-    #[test]
-    fn a_volatile_header_is_not_a_difference() {
-        // A request id or trace header changes on every response. Failing an origin for
-        // one would teach operators to rerun the probe until it passes.
-        let first = fetched(&[
-            ("x-request-id", "a"),
-            ("date", "Mon, 01 Jan 2035 00:00:00 GMT"),
-        ]);
-        let second = fetched(&[
-            ("x-request-id", "b"),
-            ("date", "Mon, 01 Jan 2035 00:00:01 GMT"),
-        ]);
-        assert_eq!(
-            first_difference(&first.canonical(), &second.canonical()),
-            None
-        );
-    }
-
-    #[test]
-    fn canonical_header_order_does_not_depend_on_the_wire_order() {
-        let one = fetched(&[
-            ("referrer-policy", "no-referrer"),
-            ("x-frame-options", "DENY"),
-        ]);
-        let other = fetched(&[
-            ("x-frame-options", "DENY"),
-            ("referrer-policy", "no-referrer"),
-        ]);
-        assert_eq!(first_difference(&one.canonical(), &other.canonical()), None);
+    fn canonical_responses_compare_policy_and_ignore_wire_order_and_volatile_metadata() {
+        for (case, first, second, differs) in [
+            (
+                "different CSP",
+                &[("content-security-policy", "default-src 'self'")][..],
+                &[("content-security-policy", "default-src *")][..],
+                true,
+            ),
+            (
+                "different request metadata",
+                &[
+                    ("x-request-id", "a"),
+                    ("date", "Mon, 01 Jan 2035 00:00:00 GMT"),
+                ],
+                &[
+                    ("x-request-id", "b"),
+                    ("date", "Mon, 01 Jan 2035 00:00:01 GMT"),
+                ],
+                false,
+            ),
+            (
+                "different wire order",
+                &[
+                    ("referrer-policy", "no-referrer"),
+                    ("x-frame-options", "DENY"),
+                ],
+                &[
+                    ("x-frame-options", "DENY"),
+                    ("referrer-policy", "no-referrer"),
+                ],
+                false,
+            ),
+        ] {
+            let first = fetched(first);
+            let second = fetched(second);
+            assert_eq!(
+                first.body, second.body,
+                "{case}: should control for identical bodies"
+            );
+            assert_eq!(
+                first_difference(&first.canonical(), &second.canonical()).is_some(),
+                differs,
+                "{case}: should detect only differences in a cached representation"
+            );
+        }
     }
 
     #[test]
@@ -1141,18 +1124,27 @@ mod tests {
     }
 
     #[test]
-    fn cookie_header_carries_the_cookies_a_repeat_visitor_has() {
-        let header = cookie_header(&["publisher_session=1".to_owned()], None);
-        assert!(header.contains("ts-ec="), "TS sets its own identity cookie");
-        assert!(header.contains("publisher_session=1"));
-    }
+    fn repeat_visitor_cookie_header_keeps_admission_and_publisher_signals() {
+        for (case, publisher, admission, expected) in [
+            (
+                "publisher only",
+                &["publisher_session=1"][..],
+                None,
+                "publisher_session=1",
+            ),
+            ("admission only", &[], Some("datadome=abc"), "datadome=abc"),
+        ] {
+            let publisher: Vec<_> = publisher.iter().map(|value| (*value).to_owned()).collect();
+            let header = cookie_header(&publisher, admission);
 
-    #[test]
-    fn the_cookie_arm_keeps_the_admission_cookie() {
-        // Otherwise the cookie axis would vary two things at once: the added cookies, and
-        // whether the request is admitted past the bot wall at all.
-        let header = cookie_header(&[], Some("datadome=abc"));
-        assert!(header.contains("datadome=abc"));
-        assert!(header.contains("ts-ec="));
+            assert!(
+                header.contains("ts-ec="),
+                "{case}: should set its own identity cookie"
+            );
+            assert!(
+                header.contains(expected),
+                "{case}: should keep the original cookie"
+            );
+        }
     }
 }
