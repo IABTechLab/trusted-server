@@ -47,7 +47,8 @@ test.beforeAll(async () => {
         __dirname,
         "../../../../../target/integration-test-artifacts/configs/viceroy.toml",
       ),
-    { publicOriginHostname: "localhost" },
+    // The asset listener is a loopback IP literal, which an open proxy refuses.
+    { publicOriginHostname: "localhost", proxyAllowedDomains: ["127.0.0.1"] },
   );
 });
 

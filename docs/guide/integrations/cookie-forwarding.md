@@ -11,6 +11,8 @@ Prebid Server (PBS) requests allow only these exact, case-sensitive consent cook
 - `__gpp_sid`
 - `us_privacy`
 
+When `euconsent-v2` is absent, the [Sourcepoint TCF mirror](./sourcepoint#tcf-consent-mirror) cookie `__Host-ts-tcf` is forwarded under the `euconsent-v2` name instead. The bridge cookie name never reaches PBS.
+
 The `consent_forwarding` setting selects how consent travels:
 
 | Mode             | Outbound `Cookie` header            | OpenRTB body consent                                                                         |
@@ -33,7 +35,11 @@ produces this PBS header:
 Cookie: euconsent-v2=example-consent
 ```
 
-Cookie forwarding and identity forwarding are separate decisions. Excluding identity cookies from the raw header does not remove the server's identity-resolution path. Trusted Server can read the relevant first-party cookies, resolve identity, and populate `user.id` and `user.ext.eids` under the applicable consent rules. Forwarding a consent cookie also does not authorize identity forwarding by itself.
+Trusted Server resolves identity from first-party cookies independently of
+which cookies it forwards. Prebid Server requests omit OpenRTB `user.id` by
+default. Set `send_to_bidders = true` under `[ec]` to forward an eligible EC
+under the existing consent and record checks. The `user.eids` field follows
+its existing consent rules independently of this setting.
 
 See [Prebid integration](./prebid) and [GDPR compliance](/guide/gdpr-compliance) for configuration and consent behavior.
 
@@ -55,9 +61,9 @@ See [Prebid integration](./prebid) and [GDPR compliance](/guide/gdpr-compliance)
 
 The table describes raw `Cookie` headers. Some upstream contracts also carry selected identity values separately:
 
-- The `/first-party/proxy` creative proxy adds the request's EC ID, read from the `x-ts-ec` header or else the `ts-ec` cookie, as a `ts-ec` query parameter. GTM, GPT, Testlight, the JS asset proxy, and the Prebid bundle fetch turn this off in code; it is not an operator setting.
+- The `/first-party/proxy` creative proxy discloses only a valid canonical `ts-ec` cookie, with affirmative current-request consent, to an explicitly configured HTTPS identity endpoint. Header-provided identity is not eligible. The default sends no EC. See the [creative disclosure policy](/guide/first-party-proxy#ec-id-disclosure). Integration proxy requests (including GTM, GPT, Testlight, JS assets and the Prebid bundle) do not use this creative identity contract.
 - Click redirects add the request's EC ID as a `ts-ec` query parameter on the target URL.
-- Testlight puts the `ts-ec` cookie value into its rewritten request body as `user.id`.
+- When enabled, the [Testlight development proxy](./testlight) puts an accepted `ts-ec` cookie value into its rewritten request body as `user.id`. This path is independent of `[ec].send_to_bidders` and the built-in auction consent and record checks.
 - EC partner pull sync sends the EC ID to the partner as an `ec_id` query parameter.
 
 These selected-value contracts are independent of the PBS cookie allowlist; excluding an identity cookie from a raw header does not remove its other uses.

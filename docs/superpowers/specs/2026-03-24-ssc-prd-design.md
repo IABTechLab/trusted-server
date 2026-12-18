@@ -4,6 +4,12 @@
 **Author:** Trusted Server Product
 **Last updated:** 2026-03-12
 
+> **Identify consent correction (issue #1694):** Identify requires EC consent,
+> EID-persistence consent (TCF Purposes 1 and 4), and a live record. Tombstoned
+> or missing records return `403` with `{"consent":"denied"}`; KV read failures
+> return `503`. These responses omit `ec` and supersede the identify disclosure
+> behavior described below. See the current [API reference](/guide/api-reference).
+
 ---
 
 ## Table of Contents

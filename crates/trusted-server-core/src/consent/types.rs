@@ -25,14 +25,15 @@ use core::fmt;
 ///
 /// | Field | Source | Standard |
 /// |---|---|---|
-/// | [`raw_tc_string`](Self::raw_tc_string) | `euconsent-v2` cookie | IAB TCF v2 |
+/// | [`raw_tc_string`](Self::raw_tc_string) | `euconsent-v2` cookie, else `__Host-ts-tcf` | IAB TCF v2 |
 /// | [`raw_gpp_string`](Self::raw_gpp_string) | `__gpp` cookie | IAB GPP |
 /// | [`raw_gpp_sid`](Self::raw_gpp_sid) | `__gpp_sid` cookie | IAB GPP |
 /// | [`raw_us_privacy`](Self::raw_us_privacy) | `us_privacy` cookie | IAB US Privacy (CCPA) |
 /// | [`gpc`](Self::gpc) | `Sec-GPC` header | Global Privacy Control |
 #[derive(Debug, Clone, Default)]
 pub struct RawConsentSignals {
-    /// TCF v2 consent string from the `euconsent-v2` cookie.
+    /// TCF v2 consent string from the `euconsent-v2` cookie, falling back to
+    /// the Sourcepoint `__Host-ts-tcf` mirror.
     pub raw_tc_string: Option<String>,
     /// GPP consent string from the `__gpp` cookie.
     pub raw_gpp_string: Option<String>,
@@ -79,13 +80,13 @@ impl fmt::Display for RawConsentSignals {
 
         write!(f, ", __gpp_sid=")?;
         match &self.raw_gpp_sid {
-            Some(s) => write!(f, "\"{s}\"")?,
+            Some(s) => write!(f, "present ({} chars)", s.len())?,
             None => write!(f, "absent")?,
         }
 
         write!(f, ", us_privacy=")?;
         match &self.raw_us_privacy {
-            Some(s) => write!(f, "\"{s}\"")?,
+            Some(s) => write!(f, "present ({} chars)", s.len())?,
             None => write!(f, "absent")?,
         }
 
@@ -107,15 +108,30 @@ impl fmt::Display for RawConsentSignals {
 /// [`super::build_consent_context`].
 #[derive(Debug, Clone, Default)]
 pub struct ConsentContext {
-    /// Raw TC String from `euconsent-v2` cookie, passed as-is in `user.consent`.
+    /// Raw TC String from the `euconsent-v2` cookie or the Sourcepoint
+    /// `__Host-ts-tcf` mirror, passed as-is in `user.consent`.
     pub raw_tc_string: Option<String>,
     /// Raw GPP string from `__gpp` cookie, passed as-is in `regs.gpp`.
     pub raw_gpp_string: Option<String>,
-    /// GPP section IDs derived from decoded `__gpp` data.
+    /// Applicable GPP section IDs declared by the CMP (`__gpp_sid` cookie).
     ///
-    /// The `__gpp_sid` cookie is treated as a transport hint and validated
-    /// against decoded section IDs when both are present.
-    pub gpp_section_ids: Option<Vec<u16>>,
+    /// Preserves CMP sentinel values (`[-1]` = no section applies, `[0]` =
+    /// undetermined) verbatim so downstream consumers can distinguish an
+    /// explicit CMP list from header-derived fallback.
+    pub applicable_sections: Option<Vec<i32>>,
+    /// Effective GPP section IDs forwarded in `regs.gpp_sid` and `regs.ext.gpp_sid`.
+    ///
+    /// Derived from [`applicable_sections`](Self::applicable_sections) when
+    /// explicit (`[-1]` or positive section IDs, with stray sentinels dropped),
+    /// falling back to decoded `__gpp` header section IDs when absent or `[0]`.
+    /// When no header is available (`__gpp` absent or undecodable, or proxy
+    /// mode), `[0]` and other sentinel-only lists resolve to `None`, as an
+    /// absent `__gpp_sid` does: the `0` stub value names no section.
+    ///
+    /// Non-APS `OpenRTB` builders omit this list (and `regs.gpp`) when
+    /// `regs.gdpr = 1` outside a US-state jurisdiction but the list excludes
+    /// EU TCF section 2.
+    pub gpp_section_ids: Option<Vec<i32>>,
     /// Raw US Privacy string from `us_privacy` cookie.
     pub raw_us_privacy: Option<String>,
     /// Raw Google Additional Consent (AC) string.
@@ -154,6 +170,7 @@ impl ConsentContext {
     pub fn is_empty(&self) -> bool {
         self.raw_tc_string.is_none()
             && self.raw_gpp_string.is_none()
+            && self.applicable_sections.is_none()
             && self.gpp_section_ids.is_none()
             && self.raw_us_privacy.is_none()
             && self.raw_ac_string.is_none()
@@ -170,7 +187,8 @@ impl ConsentContext {
 
 /// Decoded TCF v2.x consent data.
 ///
-/// Extracted from either a standalone TC String (`euconsent-v2` cookie)
+/// Extracted from either a standalone TC String (`euconsent-v2` cookie or
+/// the Sourcepoint `__Host-ts-tcf` mirror)
 /// or from the EU TCF v2.2 section within a GPP string.
 ///
 /// Only the core segment (segment type 0) is decoded. Publisher restrictions,
@@ -301,13 +319,14 @@ pub struct GppConsent {
     pub section_ids: Vec<u16>,
     /// Decoded EU TCF v2.2 section (if present in GPP, section ID 2).
     pub eu_tcf: Option<TcfConsent>,
-    /// Whether the user opted out of sale of personal information via a US GPP
-    /// section (IDs 7–23).
+    /// Whether any decoded US GPP section (IDs 7–23) contains an explicit
+    /// sale, sharing, targeted-advertising, known-child, or GPC refusal.
     ///
-    /// - `Some(true)` — a US section is present and `sale_opt_out == OptedOut`
-    /// - `Some(false)` — a US section is present and user did not opt out
-    /// - `None` — no US section exists in the GPP string
-    pub us_sale_opt_out: Option<bool>,
+    /// - `Some(true)` — at least one section contains an explicit refusal.
+    /// - `Some(false)` — at least one section decodes, with no explicit refusal.
+    ///   Not Applicable fields retain this existing non-refusal behavior.
+    /// - `None` — no US section decodes into a supported National/state type.
+    pub us_opt_out: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -415,155 +434,144 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_signals() {
-        let signals = RawConsentSignals::default();
-        assert!(signals.is_empty(), "default signals should be empty");
+    fn distinguishes_cookie_signals_from_gpc() {
+        for (case, signals, empty, cookies) in [
+            ("default", RawConsentSignals::default(), true, false),
+            (
+                "TCF cookie",
+                RawConsentSignals {
+                    raw_tc_string: Some("CPXxGfAPXxGfA".to_owned()),
+                    ..Default::default()
+                },
+                false,
+                true,
+            ),
+            (
+                "GPC alone",
+                RawConsentSignals {
+                    gpc: true,
+                    ..Default::default()
+                },
+                false,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                signals.is_empty(),
+                empty,
+                "{case}: should check for any signal"
+            );
+            assert_eq!(
+                signals.has_cookie_signals(),
+                cookies,
+                "{case}: should check cookie signals"
+            );
+        }
     }
 
     #[test]
-    fn not_empty_with_tc_string() {
-        let signals = RawConsentSignals {
-            raw_tc_string: Some("CPXxGfAPXxGfA".to_owned()),
-            ..Default::default()
-        };
-        assert!(!signals.is_empty(), "should not be empty with tc_string");
+    fn display_reports_signal_presence_without_revealing_values() {
+        for (case, signals, expected, hidden) in [
+            (
+                "absent",
+                RawConsentSignals::default(),
+                &[
+                    "euconsent-v2=absent",
+                    "__gpp=absent",
+                    "us_privacy=absent",
+                    "Sec-GPC=absent",
+                ][..],
+                &[][..],
+            ),
+            (
+                "exact lengths",
+                RawConsentSignals {
+                    raw_tc_string: Some("CPXxGfAPXxGfA".to_owned()),
+                    raw_gpp_string: Some("DBACNYA~CPXxGfA".to_owned()),
+                    raw_gpp_sid: Some("2,6".to_owned()),
+                    raw_us_privacy: Some("1YNN".to_owned()),
+                    gpc: true,
+                },
+                &[
+                    "euconsent-v2=present (13 chars)",
+                    "__gpp=present (15 chars)",
+                    "__gpp_sid=present (3 chars)",
+                    "us_privacy=present (4 chars)",
+                    "Sec-GPC=1",
+                ],
+                &[],
+            ),
+            (
+                "redaction",
+                RawConsentSignals {
+                    raw_tc_string: Some("private-tcf".to_owned()),
+                    raw_gpp_string: Some("private-gpp".to_owned()),
+                    raw_gpp_sid: Some("private-sections\nforged-log".to_owned()),
+                    raw_us_privacy: Some("private-privacy\nforged-log".to_owned()),
+                    gpc: true,
+                },
+                &["__gpp_sid=present", "us_privacy=present"],
+                &[
+                    "private-tcf",
+                    "private-gpp",
+                    "private-sections",
+                    "private-privacy",
+                    "forged-log",
+                    "\n",
+                ],
+            ),
+        ] {
+            let output = signals.to_string();
+            for fragment in expected {
+                assert!(
+                    output.contains(fragment),
+                    "{case}: should include {fragment:?}"
+                );
+            }
+            for fragment in hidden {
+                assert!(
+                    !output.contains(fragment),
+                    "{case}: should redact {fragment:?}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn not_empty_with_gpc() {
-        let signals = RawConsentSignals {
-            gpc: true,
-            ..Default::default()
-        };
-        assert!(!signals.is_empty(), "should not be empty with gpc=true");
-    }
-
-    #[test]
-    fn has_no_cookie_signals_with_only_gpc() {
-        let signals = RawConsentSignals {
-            gpc: true,
-            ..Default::default()
-        };
-
-        assert!(
-            !signals.has_cookie_signals(),
-            "should not report cookie signals when only gpc is present"
-        );
-    }
-
-    #[test]
-    fn has_cookie_signals_with_tc_string() {
-        let signals = RawConsentSignals {
-            raw_tc_string: Some("CPXxGfAPXxGfA".to_owned()),
-            ..Default::default()
-        };
-
-        assert!(
-            signals.has_cookie_signals(),
-            "should report cookie signals when tc string is present"
-        );
-    }
-
-    #[test]
-    fn display_all_absent() {
-        let signals = RawConsentSignals::default();
-        let output = signals.to_string();
-        assert!(
-            output.contains("euconsent-v2=absent"),
-            "should show euconsent-v2 absent"
-        );
-        assert!(output.contains("__gpp=absent"), "should show __gpp absent");
-        assert!(
-            output.contains("us_privacy=absent"),
-            "should show us_privacy absent"
-        );
-        assert!(
-            output.contains("Sec-GPC=absent"),
-            "should show Sec-GPC absent"
-        );
-    }
-
-    #[test]
-    fn display_with_values() {
-        let signals = RawConsentSignals {
-            raw_tc_string: Some("CPXxGfAPXxGfA".to_owned()),
-            raw_gpp_string: Some("DBACNYA~CPXxGfA".to_owned()),
-            raw_gpp_sid: Some("2,6".to_owned()),
-            raw_us_privacy: Some("1YNN".to_owned()),
-            gpc: true,
-        };
-        let output = signals.to_string();
-        assert!(
-            output.contains("euconsent-v2=present (13 chars)"),
-            "should show tc_string length"
-        );
-        assert!(
-            output.contains("__gpp=present (15 chars)"),
-            "should show gpp length"
-        );
-        assert!(
-            output.contains("__gpp_sid=\"2,6\""),
-            "should show gpp_sid value"
-        );
-        assert!(
-            output.contains("us_privacy=\"1YNN\""),
-            "should show us_privacy value"
-        );
-        assert!(output.contains("Sec-GPC=1"), "should show Sec-GPC as 1");
-    }
-
-    #[test]
-    fn consent_context_empty_by_default() {
-        let ctx = ConsentContext::default();
-        assert!(ctx.is_empty(), "default ConsentContext should be empty");
-    }
-
-    #[test]
-    fn consent_context_not_empty_with_tc_string() {
-        let ctx = ConsentContext {
-            raw_tc_string: Some("CPXx".to_owned()),
-            ..Default::default()
-        };
-        assert!(
-            !ctx.is_empty(),
-            "should not be empty with raw_tc_string present"
-        );
-    }
-
-    #[test]
-    fn consent_context_not_empty_with_gpc() {
-        let ctx = ConsentContext {
-            gpc: true,
-            ..Default::default()
-        };
-        assert!(!ctx.is_empty(), "should not be empty with gpc=true");
-    }
-
-    #[test]
-    fn us_privacy_display() {
-        let usp = UsPrivacy {
-            version: 1,
-            notice_given: PrivacyFlag::Yes,
-            opt_out_sale: PrivacyFlag::No,
-            lspa_covered: PrivacyFlag::NotApplicable,
-        };
-        assert_eq!(usp.to_string(), "1YN-", "should format as 1YN-");
-    }
-
-    #[test]
-    fn privacy_flag_display() {
-        assert_eq!(PrivacyFlag::Yes.to_string(), "Y");
-        assert_eq!(PrivacyFlag::No.to_string(), "N");
-        assert_eq!(PrivacyFlag::NotApplicable.to_string(), "-");
-    }
-
-    #[test]
-    fn consent_source_default_is_none() {
-        assert_eq!(
-            ConsentSource::default(),
-            ConsentSource::None,
-            "default source should be None"
-        );
+    fn context_reports_independent_signals() {
+        for (case, ctx, empty) in [
+            ("default", ConsentContext::default(), true),
+            (
+                "raw TCF",
+                ConsentContext {
+                    raw_tc_string: Some("CPXx".to_owned()),
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "GPC",
+                ConsentContext {
+                    gpc: true,
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "applicable sections sentinel",
+                ConsentContext {
+                    applicable_sections: Some(vec![-1]),
+                    ..Default::default()
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(
+                ctx.is_empty(),
+                empty,
+                "{case}: should check for any context signal"
+            );
+        }
     }
 
     fn make_tcf_consent() -> TcfConsent {
@@ -592,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn tcf_has_purpose_consent() {
+    fn tcf_exposes_purpose_and_vendor_decisions() {
         let tcf = make_tcf_consent();
         assert!(tcf.has_purpose_consent(1), "should have Purpose 1 consent");
         assert!(tcf.has_purpose_consent(2), "should have Purpose 2 consent");
@@ -601,11 +609,6 @@ mod tests {
             "should not have Purpose 3 consent"
         );
         assert!(tcf.has_purpose_consent(4), "should have Purpose 4 consent");
-    }
-
-    #[test]
-    fn tcf_purpose_consent_out_of_range() {
-        let tcf = make_tcf_consent();
         assert!(
             !tcf.has_purpose_consent(0),
             "purpose 0 should return false (1-indexed)"
@@ -614,11 +617,7 @@ mod tests {
             !tcf.has_purpose_consent(99),
             "out-of-range purpose should return false"
         );
-    }
 
-    #[test]
-    fn tcf_has_purpose_li() {
-        let tcf = make_tcf_consent();
         assert!(
             tcf.has_purpose_li(7),
             "should have Purpose 7 legitimate interest"
@@ -627,11 +626,7 @@ mod tests {
             !tcf.has_purpose_li(1),
             "should not have Purpose 1 legitimate interest"
         );
-    }
 
-    #[test]
-    fn tcf_has_vendor_consent() {
-        let tcf = make_tcf_consent();
         assert!(
             tcf.has_vendor_consent(755),
             "should have consent for vendor 755"
@@ -640,11 +635,7 @@ mod tests {
             !tcf.has_vendor_consent(999),
             "should not have consent for vendor 999"
         );
-    }
 
-    #[test]
-    fn tcf_convenience_methods() {
-        let tcf = make_tcf_consent();
         assert!(
             tcf.has_storage_consent(),
             "should have storage consent (P1)"

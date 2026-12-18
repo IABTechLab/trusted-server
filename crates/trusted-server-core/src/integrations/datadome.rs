@@ -59,6 +59,7 @@ use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
 use edgezero_core::body::Body as EdgeBody;
+use edgezero_core::outbound::ResponseDecoding;
 use error_stack::{Report, ResultExt};
 use http::header;
 use http::{Method, StatusCode};
@@ -70,14 +71,18 @@ use validator::Validate;
 
 use crate::constants::ENV_FASTLY_IS_STAGING;
 use crate::error::TrustedServerError;
+use crate::http_util::read_request_body;
 use crate::integrations::{
     AttributeRewriteAction, INTEGRATION_MAX_BODY_BYTES, IntegrationAttributeContext,
     IntegrationAttributeRewriter, IntegrationEndpoint, IntegrationHeadInjector,
     IntegrationHtmlContext, IntegrationProxy, IntegrationRegistration, IntegrationRequestFilter,
     RequestFilterDecision, RequestFilterInput, UPSTREAM_SDK_MAX_RESPONSE_BYTES,
-    collect_body_bounded, collect_response_bounded, ensure_integration_backend,
 };
-use crate::platform::{PlatformHttpRequest, RuntimeServices};
+use crate::outbound::{
+    BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES, OutboundRequestSource, buffered,
+    outbound_error, outbound_request,
+};
+use crate::platform::RuntimeServices;
 use crate::redacted::Redacted;
 use crate::settings::{IntegrationConfig, Settings};
 
@@ -196,7 +201,7 @@ pub struct DataDomeConfig {
     #[validate(url)]
     pub protection_api_origin: String,
 
-    /// First-byte timeout for Protection API calls, in milliseconds.
+    /// Total timeout for each Protection API call, in milliseconds.
     #[serde(default = "default_timeout_ms")]
     #[validate(range(min = 1, max = 10000))]
     pub timeout_ms: u32,
@@ -484,7 +489,7 @@ impl DataDomeIntegration {
     }
 
     fn active_protection_test_bypass(&self) -> Option<&ProtectionTestBypassConfig> {
-        if std::env::var(ENV_FASTLY_IS_STAGING).as_deref() != Ok("1") {
+        if crate::runtime_env!(ENV_FASTLY_IS_STAGING).as_deref() != Ok("1") {
             return None;
         }
 
@@ -620,15 +625,6 @@ impl DataDomeIntegration {
         }
     }
 
-    /// Extract the host from a URL for use in the Host header.
-    fn extract_host(url: &str) -> &str {
-        url.trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .split('/')
-            .next()
-            .unwrap_or("api-js.datadome.co")
-    }
-
     /// Handle the /tags.js endpoint - fetch and rewrite the `DataDome` SDK.
     async fn handle_tags_js(
         &self,
@@ -639,18 +635,16 @@ impl DataDomeIntegration {
 
         log::info!("[datadome] Fetching tags.js from {}", target_url);
 
-        let backend = Self::backend_name_for_url(services, &target_url)
-            .change_context(Self::error("Invalid SDK URL"))?;
-
-        let sdk_host = Self::extract_host(&self.config.sdk_origin);
-
-        let mut backend_req = http::Request::builder()
-            .method(Method::GET)
-            .uri(&target_url)
-            .header(header::HOST, sdk_host)
-            .header(header::ACCEPT, "application/javascript, */*")
-            .body(EdgeBody::empty())
-            .change_context(Self::error("Failed to build DataDome SDK request"))?;
+        let fetch_failed = || Self::error("Failed to fetch tags.js from DataDome");
+        let mut backend_req = outbound_request(Method::GET, &target_url)
+            .and_then(|request| request.header(header::ACCEPT, "application/javascript, */*"))
+            .map_err(|error| {
+                outbound_error(
+                    error,
+                    Self::error("Failed to build DataDome SDK request"),
+                    OutboundRequestSource::Internal,
+                )
+            })?;
 
         // Copy relevant headers from original request
         if let Some(ua) = req.headers().get(header::USER_AGENT) {
@@ -660,32 +654,39 @@ impl DataDomeIntegration {
         }
 
         let backend_resp = services
-            .http_client()
-            .send(PlatformHttpRequest::new(backend_req, backend))
+            .outbound_client()
+            .send(buffered(
+                backend_req,
+                BUFFERED_TIMEOUT,
+                UPSTREAM_SDK_MAX_RESPONSE_BYTES,
+                ResponseDecoding::Decode,
+            ))
             .await
-            .change_context(Self::error("Failed to fetch tags.js from DataDome"))?;
+            .map_err(|error| {
+                outbound_error(error, fetch_failed(), OutboundRequestSource::Internal)
+            })?;
 
-        if backend_resp.response.status() != StatusCode::OK {
+        if backend_resp.status() != StatusCode::OK {
             log::warn!(
                 "[datadome] tags.js fetch returned status {}",
-                backend_resp.response.status()
+                backend_resp.status()
             );
-            return Ok(backend_resp.response);
+            return backend_resp.into_response().map_err(|error| {
+                outbound_error(error, fetch_failed(), OutboundRequestSource::Internal)
+            });
         }
 
         // Read and rewrite the script content
         let cors_header = backend_resp
-            .response
             .headers()
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .cloned();
-        let body = collect_response_bounded(
-            backend_resp.response.into_body(),
-            UPSTREAM_SDK_MAX_RESPONSE_BYTES,
-            DATADOME_INTEGRATION_ID,
-        )
-        .await
-        .change_context(Self::error("Failed to read DataDome SDK response body"))?;
+        let body = backend_resp
+            .into_bytes_bounded(UPSTREAM_SDK_MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|error| {
+                outbound_error(error, fetch_failed(), OutboundRequestSource::Internal)
+            })?;
         let rewritten = self.rewrite_script_content(&String::from_utf8_lossy(&body));
 
         // Build response with caching headers
@@ -728,37 +729,34 @@ impl DataDomeIntegration {
 
         // Use api_origin (api-js.datadome.co) for signal collection requests
         let target_url = self.build_api_url(datadome_path, parts.uri.query());
-        let api_host = Self::extract_host(&self.config.api_origin);
 
         log::info!(
-            "[datadome] Proxying signal request to {} (method: {}, host: {})",
+            "[datadome] Proxying signal request to {} (method: {})",
             target_url,
             parts.method,
-            api_host
         );
 
-        let backend = Self::backend_name_for_url(services, &target_url)
-            .change_context(Self::error("Invalid API URL"))?;
-
         let request_body = if parts.method == Method::POST || parts.method == Method::PUT {
-            let bytes =
-                collect_body_bounded(body, INTEGRATION_MAX_BODY_BYTES, DATADOME_INTEGRATION_ID)
-                    .await?;
+            let bytes = read_request_body(&parts.headers, body, INTEGRATION_MAX_BODY_BYTES).await?;
             EdgeBody::from(bytes)
         } else {
             EdgeBody::empty()
         };
 
-        let mut backend_req = http::Request::builder()
-            .method(parts.method.clone())
-            .uri(&target_url)
-            .header(header::HOST, api_host)
-            .body(request_body)
-            .change_context(Self::error("Failed to build DataDome API request"))?;
+        let proxy_failed = || Self::error("Failed to proxy signal request to DataDome");
+        let mut backend_req = outbound_request(parts.method.clone(), &target_url)
+            .map_err(|error| {
+                outbound_error(
+                    error,
+                    Self::error("Failed to build DataDome API request"),
+                    OutboundRequestSource::Internal,
+                )
+            })?
+            .body(request_body);
 
         // Copy relevant headers from the original client request.
         // CONTENT_LENGTH is intentionally omitted: the body is re-materialized
-        // via collect_body_bounded, so its length may differ from the original.
+        // via read_request_body, so its length may differ from the original.
         let headers_to_copy = [
             header::USER_AGENT,
             header::ACCEPT,
@@ -776,17 +774,26 @@ impl DataDomeIntegration {
         }
 
         let backend_resp = services
-            .http_client()
-            .send(PlatformHttpRequest::new(backend_req, backend))
+            .outbound_client()
+            .send(buffered(
+                backend_req,
+                BUFFERED_TIMEOUT,
+                DEFAULT_BUFFERED_RESPONSE_BYTES,
+                ResponseDecoding::Original,
+            ))
             .await
-            .change_context(Self::error("Failed to proxy signal request to DataDome"))?;
+            .map_err(|error| {
+                outbound_error(error, proxy_failed(), OutboundRequestSource::Internal)
+            })?;
 
         log::info!(
             "[datadome] Signal request returned status {}",
-            backend_resp.response.status()
+            backend_resp.status()
         );
 
-        Ok(backend_resp.response)
+        backend_resp
+            .into_response()
+            .map_err(|error| outbound_error(error, proxy_failed(), OutboundRequestSource::Internal))
     }
 
     /// Extract the path portion after the `DataDome` domain from a URL.
@@ -802,13 +809,6 @@ impl DataDomeIntegration {
                 }
             })
             .unwrap_or("/tags.js")
-    }
-
-    fn backend_name_for_url(
-        services: &RuntimeServices,
-        target_url: &str,
-    ) -> Result<String, Report<TrustedServerError>> {
-        ensure_integration_backend(services, target_url, DATADOME_INTEGRATION_ID, None)
     }
 }
 
@@ -1010,10 +1010,17 @@ pub fn register(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use serde_json::json;
+
+    use edgezero_core::outbound::{OutboundCachePolicy, ResponseDecoding, ResponseMode};
 
     use super::*;
-    use crate::platform::test_support::{StubHttpClient, build_services_with_http_client};
+    use crate::outbound::{BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES};
+    use crate::platform::test_support::build_services_with_outbound_client;
+    use crate::test_support::body_read::body_read_failure_cases;
+    use crate::test_support::scripted_client::{
+        ExpectedTransport, ScriptedHttpClient, ScriptedReply, TestClock,
+    };
     use crate::test_support::tests::create_test_settings;
 
     fn test_config() -> DataDomeConfig {
@@ -1029,174 +1036,139 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_script_content() {
+    fn script_content_rewrites_owned_urls_and_preserves_quotes_and_path() {
         let integration = DataDomeIntegration::new(test_config());
+        for (case, input, expected) in [
+            (
+                "SDK bare path",
+                "js.datadome.co/js/check",
+                "/integrations/datadome/js/check",
+            ),
+            (
+                "SDK protocol-relative",
+                "//js.datadome.co/js/check",
+                "/integrations/datadome/js/check",
+            ),
+            (
+                "SDK absolute",
+                "https://js.datadome.co/js/check",
+                "/integrations/datadome/js/check",
+            ),
+            (
+                "SDK HTTP",
+                "http://js.datadome.co/js/check",
+                "/integrations/datadome/js/check",
+            ),
+            ("SDK bare host", "js.datadome.co", "/integrations/datadome"),
+            (
+                "SDK bare trailing slash",
+                "js.datadome.co/js/",
+                "/integrations/datadome/js/",
+            ),
+            (
+                "SDK endpoint",
+                "https://js.datadome.co/js/endpoint",
+                "/integrations/datadome/js/endpoint",
+            ),
+            (
+                "SDK tag URL",
+                "https://js.datadome.co/tags.js",
+                "/integrations/datadome/tags.js",
+            ),
+            (
+                "API absolute",
+                "https://api-js.datadome.co/js/",
+                "/integrations/datadome/js/",
+            ),
+            (
+                "API bare path",
+                "api-js.datadome.co/js/check",
+                "/integrations/datadome/js/check",
+            ),
+            (
+                "API protocol-relative",
+                "//api-js.datadome.co/js/signal",
+                "/integrations/datadome/js/signal",
+            ),
+            (
+                "unrelated URL",
+                "https://example.com/some/path",
+                "https://example.com/some/path",
+            ),
+            (
+                "text mention",
+                "This mentions js.datadome.co in text",
+                "This mentions js.datadome.co in text",
+            ),
+        ] {
+            for quote in ['"', '\''] {
+                let script = format!("var endpoint = {quote}{input}{quote};");
+                assert_eq!(
+                    integration.rewrite_script_content(&script),
+                    format!("var endpoint = {quote}{expected}{quote};"),
+                    "{case} with {quote}: should rewrite exactly the owned URL"
+                );
+            }
+        }
 
-        let original = r#"
-            var endpoint = "js.datadome.co/js/";
-            var endpoint2 = "https://js.datadome.co/js/endpoint";
-            var host = "js.datadome.co";
-        "#;
-
-        let rewritten = integration.rewrite_script_content(original);
-
-        // All URLs should be rewritten to root-relative /integrations/datadome/...
-        assert!(
-            rewritten.contains("\"/integrations/datadome/js/\""),
-            "Bare domain with path should be rewritten to root-relative. Got: {}",
-            rewritten
+        let script = concat!(
+            r#"var a = "js.datadome.co/js/";"#,
+            r#"var b = 'https://api-js.datadome.co/js/check';"#,
+            r#"var c = "https://example.com/x";"#,
+            r#"var d = "//js.datadome.co/tags.js";"#,
         );
-        assert!(
-            rewritten.contains("\"/integrations/datadome/js/endpoint\""),
-            "Absolute URL should be rewritten to root-relative. Got: {}",
-            rewritten
-        );
-        assert!(
-            rewritten.contains("\"/integrations/datadome\""),
-            "Bare domain should be rewritten to root-relative. Got: {}",
-            rewritten
-        );
-        // Original domain should not appear
-        assert!(
-            !rewritten.contains("js.datadome.co"),
-            "Original domain should be replaced. Got: {}",
-            rewritten
-        );
-    }
-
-    #[test]
-    fn rewrite_script_content_all_url_formats() {
-        let integration = DataDomeIntegration::new(test_config());
-
-        // Test all URL format variations
-        let original = r#"
-            var a = "js.datadome.co/js/check";
-            var b = 'js.datadome.co/js/check';
-            var c = "//js.datadome.co/js/check";
-            var d = '//js.datadome.co/js/check';
-            var e = "https://js.datadome.co/js/check";
-            var f = 'https://js.datadome.co/js/check';
-            var g = "http://js.datadome.co/js/check";
-            var h = "js.datadome.co";
-            var i = 'js.datadome.co';
-        "#;
-
-        let rewritten = integration.rewrite_script_content(original);
-
-        // Check each format is rewritten correctly to root-relative paths
-        assert!(rewritten.contains(r#"var a = "/integrations/datadome/js/check""#));
-        assert!(rewritten.contains(r#"var b = '/integrations/datadome/js/check'"#));
-        assert!(rewritten.contains(r#"var c = "/integrations/datadome/js/check""#));
-        assert!(rewritten.contains(r#"var d = '/integrations/datadome/js/check'"#));
-        assert!(rewritten.contains(r#"var e = "/integrations/datadome/js/check""#));
-        assert!(rewritten.contains(r#"var f = '/integrations/datadome/js/check'"#));
-        assert!(rewritten.contains(r#"var g = "/integrations/datadome/js/check""#));
-        assert!(rewritten.contains(r#"var h = "/integrations/datadome""#));
-        assert!(rewritten.contains(r#"var i = '/integrations/datadome'"#));
-
-        // No original domain should remain
-        assert!(!rewritten.contains("js.datadome.co"));
-    }
-
-    #[test]
-    fn rewrite_script_content_preserves_non_datadome_urls() {
-        let integration = DataDomeIntegration::new(test_config());
-
-        let original = r#"
-            var other = "https://example.com/some/path";
-            var datadome = "https://js.datadome.co/js/check";
-            var text = "This mentions js.datadome.co in text";
-        "#;
-
-        let rewritten = integration.rewrite_script_content(original);
-
-        // Non-DataDome URLs should be preserved
-        assert!(rewritten.contains(r#""https://example.com/some/path""#));
-        // DataDome URL should be rewritten to root-relative path
-        assert!(rewritten.contains(r#""/integrations/datadome/js/check""#));
-        // Plain text mention (not in quotes as URL) should be preserved
-        // The regex only matches quoted strings, so inline text is untouched
-        assert!(rewritten.contains("mentions js.datadome.co in text"));
-    }
-
-    #[test]
-    fn rewrite_script_content_api_js_subdomain() {
-        let integration = DataDomeIntegration::new(test_config());
-
-        // Test api-js.datadome.co URLs (signal collection API)
-        let original = r#"
-            var apiEndpoint = "https://api-js.datadome.co/js/";
-            var apiCheck = "api-js.datadome.co/js/check";
-            var apiProtocolRelative = "//api-js.datadome.co/js/signal";
-            var sdkUrl = "https://js.datadome.co/tags.js";
-        "#;
-
-        let rewritten = integration.rewrite_script_content(original);
-
-        // api-js.datadome.co URLs should be rewritten to root-relative paths
-        assert!(
-            rewritten.contains(r#""/integrations/datadome/js/""#),
-            "Absolute api-js URL should be rewritten. Got: {}",
-            rewritten
-        );
-        assert!(
-            rewritten.contains(r#""/integrations/datadome/js/check""#),
-            "Bare api-js URL should be rewritten. Got: {}",
-            rewritten
-        );
-        assert!(
-            rewritten.contains(r#""/integrations/datadome/js/signal""#),
-            "Protocol-relative api-js URL should be rewritten. Got: {}",
-            rewritten
-        );
-        // js.datadome.co should also be rewritten
-        assert!(
-            rewritten.contains(r#""/integrations/datadome/tags.js""#),
-            "SDK URL should be rewritten. Got: {}",
-            rewritten
-        );
-
-        // No original DataDome domains should remain
-        assert!(
-            !rewritten.contains("api-js.datadome.co"),
-            "api-js.datadome.co should be replaced. Got: {}",
-            rewritten
-        );
-        assert!(
-            !rewritten.contains("js.datadome.co"),
-            "js.datadome.co should be replaced. Got: {}",
-            rewritten
-        );
-    }
-
-    #[test]
-    fn build_sdk_url() {
-        let integration = DataDomeIntegration::new(test_config());
-
         assert_eq!(
-            integration.build_sdk_url("/tags.js", None),
-            "https://js.datadome.co/tags.js"
-        );
-
-        assert_eq!(
-            integration.build_sdk_url("/tags.js", Some("key=abc")),
-            "https://js.datadome.co/tags.js?key=abc"
+            integration.rewrite_script_content(script),
+            concat!(
+                r#"var a = "/integrations/datadome/js/";"#,
+                r#"var b = '/integrations/datadome/js/check';"#,
+                r#"var c = "https://example.com/x";"#,
+                r#"var d = "/integrations/datadome/tags.js";"#,
+            ),
+            "should rewrite every owned URL in one script and leave others untouched"
         );
     }
 
     #[test]
-    fn build_api_url() {
+    fn sdk_and_api_targets_preserve_path_and_query() {
         let integration = DataDomeIntegration::new(test_config());
-
-        assert_eq!(
-            integration.build_api_url("/js/check", None),
-            "https://api-js.datadome.co/js/check"
-        );
-
-        assert_eq!(
-            integration.build_api_url("/js/check", Some("foo=bar")),
-            "https://api-js.datadome.co/js/check?foo=bar"
-        );
+        for (case, sdk, path, query, expected) in [
+            (
+                "SDK no query",
+                true,
+                "/tags.js",
+                None,
+                "https://js.datadome.co/tags.js",
+            ),
+            (
+                "SDK with query",
+                true,
+                "/tags.js",
+                Some("key=abc"),
+                "https://js.datadome.co/tags.js?key=abc",
+            ),
+            (
+                "API no query",
+                false,
+                "/js/check",
+                None,
+                "https://api-js.datadome.co/js/check",
+            ),
+            (
+                "API with query",
+                false,
+                "/js/check",
+                Some("foo=bar"),
+                "https://api-js.datadome.co/js/check?foo=bar",
+            ),
+        ] {
+            let target = if sdk {
+                integration.build_sdk_url(path, query)
+            } else {
+                integration.build_api_url(path, query)
+            };
+            assert_eq!(target, expected, "{case}: should keep the exact target URI");
+        }
     }
 
     fn html_context_for_tests(
@@ -1348,183 +1320,166 @@ mod tests {
     }
 
     #[test]
-    fn protection_enabled_requires_https_protection_api_origin() {
-        let mut config = test_config();
-        config.enable_protection = true;
-        config.protection_api_origin = "http://api-fastly.datadome.co".to_string();
-
-        let err = match DataDomeIntegration::try_new(config) {
-            Ok(_) => panic!("should reject plaintext Protection API origin"),
-            Err(err) => err,
-        };
-
-        assert!(
-            format!("{err:?}").contains("must use https"),
-            "should require HTTPS for the server-side key transport"
-        );
-    }
-
-    #[test]
-    fn protection_enabled_requires_origin_only_protection_api_origin() {
-        for origin in [
-            "https://api-fastly.datadome.co/custom",
-            "https://api-fastly.datadome.co?region=test",
-            "https://api-fastly.datadome.co#fragment",
-            "https://user:pass@api-fastly.datadome.co",
+    fn protection_requires_a_bare_https_origin() {
+        for (case, origin, error_fragment) in [
+            (
+                "plaintext",
+                "http://protection.example.com",
+                Some("must use https"),
+            ),
+            (
+                "path",
+                "https://protection.example.com/custom",
+                Some("protection_api_origin"),
+            ),
+            (
+                "query",
+                "https://protection.example.com?region=test",
+                Some("protection_api_origin"),
+            ),
+            (
+                "fragment",
+                "https://protection.example.com#fragment",
+                Some("protection_api_origin"),
+            ),
+            (
+                "userinfo",
+                "https://user:pass@protection.example.com",
+                Some("protection_api_origin"),
+            ),
+            ("trailing slash", "https://protection.example.com/", None),
         ] {
-            let mut config = test_config();
-            config.enable_protection = true;
-            config.protection_api_origin = origin.to_string();
-
-            let err = match DataDomeIntegration::try_new(config) {
-                Ok(_) => panic!("should reject non-origin Protection API URL: {origin}"),
-                Err(err) => err,
+            let config = DataDomeConfig {
+                enable_protection: true,
+                protection_api_origin: origin.to_string(),
+                ..test_config()
             };
-
-            assert!(
-                format!("{err:?}").contains("protection_api_origin"),
-                "should explain rejected Protection API origin {origin}: {err:?}"
+            let result = DataDomeIntegration::try_new(config);
+            assert_eq!(
+                result.is_ok(),
+                error_fragment.is_none(),
+                "{case}: should accept only a bare HTTPS origin"
             );
+            if let (Err(error), Some(fragment)) = (result, error_fragment) {
+                assert!(
+                    format!("{error:?}").contains(fragment),
+                    "{case}: should report {fragment}: {error:?}"
+                );
+            }
         }
-    }
-
-    #[test]
-    fn protection_enabled_accepts_https_protection_api_origin_with_trailing_slash() {
-        let mut config = test_config();
-        config.enable_protection = true;
-        config.protection_api_origin = "https://api-fastly.datadome.co/".to_string();
-
-        DataDomeIntegration::try_new(config)
-            .expect("should accept HTTPS origin URL with optional trailing slash");
     }
 
     #[test]
     fn client_side_tag_url_requires_root_relative_or_https() {
-        for tag_url in [
-            "",
-            "tags.js",
-            "//example.com/tags.js",
-            "http://example.com/tags.js",
-            "/tags.js\" data-bad=\"1",
+        for (case, url, allowed) in [
+            ("empty", "", false),
+            ("relative path", "tags.js", false),
+            ("scheme-relative", "//example.com/tags.js", false),
+            ("plaintext", "http://example.com/tags.js", false),
+            ("attribute breakout", r#"/tags.js" data-bad="1"#, false),
+            (
+                "absolute HTTPS",
+                "https://example.com/tags.js?version=1",
+                true,
+            ),
+            ("root-relative", "/tags.js", true),
         ] {
-            let mut config = test_config();
-            config.client_side_tag_url = tag_url.to_string();
-
-            let err = match DataDomeIntegration::try_new(config) {
-                Ok(_) => panic!("should reject unsafe client-side tag URL: {tag_url}"),
-                Err(err) => err,
+            let config = DataDomeConfig {
+                client_side_tag_url: url.to_string(),
+                ..test_config()
             };
-
-            assert!(
-                format!("{err:?}").contains("client_side_tag_url"),
-                "should explain rejected client-side tag URL {tag_url}: {err:?}"
+            let result = DataDomeIntegration::try_new(config);
+            assert_eq!(
+                result.is_ok(),
+                allowed,
+                "{case}: should validate the tag URL"
             );
+            if let Err(error) = result {
+                assert!(
+                    format!("{error:?}").contains("client_side_tag_url"),
+                    "{case}: should name the invalid field: {error:?}"
+                );
+            }
         }
     }
 
     #[test]
-    fn client_side_tag_url_accepts_https_absolute_url() {
-        let mut config = test_config();
-        config.client_side_tag_url = "https://example.com/tags.js?version=1".to_string();
-
-        DataDomeIntegration::try_new(config).expect("should accept HTTPS client-side tag URL");
-    }
-
-    #[test]
-    fn head_injector_escapes_client_side_tag_url_attribute() {
-        let mut config = test_config();
-        config.client_side_key = "test-client-key".to_string();
-        config.client_side_tag_url = "/integrations/datadome/tags.js?one=1&two=2".to_string();
-        let integration = DataDomeIntegration::new(config);
-        let document_state = crate::integrations::IntegrationDocumentState::default();
-        let ctx = html_context_for_tests(&document_state);
-
-        let inserts = integration.head_inserts(&ctx);
-
-        assert!(
-            inserts[0].contains(
-                "<script src=\"/integrations/datadome/tags.js?one=1&amp;two=2\" async></script>"
+    fn head_injector_emits_one_safe_tag_only_when_configured_and_not_suppressed() {
+        for (case, key, enabled, suppressed, url, expected) in [
+            (
+                "configured",
+                "test-client-key",
+                true,
+                false,
+                "/integrations/datadome/tags.js",
+                Some("/integrations/datadome/tags.js"),
             ),
-            "should HTML-escape the DataDome tag URL attribute"
-        );
-    }
-
-    #[test]
-    fn head_injector_emits_client_side_tag_when_key_configured() {
-        let mut config = test_config();
-        config.client_side_key = "test-client-key".to_string();
-        config.client_side_configuration = serde_json::json!({ "ajaxListenerPath": true });
-        let integration = DataDomeIntegration::new(config);
-        let document_state = crate::integrations::IntegrationDocumentState::default();
-        let ctx = html_context_for_tests(&document_state);
-
-        let inserts = integration.head_inserts(&ctx);
-
-        assert_eq!(inserts.len(), 1, "should emit one combined DataDome insert");
-        assert!(
-            inserts[0].contains("window.ddjskey=\"test-client-key\""),
-            "should serialize the configured client-side key"
-        );
-        assert!(
-            inserts[0].contains("window.ddoptions={\"ajaxListenerPath\":true}"),
-            "should serialize DataDome client-side options"
-        );
-        assert!(
-            inserts[0].contains("<script src=\"/integrations/datadome/tags.js\" async></script>"),
-            "should load the configured DataDome tag URL"
-        );
-    }
-
-    #[test]
-    fn head_injector_omits_client_side_tag_when_disabled_or_blank() {
-        let mut suppressed = test_config();
-        suppressed.client_side_key = "test-client-key".to_string();
-        let suppressed_integration = DataDomeIntegration::new(suppressed);
-        let suppressed_state = crate::integrations::IntegrationDocumentState::default();
-        suppressed_state
-            .get_or_insert_with(DATADOME_INTEGRATION_ID, || DataDomeClientTagSuppressed);
-        let suppressed_ctx = html_context_for_tests(&suppressed_state);
-        assert!(
-            suppressed_integration
-                .head_inserts(&suppressed_ctx)
-                .is_empty(),
-            "should omit the tag when the request is IP-excluded"
-        );
-
-        let mut blank_key = test_config();
-        blank_key.client_side_key = " ".to_string();
-        let integration = DataDomeIntegration::new(blank_key);
-        let document_state = crate::integrations::IntegrationDocumentState::default();
-        let ctx = html_context_for_tests(&document_state);
-        assert!(
-            integration.head_inserts(&ctx).is_empty(),
-            "should not inject a tag without a client-side key"
-        );
-
-        let mut disabled = test_config();
-        disabled.client_side_key = "test-client-key".to_string();
-        disabled.inject_client_side_tag = false;
-        let integration = DataDomeIntegration::new(disabled);
-        assert!(
-            integration.head_inserts(&ctx).is_empty(),
-            "should not inject a tag when injection is disabled"
-        );
-    }
-
-    #[test]
-    fn extract_host() {
-        assert_eq!(
-            DataDomeIntegration::extract_host("https://api-js.datadome.co"),
-            "api-js.datadome.co"
-        );
-        assert_eq!(
-            DataDomeIntegration::extract_host("https://js.datadome.co/path"),
-            "js.datadome.co"
-        );
-        assert_eq!(
-            DataDomeIntegration::extract_host("http://example.com:8080/path"),
-            "example.com:8080"
-        );
+            (
+                "escaped query",
+                "test-client-key",
+                true,
+                false,
+                "/integrations/datadome/tags.js?one=1&two=2",
+                Some("/integrations/datadome/tags.js?one=1&amp;two=2"),
+            ),
+            (
+                "IP exclusion",
+                "test-client-key",
+                true,
+                true,
+                "/integrations/datadome/tags.js",
+                None,
+            ),
+            (
+                "blank key",
+                " ",
+                true,
+                false,
+                "/integrations/datadome/tags.js",
+                None,
+            ),
+            (
+                "disabled",
+                "test-client-key",
+                false,
+                false,
+                "/integrations/datadome/tags.js",
+                None,
+            ),
+        ] {
+            let integration = DataDomeIntegration::new(DataDomeConfig {
+                client_side_key: key.to_string(),
+                inject_client_side_tag: enabled,
+                client_side_tag_url: url.to_string(),
+                client_side_configuration: serde_json::json!({"ajaxListenerPath": true}),
+                ..test_config()
+            });
+            let state = crate::integrations::IntegrationDocumentState::default();
+            if suppressed {
+                state.get_or_insert_with(DATADOME_INTEGRATION_ID, || DataDomeClientTagSuppressed);
+            }
+            let ctx = html_context_for_tests(&state);
+            let inserts = integration.head_inserts(&ctx);
+            assert_eq!(
+                inserts.len(),
+                usize::from(expected.is_some()),
+                "{case}: should inject only for an active client-side key"
+            );
+            if let Some(src) = expected {
+                assert!(
+                    inserts[0].contains("window.ddjskey=\"test-client-key\""),
+                    "{case}: should serialize the client key"
+                );
+                assert!(
+                    inserts[0].contains(r#"window.ddoptions={"ajaxListenerPath":true}"#),
+                    "{case}: should serialize client-side options"
+                );
+                assert!(
+                    inserts[0].contains(&format!("<script src=\"{src}\" async></script>")),
+                    "{case}: should load the exact escaped tag URL"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1554,112 +1509,298 @@ mod tests {
     }
 
     #[test]
-    fn attribute_rewriter_matches_datadome() {
+    fn attribute_rewriter_matches_datadome_and_preserves_the_endpoint_path() {
         let integration = DataDomeIntegration::new(test_config());
-
-        // Should handle both src and href attributes
-        assert!(integration.handles_attribute("src"));
-        assert!(integration.handles_attribute("href"));
-        assert!(!integration.handles_attribute("data-src"));
-
-        let ctx = IntegrationAttributeContext {
-            attribute_name: "src",
-            element_name: "script",
-            request_host: "publisher.com",
-            request_scheme: "https",
-            origin_host: "origin.publisher.com",
-        };
-
-        // Should rewrite DataDome URLs in src
-        let action = integration.rewrite("src", "https://js.datadome.co/tags.js", &ctx);
-        match action {
-            AttributeRewriteAction::Replace(new_url) => {
-                assert_eq!(new_url, "/integrations/datadome/tags.js");
+        for (case, attribute, url, handles, expected) in [
+            (
+                "SDK src",
+                "src",
+                "https://js.datadome.co/tags.js",
+                true,
+                Some("/integrations/datadome/tags.js"),
+            ),
+            (
+                "SDK prefetch href",
+                "href",
+                "https://js.datadome.co/tags.js",
+                true,
+                Some("/integrations/datadome/tags.js"),
+            ),
+            (
+                "other attribute",
+                "data-src",
+                "https://js.datadome.co/tags.js",
+                false,
+                None,
+            ),
+            (
+                "unowned URL",
+                "src",
+                "https://example.com/script.js",
+                true,
+                None,
+            ),
+            (
+                "API path",
+                "src",
+                "https://js.datadome.co/js/check",
+                true,
+                Some("/integrations/datadome/js/check"),
+            ),
+            (
+                "protocol-relative API",
+                "href",
+                "//js.datadome.co/js/signal",
+                true,
+                Some("/integrations/datadome/js/signal"),
+            ),
+            (
+                "bare domain",
+                "src",
+                "https://js.datadome.co",
+                true,
+                Some("/integrations/datadome/tags.js"),
+            ),
+        ] {
+            let ctx = IntegrationAttributeContext {
+                attribute_name: attribute,
+                element_name: "script",
+                request_host: "publisher.example",
+                request_scheme: "https",
+                origin_host: "origin.publisher.example",
+            };
+            assert_eq!(
+                integration.handles_attribute(attribute),
+                handles,
+                "{case}: should advertise only src and href"
+            );
+            if handles {
+                let action = expected.map_or(AttributeRewriteAction::Keep, |path| {
+                    AttributeRewriteAction::Replace(path.to_string())
+                });
+                assert_eq!(
+                    integration.rewrite(attribute, url, &ctx),
+                    action,
+                    "{case}: should preserve the endpoint path when rewriting"
+                );
             }
-            _ => panic!("Expected Replace action"),
         }
-
-        // Should rewrite DataDome URLs in href (for link preload/prefetch)
-        let action = integration.rewrite("href", "https://js.datadome.co/tags.js", &ctx);
-        match action {
-            AttributeRewriteAction::Replace(new_url) => {
-                assert_eq!(new_url, "/integrations/datadome/tags.js");
-            }
-            _ => panic!("Expected Replace action for href"),
-        }
-
-        // Should not rewrite other URLs
-        let action = integration.rewrite("src", "https://example.com/script.js", &ctx);
-        assert!(matches!(action, AttributeRewriteAction::Keep));
     }
 
-    #[test]
-    fn attribute_rewriter_preserves_path() {
-        let integration = DataDomeIntegration::new(test_config());
-
-        let ctx = IntegrationAttributeContext {
-            attribute_name: "src",
-            element_name: "script",
-            request_host: "publisher.com",
-            request_scheme: "https",
-            origin_host: "origin.publisher.com",
-        };
-
-        // Should preserve /js/... paths for signal collection API
-        let action = integration.rewrite("src", "https://js.datadome.co/js/check", &ctx);
-        match action {
-            AttributeRewriteAction::Replace(new_url) => {
-                assert_eq!(new_url, "/integrations/datadome/js/check");
-            }
-            _ => panic!("Expected Replace action"),
-        }
-
-        // Should handle protocol-relative URLs
-        let action = integration.rewrite("href", "//js.datadome.co/js/signal", &ctx);
-        match action {
-            AttributeRewriteAction::Replace(new_url) => {
-                assert_eq!(new_url, "/integrations/datadome/js/signal");
-            }
-            _ => panic!("Expected Replace action for protocol-relative URL"),
-        }
-
-        // Bare domain without path should default to /tags.js
-        let action = integration.rewrite("src", "https://js.datadome.co", &ctx);
-        match action {
-            AttributeRewriteAction::Replace(new_url) => {
-                assert_eq!(new_url, "/integrations/datadome/tags.js");
-            }
-            _ => panic!("Expected Replace action for bare domain"),
+    fn readback_config() -> DataDomeConfig {
+        DataDomeConfig {
+            sdk_origin: "https://sdk.example.com".to_string(),
+            api_origin: "https://api.example.com".to_string(),
+            ..test_config()
         }
     }
 
-    #[test]
-    fn datadome_proxy_uses_platform_http_client() {
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response(200, b"ok".to_vec());
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
+    #[tokio::test]
+    async fn datadome_tags_js_request_readback() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        let target = "https://sdk.example.com/tags.js?key=example";
+        client.respond_to(
+            Method::GET,
+            target,
+            ScriptedReply::status(StatusCode::OK)
+                .header("access-control-allow-origin", "*")
+                .body("var dd = 1;"),
         );
-        let settings = create_test_settings();
-        let integration = DataDomeIntegration::new(test_config());
+        let services = build_services_with_outbound_client(&client, &clock);
+        let integration = DataDomeIntegration::new(readback_config());
         let req = http::Request::builder()
-            .method(http::Method::GET)
-            .uri("https://publisher.example/integrations/datadome/js/check")
+            .method(Method::GET)
+            .uri("https://publisher.example.com/integrations/datadome/tags.js?key=example")
+            .header(header::USER_AGENT, "example-agent")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
+            .header(header::COOKIE, "session_id=secret")
             .body(EdgeBody::empty())
-            .expect("should build request");
+            .expect("should build tags.js request");
 
-        let response = futures::executor::block_on(integration.handle(&settings, &services, req))
-            .expect("should proxy request");
+        let response = integration
+            .handle(&create_test_settings(), &services, req)
+            .await
+            .expect("should serve tags.js");
 
         assert_eq!(
-            response.status(),
-            http::StatusCode::OK,
-            "should return stubbed response"
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some("*"),
+            "should copy the upstream CORS header"
         );
         assert_eq!(
-            stub.recorded_backend_names(),
-            vec!["stub-backend".to_string()],
-            "should route outbound request through PlatformHttpClient"
+            response
+                .into_body()
+                .into_bytes()
+                .expect("should buffer the SDK body")
+                .as_ref(),
+            b"var dd = 1;",
+            "should serve the fetched SDK bytes"
         );
+        let requests = client.requests();
+        assert_eq!(requests.len(), 1, "should send one tags.js request");
+        let tags = &requests[0];
+        assert_eq!(
+            (&tags.method, tags.uri.to_string()),
+            (&Method::GET, target.to_owned()),
+            "should fetch tags.js with the client's query"
+        );
+        tags.assert_headers(&[
+            ("accept", "application/javascript, */*"),
+            ("user-agent", "example-agent"),
+        ]);
+        tags.assert_transport(ExpectedTransport {
+            timeout: BUFFERED_TIMEOUT,
+            response_mode: ResponseMode::Buffered {
+                max_bytes: 16 * 1024 * 1024,
+            },
+            response_decoding: ResponseDecoding::Decode,
+            cache_policy: OutboundCachePolicy::PlatformDefault,
+        });
+    }
+
+    #[tokio::test]
+    async fn datadome_js_api_request_readback() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        let target = "https://api.example.com/js/?ddv=1";
+        client.respond_to(
+            Method::POST,
+            target,
+            ScriptedReply::status(StatusCode::OK).body("{}"),
+        );
+        let services = build_services_with_outbound_client(&client, &clock);
+        let integration = DataDomeIntegration::new(readback_config());
+        let payload = b"jsData=example";
+        let req = http::Request::builder()
+            .method(Method::POST)
+            .uri("https://publisher.example.com/integrations/datadome/js/?ddv=1")
+            .header(header::USER_AGENT, "example-agent")
+            .header(header::ACCEPT, "*/*")
+            .header(header::ACCEPT_LANGUAGE, "en")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::CONTENT_LENGTH, payload.len().to_string())
+            .header(header::ORIGIN, "https://publisher.example.com")
+            .header(header::REFERER, "https://publisher.example.com/page")
+            .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
+            .header(header::COOKIE, "session_id=secret")
+            .body(EdgeBody::from(payload.to_vec()))
+            .expect("should build signal request");
+
+        let response = integration
+            .handle(&create_test_settings(), &services, req)
+            .await
+            .expect("should proxy the signal request");
+
+        assert_eq!(response.status(), StatusCode::OK, "should relay the status");
+        let requests = client.requests();
+        assert_eq!(requests.len(), 1, "should send one signal request");
+        let signal = &requests[0];
+        assert_eq!(
+            (&signal.method, signal.uri.to_string(), signal.body.as_ref()),
+            (&Method::POST, target.to_owned(), payload.as_slice()),
+            "should forward the method, path, query, and body"
+        );
+        signal.assert_headers(&[
+            ("user-agent", "example-agent"),
+            ("accept", "*/*"),
+            ("accept-language", "en"),
+            ("accept-encoding", "gzip"),
+            ("content-type", "application/x-www-form-urlencoded"),
+            ("origin", "https://publisher.example.com"),
+            ("referer", "https://publisher.example.com/page"),
+        ]);
+        signal.assert_transport(ExpectedTransport {
+            timeout: BUFFERED_TIMEOUT,
+            response_mode: ResponseMode::Buffered {
+                max_bytes: DEFAULT_BUFFERED_RESPONSE_BYTES,
+            },
+            response_decoding: ResponseDecoding::Original,
+            cache_policy: OutboundCachePolicy::PlatformDefault,
+        });
+    }
+
+    #[tokio::test]
+    async fn integration_post_body_read_failures_map_to_statuses_without_dispatch() {
+        for (id, integration, uri, config) in [
+            (
+                "datadome",
+                "DataDome /js/",
+                "https://publisher.example/integrations/datadome/js/check",
+                json!({"enabled": true}),
+            ),
+            (
+                "didomi",
+                "Didomi API",
+                "https://publisher.example/integrations/didomi/consent/api/events",
+                json!({"enabled": true}),
+            ),
+            (
+                "lockr",
+                "Lockr API",
+                "https://publisher.example/integrations/lockr/api/publisher/app/v2/identityLockr/settings",
+                json!({"enabled": true, "app_id": "example-app"}),
+            ),
+            (
+                "permutive",
+                "Permutive API",
+                "https://publisher.example/integrations/permutive/api/v2.0/events",
+                json!({"enabled": true, "organization_id": "example-org", "workspace_id": "example-workspace"}),
+            ),
+            (
+                "sourcepoint",
+                "Sourcepoint CDN",
+                "https://publisher.example.com/integrations/sourcepoint/cdn/asset",
+                json!({"enabled": true}),
+            ),
+            (
+                "testlight",
+                "Testlight auction",
+                "https://edge.example.com/integrations/testlight/auction",
+                json!({"enabled": true, "endpoint": "https://example.com/openrtb"}),
+            ),
+        ] {
+            let mut settings = create_test_settings();
+            settings
+                .integrations
+                .insert_config(id, &config)
+                .expect("should insert integration config");
+            let plan = crate::auction::compile_auction_plan(&settings)
+                .expect("should compile auction plan");
+            let registry =
+                crate::integrations::IntegrationRegistry::with_plan(&settings, Arc::new(plan))
+                    .expect("should register integration");
+            let method = http::Method::POST;
+            for case in body_read_failure_cases(INTEGRATION_MAX_BODY_BYTES) {
+                let client = ScriptedHttpClient::forbidding();
+                let services = build_services_with_outbound_client(&client, &TestClock::new());
+                let builder = http::Request::builder().method(method.clone()).uri(uri);
+                let (req, expectation) = case.into_request(builder);
+                let label = format!("{integration}: {}", expectation.name());
+                let path = req.uri().path().to_owned();
+
+                let outcome = registry
+                    .handle_proxy(crate::integrations::ProxyDispatchInput {
+                        method: &method,
+                        path: &path,
+                        settings: &settings,
+                        services: &services,
+                        req,
+                    })
+                    .await
+                    .unwrap_or_else(|| panic!("{label}: should match registered POST route"));
+
+                expectation.assert_outcome(integration, &outcome);
+                assert!(
+                    client.requests().is_empty(),
+                    "{label}: should not dispatch upstream"
+                );
+            }
+        }
     }
 }

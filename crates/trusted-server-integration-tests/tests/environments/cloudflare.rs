@@ -66,20 +66,14 @@ impl RuntimeEnvironment for CloudflareWorkers {
     }
 
     fn spawn(&self, _wasm_path: &Path) -> TestResult<RuntimeProcess> {
-        self.spawn_with_readiness(|base_url| {
-            super::wait_for_ready(base_url, self.health_check_path(), true)
-        })
-    }
-
-    fn health_check_path(&self) -> &str {
-        "/.well-known/trusted-server.json"
+        self.spawn_with_readiness(super::wait_for_ready)
     }
 }
 
 impl CloudflareWorkers {
-    /// Start an isolated fixture with an explicit authenticated readiness probe.
+    /// Start an isolated fixture with an explicit readiness probe.
     ///
-    /// The standard [`RuntimeEnvironment::spawn`] retains its original readiness check.
+    /// The standard [`RuntimeEnvironment::spawn`] uses the local `/ready` probe.
     ///
     /// # Errors
     ///
@@ -113,7 +107,7 @@ impl CloudflareWorkers {
     ///
     /// Returns [`TestError::RuntimeSpawn`] if the wrangler config cannot be
     /// written or `wrangler dev` cannot be started, and
-    /// [`TestError::RuntimeNotReady`] if the health check times out.
+    /// [`TestError::RuntimeNotReady`] if the readiness check times out.
     pub fn spawn_with_config_json(&self, config_json: &str) -> TestResult<RuntimeProcess> {
         let port = super::find_available_port().unwrap_or(CLOUDFLARE_DEFAULT_PORT);
         let public_origin = format!("http://127.0.0.1:{port}");
@@ -121,7 +115,7 @@ impl CloudflareWorkers {
         let wrangler_dir = self.wrangler_dir();
         let config = write_generated_ci_config(&wrangler_dir, &config_json)?;
         self.spawn_wrangler(&wrangler_dir, &config, port, |base_url| {
-            super::wait_for_ready(base_url, self.health_check_path(), true)
+            super::wait_for_ready(base_url)
         })
     }
 
@@ -250,37 +244,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inject_cloudflare_config_replaces_single_placeholder() {
+    fn inject_cloudflare_config_requires_exactly_one_placeholder() {
+        let config = r#"{"app_config":"blob"}"#;
         let template = format!("[vars]\n{TRUSTED_SERVER_CONFIG_PLACEHOLDER}\n");
-
-        let generated = inject_cloudflare_config(&template, r#"{"app_config":"blob"}"#)
-            .expect("should inject Cloudflare config");
+        let generated =
+            inject_cloudflare_config(&template, config).expect("should inject Cloudflare config");
 
         assert!(
             generated.contains("TRUSTED_SERVER_CONFIG = '''{\"app_config\":\"blob\"}'''"),
-            "should inject generated config JSON"
+            "single placeholder: should inject generated config JSON"
         );
         assert!(
             !generated.contains(TRUSTED_SERVER_CONFIG_PLACEHOLDER),
-            "should remove placeholder"
-        );
-    }
-
-    #[test]
-    fn inject_cloudflare_config_rejects_missing_placeholder() {
-        let result = inject_cloudflare_config("[vars]\n", r#"{"app_config":"blob"}"#);
-
-        assert!(result.is_err(), "should reject missing placeholder");
-    }
-
-    #[test]
-    fn inject_cloudflare_config_rejects_duplicate_placeholders() {
-        let template = format!(
-            "[vars]\n{TRUSTED_SERVER_CONFIG_PLACEHOLDER}\n{TRUSTED_SERVER_CONFIG_PLACEHOLDER}\n"
+            "single placeholder: should remove placeholder"
         );
 
-        let result = inject_cloudflare_config(&template, r#"{"app_config":"blob"}"#);
-
-        assert!(result.is_err(), "should reject duplicate placeholders");
+        let duplicate = format!("{template}{TRUSTED_SERVER_CONFIG_PLACEHOLDER}\n");
+        for (case, template) in [("missing", "[vars]\n"), ("duplicate", duplicate.as_str())] {
+            assert!(
+                inject_cloudflare_config(template, config).is_err(),
+                "{case} placeholder: should reject the template"
+            );
+        }
     }
 }

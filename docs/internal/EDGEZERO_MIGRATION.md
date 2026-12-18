@@ -9,8 +9,10 @@ epic [#480](https://github.com/IABTechLab/trusted-server/issues/480)).
 ## Current Status
 
 The Fastly legacy cleanup has removed `legacy_main()` and the runtime canary
-flag plumbing. The Fastly entry point now always dispatches through
-`edgezero_main()`.
+flag plumbing. The Fastly entry point serves every request through EdgeZero's
+canonical Fastly lifecycle: `handle_request` assembles the app once per
+sandbox, and `serve` sends each request through
+`send_request_with_registries_and_hooks`.
 
 The historical canary keys are no longer read:
 
@@ -25,17 +27,24 @@ Do not use those keys for rollout or rollback after the legacy cleanup.
 
 Config store name: **`trusted_server_config`** (Fastly service config store)
 
-The store must exist because the Fastly entry point opens it before EdgeZero
-dispatch and passes the handle to EdgeZero-backed platform services. The store
-may be empty unless another feature adds keys to it.
+App assembly loads settings from the app-config entry in this store, under the
+`trusted_server_config` key. A missing store or entry fails settings load,
+which surfaces as an app assembly error.
 
-| Condition                         | Effective behaviour                          |
-| --------------------------------- | -------------------------------------------- |
-| `trusted_server_config` exists    | Request dispatches through `edgezero_main()` |
-| `trusted_server_config` is absent | Request returns `500 Internal Server Error`  |
+| Condition                                    | Effective behaviour                                                               |
+| -------------------------------------------- | --------------------------------------------------------------------------------- |
+| `trusted_server_config` holds the app config | The app assembles, and requests run through EdgeZero's lifecycle                  |
+| The store or its entry is absent             | Current releases answer fixed plain-text `503`; the next request retries assembly |
 
-Local Viceroy templates must define an inline `trusted_server_config` store even
-when no keys are present.
+`/health` answers 200 in both cases, because the entry point serves it before it
+assembles the app. Current `/ready` returns `503` when assembly fails. Earlier
+releases returned EdgeZero's redacted JSON `500` and may not provide `/ready`.
+For rollback verification, check `/ready` when supported and always make a
+separate publisher request; `/health` alone cannot prove configuration loaded.
+
+Local Viceroy configurations must define an inline `trusted_server_config`
+store; `ts config push --adapter fastly --local` writes the app-config entry
+into it.
 
 ---
 
@@ -46,8 +55,10 @@ legacy cleanup, use the normal Fastly deployment rollback path:
 
 1. Re-activate a previous service version that still contains the dual-path
    entry point, or deploy a revert of the legacy cleanup change.
-2. Verify health, error rate, timeout rate, p95 latency, and auction win-rate
-   against the same baseline window used for cutover.
+2. Verify `/ready` when the selected release supports it and make a separate
+   publisher request. Older releases may not expose readiness; `/health` alone
+   is insufficient. Compare error rate, timeout rate, p95 latency, and auction
+   win-rate against the same baseline window used for cutover.
 3. If rolling back to a pre-cleanup build, use the historical PR19 canary
    runbook before changing `edgezero_enabled` or `edgezero_rollout_pct`.
 
@@ -61,7 +72,9 @@ needs an EdgeZero-vs-legacy branch split. Watch aggregate service metrics:
 - **Error rate:** `5xx / total_requests` by edge PoP
 - **Latency p95:** service-wide
 - **Auction win-rate:** downstream SSP reporting, compare same-day prior week
-- **Timeout rate:** `504 / total_requests`
+- **Timeout rate:** Trusted Server answers an upstream timeout with `502`, not
+  `504`, so count timeouts from the logged failure reports that carry an
+  `outbound budget source` line
 
 For local validation under Viceroy, use the integration-test fixtures or
 `fastly compute serve` with a `trusted_server_config` store present.

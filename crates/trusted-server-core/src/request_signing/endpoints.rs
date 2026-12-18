@@ -9,12 +9,26 @@ use http::{Request, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{IntoHttpResponse, TrustedServerError};
-use crate::http_util::enforce_max_body_size;
+use crate::http_util::read_request_body;
 use crate::platform::RuntimeServices;
 use crate::request_signing::discovery::TrustedServerDiscovery;
 use crate::request_signing::rotation::KeyRotationManager;
 use crate::request_signing::signing;
 use crate::settings::Settings;
+
+/// Logs a failed key operation's report once: at warn for a client error, and
+/// at error otherwise.
+///
+/// The response carries only the report's display text, so this line is
+/// where an outbound failure's status and kind appear, with its budget source
+/// for a timeout and its provider detail when the adapter reports one.
+fn log_key_operation_failure(operation: &str, report: &Report<TrustedServerError>) {
+    if report.current_context().status_code().is_client_error() {
+        log::warn!("{operation} failed: {report:?}");
+    } else {
+        log::error!("{operation} failed: {report:?}");
+    }
+}
 
 fn json_response(status: StatusCode, body: String) -> Response<EdgeBody> {
     Response::builder()
@@ -22,19 +36,6 @@ fn json_response(status: StatusCode, body: String) -> Response<EdgeBody> {
         .header(header::CONTENT_TYPE, mime::APPLICATION_JSON.as_ref())
         .body(EdgeBody::from(body.into_bytes()))
         .expect("should build json response")
-}
-
-fn request_body_bytes(
-    body: EdgeBody,
-    endpoint: &str,
-) -> Result<bytes::Bytes, Report<TrustedServerError>> {
-    if body.is_stream() {
-        return Err(Report::new(TrustedServerError::BadRequest {
-            message: format!("{endpoint} request body must be buffered, not streamed"),
-        }));
-    }
-
-    Ok(body.into_bytes().unwrap_or_default())
 }
 
 /// Retrieves and returns the trusted-server discovery document.
@@ -106,15 +107,16 @@ const ADMIN_MAX_BODY_BYTES: usize = 4096;
 ///
 /// # Errors
 ///
-/// Returns an error if the request body cannot be parsed as JSON or if the
-/// response body cannot be serialized.
-pub fn handle_verify_signature(
+/// Returns an error if the request body cannot be read within 4096 bytes (see
+/// [`read_request_body`]), cannot be parsed as JSON, or if the response body
+/// cannot be serialized.
+pub async fn handle_verify_signature(
     _settings: &Settings,
     services: &RuntimeServices,
     req: Request<EdgeBody>,
 ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
-    let body = request_body_bytes(req.into_body(), "verify-signature")?;
-    enforce_max_body_size(&body, VERIFY_MAX_BODY_BYTES, "verify-signature")?;
+    let (parts, body) = req.into_parts();
+    let body = read_request_body(&parts.headers, body, VERIFY_MAX_BODY_BYTES).await?;
     let verify_req: VerifySignatureRequest =
         serde_json::from_slice(&body).change_context(TrustedServerError::Configuration {
             message: "invalid JSON request body".into(),
@@ -292,8 +294,9 @@ pub fn kid_is_creatable(kid: &str) -> bool {
 ///
 /// # Errors
 ///
-/// Returns an error if the request signing settings are missing or JSON parsing fails.
-pub fn handle_rotate_key(
+/// Returns an error if the request signing settings are missing, the request body
+/// cannot be read within 4096 bytes (see [`read_request_body`]), or JSON parsing fails.
+pub async fn handle_rotate_key(
     settings: &Settings,
     services: &RuntimeServices,
     req: Request<EdgeBody>,
@@ -303,8 +306,8 @@ pub fn handle_rotate_key(
         secret_store_id,
     } = signing_store_ids(settings)?;
 
-    let body = request_body_bytes(req.into_body(), "rotate-key")?;
-    enforce_max_body_size(&body, ADMIN_MAX_BODY_BYTES, "rotate-key")?;
+    let (parts, body) = req.into_parts();
+    let body = read_request_body(&parts.headers, body, ADMIN_MAX_BODY_BYTES).await?;
     let rotate_req: RotateKeyRequest = if body.is_empty() {
         RotateKeyRequest { kid: None }
     } else {
@@ -319,7 +322,10 @@ pub fn handle_rotate_key(
     } else {
         Ok(())
     };
-    let result = validation_result.and_then(|()| manager.rotate_key(services, rotate_req.kid));
+    let result = match validation_result {
+        Ok(()) => manager.rotate_key(services, rotate_req.kid).await,
+        Err(error) => Err(error),
+    };
 
     match result {
         Ok(result) => {
@@ -348,6 +354,7 @@ pub fn handle_rotate_key(
             Ok(json_response(StatusCode::OK, response_json))
         }
         Err(e) => {
+            log_key_operation_failure("Key rotation", &e);
             let status = e.current_context().status_code();
             let response = RotateKeyResponse {
                 success: false,
@@ -411,8 +418,9 @@ pub struct DeactivateKeyResponse {
 ///
 /// # Errors
 ///
-/// Returns an error if the request signing settings are missing or JSON parsing fails.
-pub fn handle_deactivate_key(
+/// Returns an error if the request signing settings are missing, the request body
+/// cannot be read within 4096 bytes (see [`read_request_body`]), or JSON parsing fails.
+pub async fn handle_deactivate_key(
     settings: &Settings,
     services: &RuntimeServices,
     req: Request<EdgeBody>,
@@ -422,8 +430,8 @@ pub fn handle_deactivate_key(
         secret_store_id,
     } = signing_store_ids(settings)?;
 
-    let body = request_body_bytes(req.into_body(), "deactivate-key")?;
-    enforce_max_body_size(&body, ADMIN_MAX_BODY_BYTES, "deactivate-key")?;
+    let (parts, body) = req.into_parts();
+    let body = read_request_body(&parts.headers, body, ADMIN_MAX_BODY_BYTES).await?;
     let deactivate_req: DeactivateKeyRequest =
         serde_json::from_slice(&body).change_context(TrustedServerError::Configuration {
             message: "invalid JSON request body".into(),
@@ -435,13 +443,11 @@ pub fn handle_deactivate_key(
     // validation rules (e.g. digit- or uppercase-leading) can still be
     // deactivated or deleted. The stricter validate_kid only gates new key
     // creation/rotation.
-    let result = validate_kid_format(&deactivate_req.kid).and_then(|()| {
-        if deactivate_req.delete {
-            manager.delete_key(services, &deactivate_req.kid)
-        } else {
-            manager.deactivate_key(services, &deactivate_req.kid)
-        }
-    });
+    let result = match validate_kid_format(&deactivate_req.kid) {
+        Ok(()) if deactivate_req.delete => manager.delete_key(services, &deactivate_req.kid).await,
+        Ok(()) => manager.deactivate_key(services, &deactivate_req.kid).await,
+        Err(error) => Err(error),
+    };
 
     match result {
         Ok(()) => {
@@ -472,6 +478,14 @@ pub fn handle_deactivate_key(
             Ok(json_response(StatusCode::OK, response_json))
         }
         Err(e) => {
+            log_key_operation_failure(
+                if deactivate_req.delete {
+                    "Key deletion"
+                } else {
+                    "Key deactivation"
+                },
+                &e,
+            );
             let status = e.current_context().status_code();
             let response = DeactivateKeyResponse {
                 success: false,
@@ -511,6 +525,8 @@ mod tests {
     };
 
     use super::*;
+    use crate::test_support::body_read::body_read_failure_cases;
+    use crate::test_support::logging::LogCapture;
 
     fn build_request(method: Method, uri: &str, body: Option<&str>) -> HttpRequest<EdgeBody> {
         let body = match body {
@@ -525,8 +541,11 @@ mod tests {
             .expect("should build request")
     }
 
-    fn build_streaming_request(method: Method, uri: &str) -> HttpRequest<EdgeBody> {
-        let stream = futures::stream::iter(vec![Bytes::from_static(b"{}")]);
+    /// Builds a request whose `body` arrives as a stream of two chunks.
+    fn build_streaming_request(method: Method, uri: &str, body: &[u8]) -> HttpRequest<EdgeBody> {
+        let (head, tail) = body.split_at(body.len() / 2);
+        let stream =
+            futures::stream::iter([Bytes::copy_from_slice(head), Bytes::copy_from_slice(tail)]);
         HttpRequest::builder()
             .method(method)
             .uri(uri)
@@ -545,20 +564,10 @@ mod tests {
         .expect("should decode response body")
     }
 
-    fn assert_json_content_type(response: &http::Response<EdgeBody>) {
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|value| value.to_str().ok()),
-            Some(mime::APPLICATION_JSON.as_ref()),
-            "should return application/json content type"
-        );
-    }
-
     /// Config store stub that returns a minimal JWKS with one Ed25519 key.
     struct StubJwksConfigStore;
 
+    #[async_trait::async_trait(?Send)]
     impl PlatformConfigStore for StubJwksConfigStore {
         fn get(&self, _store_name: &StoreName, key: &str) -> Result<String, Report<PlatformError>> {
             match key {
@@ -571,98 +580,84 @@ mod tests {
             }
         }
 
-        fn put(&self, _: &StoreId, _: &str, _: &str) -> Result<(), Report<PlatformError>> {
-            Err(Report::new(PlatformError::Unsupported))
+        async fn put(&self, _: &StoreId, _: &str, _: &str) -> Result<(), Report<PlatformError>> {
+            Err(Report::new(PlatformError::ConfigStore))
         }
 
-        fn delete(&self, _: &StoreId, _: &str) -> Result<(), Report<PlatformError>> {
-            Err(Report::new(PlatformError::Unsupported))
+        async fn delete(&self, _: &StoreId, _: &str) -> Result<(), Report<PlatformError>> {
+            Err(Report::new(PlatformError::ConfigStore))
         }
     }
 
-    #[test]
-    fn test_handle_verify_signature_valid() {
+    #[tokio::test]
+    async fn verification_distinguishes_valid_mismatched_and_malformed_requests() {
         let settings = crate::test_support::tests::create_test_settings();
         let services = build_request_signing_services();
-
+        let signer = crate::request_signing::RequestSigner::from_services(&services)
+            .expect("should create signer from services");
         let payload = "test message";
-        let signer = crate::request_signing::RequestSigner::from_services(&services)
-            .expect("should create signer from services");
-        let signature = signer
-            .sign(payload.as_bytes())
-            .expect("should sign payload");
+        for (label, signed_payload, expected) in [
+            ("authentic", payload, true),
+            ("mismatch", "different payload", false),
+        ] {
+            let body = serde_json::to_string(&VerifySignatureRequest {
+                payload: payload.to_owned(),
+                signature: signer
+                    .sign(signed_payload.as_bytes())
+                    .expect("should sign payload"),
+                kid: signer.kid.clone(),
+            })
+            .expect("should serialize verification request");
+            let request = build_request(
+                Method::POST,
+                "https://example.com/verify-signature",
+                Some(&body),
+            );
+            let response = handle_verify_signature(&settings, &services, request)
+                .await
+                .expect("should answer verification request");
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "{label}: should answer 200"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/json"),
+                "{label}: should answer with JSON"
+            );
+            let verified: VerifySignatureResponse =
+                serde_json::from_str(&response_body_string(response))
+                    .expect("should deserialize verification reply");
+            assert_eq!(
+                verified.verified, expected,
+                "{label}: should return the expected decision"
+            );
+            assert_eq!(verified.kid, signer.kid, "{label}: should echo the key ID");
+            assert_eq!(
+                verified.error.is_none(),
+                expected,
+                "{label}: should report an error only for a mismatch"
+            );
+        }
 
-        let verify_req = VerifySignatureRequest {
-            payload: payload.to_string(),
-            signature,
-            kid: signer.kid.clone(),
-        };
-
-        let body = serde_json::to_string(&verify_req).expect("should serialize verify request");
-        let req = build_request(
+        let request = build_request(
             Method::POST,
-            "https://test.com/verify-signature",
-            Some(&body),
+            "https://example.com/verify-signature",
+            Some("not valid json"),
         );
-
-        let resp = handle_verify_signature(&settings, &services, req)
-            .expect("should handle verification request");
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_json_content_type(&resp);
-
-        let resp_body = response_body_string(resp);
-        let verify_resp: VerifySignatureResponse =
-            serde_json::from_str(&resp_body).expect("should deserialize verify response");
-
-        assert!(verify_resp.verified, "should verify a valid signature");
-        assert_eq!(verify_resp.kid, signer.kid);
-        assert!(verify_resp.error.is_none());
-    }
-
-    #[test]
-    fn test_handle_verify_signature_invalid() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let services = build_request_signing_services();
-
-        let signer = crate::request_signing::RequestSigner::from_services(&services)
-            .expect("should create signer from services");
-
-        let wrong_signature = signer
-            .sign(b"different payload")
-            .expect("should sign different payload");
-
-        let verify_req = VerifySignatureRequest {
-            payload: "test message".to_string(),
-            signature: wrong_signature,
-            kid: signer.kid.clone(),
-        };
-
-        let body = serde_json::to_string(&verify_req).expect("should serialize verify request");
-        let req = build_request(
-            Method::POST,
-            "https://test.com/verify-signature",
-            Some(&body),
-        );
-
-        let resp = handle_verify_signature(&settings, &services, req)
-            .expect("should handle verification request");
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_json_content_type(&resp);
-
-        let resp_body = response_body_string(resp);
-        let verify_resp: VerifySignatureResponse =
-            serde_json::from_str(&resp_body).expect("should deserialize verify response");
-
+        let result = handle_verify_signature(&settings, &services, request).await;
         assert!(
-            !verify_resp.verified,
-            "should not verify an invalid signature"
+            result.is_err(),
+            "malformed JSON: should fail before verifying a signature"
         );
-        assert_eq!(verify_resp.kid, signer.kid);
-        assert!(verify_resp.error.is_some());
     }
 
-    #[test]
-    fn test_handle_verify_signature_hides_internal_error_details() {
+    #[tokio::test]
+    async fn test_handle_verify_signature_hides_internal_error_details() {
         let settings = crate::test_support::tests::create_test_settings();
 
         let verify_req = VerifySignatureRequest {
@@ -680,6 +675,7 @@ mod tests {
 
         let services = noop_services();
         let resp = handle_verify_signature(&settings, &services, req)
+            .await
             .expect("should return a verification response for internal errors");
 
         assert_eq!(resp.status(), StatusCode::OK, "should return 200 OK");
@@ -705,101 +701,78 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_handle_verify_signature_malformed_request() {
+    #[tokio::test]
+    async fn key_rotation_with_or_without_a_custom_kid_reports_store_failure() {
         let settings = crate::test_support::tests::create_test_settings();
-
-        let req = build_request(
-            Method::POST,
-            "https://test.com/verify-signature",
-            Some("not valid json"),
-        );
-
-        let result = handle_verify_signature(&settings, &noop_services(), req);
-        assert!(result.is_err(), "Malformed JSON should error");
+        let body = serde_json::to_string(&RotateKeyRequest {
+            kid: Some("test-custom-key".to_owned()),
+        })
+        .expect("should serialize rotate request");
+        for (label, body) in [("generated kid", None), ("custom kid", Some(body.as_str()))] {
+            let request =
+                build_request(Method::POST, "https://example.com/admin/keys/rotate", body);
+            let capture = LogCapture::start();
+            let response = handle_rotate_key(&settings, &noop_services(), request)
+                .await
+                .expect("should answer even when stores are unavailable");
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{label}: should report a store write failure"
+            );
+            let records = capture.take_all();
+            assert!(
+                matches!(
+                    records.as_slice(),
+                    [record] if record.level == log::Level::Error
+                        && record.message.starts_with("Key rotation failed: ")
+                ),
+                "{label}: should log the failure once, at error"
+            );
+            let response: RotateKeyResponse = serde_json::from_str(&response_body_string(response))
+                .expect("should deserialize rotate response");
+            assert!(!response.success, "{label}: should not report success");
+            assert!(
+                response.error.is_some(),
+                "{label}: should include failure details"
+            );
+        }
     }
 
-    #[test]
-    fn test_handle_rotate_key_with_empty_body() {
+    #[tokio::test]
+    async fn key_management_rejects_invalid_json() {
+        enum KeyEndpoint {
+            Rotate,
+            Deactivate,
+        }
+
         let settings = crate::test_support::tests::create_test_settings();
-        let req = build_request(Method::POST, "https://test.com/admin/keys/rotate", None);
-
-        let resp = handle_rotate_key(&settings, &noop_services(), req)
-            .expect("should return a response even when stores are unavailable");
-
-        assert_eq!(
-            resp.status(),
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "should return 500 when store writes fail"
-        );
-
-        let body = response_body_string(resp);
-        let response: RotateKeyResponse =
-            serde_json::from_str(&body).expect("should deserialize rotate response");
-
-        assert!(
-            !response.success,
-            "should report failure when store writes fail"
-        );
-        assert!(
-            response.error.is_some(),
-            "should include error detail in failure response"
-        );
+        let services = noop_services();
+        for (label, endpoint, uri) in [
+            (
+                "rotate",
+                KeyEndpoint::Rotate,
+                "https://example.com/admin/keys/rotate",
+            ),
+            (
+                "deactivate",
+                KeyEndpoint::Deactivate,
+                "https://example.com/admin/keys/deactivate",
+            ),
+        ] {
+            let request = build_request(Method::POST, uri, Some("invalid json"));
+            let result = match endpoint {
+                KeyEndpoint::Rotate => handle_rotate_key(&settings, &services, request).await,
+                KeyEndpoint::Deactivate => {
+                    handle_deactivate_key(&settings, &services, request).await
+                }
+            };
+            assert!(result.is_err(), "{label}: should reject invalid JSON");
+        }
     }
 
-    #[test]
-    fn test_handle_rotate_key_with_custom_kid() {
-        let settings = crate::test_support::tests::create_test_settings();
-
-        let req_body = RotateKeyRequest {
-            kid: Some("test-custom-key".to_string()),
-        };
-
-        let body_json = serde_json::to_string(&req_body).expect("should serialize rotate request");
-        let req = build_request(
-            Method::POST,
-            "https://test.com/admin/keys/rotate",
-            Some(&body_json),
-        );
-
-        let resp = handle_rotate_key(&settings, &noop_services(), req)
-            .expect("should return a response even when stores are unavailable");
-
-        assert_eq!(
-            resp.status(),
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "should return 500 when store writes fail"
-        );
-
-        let body = response_body_string(resp);
-        let response: RotateKeyResponse =
-            serde_json::from_str(&body).expect("should deserialize rotate response");
-
-        assert!(
-            !response.success,
-            "should report failure when store writes fail"
-        );
-        assert!(
-            response.error.is_some(),
-            "should include error detail in failure response"
-        );
-    }
-
-    #[test]
-    fn test_handle_rotate_key_invalid_json() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let req = build_request(
-            Method::POST,
-            "https://test.com/admin/keys/rotate",
-            Some("invalid json"),
-        );
-
-        let result = handle_rotate_key(&settings, &noop_services(), req);
-        assert!(result.is_err(), "Invalid JSON should return error");
-    }
-
-    #[test]
-    fn test_handle_rotate_key_rejects_invalid_kid() {
+    #[tokio::test]
+    async fn test_handle_rotate_key_rejects_invalid_kid() {
         let settings = crate::test_support::tests::create_test_settings();
 
         let req_body = RotateKeyRequest {
@@ -812,14 +785,25 @@ mod tests {
             "https://test.com/admin/keys/rotate",
             Some(&body_json),
         );
+        let capture = LogCapture::start();
 
         let resp = handle_rotate_key(&settings, &noop_services(), req)
+            .await
             .expect("should return a response for invalid kid");
 
         assert_eq!(
             resp.status(),
             StatusCode::BAD_REQUEST,
             "should reject malformed kid as a bad request"
+        );
+        let records = capture.take_all();
+        assert!(
+            matches!(
+                records.as_slice(),
+                [record] if record.level == log::Level::Warn
+                    && record.message.starts_with("Key rotation failed: ")
+            ),
+            "should log the rejected rotation once, at warn"
         );
 
         let body = response_body_string(resp);
@@ -839,105 +823,56 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_handle_deactivate_key_request() {
+    #[tokio::test]
+    async fn key_deactivation_and_deletion_report_store_failure() {
         let settings = crate::test_support::tests::create_test_settings();
-
-        let req_body = DeactivateKeyRequest {
-            kid: "test-old-key".to_string(),
-            delete: false,
-        };
-
-        let body_json =
-            serde_json::to_string(&req_body).expect("should serialize deactivate request");
-        let req = build_request(
-            Method::POST,
-            "https://test.com/admin/keys/deactivate",
-            Some(&body_json),
-        );
-
-        let resp = handle_deactivate_key(&settings, &noop_services(), req)
-            .expect("should return a response even when stores are unavailable");
-
-        assert_eq!(
-            resp.status(),
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "should return 500 when active-kids cannot be read"
-        );
-
-        let body = response_body_string(resp);
-        let response: DeactivateKeyResponse =
-            serde_json::from_str(&body).expect("should deserialize deactivate response");
-
-        assert!(
-            !response.success,
-            "should report failure when store reads fail"
-        );
-        assert!(
-            response.error.is_some(),
-            "should include error detail in failure response"
-        );
+        for (label, delete, operation) in [
+            ("deactivate", false, "Key deactivation failed: "),
+            ("delete", true, "Key deletion failed: "),
+        ] {
+            // Send the documented wire body so a renamed `delete` field fails here.
+            let body = serde_json::json!({ "kid": "test-old-key", "delete": delete }).to_string();
+            let request = build_request(
+                Method::POST,
+                "https://example.com/admin/keys/deactivate",
+                Some(&body),
+            );
+            let capture = LogCapture::start();
+            let response = handle_deactivate_key(&settings, &noop_services(), request)
+                .await
+                .expect("should answer even when stores are unavailable");
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{label}: should fail when active-kids cannot be read"
+            );
+            let records = capture.take_all();
+            assert!(
+                matches!(
+                    records.as_slice(),
+                    [record] if record.level == log::Level::Error
+                        && record.message.starts_with(operation)
+                ),
+                "{label}: should log the failure once, at error"
+            );
+            let response: DeactivateKeyResponse =
+                serde_json::from_str(&response_body_string(response))
+                    .expect("should deserialize deactivate response");
+            assert!(!response.success, "{label}: should not report success");
+            assert!(!response.deleted, "{label}: should not report deletion");
+            assert_eq!(
+                response.deactivated_kid, "test-old-key",
+                "{label}: should identify the requested key"
+            );
+            assert!(
+                response.error.is_some(),
+                "{label}: should include failure details"
+            );
+        }
     }
 
-    #[test]
-    fn test_handle_deactivate_key_with_delete() {
-        let settings = crate::test_support::tests::create_test_settings();
-
-        let req_body = DeactivateKeyRequest {
-            kid: "test-old-key".to_string(),
-            delete: true,
-        };
-
-        let body_json =
-            serde_json::to_string(&req_body).expect("should serialize deactivate request");
-        let req = build_request(
-            Method::POST,
-            "https://test.com/admin/keys/deactivate",
-            Some(&body_json),
-        );
-
-        let resp = handle_deactivate_key(&settings, &noop_services(), req)
-            .expect("should return a response even when stores are unavailable");
-
-        assert_eq!(
-            resp.status(),
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "should return 500 when active-kids cannot be read"
-        );
-
-        let body = response_body_string(resp);
-        let response: DeactivateKeyResponse =
-            serde_json::from_str(&body).expect("should deserialize deactivate response");
-
-        assert!(
-            !response.success,
-            "should report failure when store reads fail"
-        );
-        assert!(
-            !response.deleted,
-            "should not report deletion when the operation failed"
-        );
-        assert!(
-            response.error.is_some(),
-            "should include error detail in failure response"
-        );
-    }
-
-    #[test]
-    fn test_handle_deactivate_key_invalid_json() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let req = build_request(
-            Method::POST,
-            "https://test.com/admin/keys/deactivate",
-            Some("invalid json"),
-        );
-
-        let result = handle_deactivate_key(&settings, &noop_services(), req);
-        assert!(result.is_err(), "Invalid JSON should return error");
-    }
-
-    #[test]
-    fn test_handle_deactivate_key_rejects_invalid_kid() {
+    #[tokio::test]
+    async fn test_handle_deactivate_key_rejects_invalid_kid() {
         let settings = crate::test_support::tests::create_test_settings();
 
         let req_body = DeactivateKeyRequest {
@@ -952,14 +887,25 @@ mod tests {
             "https://test.com/admin/keys/deactivate",
             Some(&body_json),
         );
+        let capture = LogCapture::start();
 
         let resp = handle_deactivate_key(&settings, &noop_services(), req)
+            .await
             .expect("should return a response for invalid kid");
 
         assert_eq!(
             resp.status(),
             StatusCode::BAD_REQUEST,
             "should reject malformed kid as a bad request"
+        );
+        let records = capture.take_all();
+        assert!(
+            matches!(
+                records.as_slice(),
+                [record] if record.level == log::Level::Warn
+                    && record.message.starts_with("Key deactivation failed: ")
+            ),
+            "should log the rejected deactivation once, at warn"
         );
 
         let body = response_body_string(resp);
@@ -979,8 +925,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn verify_signature_rejects_oversized_body() {
+    #[tokio::test]
+    async fn verify_signature_rejects_oversized_body() {
         let settings = crate::test_support::tests::create_test_settings();
         let oversized = "x".repeat(VERIFY_MAX_BODY_BYTES + 1);
         let req = build_request(
@@ -989,6 +935,7 @@ mod tests {
             Some(&oversized),
         );
         let err = handle_verify_signature(&settings, &noop_services(), req)
+            .await
             .expect_err("should reject oversized body");
         assert_eq!(
             err.current_context().status_code(),
@@ -997,29 +944,56 @@ mod tests {
         );
     }
 
-    #[test]
-    fn verify_signature_rejects_streaming_body() {
+    #[tokio::test]
+    async fn verify_signature_reads_a_streamed_body() {
         let settings = crate::test_support::tests::create_test_settings();
-        let req = build_streaming_request(Method::POST, "https://test.com/verify-signature");
-        let err = handle_verify_signature(&settings, &noop_services(), req)
-            .expect_err("should reject streaming verify body");
-        assert_eq!(
-            err.current_context().status_code(),
-            StatusCode::BAD_REQUEST,
-            "should return 400 for streaming verify body"
+        let services = build_request_signing_services();
+        let signer = crate::request_signing::RequestSigner::from_services(&services)
+            .expect("should create signer from services");
+        let verify_req = VerifySignatureRequest {
+            payload: "test message".to_string(),
+            signature: signer.sign(b"test message").expect("should sign payload"),
+            kid: signer.kid.clone(),
+        };
+        let body = serde_json::to_vec(&verify_req).expect("should serialize verify request");
+        let req = build_streaming_request(
+            Method::POST,
+            "https://edge.example.com/verify-signature",
+            &body,
         );
+
+        let resp = handle_verify_signature(&settings, &services, req)
+            .await
+            .expect("should verify a streamed body");
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let verify_resp: VerifySignatureResponse =
+            serde_json::from_str(&response_body_string(resp))
+                .expect("should deserialize verify response");
         assert!(
-            matches!(
-                err.current_context(),
-                TrustedServerError::BadRequest { message }
-                    if message == "verify-signature request body must be buffered, not streamed"
-            ),
-            "should explain that verify bodies must be buffered"
+            verify_resp.verified,
+            "should verify the signature read from a streamed body"
         );
     }
 
-    #[test]
-    fn rotate_key_rejects_oversized_body() {
+    #[tokio::test]
+    async fn verify_signature_body_read_failures_map_to_statuses() {
+        let settings = crate::test_support::tests::create_test_settings();
+        for case in body_read_failure_cases(VERIFY_MAX_BODY_BYTES) {
+            let (req, expectation) = case.into_request(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("https://edge.example.com/verify-signature"),
+            );
+
+            let outcome = handle_verify_signature(&settings, &noop_services(), req).await;
+
+            expectation.assert_outcome("verify-signature", &outcome);
+        }
+    }
+
+    #[tokio::test]
+    async fn rotate_key_rejects_oversized_body() {
         let settings = crate::test_support::tests::create_test_settings();
         let oversized = "x".repeat(ADMIN_MAX_BODY_BYTES + 1);
         let req = build_request(
@@ -1028,6 +1002,7 @@ mod tests {
             Some(&oversized),
         );
         let err = handle_rotate_key(&settings, &noop_services(), req)
+            .await
             .expect_err("should reject oversized body");
         assert_eq!(
             err.current_context().status_code(),
@@ -1036,29 +1011,60 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rotate_key_rejects_streaming_body() {
+    #[tokio::test]
+    async fn rotate_key_reads_a_streamed_body() {
         let settings = crate::test_support::tests::create_test_settings();
-        let req = build_streaming_request(Method::POST, "https://test.com/admin/keys/rotate");
-        let err = handle_rotate_key(&settings, &noop_services(), req)
-            .expect_err("should reject streaming rotate body");
-        assert_eq!(
-            err.current_context().status_code(),
-            StatusCode::BAD_REQUEST,
-            "should return 400 for streaming rotate body"
+        let req = build_streaming_request(
+            Method::POST,
+            "https://edge.example.com/admin/keys/rotate",
+            br#"{"kid":"bad,kid"}"#,
         );
-        assert!(
-            matches!(
-                err.current_context(),
-                TrustedServerError::BadRequest { message }
-                    if message == "rotate-key request body must be buffered, not streamed"
-            ),
-            "should explain that rotate bodies must be buffered"
+
+        let resp = handle_rotate_key(&settings, &noop_services(), req)
+            .await
+            .expect("should return a response for the streamed kid");
+
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "should validate the kid read from a streamed body"
         );
     }
 
-    #[test]
-    fn deactivate_key_rejects_oversized_body() {
+    #[tokio::test]
+    async fn rotate_key_body_read_failures_map_to_statuses() {
+        let settings = crate::test_support::tests::create_test_settings();
+        for case in body_read_failure_cases(ADMIN_MAX_BODY_BYTES) {
+            let (req, expectation) = case.into_request(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("https://edge.example.com/admin/keys/rotate"),
+            );
+
+            let outcome = handle_rotate_key(&settings, &noop_services(), req).await;
+
+            expectation.assert_outcome("rotate-key", &outcome);
+        }
+    }
+
+    #[tokio::test]
+    async fn deactivate_key_body_read_failures_map_to_statuses() {
+        let settings = crate::test_support::tests::create_test_settings();
+        for case in body_read_failure_cases(ADMIN_MAX_BODY_BYTES) {
+            let (req, expectation) = case.into_request(
+                HttpRequest::builder()
+                    .method(Method::POST)
+                    .uri("https://edge.example.com/admin/keys/deactivate"),
+            );
+
+            let outcome = handle_deactivate_key(&settings, &noop_services(), req).await;
+
+            expectation.assert_outcome("deactivate-key", &outcome);
+        }
+    }
+
+    #[tokio::test]
+    async fn deactivate_key_rejects_oversized_body() {
         let settings = crate::test_support::tests::create_test_settings();
         let oversized = "x".repeat(ADMIN_MAX_BODY_BYTES + 1);
         let req = build_request(
@@ -1067,6 +1073,7 @@ mod tests {
             Some(&oversized),
         );
         let err = handle_deactivate_key(&settings, &noop_services(), req)
+            .await
             .expect_err("should reject oversized body");
         assert_eq!(
             err.current_context().status_code(),
@@ -1076,73 +1083,40 @@ mod tests {
     }
 
     #[test]
-    fn validate_kid_accepts_allowed_operator_supplied_ids() {
-        validate_kid("azAZ09-_.:").expect("should accept allowed kid characters");
-    }
-
-    #[test]
-    fn validate_kid_rejects_empty_ids() {
-        let result = validate_kid("");
-
-        assert!(result.is_err(), "should reject empty kid values");
-    }
-
-    #[test]
-    fn validate_kid_rejects_overlong_ids() {
-        let result = validate_kid(&"a".repeat(129));
-
-        assert!(result.is_err(), "should reject kids longer than 128 chars");
-    }
-
-    #[test]
-    fn validate_kid_rejects_csv_separator() {
-        let result = validate_kid("kid-a,kid-b");
-
-        assert!(result.is_err(), "should reject commas in kid values");
-    }
-
-    #[test]
-    fn validate_kid_rejects_digit_leading_ids() {
-        for kid in &["2026-key", "0abc", "9xyz", "1-key"] {
-            assert!(
-                validate_kid(kid).is_err(),
-                "should reject digit-leading kid value: {kid}"
+    fn kid_validation_preserves_legacy_removal_without_allowing_legacy_creation() {
+        let overlong = "a".repeat(129);
+        // Spin requires lowercase-leading variable names when writing new records.
+        // Existing digit-, uppercase- and punctuation-leading keys can still be removed.
+        for (kid, format, create) in [
+            ("azAZ09-_.:", true, true),
+            ("", false, false),
+            (overlong.as_str(), false, false),
+            ("kid-a,kid-b", false, false),
+            ("2026-key", true, false),
+            ("0abc", true, false),
+            ("9xyz", true, false),
+            ("1-key", true, false),
+            ("KidA", true, false),
+            ("_kid", true, false),
+            ("-kid", true, false),
+            (".kid", true, false),
+            (":kid", true, false),
+        ] {
+            assert_eq!(
+                validate_kid_format(kid).is_ok(),
+                format,
+                "{kid:?}: should check key ID syntax for removal"
+            );
+            assert_eq!(
+                validate_kid(kid).is_ok(),
+                create,
+                "{kid:?}: should enforce creation and rotation rules"
             );
         }
     }
 
-    #[test]
-    fn validate_kid_rejects_non_lowercase_leading_ids() {
-        // The Spin variable encoder requires a lowercase ASCII leading character,
-        // so uppercase- and punctuation-leading KIDs that pass validate_kid_format
-        // must be rejected on the create/rotate path to avoid a runtime 5xx on Spin.
-        for kid in &["KidA", "_kid", "-kid", ".kid", ":kid"] {
-            assert!(
-                validate_kid(kid).is_err(),
-                "should reject non-lowercase-leading kid value: {kid}"
-            );
-            validate_kid_format(kid)
-                .unwrap_or_else(|e| panic!("format check should still accept {kid}: {e:?}"));
-        }
-    }
-
-    #[test]
-    fn validate_kid_format_allows_digit_leading_for_legacy_removal() {
-        // Deactivation/deletion uses validate_kid_format so digit-leading KIDs
-        // created under earlier rules stay removable, while the stricter
-        // validate_kid still blocks them on the create/rotate path.
-        for kid in &["2026-key", "0abc", "9xyz", "1-key"] {
-            validate_kid_format(kid)
-                .unwrap_or_else(|e| panic!("format check should accept legacy kid {kid}: {e:?}"));
-            assert!(
-                validate_kid(kid).is_err(),
-                "create/rotate validation must still reject digit-leading kid: {kid}"
-            );
-        }
-    }
-
-    #[test]
-    fn deactivate_allows_legacy_digit_leading_kid_past_validation() {
+    #[tokio::test]
+    async fn deactivate_allows_legacy_digit_leading_kid_past_validation() {
         // A digit-leading legacy kid must pass validation and reach storage
         // (which fails with the noop test stores -> 500) rather than being
         // rejected up front as a 400 bad request.
@@ -1160,6 +1134,7 @@ mod tests {
         );
 
         let resp = handle_deactivate_key(&settings, &noop_services(), req)
+            .await
             .expect("should return a response for a legacy digit-leading kid");
 
         assert_ne!(
@@ -1170,52 +1145,18 @@ mod tests {
     }
 
     #[test]
-    fn test_rotate_key_request_deserialization() {
-        let json = r#"{"kid":"custom-key"}"#;
-        let req: RotateKeyRequest =
-            serde_json::from_str(json).expect("should deserialize rotate key request");
-        assert_eq!(req.kid, Some("custom-key".to_string()));
-    }
-
-    #[test]
-    fn test_deactivate_key_request_deserialization() {
-        let json = r#"{"kid":"old-key","delete":true}"#;
-        let req: DeactivateKeyRequest =
-            serde_json::from_str(json).expect("should deserialize deactivate key request");
-        assert_eq!(req.kid, "old-key");
-        assert!(req.delete);
-    }
-
-    #[test]
-    fn test_handle_trusted_server_discovery() {
+    fn trusted_server_discovery_returns_jwks_document_or_propagates_store_errors() {
         let settings = crate::test_support::tests::create_test_settings();
-        let req = build_request(
-            Method::GET,
-            "https://test.com/.well-known/trusted-server.json",
-            None,
-        );
-
-        // noop_services() config store always returns Err, so the discovery
-        // handler propagates the error rather than absorbing it into a 500.
-        let result = handle_trusted_server_discovery(&settings, &noop_services(), req);
-
-        assert!(
-            result.is_err(),
-            "should propagate store errors when JWKS cannot be retrieved"
-        );
-    }
-
-    #[test]
-    fn test_handle_trusted_server_discovery_returns_jwks_document() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let req = build_request(
-            Method::GET,
-            "https://test.com/.well-known/trusted-server.json",
-            None,
-        );
+        let request = || {
+            build_request(
+                Method::GET,
+                "https://example.com/.well-known/trusted-server.json",
+                None,
+            )
+        };
 
         let services = build_services_with_config(StubJwksConfigStore);
-        let resp = handle_trusted_server_discovery(&settings, &services, req)
+        let resp = handle_trusted_server_discovery(&settings, &services, request())
             .expect("should return discovery document when config store is populated");
 
         assert_eq!(resp.status(), StatusCode::OK, "should return 200 OK");
@@ -1235,5 +1176,14 @@ mod tests {
             "should include the active key ID"
         );
         assert_eq!(keys[0]["crv"], "Ed25519", "should be an Ed25519 key");
+
+        // noop_services() config store always returns Err, so the discovery
+        // handler propagates the error rather than absorbing it into a 500.
+        let result = handle_trusted_server_discovery(&settings, &noop_services(), request());
+
+        assert!(
+            result.is_err(),
+            "should propagate store errors when JWKS cannot be retrieved"
+        );
     }
 }

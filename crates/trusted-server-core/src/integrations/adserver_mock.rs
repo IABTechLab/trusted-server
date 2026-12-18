@@ -5,9 +5,9 @@
 //! based on price (highest price wins).
 
 use async_trait::async_trait;
-use edgezero_core::body::Body as EdgeBody;
+use edgezero_core::outbound::{OutboundCachePolicy, OutboundResponse, ResponseDecoding};
 use error_stack::{Report, ResultExt};
-use http::{Method, header};
+use http::{Method, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::collections::{BTreeMap, HashMap};
@@ -25,11 +25,8 @@ use crate::auction::types::{
     AuctionContext, AuctionRequest, AuctionResponse, Bid, BidStatus, MediaType,
 };
 use crate::error::TrustedServerError;
-use crate::integrations::{
-    UPSTREAM_RTB_MAX_RESPONSE_BYTES, collect_response_bounded,
-    ensure_integration_backend_with_timeout, predict_integration_backend_name,
-};
-use crate::platform::{PlatformHttpRequest, PlatformResponse, RuntimeServices};
+use crate::integrations::UPSTREAM_RTB_MAX_RESPONSE_BYTES;
+use crate::outbound::{OutboundRequestSource, buffered, outbound_error, outbound_request};
 use crate::settings::{IntegrationConfig, Settings};
 
 // ============================================================================
@@ -38,6 +35,7 @@ use crate::settings::{IntegrationConfig, Settings};
 
 /// Configuration for mock ad server integration.
 #[derive(Debug, Clone, Deserialize, Serialize, Validate)]
+#[serde(deny_unknown_fields)]
 pub struct AdServerMockConfig {
     /// Whether this integration is enabled
     #[serde(default = "default_enabled")]
@@ -377,31 +375,43 @@ impl AdServerMockProvider {
     ///
     /// # Errors
     ///
-    /// Returns an error when the mediation response body is not valid JSON.
+    /// Returns an error when the mediation response has a non-success HTTP status,
+    /// its body cannot be read within the response limit, or it is not valid JSON.
     async fn parse_response_inner(
         &self,
-        response: PlatformResponse,
+        response: OutboundResponse,
         response_time_ms: u64,
         bid_index: &BidIndex,
         dimensions_by_slot: Option<&BidDimensionIndex>,
     ) -> Result<AuctionResponse, Report<TrustedServerError>> {
-        let response = response.response;
-
-        if !response.status().is_success() {
-            log::warn!("AdServer Mock returned non-success: {}", response.status());
-            return Ok(AuctionResponse::error("adserver_mock", response_time_ms));
+        // OpenRTB signals an empty auction with a bodiless 204, and the bidder
+        // providers already treat it that way. Keep it a final mediation no-bid.
+        if response.status() == StatusCode::NO_CONTENT {
+            return Ok(AuctionResponse::no_bid("adserver_mock", response_time_ms));
         }
 
-        // collect_response_bounded caps memory from misbehaving providers.
-        let body_bytes = collect_response_bounded(
-            response.into_body(),
-            UPSTREAM_RTB_MAX_RESPONSE_BYTES,
-            "adserver_mock",
-        )
-        .await
-        .change_context(TrustedServerError::Auction {
-            message: "Failed to read AdServer Mock response body".to_string(),
-        })?;
+        if !response.status().is_success() {
+            return Err(Report::new(TrustedServerError::Auction {
+                message: format!(
+                    "AdServer Mock returned non-success HTTP {}",
+                    response.status()
+                ),
+            }));
+        }
+
+        // The request buffered the response under the same cap.
+        let body_bytes = response
+            .into_bytes_bounded(UPSTREAM_RTB_MAX_RESPONSE_BYTES)
+            .await
+            .map_err(|error| {
+                outbound_error(
+                    error,
+                    TrustedServerError::Auction {
+                        message: "Failed to read AdServer Mock response body".to_string(),
+                    },
+                    OutboundRequestSource::Internal,
+                )
+            })?;
         let response_json: Json =
             serde_json::from_slice(&body_bytes).change_context(TrustedServerError::Auction {
                 message: "Failed to parse mediation response".to_string(),
@@ -463,69 +473,37 @@ impl AuctionProvider for AdServerMockProvider {
             serde_json::to_vec(&mediation_req).change_context(TrustedServerError::Auction {
                 message: "Failed to serialize mediation request".to_string(),
             })?;
-        let mut req = http::Request::builder()
-            .method(Method::POST)
-            .uri(&endpoint_url)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(EdgeBody::from(mediation_body))
-            .change_context(TrustedServerError::Auction {
-                message: "Failed to build mediation request".to_string(),
-            })?;
-
-        // Set Host header with port to ensure mocktioneer generates correct iframe URLs
-        if let Ok(url) = url::Url::parse(&self.config.endpoint)
-            && let Some(host) = url.host_str()
-        {
-            let host_with_port = if let Some(port) = url.port() {
-                format!("{}:{}", host, port)
-            } else {
-                host.to_string()
-            };
-            match header::HeaderValue::from_str(&host_with_port) {
-                Ok(value) => {
-                    req.headers_mut().insert(header::HOST, value);
-                }
-                Err(e) => {
-                    log::warn!(
-                        "Failed to build Host header for '{}': {}",
-                        host_with_port,
-                        e
-                    );
-                }
-            }
-        }
-
-        // Uses the auction-scoped canonical transport timeout rather than the
-        // 15 s fixed timeout in ensure_integration_backend, which is for proxy
-        // endpoints. The exact logical budget remains in context.timeout_ms.
-        let backend_name = ensure_integration_backend_with_timeout(
-            context.services,
-            &self.config.endpoint,
-            "adserver_mock",
-            Duration::from_millis(u64::from(context.transport_timeout_ms)),
-        )
-        .change_context(TrustedServerError::Auction {
-            message: format!(
-                "Failed to resolve backend for mediation endpoint: {}",
-                self.config.endpoint
-            ),
+        let target = outbound_request(Method::POST, &endpoint_url).map_err(|error| {
+            outbound_error(
+                error,
+                TrustedServerError::Auction {
+                    message: "Failed to build mediation request".to_string(),
+                },
+                OutboundRequestSource::Internal,
+            )
         })?;
+        // The mediator's own timeout bounds it, and the orchestrator adds the
+        // auction deadline. `EdgeZero` sends the endpoint's authority, port
+        // included, as the Host, which mocktioneer needs for its iframe URLs.
+        let mut mediation_request = buffered(
+            target,
+            Duration::from_millis(u64::from(self.config.timeout_ms)),
+            UPSTREAM_RTB_MAX_RESPONSE_BYTES,
+            ResponseDecoding::Decode,
+        )
+        .cache_policy(OutboundCachePolicy::Bypass)
+        .body(mediation_body);
+        mediation_request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
 
-        let pending = context
-            .services
-            .http_client()
-            .send_async(PlatformHttpRequest::new(req, backend_name).with_cache_bypass())
-            .await
-            .change_context(TrustedServerError::Auction {
-                message: "Failed to send mediation request".to_string(),
-            })?;
-
-        Ok(ProviderRequestOutcome::pending(pending))
+        Ok(ProviderRequestOutcome::ready(mediation_request))
     }
 
     async fn parse_response(
         &self,
-        response: PlatformResponse,
+        response: OutboundResponse,
         response_time_ms: u64,
     ) -> Result<AuctionResponse, Report<TrustedServerError>> {
         // No auction context available — nurl/burl/ad_id restoration from the
@@ -539,7 +517,7 @@ impl AuctionProvider for AdServerMockProvider {
 
     async fn parse_response_with_context(
         &self,
-        response: PlatformResponse,
+        response: OutboundResponse,
         response_time_ms: u64,
         request: &AuctionRequest,
         context: &AuctionContext<'_>,
@@ -568,26 +546,6 @@ impl AuctionProvider for AdServerMockProvider {
 
     fn is_enabled(&self) -> bool {
         self.config.enabled
-    }
-
-    fn backend_name(
-        &self,
-        services: &RuntimeServices,
-        transport_timeout_ms: u32,
-    ) -> Option<String> {
-        predict_integration_backend_name(
-            services,
-            &self.config.endpoint,
-            "adserver_mock",
-            Duration::from_millis(u64::from(transport_timeout_ms)),
-        )
-        .inspect_err(|e| {
-            log::error!(
-                "Failed to predict backend name for AdServer Mock endpoint '{}': {e:?}",
-                self.config.endpoint
-            );
-        })
-        .ok()
     }
 }
 
@@ -1360,286 +1318,120 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_mediation_response_skips_oversized_dimensions() {
-        // A dimension above u32::MAX must be rejected rather than silently
-        // wrapped into a small, plausible-looking value. The offset of 101 is
-        // load-bearing: u32::MAX + 1 truncates to 0, which is already rejected
-        // as a zero dimension, so it would not pin this fix.
-        let config = AdServerMockConfig::default();
-        let provider = AdServerMockProvider::new(config);
-
-        let oversized_dimension = u64::from(u32::MAX) + 101;
-        let mediation_response = json!({
-            "id": "test-auction-123",
-            "seatbid": [
-                {
-                    "seat": "test-bidder",
-                    "bid": [
-                        {
-                            "id": "bid-oversized-width",
-                            "impid": "header-banner",
-                            "price": 3.50,
-                            "adm": "<div>Oversized width</div>",
-                            "w": oversized_dimension,
-                            "h": 90,
-                        },
-                        {
-                            "id": "bid-oversized-height",
-                            "impid": "sidebar",
-                            "price": 1.25,
-                            "adm": "<div>Oversized height</div>",
-                            "w": 300,
-                            "h": oversized_dimension,
-                        },
-                        {
-                            "id": "bid-valid",
-                            "impid": "footer",
-                            "price": 2.00,
-                            "adm": "<div>Valid Ad</div>",
-                            "w": 728,
-                            "h": 90,
-                        }
-                    ]
-                }
-            ],
-            "cur": "USD"
-        });
-
-        let auction_response =
-            provider.parse_mediation_response(&mediation_response, 200, &BidIndex::new(), None);
-
-        assert_eq!(
-            auction_response.bids.len(),
-            1,
-            "Bids with oversized w/h should be skipped, only the valid bid should remain"
-        );
-        assert_eq!(auction_response.bids[0].slot_id, "footer");
-        assert_eq!(auction_response.bids[0].width, 728);
-        assert_eq!(auction_response.bids[0].height, 90);
-    }
-
-    #[test]
-    fn test_parse_mediation_response_skips_zero_dimensions() {
-        // Zero or missing dimensions must keep their existing skip behavior.
-        let config = AdServerMockConfig::default();
-        let provider = AdServerMockProvider::new(config);
-
-        let mediation_response = json!({
-            "id": "test-auction-123",
-            "seatbid": [
-                {
-                    "seat": "test-bidder",
-                    "bid": [
-                        {
-                            "id": "bid-zero-width",
-                            "impid": "header-banner",
-                            "price": 3.50,
-                            "adm": "<div>Zero width</div>",
-                            "w": 0,
-                            "h": 90,
-                        },
-                        {
-                            "id": "bid-zero-height",
-                            "impid": "sidebar",
-                            "price": 1.25,
-                            "adm": "<div>Zero height</div>",
-                            "w": 300,
-                            "h": 0,
-                        },
-                        {
-                            "id": "bid-missing-dimensions",
-                            "impid": "skyscraper",
-                            "price": 1.10,
-                            "adm": "<div>Missing dimensions</div>",
-                        },
-                        {
-                            "id": "bid-valid",
-                            "impid": "footer",
-                            "price": 2.00,
-                            "adm": "<div>Valid Ad</div>",
-                            "w": 728,
-                            "h": 90,
-                        }
-                    ]
-                }
-            ],
-            "cur": "USD"
-        });
-
-        let auction_response =
-            provider.parse_mediation_response(&mediation_response, 200, &BidIndex::new(), None);
-
-        let slots: Vec<&str> = auction_response
-            .bids
-            .iter()
-            .map(|bid| bid.slot_id.as_str())
-            .collect();
-        assert_eq!(
-            slots,
-            ["footer"],
-            "should drop the zero-width, zero-height, and missing-dimension bids"
-        );
-    }
-
-    #[test]
-    fn test_parse_mediation_response_accepts_u32_max_dimensions() {
-        // u32::MAX is the largest representable dimension and must be accepted,
-        // pinning the upper boundary of the oversized-dimension check.
-        let config = AdServerMockConfig::default();
-        let provider = AdServerMockProvider::new(config);
-
-        let mediation_response = json!({
-            "id": "test-auction-123",
-            "seatbid": [
-                {
-                    "seat": "test-bidder",
-                    "bid": [
-                        {
-                            "id": "bid-max-dimensions",
-                            "impid": "header-banner",
-                            "price": 3.50,
-                            "adm": "<div>Max dimensions</div>",
-                            "w": u32::MAX,
-                            "h": u32::MAX,
-                        }
-                    ]
-                }
-            ],
-            "cur": "USD"
-        });
-
-        let auction_response =
-            provider.parse_mediation_response(&mediation_response, 200, &BidIndex::new(), None);
-
-        assert_eq!(
-            auction_response.bids.len(),
-            1,
-            "should accept a bid whose w/h equal u32::MAX"
-        );
-        assert_eq!(
-            auction_response.bids[0].width,
-            u32::MAX,
-            "should keep width at u32::MAX"
-        );
-        assert_eq!(
-            auction_response.bids[0].height,
-            u32::MAX,
-            "should keep height at u32::MAX"
-        );
-    }
-
-    #[test]
-    fn test_parse_mediation_response_skips_negative_dimensions() {
-        // Negative dimensions are not valid u64 values and must be skipped.
-        let config = AdServerMockConfig::default();
-        let provider = AdServerMockProvider::new(config);
-
-        let mediation_response = json!({
-            "id": "test-auction-123",
-            "seatbid": [
-                {
-                    "seat": "test-bidder",
-                    "bid": [
-                        {
-                            "id": "bid-negative-width",
-                            "impid": "header-banner",
-                            "price": 3.50,
-                            "adm": "<div>Negative width</div>",
-                            "w": -1,
-                            "h": 90,
-                        },
-                        {
-                            "id": "bid-negative-height",
-                            "impid": "sidebar",
-                            "price": 1.25,
-                            "adm": "<div>Negative height</div>",
-                            "w": 300,
-                            "h": -1,
-                        },
-                        {
-                            "id": "bid-valid",
-                            "impid": "footer",
-                            "price": 2.00,
-                            "adm": "<div>Valid Ad</div>",
-                            "w": 728,
-                            "h": 90,
-                        }
-                    ]
-                }
-            ],
-            "cur": "USD"
-        });
-
-        let auction_response =
-            provider.parse_mediation_response(&mediation_response, 200, &BidIndex::new(), None);
-
-        let slots: Vec<&str> = auction_response
-            .bids
-            .iter()
-            .map(|bid| bid.slot_id.as_str())
-            .collect();
-        assert_eq!(
-            slots,
-            ["footer"],
-            "should drop the negative-width and negative-height bids"
-        );
-    }
-
-    #[test]
-    fn test_parse_mediation_response_accepts_integral_float_dimensions() {
-        // Integral floats (`300.0`) are a legitimate dimension encoding, matching
-        // the shared `OpenRTB` parser; fractional floats are still skipped.
-        let config = AdServerMockConfig::default();
-        let provider = AdServerMockProvider::new(config);
-
-        let mediation_response = json!({
-            "id": "test-auction-123",
-            "seatbid": [
-                {
-                    "seat": "test-bidder",
-                    "bid": [
-                        {
-                            "id": "bid-float-dimensions",
-                            "impid": "header-banner",
-                            "price": 3.50,
-                            "adm": "<div>Float dimensions</div>",
-                            "w": 300.0,
-                            "h": 250.0,
-                        },
-                        {
-                            "id": "bid-fractional-width",
-                            "impid": "sidebar",
-                            "price": 1.25,
-                            "adm": "<div>Fractional width</div>",
-                            "w": 300.5,
-                            "h": 250,
-                        }
-                    ]
-                }
-            ],
-            "cur": "USD"
-        });
-
-        let auction_response =
-            provider.parse_mediation_response(&mediation_response, 200, &BidIndex::new(), None);
-
-        assert_eq!(
-            auction_response.bids.len(),
-            1,
-            "should accept the integral-float bid and skip the fractional one"
-        );
-        assert_eq!(
-            auction_response.bids[0].slot_id, "header-banner",
-            "should keep the integral-float bid"
-        );
-        assert_eq!(
+    fn test_parse_mediation_response_dimensions_without_slots() {
+        let provider = AdServerMockProvider::new(AdServerMockConfig::default());
+        let bid = |id: &str, slot: &str, dimensions: Option<(Json, Json)>| {
+            let mut bid = json!({
+                "id": id,
+                "impid": slot,
+                "price": 2.00,
+                "adm": "<div>Example ad</div>",
+            });
+            if let Some((width, height)) = dimensions {
+                bid["w"] = width;
+                bid["h"] = height;
+            }
+            bid
+        };
+        let valid = || bid("bid-valid", "footer", Some((json!(728), json!(90))));
+        // MAX + 1 would truncate to zero, which would already be rejected.
+        let oversized = u64::from(u32::MAX) + 101;
+        let cases = [
             (
-                auction_response.bids[0].width,
-                auction_response.bids[0].height
+                "oversized dimensions",
+                vec![
+                    bid(
+                        "bid-oversized-width",
+                        "header-banner",
+                        Some((json!(oversized), json!(90))),
+                    ),
+                    bid(
+                        "bid-oversized-height",
+                        "sidebar",
+                        Some((json!(300), json!(oversized))),
+                    ),
+                    valid(),
+                ],
+                ("footer", 728, 90),
             ),
-            (300, 250),
-            "should convert integral floats to u32 dimensions"
-        );
+            (
+                "zero or missing dimensions",
+                vec![
+                    bid(
+                        "bid-zero-width",
+                        "header-banner",
+                        Some((json!(0), json!(90))),
+                    ),
+                    bid("bid-zero-height", "sidebar", Some((json!(300), json!(0)))),
+                    bid("bid-missing-dimensions", "skyscraper", None),
+                    valid(),
+                ],
+                ("footer", 728, 90),
+            ),
+            (
+                "u32 maximum dimensions",
+                vec![bid(
+                    "bid-max-dimensions",
+                    "header-banner",
+                    Some((json!(u32::MAX), json!(u32::MAX))),
+                )],
+                ("header-banner", u32::MAX, u32::MAX),
+            ),
+            (
+                "negative dimensions",
+                vec![
+                    bid(
+                        "bid-negative-width",
+                        "header-banner",
+                        Some((json!(-1), json!(90))),
+                    ),
+                    bid(
+                        "bid-negative-height",
+                        "sidebar",
+                        Some((json!(300), json!(-1))),
+                    ),
+                    valid(),
+                ],
+                ("footer", 728, 90),
+            ),
+            (
+                "integral and fractional floats",
+                vec![
+                    bid(
+                        "bid-float-dimensions",
+                        "header-banner",
+                        Some((json!(300.0), json!(250.0))),
+                    ),
+                    bid(
+                        "bid-fractional-width",
+                        "sidebar",
+                        Some((json!(300.5), json!(250))),
+                    ),
+                ],
+                ("header-banner", 300, 250),
+            ),
+        ];
+
+        for (label, bids, expected) in cases {
+            let mediation_response = json!({
+                "id": "test-auction-123",
+                "seatbid": [{"seat": "test-bidder", "bid": bids}],
+                "cur": "USD",
+            });
+            let auction_response =
+                provider.parse_mediation_response(&mediation_response, 200, &BidIndex::new(), None);
+
+            let admitted: Vec<_> = auction_response
+                .bids
+                .iter()
+                .map(|bid| (bid.slot_id.as_str(), bid.width, bid.height))
+                .collect();
+            assert_eq!(
+                admitted,
+                [expected],
+                "{label}: should keep only the expected bid with its dimensions"
+            );
+        }
     }
 
     #[test]
@@ -1713,108 +1505,59 @@ mod tests {
     }
 
     #[test]
-    fn test_build_endpoint_url_with_context_query_params() {
-        let config = AdServerMockConfig {
-            enabled: true,
-            endpoint: "http://localhost:6767/adserver/mediate".to_string(),
-            timeout_ms: 500,
-            price_floor: None,
-            context_query_params: BTreeMap::from([(
+    fn test_build_endpoint_url_context_query_params() {
+        const ENDPOINT: &str = "http://localhost:6767/adserver/mediate";
+        let cases: &[(_, _, _, &[&str], _)] = &[
+            (
+                "mapped segments",
+                ENDPOINT,
+                true,
+                &["10000001", "10000003", "adv", "bhgp"],
+                "http://localhost:6767/adserver/mediate?permutive=10000001%2C10000003%2Cadv%2Cbhgp",
+            ),
+            (
+                "unmapped segments",
+                ENDPOINT,
+                false,
+                &["10000001"],
+                ENDPOINT,
+            ),
+            ("empty segments", ENDPOINT, true, &[], ENDPOINT),
+            (
+                "existing query parameter",
+                "http://localhost:6767/adserver/mediate?debug=true",
+                true,
+                &["123", "adv"],
+                "http://localhost:6767/adserver/mediate?debug=true&permutive=123%2Cadv",
+            ),
+        ];
+
+        for &(label, endpoint, mapped, segments, expected) in cases {
+            let provider = AdServerMockProvider::new(AdServerMockConfig {
+                endpoint: endpoint.to_string(),
+                context_query_params: if mapped {
+                    BTreeMap::from([("permutive_segments".to_string(), "permutive".to_string())])
+                } else {
+                    BTreeMap::new()
+                },
+                ..Default::default()
+            });
+            let mut request = create_test_auction_request();
+            request.context.insert(
                 "permutive_segments".to_string(),
-                "permutive".to_string(),
-            )]),
-        };
-        let provider = AdServerMockProvider::new(config);
+                ContextValue::StringList(
+                    segments
+                        .iter()
+                        .map(|segment| (*segment).to_string())
+                        .collect(),
+                ),
+            );
 
-        let mut request = create_test_auction_request();
-        request.context.insert(
-            "permutive_segments".to_string(),
-            ContextValue::StringList(vec![
-                "10000001".into(),
-                "10000003".into(),
-                "adv".into(),
-                "bhgp".into(),
-            ]),
-        );
-
-        let url = provider.build_endpoint_url(&request);
-        assert_eq!(
-            url,
-            "http://localhost:6767/adserver/mediate?permutive=10000001%2C10000003%2Cadv%2Cbhgp"
-        );
-    }
-
-    #[test]
-    fn test_build_endpoint_url_no_mapping_no_params() {
-        // With an empty context_query_params, no query params are appended
-        // even if context contains data.
-        let config = AdServerMockConfig {
-            enabled: true,
-            endpoint: "http://localhost:6767/adserver/mediate".to_string(),
-            timeout_ms: 500,
-            price_floor: None,
-            context_query_params: BTreeMap::new(),
-        };
-        let provider = AdServerMockProvider::new(config);
-
-        let mut request = create_test_auction_request();
-        request.context.insert(
-            "permutive_segments".to_string(),
-            ContextValue::StringList(vec!["10000001".into()]),
-        );
-
-        let url = provider.build_endpoint_url(&request);
-        assert_eq!(url, "http://localhost:6767/adserver/mediate");
-    }
-
-    #[test]
-    fn test_build_endpoint_url_empty_array_skipped() {
-        let config = AdServerMockConfig {
-            context_query_params: BTreeMap::from([(
-                "permutive_segments".to_string(),
-                "permutive".to_string(),
-            )]),
-            ..Default::default()
-        };
-        let provider = AdServerMockProvider::new(config);
-
-        let mut request = create_test_auction_request();
-        request.context.insert(
-            "permutive_segments".to_string(),
-            ContextValue::StringList(vec![]),
-        );
-
-        let url = provider.build_endpoint_url(&request);
-        assert!(
-            !url.contains("permutive="),
-            "Empty segments should not add query param"
-        );
-    }
-
-    #[test]
-    fn test_build_endpoint_url_preserves_existing_query_params() {
-        let config = AdServerMockConfig {
-            enabled: true,
-            endpoint: "http://localhost:6767/adserver/mediate?debug=true".to_string(),
-            timeout_ms: 500,
-            price_floor: None,
-            context_query_params: BTreeMap::from([(
-                "permutive_segments".to_string(),
-                "permutive".to_string(),
-            )]),
-        };
-        let provider = AdServerMockProvider::new(config);
-
-        let mut request = create_test_auction_request();
-        request.context.insert(
-            "permutive_segments".to_string(),
-            ContextValue::StringList(vec!["123".into(), "adv".into()]),
-        );
-
-        let url = provider.build_endpoint_url(&request);
-        assert_eq!(
-            url,
-            "http://localhost:6767/adserver/mediate?debug=true&permutive=123%2Cadv"
-        );
+            let url = provider.build_endpoint_url(&request);
+            assert_eq!(
+                url, expected,
+                "{label}: should build the expected endpoint URL"
+            );
+        }
     }
 }
