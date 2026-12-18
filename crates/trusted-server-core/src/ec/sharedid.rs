@@ -44,7 +44,7 @@ use crate::openrtb::Eid;
 use crate::settings::Settings;
 
 use super::eid_types::UnixSeconds;
-use super::eids::{StoredRecordPolicy, source_views, stored_record_policy};
+use super::eids::{StoredRecordPolicy, StoredUidPolicy, source_views, stored_record_policy};
 use super::kv::{KvIdentityGraph, PartnerIdUpdate};
 use super::kv_types::KvEntry;
 use super::registry::PartnerRegistry;
@@ -653,7 +653,9 @@ pub(crate) async fn apply_sharedid_write_back(
         checked_current_timestamp().map(UnixSeconds::new)
     }) {
         WriteBackClock::Ready(now) => (
-            entry.and_then(|entry| stored_sharedid(entry, &source, registry, now)),
+            entry.and_then(|entry| {
+                stored_sharedid(entry, &source, registry, ec_context.consent(), now)
+            }),
             entry.is_some_and(|entry| registry.source_owner_opted_out(&source, entry, now)),
         ),
         // There is neither a stored candidate nor relevant owner memory.
@@ -725,16 +727,22 @@ fn stored_sharedid(
     entry: &KvEntry,
     source: &str,
     registry: &PartnerRegistry,
+    consent: &ConsentContext,
     now: UnixSeconds,
 ) -> Option<String> {
     let record = entry.ids.get(source)?;
     if stored_record_policy(source, record, entry, registry, now) != StoredRecordPolicy::Eligible {
         return None;
     }
-    source_views(source, record, SHAREDID_ATYPE, now)
-        .flat_map(|view| Eid::from(view).uids)
-        .map(|uid| uid.id)
-        .next()
+    source_views(
+        source,
+        record,
+        SHAREDID_ATYPE,
+        StoredUidPolicy::new(registry, consent, now),
+    )
+    .flat_map(|view| Eid::from(view).uids)
+    .map(|uid| uid.id)
+    .next()
 }
 
 fn sharedid_set_cookie(settings: &Settings, name: &str, value: &str, max_age: u32) -> String {

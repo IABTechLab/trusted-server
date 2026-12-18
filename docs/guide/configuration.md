@@ -1134,6 +1134,37 @@ stored UIDs may still be live. Without `tcf_vendor_id`, a provider is gated by
 the EID-persistence purposes alone, so set it for any provider that has a TCF
 vendor ID.
 
+A stored provider UID must also pass its recorded `owner`: that owner must
+still be configured for the source, and its own vendor consent applies as well.
+Disabled providers remain configured and retain their consent gate. Renaming or
+removing a provider immediately withholds its old UIDs even when the partner
+remains; the next successful row write prunes them. A new owner becomes due
+without receiving the former owner's UID or refresh state. Ownerless browser
+and batch IDs retain their source-level consent gates. Auction `user.eids`
+(including publisher HTML auctions), `x-ts-eids`, identify's `uid` and `eid`,
+and admin row exports all check stored ownership. Pull-sync requests send the
+EC ID, not a stored provider UID. Pruning accompanies writes and does not add a
+separate cleanup write. Unparseable admin row bodies are omitted because their
+UID ownership cannot be checked; parse errors remain available.
+
+A partner's generated pull-sync owner stays configured while the
+`[[ec.partners]]` entry keeps a `pull_sync_url`, even with
+`pull_sync_enabled = false`. Turning pull sync off
+keeps the 365-day stable default while the URL remains and no enabled identity
+provider owns the source. An explicit `uid_lifetime_days` takes precedence.
+Removing the URL or the partner withholds the UIDs pull sync stored and prunes
+them on the next write. The generated pull-sync owner ID includes the configured
+spelling of `source_domain`. Changing only its capitalization or trailing dot
+counts as an owner rename, so previously pulled UIDs are withheld and pruned
+even when the normalized source and URL are the same.
+
+Every provider UID expires. One whose provider states no expiry, such as a
+pulled UID, is kept for its source's UID lifetime, or 30 days without one, and
+then looked up again. A provider UID that an older build stored without an
+expiry expires at its row's creation time plus that lifetime; reading the row
+again never extends it. A legacy pulled UID refiled between SharedID aliases
+uses the lifetime of the partner that pulled it.
+
 Identity providers run through the shared application on Fastly and Axum.
 `ts config validate`, `push` and `diff` build every enabled provider and reject
 one whose `kind` or `settings` is invalid. `ts config validate` is

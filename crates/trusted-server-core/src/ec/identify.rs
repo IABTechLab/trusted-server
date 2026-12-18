@@ -17,7 +17,7 @@ use crate::openrtb::Eid;
 use crate::settings::Settings;
 
 use super::eid_types::UnixSeconds;
-use super::eids::{StoredRecordPolicy, source_views, stored_record_policy};
+use super::eids::{StoredRecordPolicy, StoredUidPolicy, source_views, stored_record_policy};
 use super::kv::KvIdentityGraph;
 use super::log_id;
 use super::registry::PartnerRegistry;
@@ -130,7 +130,13 @@ pub async fn handle_identify(
                     == StoredRecordPolicy::Eligible
         })
         .and_then(|record| {
-            source_views(&partner.source_domain, record, partner.openrtb_atype, now).next()
+            source_views(
+                &partner.source_domain,
+                record,
+                partner.openrtb_atype,
+                StoredUidPolicy::new(registry, ec_context.consent(), now),
+            )
+            .next()
         })
         .map(Eid::from);
 
@@ -1097,7 +1103,8 @@ mod tests {
     async fn identify_body_for_record(record: KvPartnerId) -> serde_json::Value {
         let registry =
             PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
-                .expect("should build registry");
+                .expect("should build registry")
+                .with_stored_owner("example-provider", &["ssp.example.com"], Some(9999));
         let consent = ConsentContext {
             jurisdiction: Jurisdiction::NonRegulated,
             source: ConsentSource::Cookie,
@@ -1174,8 +1181,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn identify_only_discloses_live_uids_permitted_by_source_policy() {
         let partner = || make_test_partner("ssp.example.com", VALID_API_TOKEN);
-        let default_registry =
-            || PartnerRegistry::from_config(&[partner()]).expect("should build registry");
+        let default_registry = || {
+            PartnerRegistry::from_config(&[partner()])
+                .expect("should build registry")
+                .with_stored_owner("example-provider", &["ssp.example.com"], Some(9999))
+        };
         let ordinary = default_registry();
         let mut vendor = default_registry();
         assert!(
@@ -1438,6 +1448,32 @@ mod tests {
         assert_eq!(
             body["eid"]["uids"][0]["atype"], 1,
             "should use the provider atype"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn identify_does_not_export_a_removed_owners_uid_or_eid() {
+        // Arrange
+        let registry =
+            PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
+                .expect("should build registry without providers");
+
+        // Act
+        let body = identify_body_with(
+            provider_record("removed-owner-uid", Expiry::Never),
+            &registry,
+            ConsentContext {
+                jurisdiction: Jurisdiction::NonRegulated,
+                source: ConsentSource::Cookie,
+                ..ConsentContext::default()
+            },
+        )
+        .await;
+
+        // Assert
+        assert!(
+            body.get("uid").is_none() && body.get("eid").is_none(),
+            "should withhold both UID representations after owner removal"
         );
     }
 }

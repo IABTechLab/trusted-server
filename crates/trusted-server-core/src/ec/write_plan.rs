@@ -68,6 +68,7 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
     // Prune first so an expired record frees its slot for browser ingest.
     // Pruning alone never triggers a write; it rides along with a real change.
     let mut entry = base;
+    entry.apply_provider_policy(input.registry);
     prune_for_write(&mut entry, input.now);
     // Re-filing a legacy `SharedID` rides along with a real change too.
     refile_legacy_sharedid(&mut entry, input.registry);
@@ -442,7 +443,10 @@ mod tests {
     use super::*;
     use crate::ec::after_response::{AfterResponseOutcome, commit_after_response_lookups};
     use crate::ec::coordinator::results::{DropCounts, LookupStatus, ProviderLookup, SkipReason};
-    use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue};
+    use crate::ec::current_timestamp;
+    use crate::ec::eid_types::{
+        AgentType, EidFields, Expiry, MAX_EXPIRY_SECS, ProviderId, SourceDomain, UidValue,
+    };
     use crate::ec::kv::KvIdentityGraph;
     use crate::ec::kv_backend::test_support::InMemoryEcKv;
     use crate::ec::kv_backend::{EcKvStore as _, EcKvWrite, EcKvWriteMode};
@@ -475,6 +479,11 @@ mod tests {
                 "should mark {source}"
             );
         }
+        registry = registry.with_stored_owner(
+            "example-provider",
+            &["ids.example.com", "browser.example.com"],
+            None,
+        );
         registry
     }
 
@@ -490,6 +499,8 @@ mod tests {
         graph.load_snapshot(EC_ID).await
     }
 
+    /// A lookup that found `ids`, stored as validation stores UIDs with no
+    /// stated expiry, so they stay live for after-response writes too.
     fn found(source: &str, ids: &[&str]) -> LookupResults {
         let uids = ids
             .iter()
@@ -499,7 +510,7 @@ mod tests {
                     AgentType::try_from(1).expect("should build atype"),
                     None,
                     Some(ProviderId::new("example-provider")),
-                    Expiry::Never,
+                    Expiry::At(UnixSeconds::new(current_timestamp() + MAX_EXPIRY_SECS)),
                 )
             })
             .collect();
@@ -1136,6 +1147,11 @@ mod tests {
                 "should mark provider source"
             );
         }
+        registry = registry.with_stored_owner(
+            "example-provider",
+            &["ids.example.com", "new.example.com"],
+            None,
+        );
         let found = found("new.example.com", &["p-new"]);
         let new_record = found
             .iter()
@@ -1155,7 +1171,7 @@ mod tests {
                 .get_mut("filler.example.com")
                 .expect("should hold filler")
                 .uid
-                .truncate(500);
+                .truncate(100);
             // Fill to exactly enough space for the new record, but not the retry deadline.
             let missing = MAX_ENTRY_BYTES - 10 - room - serialized_len(&original);
             original
@@ -2134,6 +2150,41 @@ mod tests {
         assert!(
             entry.repeats_opted_out_uids(&provider, &renewed),
             "should recognise the UID the newer opt-out knew"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn removed_owners_uid_is_pruned_with_the_next_real_write() {
+        // Arrange: no provider owns the stored UID any more.
+        let registry = PartnerRegistry::from_config(&[
+            partner("browser.example.com"),
+            partner("ids.example.com"),
+        ])
+        .expect("should configure partners without providers");
+        let snapshot = present(&provider_entry(&["orphan-uid"])).await;
+
+        // Act
+        let change = plan_write(&WritePlanInput {
+            ec_id: EC_ID,
+            snapshot: &snapshot,
+            new_entry: None,
+            browser_ingest: &[PartnerIdUpdate::new("browser.example.com", "browser-uid")],
+            lookups: &LookupResults::default(),
+            registry: &registry,
+            now: UnixSeconds::new(1001),
+        });
+
+        // Assert
+        let Some(RowChange::Update { entry, .. }) = change else {
+            panic!("should plan the browser write")
+        };
+        assert!(
+            !entry.ids.contains_key("ids.example.com"),
+            "should prune the orphan record and its legacy alias"
+        );
+        assert_eq!(
+            entry.ids["browser.example.com"].uid, "browser-uid",
+            "should preserve the unrelated write"
         );
     }
 }
