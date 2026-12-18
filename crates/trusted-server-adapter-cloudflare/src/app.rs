@@ -214,7 +214,6 @@ fn build_state_with_services(
     trusted_server_core::ec::provider::reject_enabled_providers(&settings.ec, "Cloudflare")?;
     settings.proxy.prepare_runtime()?;
     let plan = Arc::new(compile_auction_plan(&settings)?);
-    trusted_server_core::auction::plan::reject_auction_mtls(&plan, "Cloudflare")?;
     let orchestrator = build_orchestrator_with_plan(Arc::clone(&plan), &settings)?;
     let registry = IntegrationRegistry::with_plan(&settings, plan)?;
 
@@ -394,6 +393,10 @@ fn startup_error_router() -> RouterService {
 pub struct TrustedServerApp;
 
 impl Hooks for TrustedServerApp {
+    fn manifest() -> edgezero_core::manifest::BakedManifest {
+        trusted_server_core::edgezero_manifest::baked_edgezero_manifest()
+    }
+
     fn configure(app: &mut App) -> Result<(), EdgeError> {
         install_edge_policies(app, synthesized_response_headers())
     }
@@ -851,44 +854,65 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_providers_fail_startup() {
-        for (case, use_mtls, diagnostic) in [
-            (
-                "mTLS auction provider",
-                true,
-                &[
-                    "example-mtls",
-                    "Cloudflare adapter cannot present client certificates",
-                ][..],
-            ),
-            (
-                "identity provider",
-                false,
-                &["example-provider", "Cloudflare"],
-            ),
-        ] {
-            let mut settings = aps_profile_settings();
-            if use_mtls {
-                let (id, provider) =
-                    trusted_server_core::test_support::fixtures::mtls_auction_provider();
-                settings.auction.providers.insert(id, provider);
-            } else {
-                settings.ec.identity_providers =
-                    vec![trusted_server_core::test_support::fixtures::enabled_identity_provider()];
-            }
+    fn https_mtls_auction_provider_starts() {
+        let mut settings = aps_profile_settings();
+        let (id, provider) = trusted_server_core::test_support::fixtures::mtls_auction_provider();
+        settings.auction.providers.insert(id, provider);
 
-            let Err(error) = build_state_with_settings(settings) else {
-                panic!("{case}: should reject unsupported provider at startup");
-            };
+        build_state_with_settings(settings)
+            .expect("should start with an HTTPS mTLS auction provider");
+    }
 
-            let message = format!("{error:?}");
-            for expected in diagnostic {
-                assert!(
-                    message.contains(expected),
-                    "{case}: should report {expected}: {message}"
-                );
-            }
+    #[test]
+    fn assembled_app_declares_both_auction_client_identity_slots() {
+        let app = App::build::<TrustedServerApp>(edgezero_adapter_cloudflare::CLOUDFLARE_PLATFORM)
+            .expect("should assemble the Cloudflare app");
+
+        for slot in trusted_server_core::auction::plan::MtlsSlot::ALL {
+            let name = edgezero_core::outbound::ClientIdentityName::new(slot.identity_name())
+                .expect("should accept the identity name");
+            assert!(
+                app.client_identity_policy().identity(&name).is_some(),
+                "should attach the manifest's {} identity to the assembled app",
+                slot.identity_name()
+            );
         }
+    }
+
+    #[test]
+    fn http_mtls_auction_provider_fails_startup() {
+        let mut settings = aps_profile_settings();
+        let (id, mut provider) =
+            trusted_server_core::test_support::fixtures::mtls_auction_provider();
+        provider.endpoint = "http://127.0.0.1/openrtb2/auction".to_owned();
+        settings.auction.providers.insert(id, provider);
+
+        let error = build_state_with_settings(settings)
+            .err()
+            .expect("should refuse to start with an HTTP mTLS provider");
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("example-mtls")
+                && message.contains("sets mtls but its endpoint is not https"),
+            "should name the provider and require HTTPS: {message}"
+        );
+    }
+
+    #[test]
+    fn enabled_identity_provider_fails_startup() {
+        let mut settings = aps_profile_settings();
+        settings.ec.identity_providers =
+            vec![trusted_server_core::test_support::fixtures::enabled_identity_provider()];
+
+        let Err(error) = build_state_with_settings(settings) else {
+            panic!("should refuse to start with an enabled identity provider");
+        };
+
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("example-provider") && message.contains("Cloudflare"),
+            "should name the provider and the adapter: {message}"
+        );
     }
 
     fn aps_profile_settings() -> Settings {

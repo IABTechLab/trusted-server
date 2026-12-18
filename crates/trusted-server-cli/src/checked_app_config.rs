@@ -7,12 +7,10 @@
 //! provider-specific setting error then fails the command before deploy.
 //!
 //! `push` and `diff` name a target adapter, and [`adapter_support`] decides
-//! what they check beyond that. Only the Fastly adapter presents client
-//! certificates, so for every other adapter [`NoMtlsAppConfig`] also rejects
-//! auction providers that set `mtls`. Cloudflare and Spin run no identity
-//! providers either, so for them [`ProviderlessAppConfig`] also rejects every
-//! enabled provider. `validate` names no adapter and stays adapter-agnostic:
-//! it accepts both.
+//! what they check beyond that. Fastly supports both EC identity providers
+//! and auction mTLS. Axum supports EC identity providers and Cloudflare
+//! supports auction mTLS. Spin supports neither. The `validate` command
+//! stays adapter-agnostic.
 
 use std::borrow::Cow;
 
@@ -77,21 +75,19 @@ pub(crate) enum AdapterSupport {
     /// Runs identity providers but presents no client certificates:
     /// [`NoMtlsAppConfig`].
     ProvidersOnly,
+    /// Presents auction client certificates without running identity providers.
+    /// Uses [`MtlsOnlyAppConfig`].
+    MtlsOnly,
     /// Runs neither: [`ProviderlessAppConfig`].
     Neither,
 }
 
 /// What the named target adapter runs.
-///
-/// Fastly runs identity providers and presents auction client certificates.
-/// Axum runs the shared identity coordinators but refuses to start with an
-/// auction provider that sets `mtls`. Cloudflare, Spin and any other adapter
-/// refuse to start with an enabled identity provider or with an `mtls`
-/// auction provider.
 pub(crate) fn adapter_support(adapter: &str) -> AdapterSupport {
-    match adapter {
+    match adapter.to_ascii_lowercase().as_str() {
         "fastly" => AdapterSupport::ProvidersAndMtls,
         "axum" => AdapterSupport::ProvidersOnly,
+        "cloudflare" => AdapterSupport::MtlsOnly,
         _ => AdapterSupport::Neither,
     }
 }
@@ -104,23 +100,21 @@ pub(crate) fn adapter_support(adapter: &str) -> AdapterSupport {
 #[serde(transparent)]
 pub(crate) struct NoMtlsAppConfig(CheckedAppConfig);
 
-impl NoMtlsAppConfig {
-    fn settings(&self) -> &Settings {
-        self.0.settings()
+// A plan that fails to compile is already reported by the core checks.
+fn validate_no_mtls(settings: &Settings, errors: &mut ValidationErrors) {
+    if let Ok(plan) = compile_auction_plan(settings)
+        && let Err(report) = reject_auction_mtls(&plan, "target")
+    {
+        let mut error = ValidationError::new("trusted_server_adapter_auction_mtls");
+        error.message = Some(Cow::Owned(report.current_context().to_string()));
+        errors.add(AUCTION_MTLS_VALIDATION_FIELD, error);
     }
 }
 
 impl Validate for NoMtlsAppConfig {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let mut errors = self.0.validate().err().unwrap_or_default();
-        // A plan that fails to compile is already reported by the core checks.
-        if let Ok(plan) = compile_auction_plan(self.settings())
-            && let Err(report) = reject_auction_mtls(&plan, "target")
-        {
-            let mut error = ValidationError::new("trusted_server_adapter_auction_mtls");
-            error.message = Some(Cow::Owned(report.current_context().to_string()));
-            errors.add(AUCTION_MTLS_VALIDATION_FIELD, error);
-        }
+        validate_no_mtls(self.0.settings(), &mut errors);
         if errors.errors().is_empty() {
             Ok(())
         } else {
@@ -135,16 +129,24 @@ impl AppConfigMeta for NoMtlsAppConfig {
     }
 }
 
-/// [`NoMtlsAppConfig`] for a target adapter that also runs no identity
-/// providers: validation also rejects every enabled provider, so `ts config
-/// push` and `diff` fail before deploying a config the adapter would refuse.
+/// Config for an adapter without EC identity providers.
+///
+/// Validation always rejects enabled EC identity providers. When `MTLS` is
+/// `false`, validation also rejects auction providers that set `mtls = true`.
+/// When `MTLS` is `true`, those providers still have to meet the core
+/// HTTPS requirement. Both `ts config push` and `ts config diff` use these checks.
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
-pub(crate) struct ProviderlessAppConfig(NoMtlsAppConfig);
+pub(crate) struct ProviderlessAppConfig<const MTLS: bool = false>(CheckedAppConfig);
 
-impl Validate for ProviderlessAppConfig {
+pub(crate) type MtlsOnlyAppConfig = ProviderlessAppConfig<true>;
+
+impl<const MTLS: bool> Validate for ProviderlessAppConfig<MTLS> {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let mut errors = self.0.validate().err().unwrap_or_default();
+        if !MTLS {
+            validate_no_mtls(self.0.settings(), &mut errors);
+        }
         if let Err(report) = reject_enabled_providers(&self.0.settings().ec, "target") {
             let mut error = ValidationError::new("trusted_server_adapter_providers");
             error.message = Some(Cow::Owned(report.current_context().to_string()));
@@ -158,9 +160,9 @@ impl Validate for ProviderlessAppConfig {
     }
 }
 
-impl AppConfigMeta for ProviderlessAppConfig {
+impl<const MTLS: bool> AppConfigMeta for ProviderlessAppConfig<MTLS> {
     fn secret_fields() -> Vec<SecretField> {
-        NoMtlsAppConfig::secret_fields()
+        CheckedAppConfig::secret_fields()
     }
 }
 
@@ -266,6 +268,7 @@ mod tests {
         match adapter_support(adapter) {
             AdapterSupport::ProvidersAndMtls => validate_as::<CheckedAppConfig>(config, case),
             AdapterSupport::ProvidersOnly => validate_as::<NoMtlsAppConfig>(config, case),
+            AdapterSupport::MtlsOnly => validate_as::<MtlsOnlyAppConfig>(config, case),
             AdapterSupport::Neither => validate_as::<ProviderlessAppConfig>(config, case),
         }
     }
@@ -298,7 +301,7 @@ mod tests {
         for (adapter, expected) in [
             ("fastly", AdapterSupport::ProvidersAndMtls),
             ("axum", AdapterSupport::ProvidersOnly),
-            ("cloudflare", AdapterSupport::Neither),
+            ("cloudflare", AdapterSupport::MtlsOnly),
             ("spin", AdapterSupport::Neither),
         ] {
             assert_eq!(
@@ -309,7 +312,10 @@ mod tests {
 
             let errors = target_errors(adapter, &mtls_config, &format!("{adapter} mTLS"));
             let mtls_message = field_message(errors.as_ref(), AUCTION_MTLS_VALIDATION_FIELD);
-            if expected == AdapterSupport::ProvidersAndMtls {
+            if matches!(
+                expected,
+                AdapterSupport::ProvidersAndMtls | AdapterSupport::MtlsOnly
+            ) {
                 assert_eq!(
                     mtls_message, None,
                     "{adapter}: should leave mTLS to the adapter"
@@ -331,7 +337,7 @@ mod tests {
 
             let errors = target_errors(adapter, &provider_config, &format!("{adapter} LiveRamp"));
             let provider_message = field_message(errors.as_ref(), PROVIDER_VALIDATION_FIELD);
-            if expected == AdapterSupport::Neither {
+            if matches!(expected, AdapterSupport::Neither | AdapterSupport::MtlsOnly) {
                 let message = provider_message
                     .unwrap_or_else(|| panic!("{adapter}: should reject the enabled provider"));
                 assert!(
