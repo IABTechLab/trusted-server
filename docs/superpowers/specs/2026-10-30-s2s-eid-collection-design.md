@@ -1411,9 +1411,9 @@ provider's entry does drop that gate (#1548). Other providers are unaffected.
 
 ### 8.7 Hashed-email intake
 
-LiveRamp's ATS resolves only hashed emails, and ID5 accepts one as partner
-data. The publisher operates TS and already knows whether the visitor is
-signed in, so TS asks the publisher rather than the page.
+LiveRamp's ATS resolves only hashed emails, and ID5 accepts one as the
+top-level `hem`. The publisher operates TS and already knows whether the
+visitor is signed in, so TS asks the publisher rather than the page.
 
 **Configuration.** `[ec.hashed_email]` names one publisher status endpoint
 (`endpoint`, `https` only) and a `timeout_ms` (1–1000, default 100), and
