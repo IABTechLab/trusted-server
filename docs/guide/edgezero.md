@@ -12,8 +12,11 @@ The workspace `Cargo.toml` pins the EdgeZero dependencies to
 `0c61df322da8ce9d66769d9be1d8f0e181735980`. This revision builds on the
 `v1.0.0` release and adds Cloudflare outbound client identities from
 [EdgeZero PR 571](https://github.com/IABTechLab/edgezero/pull/571).
-That PR has not merged, so the revision exists only on its branch. Repin to
-the EdgeZero release or `main` commit that contains it once it merges.
+That PR has not merged, and EdgeZero `v1.0.1` does not contain the Cloudflare
+client-identity implementation. The temporary revision also requires matching
+`bytes`, `worker` and Axum AWS fixture SDK pins. Repin those dependencies
+together to the EdgeZero release or `main` commit that contains the implementation
+once it merges.
 
 ## Lifecycle
 

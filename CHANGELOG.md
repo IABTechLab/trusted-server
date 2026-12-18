@@ -5,14 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.0]
+## [Unreleased]
+
+### Added
+
+- Support auction-provider mTLS on Cloudflare Workers (#1769). Cloudflare reads the client certificate and allowed origins for the active slot from Wrangler bindings. See the [Cloudflare provisioning steps](docs/guide/auction-provider-mtls.md#cloudflare-workers).
+
+### Changed
+
+- **Breaking (bidder-visible):** After upgrade, publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the Edge Cookie from OpenRTB `user.id` by default (#1790). Set `send_to_bidders = true` under `[ec]` to restore forwarding subject to the existing consent and EC record checks. Deploy supporting runtimes before publishing the opt-in. See [Sending the EC to bidders](docs/guide/configuration.md#sending-the-ec-to-bidders) for rollout and rollback.
+
+### Fixed
+
+- Apply the same adapter-specific validation to mixed-case and lowercase `--adapter` names in `ts config push` and `ts config diff`.
+- An identity provider lookup whose vendor cookies showed an opt-back-in can no longer erase an opt-out the vendor's server reported after the lookup was dispatched (#1723). Dispatch now captures the row's remembered opt-outs alongside its revocations, and a result for a provider whose remembered opt-out changed since dispatch is discarded, also on the after-response retry. A server opt-out that knows a UID an earlier, still-remembered opt-out did not, such as one reported after a renewed cookie ID opted the visitor back in, now restarts the 30-day memory and adds that UID's hash to the remembered ones, so the newer opt-out supersedes earlier lookups and a cookie that only repeats the renewed UID no longer calls the vendor on every navigation. A vendor repeating an opt-out for the same UIDs still does not extend the memory.
+
+## [1.1.0] - 2026-12-17
+
+### Added
+
+- Add `ts keys rotate` and `ts keys deactivate` to drive a deployed service's signing-key admin routes, reading the admin password from `TRUSTED_SERVER_ADMIN_PASSWORD` only. `ts keys deactivate --delete` asks for confirmation first; runs whose stdin or stderr is not a terminal must pass `--yes` (#1430). The shared admin client behind `ts cache purge` and `ts ec` now tells an unreachable service apart from a lost reply, warns that a lost write may have been applied, and gives up on a connection after 10 s.
+
+### Changed
+
+- Upgraded to EdgeZero `v1.0.1` and its toolchain: Rust 1.100.1, Node.js 26.15.0, Fastly CLI 17.3.0, Viceroy 0.23.0, Spin 4.3.1, Wrangler 4.172.1, `worker` 0.9 and `http` 1.6 (#1801). The Cloudflare Worker moves to `compatibility_date = "2026-12-07"`.
+- **Breaking (local development):** `fastly.toml` moved to `crates/trusted-server-adapter-fastly/fastly.toml` (#1801), because EdgeZero `v1.0.1` requires each adapter manifest inside its crate for `config push --local`. Run `fastly compute serve -C crates/trusted-server-adapter-fastly` instead of `fastly compute serve` from the repository root.
+- Publisher-body Brotli coding moved from `brotli` 8 to `brotli` 9, the version EdgeZero `v1.0.1` pins, so the Wasm builds carry one Brotli stack (#1801, #1890). Its decoder is strict (RFC 7932): a publisher `br` body that uses the large-window extension (RFC 9841) now fails to decode on every adapter, as it already did on Cloudflare through EdgeZero.
+
+### Fixed
+
+- The Sourcepoint proxy now sends the reader's location to Sourcepoint and no longer shares its API answers between readers (#1755). Sourcepoint decides `gdpr.applies` and its US state rules from the connecting IP, which for proxied requests is the Fastly POP, so a German reader served from Berlin was told GDPR doesn't apply and a Serbian reader served from Frankfurt that it does. Fastly then cached that answer for every reader at the POP for up to an hour. Dynamic Sourcepoint calls, meaning every proxied path that isn't a static asset (`/unified/*`, or a `.js`, `.mjs`, `.css`, image or font file), now carry Sourcepoint's `geoOverride=<country>-<region>` query parameter from Trusted Server's geo lookup, with `XX` for a missing region outside the US. They skip the platform cache, and their responses always get `Cache-Control: no-store, private`. A `geoOverride` already on the request, as Sourcepoint's `_sp_geo_override` test parameter produces, is forwarded unchanged. Without a usable country, Trusted Server sends no `geoOverride`, logs a warning, and Sourcepoint decides from the POP as before. A US reader without a region also gets no `geoOverride`, because Sourcepoint turns off its US rules for `US-XX`. Static assets keep their cache behavior, and `cache_ttl_seconds` now applies only to them. See [Reader location](docs/guide/integrations/sourcepoint.md#reader-location).
+
+## [1.0.0] - 2026-12-08
 
 ### Added
 
 - Added `[ec.storage]`, which selects the EC record store by logical store ID (#1537). On Fastly a provider-less `store` names the KV store's resource link, as `ec_store` does; on Axum, `provider = "records"` persists ECs through the native record binding, `aws-dynamodb-records` or `celld-records`, built with the `aws-dynamodb-ec` or `celld-ec` feature. Cloudflare and Spin have no EC storage and refuse an explicit provider; they and Axum ignore the provider-less form with a warning. The example config now selects `[ec.storage] store = "trusted_server_kv"` in place of `ec_store = "ec_identity_store"`. `ec_store` stays supported on Fastly and cannot be combined with `[ec.storage]`.
 - Added per-provider `allow_insecure_http` (default `false`) under `[auction.providers.<id>]`, which lets an explicitly approved demo or test provider use a plain `http://` endpoint on any host (#1525). Other providers still require HTTPS, or plain HTTP to `127.0.0.1` or `[::1]`, and credentials, fragments and other schemes remain rejected. Requests to an opted-in provider carry client IP, User-Agent, geo, consent signals and identifiers in cleartext, and its responses can be altered in transit; plan compilation logs a warning for each such provider. Upgrading: binaries that predate the field reject a blob that sets it, so upgrade the binary first, then push the config. Rollback: remove the flag, push the default-compatible blob, then roll back.
 - Add `[ec].browser_gate` to choose the device-signal rule for Edge Cookie creation (#1520). The default, `lenient`, blocks only known non-browser fingerprints, so a missing JA4 alone no longer stops EC creation. `strict` restores the earlier creation rule that requires trusted JA4 and a recognized User-Agent platform; only Fastly, and Axum with EdgeZero's trusted JA4 proxy header, supply trusted JA4, so under `strict` other adapters create no EC. A config that leaves it unset serializes without the key, so it still loads in older runtimes.
-- Add per-provider `mtls` and `[auction].mtls_slot` (default `"blue"`) (#1650). On Fastly and Cloudflare (#1769), an auction provider with `mtls = true` presents the client certificate of the active slot and needs an `https` endpoint; Cloudflare reads each slot's certificate and allowed origins from Wrangler bindings. Axum and Spin refuse any provider with `mtls = true` at startup, and the CLI rejects it for those targets. See [Provider mTLS](docs/guide/auction-orchestration.md#provider-mtls) and the [Cloudflare provisioning steps](docs/guide/auction-provider-mtls.md#cloudflare-workers).
+- Add per-provider `mtls` and `[auction].mtls_slot` (default `"blue"`) (#1650). On Fastly, an auction provider with `mtls = true` presents the client certificate of the active slot and needs an `https` endpoint. Axum, Cloudflare and Spin refuse any provider with `mtls = true` at startup, and the CLI rejects it for those targets. See [Provider mTLS](docs/guide/auction-orchestration.md#provider-mtls).
 - Add opt-in `publisher.origin_client_ip_header`, which sends the resolved client IP to the publisher origin in the named header (for example `fastly-client-ip`), replacing any client-supplied copy. The Fastly and Spin adapters strip inbound `Fastly-Client-IP` as spoofable, so origins whose WAF rules, logging, or geolocation read that header otherwise receive no client address on Trusted Server traffic. On Fastly behind a fronting CDN, pair it with `[trusted_client_ip]`; Axum, Cloudflare and Spin send the address their runtime reports. See [Effect on origin requests](docs/guide/fastly.md#effect-on-origin-requests).
 - Add `[ec].max_age_days` (1 to 400 days, default 365) for the positive `ts-ec` cookie lifetime, and `[ec].sliding_refresh` (default `false`), which renews the same EC with its full lifetime on each eligible, consented Fastly or Axum document visit (#1595). A renewing response is private to shared caches, and the backing record keeps its fixed 365-day lifetime. See [EC lifetime and sliding expiration](docs/guide/configuration.md#configurable-ec-lifetime-and-sliding-expiration).
 - Give identity provider kinds built-in defaults for the endpoint, allowed hosts, sources, TCF vendor ID and partner entry (#1681). A publisher lists the kind and adds only the values the vendor assigned, such as ID5 `partner_id`; `id` defaults to the kind, and a bidstream-enabled `[[ec.partners]]` entry is generated for each default source without a written one. Written fields and partner entries win over the defaults, and full-form configs keep working. **Behavior change:** on GDPR traffic, IDs from a known kind's default sources (for example `criteo.com` or `id5-sync.com`) now reach bidders only with that vendor's TCF consent, even when the kind is not listed, so IDs for vendors the visitor refused stop reaching bidders.
@@ -130,7 +161,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Apply the same adapter-specific validation to mixed-case and lowercase `--adapter` names in `ts config push` and `ts config diff`.
 - The Prebid shim now selects ad units the way Prebid's `requestBids` does (#1669). `pbjs.requestBids({ adUnitCodes: [] })` selects every ad unit in `pbjs.adUnits`; it used to select none, so those ad units got no `trustedServer` bid. A single `adUnitCodes` string now selects only that code instead of every global ad unit, and `adUnitCodes` also narrows explicit `adUnits`.
 - Honor decoded GPP sharing, targeted-advertising, known-child `NoConsent` and GPC refusals alongside sale opt-outs under configured US-state consent rules (#1695). These refusals block Edge Cookie creation and expire a held EC. Known-child value `1` counts without an independent age check, so publishers should check their CMP's encoding for adult readers before upgrading.
 - Signed S3 image preflights and raw `HEAD` requests to signed S3 routes now bypass Fastly's readthrough cache, preventing method rewrites that invalidate SigV4 signatures on cold cache entries. Raw error-body `GET` fetches also bypass the cache so they reflect the current origin response. Final IO requests, unsigned raw `HEAD` requests, and ordinary raw `GET` requests retain their existing caching behavior. Every S3+IO `GET` or `HEAD` reaching preflight now attempts an uncached S3 `HEAD`, including cached derivatives, adding origin request cost, latency, and availability dependency. See the [asset-routes request flow](docs/guide/asset-routes.md#request-flow).
@@ -151,7 +181,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Add `ts keys rotate` and `ts keys deactivate` to drive a deployed service's signing-key admin routes, reading the admin password from `TRUSTED_SERVER_ADMIN_PASSWORD` only. `ts keys deactivate --delete` asks for confirmation first; runs whose stdin or stderr is not a terminal must pass `--yes` (#1430). The shared admin client behind `ts cache purge` and `ts ec` now tells an unreachable service apart from a lost reply, warns that a lost write may have been applied, and gives up on a connection after 10 s.
 - The Axum dev server reads its listener limits from `EDGEZERO__ADAPTER__INGRESS__MAX_CONNECTIONS` (default 256), `EDGEZERO__ADAPTER__INGRESS__MAX_RAW_HEAD_BYTES` (65536), `EDGEZERO__ADAPTER__INGRESS__MAX_HEADER_COUNT` (100), and `EDGEZERO__ADAPTER__INGRESS__HEAD_READ_TIMEOUT_MS` (10000) (#1506). An invalid value stops startup.
 - Add opt-in mobile ad-render tracing through `[integrations.gpt_diagnostics].trace_page_enabled` (default `false`, requiring GPT diagnostics). The same-tab `/_ts/trace` viewer presents bounded, redacted browser-local request, auction and GPT observations with copy, download, share and independent local/server cleanup controls. See the GPT diagnostics guide for deployment and rollout checks.
 - Add the opt-in `[trusted_forwarder]` section with required `auth_header` and secret-store `shared_secret` reference fields for authenticated public-origin forwarding.
@@ -258,13 +287,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial implementation of Trusted Server
 
-[Unreleased]: https://github.com/IABTechLab/trusted-server/compare/v1.2.0...HEAD
-[1.2.0]: https://github.com/IABTechLab/trusted-server/compare/v1.1.0...v1.2.0
-[1.1.0]: https://github.com/IABTechLab/trusted-server/compare/v1.0.6...v1.1.0
-[1.0.6]: https://github.com/IABTechLab/trusted-server/compare/v1.0.5...v1.0.6
-[1.0.5]: https://github.com/IABTechLab/trusted-server/compare/v1.0.4...v1.0.5
-[1.0.4]: https://github.com/IABTechLab/trusted-server/compare/v1.0.3...v1.0.4
-[1.0.3]: https://github.com/IABTechLab/trusted-server/compare/v1.0.2...v1.0.3
-[1.0.2]: https://github.com/IABTechLab/trusted-server/compare/v1.0.1...v1.0.2
-[1.0.1]: https://github.com/IABTechLab/trusted-server/compare/v1.0.0...v1.0.1
+[Unreleased]: https://github.com/IABTechLab/trusted-server/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/IABTechLab/trusted-server/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/IABTechLab/trusted-server/releases/tag/v1.0.0
