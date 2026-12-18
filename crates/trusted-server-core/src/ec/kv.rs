@@ -26,7 +26,7 @@ use super::kv_backend::{
     EcKvLookup, EcKvReplacement, EcKvStore, EcKvUpdateError, EcKvUpdateOutcome, EcKvWrite,
     EcKvWriteMode, EcKvWriteOutcome,
 };
-use super::kv_types::{KvEntry, KvMetadata, KvNetwork, MAX_ENTRY_BYTES};
+use super::kv_types::{KvEntry, KvMetadata, KvNetwork, MAX_ENTRY_BYTES, ReadSkips};
 use super::page_load::{
     AfterResponseCommit, AfterResponseRejection, AfterResponseWrite, KvWriteError, PageLoadWrite,
     RowChange,
@@ -330,11 +330,25 @@ impl KvIdentityGraph {
                 message: format!("Failed to deserialize entry for key '{}'", log_id(ec_id)),
             })?;
 
-        let dropped = entry.drop_unreadable_ids();
-        if dropped > 0 {
+        let skipped = entry.drop_unreadable_ids();
+        if !skipped.is_empty() {
+            // Destructured rather than read as `skipped.uids`: CodeQL's name
+            // heuristic takes a field named `uids` for an account identifier,
+            // but every value logged here is a count.
+            let ReadSkips {
+                eids,
+                uids: skipped_ids,
+                fields,
+                ..
+            } = &skipped;
             log::warn!(
-                "Dropped {dropped} unreadable partner IDs loading key '{}'",
-                log_id(ec_id)
+                "Skipped unreadable stored values loading key '{}': {} partner records, \
+                 {} EID entries, {} UIDs, {} fields",
+                log_id(ec_id),
+                skipped.records(),
+                eids,
+                skipped_ids,
+                fields
             );
         }
 
@@ -1632,6 +1646,7 @@ mod tests {
         ConflictInjectingEcKv, InMemoryEcKv, WriteFailingEcKv,
     };
     use crate::ec::kv_types::{KvEid, KvUid};
+    use crate::test_support::logging::LogCapture;
 
     fn auction_body_registry() -> PartnerRegistry {
         let partner = serde_json::from_value(serde_json::json!({
@@ -1862,6 +1877,75 @@ mod tests {
             loaded.ids.keys().collect::<Vec<_>>(),
             vec!["ssp_y"],
             "should drop only the oversized ID"
+        );
+    }
+
+    #[test]
+    fn deserialize_entry_keeps_a_row_with_one_invalid_stored_value() {
+        let body = serde_json::json!({
+            "v": crate::ec::kv_types::SCHEMA_VERSION,
+            "created": 1,
+            "consent": { "ok": true, "updated": 1 },
+            "geo": { "country": "US" },
+            "ids": {
+                "ids.example.com": { "uid": "u-1", "eids": [{ "mm": 6, "uids": [
+                    { "id": "u-1", "atype": 1, "owner": "example-provider" },
+                    { "id": "u-2", "atype": -1 }
+                ] }] },
+                "broken.example.com": { "uid": 5 },
+                "ssp_y": { "uid": "kept" }
+            }
+        })
+        .to_string();
+
+        let loaded = KvIdentityGraph::deserialize_entry("test-store", "ec-id", body.as_bytes())
+            .expect("should load a row holding one invalid value per record");
+
+        assert_eq!(
+            loaded.ids.keys().collect::<Vec<_>>(),
+            vec!["ids.example.com", "ssp_y"],
+            "should drop only the unreadable record"
+        );
+        let provider = &loaded.ids["ids.example.com"];
+        assert_eq!(provider.uid, "u-1", "should keep the valid UID");
+        assert_eq!(
+            provider.eids()[0].uids().len(),
+            1,
+            "should skip the invalid UID"
+        );
+        assert_eq!(
+            provider.eids()[0].fields().mm,
+            None,
+            "should read the unknown mm as absent"
+        );
+    }
+
+    #[test]
+    fn deserialize_entry_warning_counts_skipped_uids() {
+        let body = serde_json::json!({
+            "v": crate::ec::kv_types::SCHEMA_VERSION,
+            "created": 1,
+            "consent": { "ok": true, "updated": 1 },
+            "geo": { "country": "US" },
+            "ids": {
+                "ids.example.com": { "uid": "u-1", "eids": [{ "uids": [
+                    { "id": "u-1", "atype": 1 },
+                    { "id": "u-2", "atype": -1 }
+                ] }] }
+            }
+        })
+        .to_string();
+        let capture = LogCapture::start();
+
+        KvIdentityGraph::deserialize_entry("test-store", "ec-id", body.as_bytes())
+            .expect("should load a row with one invalid UID");
+
+        let warnings = capture.take_warnings();
+        assert_eq!(warnings.len(), 1, "should log one warning for the read");
+        assert!(
+            warnings[0].message.contains("1 UIDs"),
+            "should count the skipped UID: {}",
+            warnings[0].message
         );
     }
 

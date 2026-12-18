@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Breaking (bidder-visible):** After upgrade, publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the Edge Cookie from OpenRTB `user.id` by default (#1790). Set `send_to_bidders = true` under `[ec]` to restore forwarding subject to the existing consent and EC record checks. Deploy supporting runtimes before publishing the opt-in. See [Sending the EC to bidders](docs/guide/configuration.md#sending-the-ec-to-bidders) for rollout and rollback.
+- An Edge Cookie identity row with one invalid stored value now loads, without that value, instead of failing whole (#1554). An unknown `mm`, an invalid refresh state, or an `ext`, `inserter` or `matcher` this build rejects, reads as absent; any other invalid UID is skipped; a provider record rebuilds an invalid legacy `uid` mirror from its surviving UIDs; an EID entry or partner record that cannot be read, or that is left without a readable UID, is removed. The read logs one warning that counts the skipped records, EID entries, UIDs and fields, and the next write of the row persists it without them. Invalid top-level fields, consent and geo included, still fail the read. The admin EC lookup builds its auction view the same way, even when the stored JSON cannot be displayed, and reports each removed partner record in `auction.skipped` as `unreadable`.
 
 ### Fixed
 
