@@ -209,11 +209,11 @@ prevent startup and cause the service to return its startup-error response.
 
 ## Configuration Files
 
-| File                  | Purpose                         |
-| --------------------- | ------------------------------- |
-| `trusted-server.toml` | Main application configuration  |
-| `fastly.toml`         | Fastly Compute service settings |
-| `.env.dev`            | Local development overrides     |
+| File                                               | Purpose                         |
+| -------------------------------------------------- | ------------------------------- |
+| `trusted-server.toml`                              | Main application configuration  |
+| `crates/trusted-server-adapter-fastly/fastly.toml` | Fastly Compute service settings |
+| `.env.dev`                                         | Local development overrides     |
 
 ## Key Sections
 
@@ -927,6 +927,7 @@ be at least 32 bytes. Keep it stable to preserve EC identifier continuity.
 | `passphrase`                        | String         | Yes      | Publisher passphrase used as HMAC key                                                 |
 | `max_age_days`                      | Integer        | No       | Positive EC cookie lifetime, 1–400 days; default 365                                  |
 | `sliding_refresh`                   | Boolean        | No       | Same-value renewal on every eligible visit; default false                             |
+| `send_to_bidders`                   | Boolean        | No       | Send an eligible EC to bidders as OpenRTB `user.id` (default `false`)                 |
 | `ec_store`                          | String or null | No       | Legacy Fastly-only logical record-store reference; cannot be combined with `storage`  |
 | `storage`                           | Table          | No       | Explicit `provider = "records"` and declared logical `store` for Fastly/Axum identity |
 | `pull_sync_concurrency`             | Integer        | No       | Maximum pull-sync lookups dispatched per navigation (0 = no limit)                    |
@@ -1009,6 +1010,33 @@ bidstream_enabled = true
 TRUSTED_SERVER__EC__PASSPHRASE=ec_passphrase
 TRUSTED_SERVER__EC__STORAGE__STORE=trusted_server_kv
 ```
+
+### Sending the EC to bidders
+
+Publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the EC
+from OpenRTB `user.id` by default. To opt in, set `send_to_bidders = true`
+under `[ec]`. Forwarding requires current-request consent, including TCF
+Purposes 1 and 4 when applicable, and a matching live, consented EC record
+when a store is configured. Stored and browser-supplied EIDs follow their own
+consent rules.
+
+To use the environment override `TRUSTED_SERVER__EC__SEND_TO_BIDDERS`, add an
+uncommented `send_to_bidders` key to the TOML before running the typed CLI.
+
+::: warning Upgrade sequencing and rollback
+Upgrade all readers before publishing a blob with `send_to_bidders = true`.
+Before rolling back, set the option to `false` or remove it, clear any
+environment override or pass `--no-env`, and republish with the newer CLI.
+The CLI omits the key from the blob when its value is `false`. On Fastly,
+allow the updated blob to propagate before activating the older runtime.
+Axum applies the published configuration at startup, so restart or redeploy
+to load it. Remove the key from TOML before using an older CLI or runtime
+that reads that file directly.
+
+Rolling back to a runtime without this setting can resume sending eligible
+Edge Cookies to bidders. These steps make the configuration compatible with
+the older runtime; they do not preserve the new default of withholding the EC.
+:::
 
 ### Configurable EC lifetime and sliding expiration
 
@@ -1137,7 +1165,9 @@ opt-out is forgotten. A cookie that only repeats an ID the cookies or the row
 held when the opt-out was reported does not count, because a server refresh
 never rewrites the cookie; the row keeps short hashes of those IDs, not the
 IDs. A vendor that issues the same ID again after an opt-back-in is called
-again once the 30 days pass. An opt-out read from the vendor's cookies is not
+again once the 30 days pass. If the vendor's server reports an opt-out again
+after such an opt-back-in, the 30 days restart and the renewed ID counts as
+opted out. An opt-out read from the vendor's cookies is not
 remembered, because the cookies are read again on every navigation. It also
 applies to the request it arrives on: on every route, the vendor's cookies are
 read before any ID leaves the server, and the provider's sources are withheld
@@ -1145,7 +1175,9 @@ from the publisher auction, `/_ts/page-bids` and `/auction`, whether the ID
 comes from the row or from the browser, and identify answers the source's
 partner `403` without the EC. No lookup is made to do so.
 An opt-out that clears a source also records its time in the row for a day, so
-a slower lookup dispatched before it cannot restore the source.
+a slower lookup dispatched before it cannot restore the source. A slower lookup
+that saw an opt-back-in in the vendor's cookies cannot erase an opt-out the
+vendor's server reported after it was dispatched either.
 
 Some kinds keep private refresh state with a UID, such as a vendor refresh
 token, and refresh it server side once it is due, also after the UID expires
@@ -3063,6 +3095,11 @@ See [Sourcepoint](/guide/integrations/sourcepoint).
 | `timeout_ms`      | Integer | `1000`                             | `10..=60000` milliseconds           |
 | `shim_src`        | String  | `/static/tsjs=tsjs-unified.min.js` | Nonempty script source for the shim |
 | `rewrite_scripts` | Boolean | `false`                            | Rewrite Testlight script references |
+
+The [Testlight development proxy](/guide/integrations/testlight) uses the
+`ts-ec` cookie as upstream `user.id` whenever the integration is enabled and
+the request carries an accepted cookie. It applies independently of
+`[ec].send_to_bidders` and the built-in auction consent checks.
 
 **Example**:
 

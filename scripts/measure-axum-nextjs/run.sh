@@ -10,8 +10,8 @@ node --input-type=module - "$MEASURE_REPO" <<'CHECK'
 import {readFileSync} from 'node:fs';
 import {resolve} from 'node:path';
 const root=resolve(process.argv[2],'crates/trusted-server-adapter-axum/src');
-if (!readFileSync(resolve(root,'main.rs'),'utf8').includes('run_app::<TrustedServerApp>') || !readFileSync(resolve(root,'platform.rs'),'utf8').includes('request_outbound_client(ctx)')) {
-  throw new Error('The managed runner/client integration from PR 1506 is required.');
+if (!readFileSync(resolve(root,'main.rs'),'utf8').includes('run_production_app_with_options_and_initializer::<TrustedServerApp') || !readFileSync(resolve(root,'platform.rs'),'utf8').includes('request_outbound_client(ctx)')) {
+  throw new Error('The strict managed Axum runner and request outbound client are required.');
 }
 CHECK
 MEASURE_NODE=$(awk '$1 == "nodejs" {print $2}' "$MEASURE_REPO/.tool-versions")
@@ -80,13 +80,15 @@ export TRUSTED_SERVER__PUBLISHER__DOMAIN=127.0.0.1
 export TRUSTED_SERVER__PUBLISHER__COOKIE_DOMAIN=127.0.0.1
 export TRUSTED_SERVER__PUBLISHER__ORIGIN_URL=http://127.0.0.1:18981
 export TRUSTED_SERVER__PUBLISHER__PUBLIC_ORIGIN=http://127.0.0.1:18982
-# Resolve manifest-relative paths without changing the operator's local config.
-sed -e "s|= \"crates/|= \"$MEASURE_REPO/crates/|g" \
-    -e "s|manifest = \"fastly.toml\"|manifest = \"$MEASURE_REPO/fastly.toml\"|" \
-    "$MEASURE_REPO/edgezero.toml" > "$MEASURE_OUTPUT/edgezero.toml"
+# Keep the manifest's relative declarations intact in the disposable project.
+cp "$MEASURE_REPO/edgezero.toml" "$MEASURE_OUTPUT/edgezero.toml"
+for manifest in crates/trusted-server-adapter-axum/axum.toml crates/trusted-server-adapter-spin/spin.toml; do
+    mkdir -p "$MEASURE_OUTPUT/$(dirname "$manifest")"
+    cp "$MEASURE_REPO/$manifest" "$MEASURE_OUTPUT/$manifest"
+done
 (cd "$MEASURE_OUTPUT" && "$MEASURE_TS" config validate --manifest edgezero.toml --app-config trusted-server.toml --strict && \
     "$MEASURE_TS" config push --adapter axum --local --manifest edgezero.toml --app-config trusted-server.toml --yes --no-diff) >> "$MEASURE_OUTPUT/config.log" 2>&1
-export MEASURE_ENVELOPE="$MEASURE_OUTPUT/.edgezero/local-config-trusted_server_config.json"
+mkdir -p "$MEASURE_OUTPUT/data"
 export MEASURE_BIN="$CARGO_TARGET_DIR/debug/trusted-server-axum"
 node "$MEASURE_OUTPUT/metadata.ts" "$MEASURE_OUTPUT" "$MEASURE_REPO"
 MEASURE_PHASE=run

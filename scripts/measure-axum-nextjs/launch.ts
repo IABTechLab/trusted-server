@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
-import { openSync, closeSync, readFileSync } from 'node:fs';
+import { openSync, closeSync } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -127,20 +127,15 @@ try {
     { NEXT_TELEMETRY_DISABLED: '1' }
   );
   await start(process.execPath, [resolve(root, 'relay.ts')], root, 'relay', 18981);
-  const envelope = JSON.parse(
-    readFileSync(process.env.MEASURE_ENVELOPE!, 'utf8')
-  ).trusted_server_config;
   await start(process.env.MEASURE_BIN!, [], process.env.MEASURE_REPO!, 'axum', 18982, {
     EDGEZERO__ADAPTER__HOST: '127.0.0.1',
     EDGEZERO__ADAPTER__PORT: '18982',
     EDGEZERO__LOGGING__LEVEL: 'warn',
-    TRUSTED_SERVER_CONFIG_TRUSTED_SERVER_CONFIG_TRUSTED_SERVER_CONFIG: envelope,
-    TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_HANDLER_PASSWORD:
-      'fixture-admin-password-32-bytes-ok',
-    TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_PUBLISHER_PROXY_SECRET:
-      'fixture-proxy-secret-32-bytes-test',
-    TRUSTED_SERVER_SECRET_TRUSTED_SERVER_SECRETS_EC_PASSPHRASE:
-      'fixture-ec-passphrase-32-bytes-test',
+    EDGEZERO__ADAPTER__CONFIG_DIR: resolve(root, '.edgezero'),
+    EDGEZERO__ADAPTER__DATA_DIR: resolve(root, 'data'),
+    EDGEZERO__SECRETS__HANDLER_PASSWORD: 'fixture-admin-password-32-bytes-ok',
+    EDGEZERO__SECRETS__PUBLISHER_PROXY_SECRET: 'fixture-proxy-secret-32-bytes-test',
+    EDGEZERO__SECRETS__EC_PASSPHRASE: 'fixture-ec-passphrase-32-bytes-test',
   });
   const probe = launch(process.execPath, [resolve(root, 'exercise.ts')], root);
   const status = await interruptible(
