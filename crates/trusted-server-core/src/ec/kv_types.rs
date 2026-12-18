@@ -130,9 +130,9 @@ pub struct KvConsent {
     pub ok: bool,
     /// Unix timestamp (seconds) of last consent state change.
     pub updated: u64,
-    /// Random marker that [`KvIdentityGraph::create_or_revive`] writes when
-    /// a withdrawn EC ID is granted consent again; `None` on a row never
-    /// revived.
+    /// Random marker that [`KvIdentityGraph::create_or_revive`] writes into
+    /// every row it writes, as when a withdrawn EC ID is granted consent
+    /// again; `None` on a row it never wrote.
     ///
     /// Every other write keeps it. Lookups record it at dispatch, and their
     /// results are discarded when the row's marker has changed by the write,

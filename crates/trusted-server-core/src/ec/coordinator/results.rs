@@ -184,7 +184,7 @@ pub struct LookupResults {
     /// dispatched.
     opt_outs: BTreeMap<ProviderId, u64>,
     /// The row's revival marker when the lookups were dispatched; `None` for
-    /// a row never revived.
+    /// a row that `create_or_revive` never wrote.
     revival: Option<u64>,
     /// Hashes of the UIDs known for each looked-up provider at dispatch, kept
     /// with an opt-out its server reports.

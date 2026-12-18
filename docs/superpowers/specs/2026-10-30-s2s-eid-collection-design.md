@@ -555,8 +555,8 @@ which that provider's opt-out is remembered (30 days, §8.3), `opt_out_uids`,
 hashes of the UIDs known when that opt-out was recorded (§8.3), and
 `revocations`, a map from provider ID to the Unix time of the latest opt-out
 the provider reported that removed its sources from the row (kept for one day,
-§8.3). A row revived on the same EC ID (§5.7) also carries `consent.revival`,
-the random marker the revive wrote (§5.2.1).
+§8.3). A row that the revive path (`create_or_revive`, §5.7) wrote also carries
+`consent.revival`, the random marker it wrote (§5.2.1).
 
 `uid` is rewritten on every write to the first live UID of `eids`, and new code
 ignores it when `eids` is non-empty. A known limitation of staying on `v: 1`
