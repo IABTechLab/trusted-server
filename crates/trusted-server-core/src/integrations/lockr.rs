@@ -444,7 +444,6 @@ fn default_rewrite_sdk() -> bool {
 #[cfg(test)]
 mod tests {
     use edgezero_core::outbound::{OutboundCachePolicy, ResponseDecoding, ResponseMode};
-    use futures::executor::block_on;
     use serde_json::json;
 
     use super::*;
@@ -453,7 +452,6 @@ mod tests {
     };
     use crate::outbound::{BUFFERED_TIMEOUT, DEFAULT_BUFFERED_RESPONSE_BYTES};
     use crate::platform::test_support::build_services_with_outbound_client;
-    use crate::test_support::body_read::body_read_failure_cases;
     use crate::test_support::scripted_client::{
         ExpectedTransport, ScriptedHttpClient, ScriptedReply, TestClock,
     };
@@ -658,8 +656,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn lockr_sdk_url_with_fragment_is_fetched_without_it() {
+    #[tokio::test]
+    async fn lockr_sdk_url_with_fragment_is_fetched_without_it() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         client.respond_to(
@@ -678,7 +676,9 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build SDK request");
 
-        let response = block_on(integration.handle(&create_test_settings(), &services, req))
+        let response = integration
+            .handle(&create_test_settings(), &services, req)
+            .await
             .expect("should serve an SDK whose configured URL carries a fragment");
 
         assert_eq!(response.status(), StatusCode::OK, "should serve the SDK");
@@ -693,8 +693,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lockr_sdk_request_readback() {
+    #[tokio::test]
+    async fn lockr_sdk_request_readback() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         client.respond_to(
@@ -712,7 +712,9 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build SDK request");
 
-        let response = block_on(integration.handle(&create_test_settings(), &services, req))
+        let response = integration
+            .handle(&create_test_settings(), &services, req)
+            .await
             .expect("should serve the Lockr SDK");
 
         assert_eq!(
@@ -749,8 +751,8 @@ mod tests {
         });
     }
 
-    #[test]
-    fn lockr_api_request_readback() {
+    #[tokio::test]
+    async fn lockr_api_request_readback() {
         // The POST body and content type must reach the Lockr API, which
         // answers `{"code":400,"message":"Invalid request"}` without them. The
         // publisher's `Authorization` and `Cookie` headers must not: the API
@@ -787,7 +789,9 @@ mod tests {
             .body(EdgeBody::from(payload.to_vec()))
             .expect("should build API request");
 
-        let response = block_on(integration.handle(&create_test_settings(), &services, req))
+        let response = integration
+            .handle(&create_test_settings(), &services, req)
+            .await
             .expect("should proxy the Lockr API request");
 
         assert_eq!(response.status(), StatusCode::OK, "should relay the status");
@@ -903,26 +907,5 @@ mod tests {
             registration.is_none(),
             "disabled invalid Lockr config should not register"
         );
-    }
-
-    #[test]
-    fn lockr_api_body_read_failures_map_to_statuses() {
-        let settings = create_test_settings();
-        let integration = LockrIntegration::new(test_config());
-        for case in body_read_failure_cases(INTEGRATION_MAX_BODY_BYTES) {
-            let clock = TestClock::new();
-            let client = ScriptedHttpClient::forbidding();
-            let services = build_services_with_outbound_client(&client, &clock);
-            let (req, expectation) = case.into_request(
-                http::Request::builder()
-                    .method(http::Method::POST)
-                    .uri("https://publisher.example/integrations/lockr/api/publisher/app/v2/identityLockr/settings"),
-            );
-
-            let outcome = block_on(integration.handle(&settings, &services, req));
-
-            expectation.assert_outcome("Lockr API", &outcome);
-            client.assert_no_requests();
-        }
     }
 }

@@ -11,7 +11,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Identity providers now remember a miss or a failed lookup for each EC between navigations (#1547). A `NoMatch` result, a `404` included, skips the provider for that EC for one hour, and a timeout or a request-build, transport, HTTP or parse failure skips it for five minutes. The skip covers refresh lookups and also spares a pull-sync partner in backoff the after-response row read. A skipped provider's `Identity lookup` line logs `outcome=skipped_retry_after`, or `outcome=found` when IDs read from the vendor's cookies are kept on that navigation. When no after-response lookup is due because every pull-sync partner there is in backoff or holds its ID, the after-response phase logs only `After-response lookups skipped: nothing due`, at debug level. A successful lookup or generated ID, or a fresh opt-out, clears the deadline, while IDs read from the vendor's cookies leave it in place. The deadline is stored in the EC row's new `retry_after` map, which never takes room from a partner ID under the row-size cap. Recording a miss or failure writes the EC row, so an EC for which a provider finds no ID now causes a row write about once an hour for that provider, or every five minutes while the vendor is failing, where it caused none before. Builds from before this change ignore the field and drop it when they rewrite a row, so a rollback loses the suppression but keeps the row readable.
 
-## [1.0.0]
+- **Breaking (bidder-visible):** After upgrade, publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the Edge Cookie from OpenRTB `user.id` by default (#1790). Set `send_to_bidders = true` under `[ec]` to restore forwarding subject to the existing consent and EC record checks. Deploy supporting runtimes before publishing the opt-in. See [Sending the EC to bidders](docs/guide/configuration.md#sending-the-ec-to-bidders) for rollout and rollback.
+
+### Fixed
+
+- An identity provider lookup whose vendor cookies showed an opt-back-in can no longer erase an opt-out the vendor's server reported after the lookup was dispatched (#1723). Dispatch now captures the row's remembered opt-outs alongside its revocations, and a result for a provider whose remembered opt-out changed since dispatch is discarded, also on the after-response retry. A server opt-out that knows a UID an earlier, still-remembered opt-out did not, such as one reported after a renewed cookie ID opted the visitor back in, now restarts the 30-day memory and adds that UID's hash to the remembered ones, so the newer opt-out supersedes earlier lookups and a cookie that only repeats the renewed UID no longer calls the vendor on every navigation. A vendor repeating an opt-out for the same UIDs still does not extend the memory.
+
+## [1.1.0] - 2026-12-17
+
+### Added
+
+- Add `ts keys rotate` and `ts keys deactivate` to drive a deployed service's signing-key admin routes, reading the admin password from `TRUSTED_SERVER_ADMIN_PASSWORD` only. `ts keys deactivate --delete` asks for confirmation first; runs whose stdin or stderr is not a terminal must pass `--yes` (#1430). The shared admin client behind `ts cache purge` and `ts ec` now tells an unreachable service apart from a lost reply, warns that a lost write may have been applied, and gives up on a connection after 10 s.
+
+### Changed
+
+- Upgraded to EdgeZero `v1.0.1` and its toolchain: Rust 1.100.1, Node.js 26.15.0, Fastly CLI 17.3.0, Viceroy 0.23.0, Spin 4.3.1, Wrangler 4.172.1, `worker` 0.9 and `http` 1.6 (#1801). The Cloudflare Worker moves to `compatibility_date = "2026-12-07"`.
+- **Breaking (local development):** `fastly.toml` moved to `crates/trusted-server-adapter-fastly/fastly.toml` (#1801), because EdgeZero `v1.0.1` requires each adapter manifest inside its crate for `config push --local`. Run `fastly compute serve -C crates/trusted-server-adapter-fastly` instead of `fastly compute serve` from the repository root.
+- Publisher-body Brotli coding moved from `brotli` 8 to `brotli` 9, the version EdgeZero `v1.0.1` pins, so the Wasm builds carry one Brotli stack (#1801, #1890). Its decoder is strict (RFC 7932): a publisher `br` body that uses the large-window extension (RFC 9841) now fails to decode on every adapter, as it already did on Cloudflare through EdgeZero.
+
+### Fixed
+
+- The Sourcepoint proxy now sends the reader's location to Sourcepoint and no longer shares its API answers between readers (#1755). Sourcepoint decides `gdpr.applies` and its US state rules from the connecting IP, which for proxied requests is the Fastly POP, so a German reader served from Berlin was told GDPR doesn't apply and a Serbian reader served from Frankfurt that it does. Fastly then cached that answer for every reader at the POP for up to an hour. Dynamic Sourcepoint calls, meaning every proxied path that isn't a static asset (`/unified/*`, or a `.js`, `.mjs`, `.css`, image or font file), now carry Sourcepoint's `geoOverride=<country>-<region>` query parameter from Trusted Server's geo lookup, with `XX` for a missing region outside the US. They skip the platform cache, and their responses always get `Cache-Control: no-store, private`. A `geoOverride` already on the request, as Sourcepoint's `_sp_geo_override` test parameter produces, is forwarded unchanged. Without a usable country, Trusted Server sends no `geoOverride`, logs a warning, and Sourcepoint decides from the POP as before. A US reader without a region also gets no `geoOverride`, because Sourcepoint turns off its US rules for `US-XX`. Static assets keep their cache behavior, and `cache_ttl_seconds` now applies only to them. See [Reader location](docs/guide/integrations/sourcepoint.md#reader-location).
+
+## [1.0.0] - 2026-12-08
 
 ### Added
 
@@ -262,13 +284,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial implementation of Trusted Server
 
-[Unreleased]: https://github.com/IABTechLab/trusted-server/compare/v1.2.0...HEAD
-[1.2.0]: https://github.com/IABTechLab/trusted-server/compare/v1.1.0...v1.2.0
-[1.1.0]: https://github.com/IABTechLab/trusted-server/compare/v1.0.6...v1.1.0
-[1.0.6]: https://github.com/IABTechLab/trusted-server/compare/v1.0.5...v1.0.6
-[1.0.5]: https://github.com/IABTechLab/trusted-server/compare/v1.0.4...v1.0.5
-[1.0.4]: https://github.com/IABTechLab/trusted-server/compare/v1.0.3...v1.0.4
-[1.0.3]: https://github.com/IABTechLab/trusted-server/compare/v1.0.2...v1.0.3
-[1.0.2]: https://github.com/IABTechLab/trusted-server/compare/v1.0.1...v1.0.2
-[1.0.1]: https://github.com/IABTechLab/trusted-server/compare/v1.0.0...v1.0.1
+[Unreleased]: https://github.com/IABTechLab/trusted-server/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/IABTechLab/trusted-server/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/IABTechLab/trusted-server/releases/tag/v1.0.0

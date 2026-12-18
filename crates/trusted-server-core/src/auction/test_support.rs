@@ -200,6 +200,7 @@ pub(crate) fn server_side_auction_request(ec_id: &str, consent: &ConsentContext)
     crate::publisher::build_auction_request(
         &slots_ctx,
         Some(ec_id),
+        true,
         consent,
         &request_info,
         "publisher.example.com",
