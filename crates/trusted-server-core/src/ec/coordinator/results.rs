@@ -180,6 +180,9 @@ pub struct LookupResults {
     lookups: Vec<ProviderLookup>,
     /// The row's revocations when the lookups were dispatched.
     revocations: BTreeMap<ProviderId, u64>,
+    /// The end times of the row's remembered opt-outs when the lookups were
+    /// dispatched.
+    opt_outs: BTreeMap<ProviderId, u64>,
     /// The row's `created` time when the lookups were dispatched; `None`
     /// when no row was read.
     row_created: Option<u64>,
@@ -197,6 +200,7 @@ impl LookupResults {
             ec_id: Some(ec_id.to_owned()),
             lookups,
             revocations: BTreeMap::new(),
+            opt_outs: BTreeMap::new(),
             row_created: None,
             known_uids: BTreeMap::new(),
         }
@@ -256,6 +260,24 @@ impl LookupResults {
     #[must_use]
     pub fn revocation_at_dispatch(&self, provider: &ProviderId) -> Option<u64> {
         self.revocations.get(provider).copied()
+    }
+
+    /// Records the end times of the row's remembered opt-outs as the
+    /// lookups' dispatch saw them.
+    #[must_use]
+    pub fn dispatched_with_opt_outs(mut self, opt_outs: BTreeMap<ProviderId, u64>) -> Self {
+        self.opt_outs = opt_outs;
+        self
+    }
+
+    /// The end time of the opt-out of `provider` the row remembered when its
+    /// lookup was dispatched.
+    ///
+    /// A row holding a live opt-out with a different end time has seen a
+    /// newer opt-out since, so the lookup's result is stale.
+    #[must_use]
+    pub fn opt_out_at_dispatch(&self, provider: &ProviderId) -> Option<u64> {
+        self.opt_outs.get(provider).copied()
     }
 
     /// Whether these results were looked up for `ec_id`.

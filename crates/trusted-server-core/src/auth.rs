@@ -236,248 +236,172 @@ mod tests {
     #[test]
     fn valid_credentials_mark_the_request_as_edge_terminated() {
         let settings = create_test_settings();
-        let mut req = build_request(Method::GET, "https://example.com/secure");
-        let encoded = STANDARD.encode("user:pass");
-        set_authorization(&mut req, &format!("Basic {encoded}"));
-
-        assert!(
-            enforce_basic_auth(&settings, &mut req)
-                .expect("should evaluate auth")
-                .is_none(),
-            "valid credentials should be admitted"
-        );
-        let marker = req
-            .extensions
-            .get::<EdgeTerminatedAuthorization>()
-            .expect("should mark a credential this edge consumed");
-        assert!(
-            marker.matches(&req.headers),
-            "the marker should match the unchanged validated authorization"
-        );
-
-        req.headers.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer publisher-origin-credential"),
-        );
-        let marker = req
-            .extensions
-            .get::<EdgeTerminatedAuthorization>()
-            .expect("should retain the marker after an unrelated mutation");
-        assert!(
-            !marker.matches(&req.headers),
-            "the marker must not match a replacement authorization value"
-        );
-    }
-
-    #[test]
-    fn repeated_authorization_values_are_rejected_without_a_marker() {
-        let settings = create_test_settings();
-        let mut req = build_request(Method::GET, "https://example.com/secure");
-        let encoded = STANDARD.encode("user:pass");
-        set_authorization(&mut req, &format!("Basic {encoded}"));
-        req.headers.append(
-            header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer publisher-origin-credential"),
-        );
-
-        let response = enforce_basic_auth(&settings, &mut req)
-            .expect("should evaluate auth")
-            .expect("should challenge an ambiguous credential");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert!(
-            req.extensions
+        for (method, path, credentials) in [
+            (Method::GET, "/secure", "user:pass"),
+            (Method::GET, "/secure/data", "user:pass"),
+            (Method::POST, "/_ts/admin/keys/rotate", "admin:admin-pass"),
+        ] {
+            let mut req = build_request(method, &format!("https://example.com{path}"));
+            let encoded = STANDARD.encode(credentials);
+            set_authorization(&mut req, &format!("Basic {encoded}"));
+            assert!(
+                enforce_basic_auth(&settings, &mut req)
+                    .expect("should evaluate auth")
+                    .is_none(),
+                "{path}: should admit valid credentials"
+            );
+            let marker = req
+                .extensions
                 .get::<EdgeTerminatedAuthorization>()
-                .is_none(),
-            "a repeated authorization field must remain pass-through rather than being marked safe"
-        );
-    }
+                .expect("should mark a credential this edge consumed");
+            assert!(
+                marker.matches(&req.headers),
+                "{path}: should mark the validated authorization"
+            );
 
-    #[test]
-    fn an_inherited_marker_is_cleared_on_an_unprotected_path() {
-        // The marker asserts "this edge already checked a credential". A request
-        // routed to a path no handler protects was never checked here, so a marker
-        // it arrived with must not survive to grant shared-template eligibility.
-        let settings = create_test_settings();
-        let mut req = build_request(Method::GET, "https://example.com/open");
-        set_authorization(&mut req, "Basic dXNlcjpwYXNz");
-        req.extensions
-            .insert(EdgeTerminatedAuthorization::for_test("Basic dXNlcjpwYXNz"));
-
-        assert!(
-            enforce_basic_auth(&settings, &mut req)
-                .expect("should evaluate auth")
-                .is_none(),
-            "an unprotected path should not challenge"
-        );
-        assert!(
-            req.extensions
+            req.headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer publisher-origin-credential"),
+            );
+            let marker = req
+                .extensions
                 .get::<EdgeTerminatedAuthorization>()
-                .is_none(),
-            "a marker no credential check produced must not survive this call"
-        );
+                .expect("should retain the marker after an unrelated mutation");
+            assert!(
+                !marker.matches(&req.headers),
+                "{path}: should not mark a replacement authorization value"
+            );
+        }
     }
 
     #[test]
-    fn an_inherited_marker_is_cleared_when_credentials_are_rejected() {
+    fn rejected_credentials_are_challenged_and_never_marked_as_terminated() {
         let settings = create_test_settings();
-        let mut req = build_request(Method::GET, "https://example.com/secure");
-        let encoded = STANDARD.encode("user:wrong-pass");
-        set_authorization(&mut req, &format!("Basic {encoded}"));
-        req.extensions.insert(EdgeTerminatedAuthorization::for_test(
-            "Basic dXNlcjp3cm9uZy1wYXNz",
-        ));
-
-        let response = enforce_basic_auth(&settings, &mut req)
-            .expect("should evaluate auth")
-            .expect("should challenge");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert!(
-            req.extensions
-                .get::<EdgeTerminatedAuthorization>()
-                .is_none(),
-            "a failed check must strip an inherited marker rather than honour it"
-        );
-    }
-
-    #[test]
-    fn a_non_protected_path_leaves_authorization_unmarked() {
-        let settings = create_test_settings();
-        let mut req = build_request(Method::GET, "https://example.com/open");
-        set_authorization(&mut req, "Basic dXNlcjpwYXNz");
-
-        assert!(
-            enforce_basic_auth(&settings, &mut req)
+        let basic = |credentials| format!("Basic {}", STANDARD.encode(credentials));
+        for (label, path, authorization, repeated, inherited) in [
+            ("no credentials", "/secure", None, false, false),
+            (
+                "two authorization headers",
+                "/secure",
+                Some(basic("user:pass")),
+                true,
+                false,
+            ),
+            (
+                "non-Basic scheme",
+                "/secure",
+                Some("Bearer token".to_owned()),
+                false,
+                false,
+            ),
+            (
+                "both wrong",
+                "/secure/data",
+                Some(basic("wrong:wrong")),
+                false,
+                false,
+            ),
+            (
+                "wrong username only",
+                "/secure/data",
+                Some(basic("wrong-user:pass")),
+                false,
+                false,
+            ),
+            (
+                "wrong password only",
+                "/secure/data",
+                Some(basic("user:wrong-pass")),
+                false,
+                false,
+            ),
+            (
+                "unmarked rejected credential",
+                "/secure",
+                Some(basic("user:wrong-pass")),
+                false,
+                false,
+            ),
+            (
+                "inherited marker",
+                "/secure",
+                Some(basic("user:wrong-pass")),
+                false,
+                true,
+            ),
+        ] {
+            let mut req = build_request(Method::GET, &format!("https://example.com{path}"));
+            if let Some(authorization) = authorization.as_deref() {
+                set_authorization(&mut req, authorization);
+            }
+            if repeated {
+                req.headers.append(
+                    header::AUTHORIZATION,
+                    HeaderValue::from_static("Bearer publisher-origin-credential"),
+                );
+            }
+            if inherited {
+                let credential = authorization
+                    .as_deref()
+                    .expect("should have an inherited credential");
+                req.extensions
+                    .insert(EdgeTerminatedAuthorization::for_test(credential));
+            }
+            let response = enforce_basic_auth(&settings, &mut req)
                 .expect("should evaluate auth")
-                .is_none(),
-            "an unprotected path should not challenge"
-        );
-        assert!(
-            req.extensions
-                .get::<EdgeTerminatedAuthorization>()
-                .is_none(),
-            "a credential no handler consumed is pass-through and must stay disqualifying"
-        );
+                .expect("should challenge invalid credentials");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{label}: should challenge"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get(header::WWW_AUTHENTICATE)
+                    .and_then(|value| value.to_str().ok()),
+                Some(BASIC_AUTH_REALM),
+                "{label}: should send the configured Basic challenge"
+            );
+            assert!(
+                req.extensions
+                    .get::<EdgeTerminatedAuthorization>()
+                    .is_none(),
+                "{label}: should not leave the marker on a rejected request"
+            );
+        }
     }
 
     #[test]
-    fn rejected_credentials_leave_the_request_unmarked() {
+    fn public_paths_neither_challenge_nor_mark_pass_through_credentials() {
         let settings = create_test_settings();
-        let mut req = build_request(Method::GET, "https://example.com/secure");
-        let encoded = STANDARD.encode("user:wrong-pass");
-        set_authorization(&mut req, &format!("Basic {encoded}"));
-
-        let response = enforce_basic_auth(&settings, &mut req)
-            .expect("should evaluate auth")
-            .expect("should challenge");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert!(
-            req.extensions
-                .get::<EdgeTerminatedAuthorization>()
-                .is_none(),
-            "a failed credential must never be marked as terminated"
-        );
-    }
-
-    #[test]
-    fn no_challenge_for_non_protected_path() {
-        let settings = create_test_settings();
-        let mut req = build_request(Method::GET, "https://example.com/open");
-
-        assert!(
-            enforce_basic_auth(&settings, &mut req)
-                .expect("should evaluate auth")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn challenge_when_missing_credentials() {
-        let settings = create_test_settings();
-        let mut req = build_request(Method::GET, "https://example.com/secure");
-
-        let response = enforce_basic_auth(&settings, &mut req)
-            .expect("should evaluate auth")
-            .expect("should challenge");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        let realm = response
-            .headers()
-            .get(header::WWW_AUTHENTICATE)
-            .expect("should have WWW-Authenticate header");
-        assert_eq!(realm, BASIC_AUTH_REALM);
-    }
-
-    #[test]
-    fn allow_when_credentials_match() {
-        let settings = create_test_settings();
-        let mut req = build_request(Method::GET, "https://example.com/secure/data");
-        let token = STANDARD.encode("user:pass");
-        set_authorization(&mut req, &format!("Basic {token}"));
-
-        assert!(
-            enforce_basic_auth(&settings, &mut req)
-                .expect("should evaluate auth")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn challenge_when_both_credentials_wrong() {
-        let settings = create_test_settings();
-        let mut req = build_request(Method::GET, "https://example.com/secure/data");
-        let token = STANDARD.encode("wrong:wrong");
-        set_authorization(&mut req, &format!("Basic {token}"));
-
-        let response = enforce_basic_auth(&settings, &mut req)
-            .expect("should evaluate auth")
-            .expect("should challenge");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[test]
-    fn challenge_when_username_wrong_password_correct() {
-        // Validates that both fields are always evaluated — no short-circuit username oracle.
-        let settings = create_test_settings();
-        let mut req = build_request(Method::GET, "https://example.com/secure/data");
-        let token = STANDARD.encode("wrong-user:pass");
-        set_authorization(&mut req, &format!("Basic {token}"));
-
-        let response = enforce_basic_auth(&settings, &mut req)
-            .expect("should evaluate auth")
-            .expect("should challenge");
-        assert_eq!(
-            response.status(),
-            StatusCode::UNAUTHORIZED,
-            "should reject wrong username even with correct password"
-        );
-    }
-
-    #[test]
-    fn challenge_when_username_correct_password_wrong() {
-        let settings = create_test_settings();
-        let mut req = build_request(Method::GET, "https://example.com/secure/data");
-        let token = STANDARD.encode("user:wrong-pass");
-        set_authorization(&mut req, &format!("Basic {token}"));
-
-        let response = enforce_basic_auth(&settings, &mut req)
-            .expect("should evaluate auth")
-            .expect("should challenge");
-        assert_eq!(
-            response.status(),
-            StatusCode::UNAUTHORIZED,
-            "should reject correct username with wrong password"
-        );
-    }
-
-    #[test]
-    fn challenge_when_scheme_is_not_basic() {
-        let settings = create_test_settings();
-        let mut req = build_request(Method::GET, "https://example.com/secure");
-        set_authorization(&mut req, "Bearer token");
-
-        let response = enforce_basic_auth(&settings, &mut req)
-            .expect("should evaluate auth")
-            .expect("should challenge");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let authorization = format!("Basic {}", STANDARD.encode("user:pass"));
+        for (label, supplied, inherited) in [
+            ("absent credentials", false, false),
+            ("pass through", true, false),
+            ("inherited marker", true, true),
+        ] {
+            let mut req = build_request(Method::GET, "https://example.com/open");
+            if supplied {
+                set_authorization(&mut req, &authorization);
+            }
+            if inherited {
+                req.extensions
+                    .insert(EdgeTerminatedAuthorization::for_test(&authorization));
+            }
+            assert!(
+                enforce_basic_auth(&settings, &mut req)
+                    .expect("should evaluate auth")
+                    .is_none(),
+                "{label}: should not challenge an unprotected path"
+            );
+            assert!(
+                req.extensions
+                    .get::<EdgeTerminatedAuthorization>()
+                    .is_none(),
+                "{label}: should leave no marker on an unprotected path"
+            );
+        }
     }
 
     #[test]
@@ -492,31 +416,23 @@ mod tests {
     }
 
     #[test]
-    fn allow_admin_path_with_valid_credentials() {
+    fn admin_paths_challenge_wrong_or_missing_credentials() {
         let settings = create_test_settings();
-        let mut req = build_request(Method::POST, "https://example.com/_ts/admin/keys/rotate");
-        let token = STANDARD.encode("admin:admin-pass");
-        set_authorization(&mut req, &format!("Basic {token}"));
-
-        assert!(
-            enforce_basic_auth(&settings, &mut req)
+        for (label, credential) in [("wrong", Some("admin:wrong")), ("missing", None)] {
+            let mut req = build_request(Method::POST, "https://example.com/_ts/admin/keys/rotate");
+            if let Some(credential) = credential {
+                let encoded = STANDARD.encode(credential);
+                set_authorization(&mut req, &format!("Basic {encoded}"));
+            }
+            let response = enforce_basic_auth(&settings, &mut req)
                 .expect("should evaluate auth")
-                .is_none(),
-            "should allow admin path with correct credentials"
-        );
-    }
-
-    #[test]
-    fn challenge_admin_path_with_wrong_credentials() {
-        let settings = create_test_settings();
-        let mut req = build_request(Method::POST, "https://example.com/_ts/admin/keys/rotate");
-        let token = STANDARD.encode("admin:wrong");
-        set_authorization(&mut req, &format!("Basic {token}"));
-
-        let response = enforce_basic_auth(&settings, &mut req)
-            .expect("should evaluate auth")
-            .expect("should challenge admin path with wrong credentials");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                .expect("should challenge an unauthorized admin request");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{label}: should require admin credentials"
+            );
+        }
     }
 
     /// A handler regex is matched against the whole request path, so a broad
@@ -553,17 +469,6 @@ mod tests {
                 "a `^/_ts` handler should challenge {path}"
             );
         }
-    }
-
-    #[test]
-    fn challenge_admin_path_with_missing_credentials() {
-        let settings = create_test_settings();
-        let mut req = build_request(Method::POST, "https://example.com/_ts/admin/keys/rotate");
-
-        let response = enforce_basic_auth(&settings, &mut req)
-            .expect("should evaluate auth")
-            .expect("should challenge admin path with missing credentials");
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[test]

@@ -466,23 +466,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keeps_public_addresses() {
-        for ip in [
+    fn routes_public_addresses_but_drops_special_purpose_addresses() {
+        let public = [
             "11.22.33.44",
             "203.0.112.9",
             "2a00:1450::1",
             "::ffff:11.22.33.44",
-        ] {
-            assert!(
-                is_routable_ip(ip.parse().expect("should parse")),
-                "should keep {ip}"
-            );
-        }
-    }
-
-    #[test]
-    fn drops_special_purpose_addresses() {
-        for ip in [
+        ];
+        let special_purpose = [
             "0.1.2.3",
             "127.0.0.1",
             "10.1.2.3",
@@ -517,10 +508,16 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:100.64.0.1",
             "64:ff9b::10.1.2.3",
-        ] {
-            assert!(
-                !is_routable_ip(ip.parse().expect("should parse")),
-                "should drop {ip}"
+        ];
+        for (ip, allowed) in public
+            .into_iter()
+            .map(|ip| (ip, true))
+            .chain(special_purpose.into_iter().map(|ip| (ip, false)))
+        {
+            assert_eq!(
+                is_routable_ip(ip.parse().expect("should parse IP")),
+                allowed,
+                "{ip}: should forward only routable client addresses"
             );
         }
     }
