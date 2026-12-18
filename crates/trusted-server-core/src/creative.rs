@@ -73,6 +73,8 @@
 //! [`AuctionConfig::rewrites_auction_clicks`]: crate::auction_config_types::AuctionConfig::rewrites_auction_clicks
 //! [`AuctionConfig::rewrites_proxied_clicks`]: crate::auction_config_types::AuctionConfig::rewrites_proxied_clicks
 
+use std::borrow::Cow;
+
 use crate::http_util::compute_encrypted_sha256_token;
 use crate::settings::Settings;
 use crate::streaming_processor::StreamProcessor;
@@ -611,7 +613,125 @@ fn decoded_attribute<H: lol_html::HandlerTypes>(
     name: &str,
 ) -> Option<String> {
     el.get_attribute(name)
-        .map(|value| html_escape::decode_html_entities(&value).into_owned())
+        .map(|value| decode_attribute_value(&value).into_owned())
+}
+
+/// Named references a browser decodes in an attribute without a trailing `;`.
+///
+/// Source: the semicolon-less names in <https://html.spec.whatwg.org/entities.json>.
+const LEGACY_NAMED_REFERENCES: [&str; 106] = [
+    "AElig", "AMP", "Aacute", "Acirc", "Agrave", "Aring", "Atilde", "Auml", "COPY", "Ccedil",
+    "ETH", "Eacute", "Ecirc", "Egrave", "Euml", "GT", "Iacute", "Icirc", "Igrave", "Iuml", "LT",
+    "Ntilde", "Oacute", "Ocirc", "Ograve", "Oslash", "Otilde", "Ouml", "QUOT", "REG", "THORN",
+    "Uacute", "Ucirc", "Ugrave", "Uuml", "Yacute", "aacute", "acirc", "acute", "aelig", "agrave",
+    "amp", "aring", "atilde", "auml", "brvbar", "ccedil", "cedil", "cent", "copy", "curren", "deg",
+    "divide", "eacute", "ecirc", "egrave", "eth", "euml", "frac12", "frac14", "frac34", "gt",
+    "iacute", "icirc", "iexcl", "igrave", "iquest", "iuml", "laquo", "lt", "macr", "micro",
+    "middot", "nbsp", "not", "ntilde", "oacute", "ocirc", "ograve", "ordf", "ordm", "oslash",
+    "otilde", "ouml", "para", "plusmn", "pound", "quot", "raquo", "reg", "sect", "shy", "sup1",
+    "sup2", "sup3", "szlig", "thorn", "times", "uacute", "ucirc", "ugrave", "uml", "uuml",
+    "yacute", "yen", "yuml",
+];
+
+/// Looks up a named reference by its name without the `;`.
+fn named_reference(name: &str) -> Option<&'static str> {
+    html_escape::NAMED_ENTITIES
+        .binary_search_by(|(candidate, _)| candidate.cmp(&name.as_bytes()))
+        .ok()
+        .map(|index| html_escape::NAMED_ENTITIES[index].1)
+}
+
+/// Maps a numeric character reference's value to the character a browser uses.
+fn numeric_reference(value: u32) -> char {
+    // The HTML spec maps C1 controls to their windows-1252 characters.
+    const C1: [u32; 32] = [
+        0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
+        0x2039, 0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013,
+        0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+    ];
+    let value = match value {
+        0x80..=0x9F => C1[(value - 0x80) as usize],
+        _ => value,
+    };
+    // Zero, surrogates and out-of-range values all become U+FFFD.
+    match value {
+        0 => char::REPLACEMENT_CHARACTER,
+        _ => char::from_u32(value).unwrap_or(char::REPLACEMENT_CHARACTER),
+    }
+}
+
+/// Decodes character references in an attribute value the way a browser does.
+///
+/// Follows the HTML tokenizer's attribute rules: numeric references need no
+/// `;`, and a semicolon-less legacy name is decoded unless `=` or an ASCII
+/// alphanumeric follows it. `html_escape` requires the `;` everywhere, so a
+/// value such as `p&#105xel.gif` would otherwise keep a `#` that URL parsing
+/// reads as a fragment.
+fn decode_attribute_value(value: &str) -> Cow<'_, str> {
+    if !value.contains('&') {
+        return Cow::Borrowed(value);
+    }
+    let bytes = value.as_bytes();
+    let mut decoded = String::with_capacity(value.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while let Some(offset) = value[index..].find('&') {
+        let start = index + offset;
+        index = start + 1;
+        let (character, end): (Cow<'static, str>, usize) = if bytes.get(index) == Some(&b'#') {
+            let hex = matches!(bytes.get(index + 1), Some(b'x' | b'X'));
+            let digits_start = index + 1 + usize::from(hex);
+            let digits_end = bytes[digits_start..]
+                .iter()
+                .position(|byte| {
+                    if hex {
+                        !byte.is_ascii_hexdigit()
+                    } else {
+                        !byte.is_ascii_digit()
+                    }
+                })
+                .map_or(bytes.len(), |position| digits_start + position);
+            if digits_end == digits_start {
+                continue;
+            }
+            let radix = if hex { 16 } else { 10 };
+            let number = bytes[digits_start..digits_end]
+                .iter()
+                .fold(0_u32, |number, byte| {
+                    let digit = char::from(*byte).to_digit(radix).unwrap_or_default();
+                    number.saturating_mul(radix).saturating_add(digit)
+                });
+            let end = digits_end + usize::from(bytes.get(digits_end) == Some(&b';'));
+            (Cow::Owned(numeric_reference(number).to_string()), end)
+        } else {
+            let name_end = bytes[index..]
+                .iter()
+                .position(|byte| !byte.is_ascii_alphanumeric())
+                .map_or(bytes.len(), |position| index + position);
+            let name = &value[index..name_end];
+            if name.is_empty() {
+                continue;
+            }
+            match bytes.get(name_end) {
+                Some(b';') => match named_reference(name) {
+                    Some(character) => (Cow::Borrowed(character), name_end + 1),
+                    None => continue,
+                },
+                Some(b'=') => continue,
+                _ if LEGACY_NAMED_REFERENCES.contains(&name) => match named_reference(name) {
+                    Some(character) => (Cow::Borrowed(character), name_end),
+                    None => continue,
+                },
+                _ => continue,
+            }
+        };
+        decoded.push_str(&value[copied..start]);
+        decoded.push_str(&character);
+        copied = end;
+        index = end;
+    }
+    decoded.push_str(&value[copied..]);
+    Cow::Owned(decoded)
 }
 
 /// Encodes a decoded attribute value for writing back into markup.
@@ -1413,8 +1533,7 @@ fn rewrite_creative_html_impl(
             // rewriting it here too would proxy the inline path's absolute
             // proxy URLs a second time.
             element!("link[href]", |el| {
-                let rel = el
-                    .get_attribute("rel")
+                let rel = decoded_attribute(el, "rel")
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 if (rel.contains("stylesheet")
@@ -1718,9 +1837,9 @@ impl StreamProcessor for CreativeCssProcessor<'_> {
 mod tests {
     use super::{
         CreativeCssProcessor, StreamProcessor as _, build_click_url, build_proxy_url,
-        normalize_creative_url, process_auction_creative, proxy_if_abs, rewrite_creative_html,
-        rewrite_css_body, rewrite_inline_creative_html, rewrite_proxied_html, rewrite_srcset,
-        rewrite_style_urls, sanitize_creative_html,
+        decode_attribute_value, normalize_creative_url, process_auction_creative, proxy_if_abs,
+        rewrite_creative_html, rewrite_css_body, rewrite_inline_creative_html,
+        rewrite_proxied_html, rewrite_srcset, rewrite_style_urls, sanitize_creative_html,
     };
 
     use crate::settings::Settings;
@@ -3150,7 +3269,7 @@ mod tests {
             .skip(1)
             .map(|rest| {
                 let raw = rest.split('"').next().expect("should close attribute");
-                html_escape::decode_html_entities(raw).into_owned()
+                decode_attribute_value(raw).into_owned()
             })
             .collect()
     }
@@ -3244,6 +3363,100 @@ mod tests {
             2,
             "should escape separators in both rewritten attributes: {out}"
         );
+    }
+
+    #[test]
+    fn attribute_decoder_follows_browser_attribute_rules() {
+        for (raw, expected) in [
+            ("p&#105xel.gif", "pixel.gif"),
+            ("p&#x69xel.gif", "pixel.gif"),
+            ("style&#115;heet", "stylesheet"),
+            ("?x=1&amp;y=2", "?x=1&y=2"),
+            ("?x=1&amp y", "?x=1& y"),
+            ("?x=1&amp=2", "?x=1&amp=2"),
+            ("?x=1&ampy=2", "?x=1&ampy=2"),
+            ("?x=1&copy", "?x=1\u{a9}"),
+            ("&colon;", ":"),
+            ("&colon", "&colon"),
+            ("&unknown;", "&unknown;"),
+            ("&#;&#x;&", "&#;&#x;&"),
+            (
+                "&#0;&#x110000;&#xD800;&#x80;",
+                "\u{fffd}\u{fffd}\u{fffd}\u{20ac}",
+            ),
+        ] {
+            assert_eq!(
+                decode_attribute_value(raw),
+                expected,
+                "should decode `{raw}` as a browser does"
+            );
+        }
+    }
+
+    #[test]
+    fn semicolonless_numeric_reference_keeps_the_asset_path() {
+        let settings = crate::test_support::tests::create_test_settings();
+
+        let out =
+            rewrite_creative_html(&settings, r#"<img src="https://ad.example/p&#105xel.gif">"#);
+
+        let img = out
+            .split("<img")
+            .nth(1)
+            .expect("should keep the img element");
+        let srcs = decoded_attribute_values(img, "src");
+        let [src] = srcs.as_slice() else {
+            panic!("should emit one img src: {out}");
+        };
+        let parsed = url::Url::parse(src).expect("should emit absolute URL");
+        let pairs = parsed.query_pairs().into_owned().collect::<Vec<_>>();
+        let expected = [
+            (
+                "tsurl".to_owned(),
+                "https://ad.example/pixel.gif".to_owned(),
+            ),
+            (
+                "tstoken".to_owned(),
+                crate::http_util::compute_encrypted_sha256_token(
+                    &settings,
+                    "https://ad.example/pixel.gif",
+                ),
+            ),
+        ];
+        assert_eq!(pairs, expected, "should sign the path the browser decodes");
+    }
+
+    #[test]
+    fn entity_encoded_stylesheet_rel_is_proxied() {
+        let settings = crate::test_support::tests::create_test_settings();
+
+        let out = rewrite_creative_html(
+            &settings,
+            r#"<link rel="style&#115;heet" href="https://ad.example/a.css">"#,
+        );
+
+        let hrefs = decoded_attribute_values(&out, "href");
+        let [href] = hrefs.as_slice() else {
+            panic!("should emit one link href: {out}");
+        };
+        let parsed = url::Url::parse(href).expect("should emit absolute URL");
+        assert_eq!(
+            parsed.path(),
+            "/first-party/proxy",
+            "should proxy the stylesheet"
+        );
+        let pairs = parsed.query_pairs().into_owned().collect::<Vec<_>>();
+        let expected = [
+            ("tsurl".to_owned(), "https://ad.example/a.css".to_owned()),
+            (
+                "tstoken".to_owned(),
+                crate::http_util::compute_encrypted_sha256_token(
+                    &settings,
+                    "https://ad.example/a.css",
+                ),
+            ),
+        ];
+        assert_eq!(pairs, expected, "should sign the stylesheet URL");
     }
 
     #[test]
