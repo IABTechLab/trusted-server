@@ -69,7 +69,6 @@ default = []
 test-utils = []
 
 [dev-dependencies]
-config = { workspace = true }
 criterion = { workspace = true }
 edgezero-core = { workspace = true, features = ["test-utils"] }
 temp-env = { workspace = true }
