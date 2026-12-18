@@ -4840,6 +4840,10 @@ pub async fn handle_publisher_request(
         suppress_datadome_client_side_tag && is_html_document_request(&req);
     let diagnostics_requires_full_body =
         gpt_diagnostics.requires_private_no_store() && is_html_document_request(&req);
+    // An honored reader's document carries the decision only when the transform runs.
+    // A 304 would reuse a copy the browser stored before the signal was honored, and
+    // the copies it stores afterwards are `no-store`, so the full fetch costs little.
+    let gpc_honored_requires_full_body = gpc_honored && is_html_document_request(&req);
     // The reader's own request semantics, read before any stripping. A reader who asked
     // for a range or a conditional response must not be handed a full document
     // synthesized from a template shared with other readers, whatever the origin is then
@@ -4857,6 +4861,7 @@ pub async fn handle_publisher_request(
     if should_run_ad_stack
         || datadome_suppression_requires_full_body
         || diagnostics_requires_full_body
+        || gpc_honored_requires_full_body
         || (async_html_finish_present
             && req.method() == Method::GET
             && is_html_document_request(&req))
@@ -12812,6 +12817,67 @@ mod tests {
                     Some("\"logo-v1\""),
                     "should keep the asset's validator (gpc={gpc})"
                 );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_conditional_navigation_gets_a_full_document() {
+            for mode in ["inline", "esi"] {
+                let settings = Arc::new(settings_with_mode(mode));
+                for gpc in [false, true] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    stub.queue_origin(
+                        200,
+                        b"<html><head></head><body>origin</body></html>".to_vec(),
+                        vec![
+                            ("content-type", "text/html; charset=utf-8"),
+                            ("cache-control", "public, max-age=0"),
+                            ("etag", "\"page-v1\""),
+                        ],
+                    );
+                    // `/about` matches no slot, so the ad stack does not strip the
+                    // reader's validators and range on its own.
+                    let request = HttpRequest::builder()
+                        .method(Method::GET)
+                        .uri("https://ts.example.com/about")
+                        .header(header::HOST, "ts.example.com")
+                        .header("sec-fetch-dest", "document")
+                        .header("sec-fetch-mode", "navigate")
+                        .header(header::IF_NONE_MATCH, "\"page-v1\"")
+                        .header(header::RANGE, "bytes=0-99")
+                        .body(EdgeBody::empty())
+                        .expect("should build a conditional navigation");
+                    let (_, html) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        request,
+                        gpc_reader(
+                            crate::consent::jurisdiction::Jurisdiction::UsState("CA".to_owned()),
+                            gpc,
+                        ),
+                        Finalizer::Buffered,
+                    )
+                    .await;
+                    let origin_requests = stub.origin_requests();
+                    let origin_request = origin_requests
+                        .first()
+                        .expect("should ask the origin for the document");
+                    for name in [header::IF_NONE_MATCH, header::RANGE] {
+                        assert_eq!(
+                            origin_request.headers.contains_key(&name),
+                            !gpc,
+                            "should drop {name} only for an honored reader ({mode}, gpc={gpc})"
+                        );
+                    }
+                    assert_eq!(
+                        html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                            .count(),
+                        usize::from(gpc),
+                        "should deliver the decision in the full document ({mode}, gpc={gpc}): \
+                         {html}"
+                    );
+                }
             }
         }
 

@@ -85,8 +85,10 @@ follows:
 | Shared template, cache miss (store, then assemble)        | Per-reader seam before `</body>`                  |
 | Shared template, cache hit (both finalizers)              | Per-reader seam before `</body>`                  |
 | Shared-authorized miss bypassed after the transform       | Per-reader seam payload that replaces the marker  |
+| Conditional or range document request                     | Validators and range dropped; full document       |
 | Range-associated bypass, non-HTML, pass-through responses | Not rewritten; no value                           |
-| Bodyless responses (`HEAD`, `304`)                        | No document; the privacy stamp also applies       |
+| HTML `HEAD` response                                      | No document; the privacy stamp also applies       |
+| Non-HTML response, such as an image's `304`               | No value; the origin's caching policy is kept     |
 
 The head injection is cleared under the shared assembly mode, as the trace
 bootstrap is, so the stored template never carries it. The seam script is
@@ -110,9 +112,18 @@ Both are origin markup anomalies rather than supported page shapes.
 
 A document carrying the value is reader-specific. Template hits and assembled
 misses are already `private, no-store`. Inline HTML keeps the origin's caching
-directives when the ad stack did not run. The response is now also stamped
+directives when the ad stack did not run. An HTML response is now also stamped
 private whenever the decision is honored, so a downstream shared cache cannot
-replay `gpcHonored = true` to another reader.
+replay `gpcHonored = true` to another reader. The decision holds for every
+request the reader makes, but only HTML can carry the value, so the reader's
+other responses, such as an image's `304`, keep the origin's policy and
+validators.
+
+A document request from an honored reader is sent to the origin without its
+validators and range, as the ad stack's requests are. The browser may hold a
+public copy it stored before the signal was honored, and a `304` would make it
+reuse that copy, which has no value. Honored documents are `no-store`, so the
+browser stores no later copy, and the full fetch costs little.
 
 Residual: a downstream shared cache in front of Trusted Server could still
 serve a cached, non-honored public document to a GPC reader, which would then
@@ -138,7 +149,13 @@ edge's decision described above. It does not change bidstream signals.
     prefetch whose ad stack is off;
   - inline documents expose it in `<head>`;
   - a GPC-honored inline document with the ad stack off is `private, no-store`,
-    and the same request without GPC keeps the origin policy.
+    and the same request without GPC keeps the origin policy;
+  - a conditional range navigation from an honored reader, without the ad
+    stack, reaches the origin without `If-None-Match` and `Range` under
+    `inline` and `esi`, and its document carries the value; without GPC both
+    headers are kept;
+  - an honored reader's image revalidation forwards its validator and keeps
+    the origin's `Cache-Control` and ETag.
 - The async EOF driver keeps the value.
 - A shared-authorized response that bypasses after the transform delivers the
   value once through the seam payload and stores nothing.
@@ -167,3 +184,10 @@ edge's decision described above. It does not change bidstream signals.
   guide to state the bidstream limits, the complete list of unrewritten
   responses, and the CSP limit, and asked for a proxy-mode test. All were
   corrected. No blocking findings remained.
+
+- Round 3: the pull request review found two delivery gaps. The privacy stamp
+  also rewrote an honored reader's image and script `304`s to `no-store`
+  without validators. A conditional navigation where the ad stack did not run
+  still received a `304`, so the browser showed a copy without the value. The
+  stamp now applies to HTML responses only, and an honored reader's document
+  request drops its validators and range.

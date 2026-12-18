@@ -172,13 +172,21 @@ Inline documents set the value at the start of `<head>`. A document served
 from a shared template receives it just before `</body>`, so read it after
 `DOMContentLoaded`. A document carrying the value is served
 `Cache-Control: private, no-store`, so a shared cache cannot replay one
-reader's decision to another.
+reader's decision to another. A document request from a reader whose signal
+was honored is sent to the origin without its `If-None-Match`,
+`If-Modified-Since` and `Range` headers. The origin then returns a full
+document that carries the value, rather than a `304` that would make the
+browser reuse a copy stored before the signal was honored.
 
 Responses Trusted Server does not rewrite carry no value. These include
-non-HTML responses, range requests, `HEAD`, `304`, `204`/`205`, unsupported
-content encodings and HTML without a `<head>` element. The value is an inline
-script without a nonce, like Trusted Server's other injected scripts, so a
-Content Security Policy that blocks inline scripts also hides it.
+non-HTML responses, `HEAD`, `204`/`205`, a `304` or range response to a request
+that is not a document request, unsupported content encodings and HTML without
+a `<head>` element. Non-HTML responses keep the origin's caching policy, so an
+image's `304` stays cacheable for a reader whose signal was honored.
+
+The value is an inline script without a nonce, like Trusted Server's other
+injected scripts, so a Content Security Policy that blocks inline scripts also
+hides it.
 
 The value reports the edge's own handling of GPC: no new Edge Cookie, a held
 Edge Cookie withdrawn, no EC disclosure, and a constructed US Privacy opt-out.
