@@ -42,6 +42,8 @@ trusted-server-core = { workspace = true }
 trusted-server-identity-providers = { workspace = true }
 
 [dev-dependencies]
+libc = { workspace = true }
+iab_gpp = { workspace = true }
 edgezero-store-celld = { workspace = true, features = ["records"] }
 # SDK use is fixture administration only. Production persistence is EdgeZero-owned.
 aws-config = { version = "=1.12.0", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"] }
