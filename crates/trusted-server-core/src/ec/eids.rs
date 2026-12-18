@@ -836,6 +836,68 @@ mod tests {
     }
 
     #[test]
+    fn refiled_legacy_pull_sync_uid_keeps_its_pulling_partners_lifetime() {
+        const DAY: u64 = 24 * 60 * 60;
+        let created = 1000;
+        for (configured_days, expected_days) in [(None, 365), (Some(90), 90)] {
+            // Arrange: a legacy row was refiled under the canonical SharedID
+            // alias before the lifetime policy was introduced.
+            let mut pulling =
+                pull_sync_partner("sharedid.org", false, Some("https://sync.example.com/pull"));
+            pulling.uid_lifetime_days = configured_days.map(|days| {
+                crate::settings::UidLifetimeDays::try_from(days).expect("should accept lifetime")
+            });
+            let ec = crate::settings::Ec {
+                partners: vec![pulling, make_test_partner("pubcid.org")],
+                ..crate::settings::Ec::default()
+            };
+            let registry = PartnerRegistry::from_ec(&ec).expect("should build registry");
+            let mut row =
+                serde_json::to_value(KvEntry::minimal("sharedid.org", "pulled-uid", created))
+                    .expect("should encode row");
+            row["ids"]["sharedid.org"]["eids"] = serde_json::json!([{"uids": [
+                {"id": "pulled-uid", "atype": 1, "owner": "pull-sync:sharedid.org"}
+            ]}]);
+            let mut entry = serde_json::from_value::<KvEntry>(row).expect("should decode row");
+            crate::ec::sharedid::refile_legacy_sharedid(&mut entry, &registry);
+
+            // Act
+            entry.apply_provider_policy(&registry);
+            let stored = &entry.ids["pubcid.org"].eids()[0].uids()[0];
+
+            // Assert
+            let bound = created + expected_days * DAY;
+            assert_eq!(
+                stored.expiry(),
+                Expiry::At(UnixSeconds::new(bound)),
+                "should use the pulling partner's lifetime"
+            );
+            assert_eq!(
+                entry
+                    .live_eids(
+                        &registry,
+                        &ConsentContext::default(),
+                        UnixSeconds::new(bound - 1)
+                    )
+                    .count(),
+                1,
+                "should serve until the original partner's bound"
+            );
+            assert_eq!(
+                entry
+                    .live_eids(
+                        &registry,
+                        &ConsentContext::default(),
+                        UnixSeconds::new(bound)
+                    )
+                    .count(),
+                0,
+                "should expire at the original partner's bound"
+            );
+        }
+    }
+
+    #[test]
     fn a_pulled_uid_keeps_the_stable_lifetime_while_pull_sync_is_off() {
         // Arrange: pull sync is off but the partner keeps its URL, and a UID
         // it pulled before UIDs carried an expiry sits on a 40-day-old row.

@@ -169,9 +169,11 @@ reconciliation this design proposed:
 
 - the framework maximum is per source: the source's lifetime when it has one,
   else 30 days, both for a new UID with no stated expiry and for an owned UID
-  an older build stored without one, which is bounded from its row's creation
+  an older build stored without one, which is bounded from its row's creation.
+  A legacy pulled UID refiled between SharedID aliases uses the lifetime of
+  the partner that pulled it.
 - a pull-sync UID expires at acquisition plus the lifetime, in place of
-  having no expiry, so it is looked up again after a year
+  having no expiry, so it is looked up again when that lifetime ends
 - its owner gating stays as it is, and removes the stale-owner risk a longer
   lifetime would otherwise extend
 

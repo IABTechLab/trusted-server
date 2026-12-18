@@ -490,10 +490,7 @@ impl KvIdentityGraph {
                 (entry, EcKvWriteMode::IfGenerationMatch(expected.get()))
             }
         };
-        let mut entry = entry;
-        self.apply_provider_policy(&mut entry);
-        self.write_row(ec_id, &entry, ENTRY_TTL, mode).await?;
-        Ok(entry)
+        self.write_row(ec_id, entry, ENTRY_TTL, mode).await
     }
 
     /// Creates the row of a new EC ID (a generated EC or orphan recovery) as
@@ -523,10 +520,10 @@ impl KvIdentityGraph {
         let mut attempt = 1;
         loop {
             match self
-                .write_row(&ec_id, &entry, ENTRY_TTL, EcKvWriteMode::Add)
+                .write_row(&ec_id, entry, ENTRY_TTL, EcKvWriteMode::Add)
                 .await
             {
-                Ok(()) => return Ok((ec_id, entry)),
+                Ok(entry) => return Ok((ec_id, entry)),
                 Err(report) if matches!(report.current_context(), KvWriteError::AlreadyExists) => {
                     log::warn!(
                         "Generated EC ID collision on attempt {attempt}/{MAX_CREATE_ATTEMPTS}"
@@ -681,8 +678,9 @@ impl KvIdentityGraph {
             } => EcKvWriteMode::IfGenerationMatch(*generation),
             _ => EcKvWriteMode::Add,
         };
-        self.write_row(ec_id, &entry, ENTRY_TTL, mode)
+        self.write_row(ec_id, entry, ENTRY_TTL, mode)
             .await
+            .map(|_| ())
             .map_err(|report| match report.current_context() {
                 KvWriteError::Conflict | KvWriteError::AlreadyExists => {
                     AfterResponseRejection::Conflict
@@ -728,33 +726,34 @@ impl KvIdentityGraph {
         };
         self.write_row(
             ec_id,
-            &entry,
+            entry,
             ENTRY_TTL,
             EcKvWriteMode::IfGenerationMatch(expected.get()),
         )
-        .await?;
-        Ok(Some(entry))
+        .await
+        .map(Some)
     }
 
-    /// Serializes `entry` and writes it with `mode`, mapping a failed
-    /// precondition to [`KvWriteError::AlreadyExists`] for a create and
+    /// Applies the provider policy, writes the sanitized row with `mode`,
+    /// and returns that same row. Maps a failed precondition to
+    /// [`KvWriteError::AlreadyExists`] for a create and
     /// [`KvWriteError::Conflict`] otherwise.
     async fn write_row(
         &self,
         ec_id: &str,
-        entry: &KvEntry,
+        mut entry: KvEntry,
         ttl: Duration,
         mode: EcKvWriteMode,
-    ) -> Result<(), Report<KvWriteError>> {
-        let (body, metadata) = self
-            .serialize_configured_entry(entry)
-            .change_context(KvWriteError::Store)?;
+    ) -> Result<KvEntry, Report<KvWriteError>> {
+        self.apply_provider_policy(&mut entry);
+        let (body, metadata) =
+            Self::serialize_entry(&entry, self.store_name()).change_context(KvWriteError::Store)?;
         let outcome = self
             .write_entry(ec_id, &body, &metadata, ttl, mode)
             .await
             .change_context(KvWriteError::Store)?;
         match outcome {
-            EcKvWriteOutcome::Written => Ok(()),
+            EcKvWriteOutcome::Written => Ok(entry),
             EcKvWriteOutcome::PreconditionFailed => Err(Report::new(match mode {
                 EcKvWriteMode::Add => KvWriteError::AlreadyExists,
                 _ => KvWriteError::Conflict,
@@ -909,11 +908,9 @@ impl KvIdentityGraph {
                 )));
             }
 
-            if entry
-                .ids
-                .get(partner_id)
-                .is_some_and(|existing| existing.uid == uid)
-            {
+            if entry.ids.get(partner_id).is_some_and(|existing| {
+                existing.matches_live_uid(uid, checked_current_timestamp().map(UnixSeconds::new))
+            }) {
                 return Ok(());
             }
 
@@ -959,8 +956,8 @@ impl KvIdentityGraph {
     /// entries for missing keys. Used by the S2S batch sync endpoint where
     /// the KV entry must have been created by the organic EC flow.
     ///
-    /// Returns [`UpsertResult::Unchanged`] when the existing UID already
-    /// matches the incoming UID, skipping the write.
+    /// Returns [`UpsertResult::Unchanged`] when the existing UID matches
+    /// the incoming UID and is still live, skipping the write.
     ///
     /// # Errors
     ///
@@ -982,11 +979,9 @@ impl KvIdentityGraph {
                 return Ok(UpsertResult::ConsentWithdrawn);
             }
 
-            if entry
-                .ids
-                .get(partner_id)
-                .is_some_and(|existing| existing.uid == uid)
-            {
+            if entry.ids.get(partner_id).is_some_and(|existing| {
+                existing.matches_live_uid(uid, checked_current_timestamp().map(UnixSeconds::new))
+            }) {
                 return Ok(UpsertResult::Unchanged);
             }
 
@@ -2514,6 +2509,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn general_partner_upsert_replaces_an_expired_matching_uid() {
+        // Arrange
+        let graph = KvIdentityGraph::in_memory("expired-upsert");
+        let ec_id = snapshot_ec_id();
+        let source = "ids.example.com";
+        let mut row = serde_json::to_value(KvEntry::minimal(source, "matching-uid", 1000))
+            .expect("should encode row");
+        row["ids"][source]["eids"] = serde_json::json!([{"uids": [
+            {"id": "matching-uid", "atype": 1, "owner": "example-provider", "exp": 2000}
+        ]}]);
+        let row = serde_json::from_value(row).expect("should decode row");
+        graph.create(&ec_id, &row).await.expect("should seed row");
+
+        // Act
+        graph
+            .upsert_partner_id(&ec_id, source, "matching-uid")
+            .await
+            .expect("should accept upsert");
+
+        // Assert
+        let (stored, _) = graph
+            .get(&ec_id)
+            .await
+            .expect("should read")
+            .expect("should have row");
+        assert_eq!(
+            stored.ids[source],
+            crate::ec::kv_types::KvPartnerId::single("matching-uid"),
+            "should replace an expired matching UID with a live single-UID mapping"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -4334,6 +4362,45 @@ mod tests {
             !returned.ids.contains_key("ids.example.com"),
             "should prune the orphan alias in the returned row too"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn configured_page_create_retry_returns_the_same_pruned_row_it_writes() {
+        // Arrange: the first ID collides, and both candidates hold an orphan UID.
+        let graph = KvIdentityGraph::in_memory("configured-create-retry")
+            .with_registry(Arc::new(PartnerRegistry::empty()));
+        graph
+            .create("collision", &live_entry())
+            .await
+            .expect("should seed collision");
+        let permit = crate::ec::page_load::NavigationPermit::for_test()
+            .confirm(http::StatusCode::OK)
+            .expect("should allow write");
+
+        // Act
+        let (ec_id, returned) = graph
+            .commit_page_load_create(
+                permit,
+                ("collision".to_owned(), orphan_provider_row()),
+                || Some(("fresh".to_owned(), orphan_provider_row())),
+            )
+            .await
+            .expect("should commit fresh page row");
+
+        // Assert
+        assert_eq!(ec_id, "fresh", "should retry with fresh ID");
+        let raw = graph
+            .lookup_raw(&ec_id)
+            .await
+            .expect("should read")
+            .expect("should have row");
+        let persisted: KvEntry =
+            serde_json::from_slice(&raw.body).expect("should decode persisted row");
+        assert_eq!(
+            returned, persisted,
+            "should return the same sanitized row written to storage"
+        );
+        assert!(returned.ids.is_empty(), "should prune unconfigured UID");
     }
 
     #[tokio::test(flavor = "current_thread")]
