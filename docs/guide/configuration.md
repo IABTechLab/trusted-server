@@ -1154,17 +1154,23 @@ until the reader's next page navigation that reads the identity row rebuilds
 the mirror without them. Other responses, such as `/auction`, leave it as it
 is unless consent, a vendor refusal or an opt-out expires it.
 
-A partner's pull sync owns its source while the `[[ec.partners]]` entry keeps a
-`pull_sync_url`, even with `pull_sync_enabled = false`: turning pull sync off
-behaves like disabling a provider, and the source keeps its 365-day stable
-lifetime, so what pull sync already stored is kept for it. Removing the URL or the partner withholds
-the UIDs pull sync stored and prunes them on the next write. Every provider UID
-expires. One whose provider states no expiry, such as a pulled UID, is kept for
-its source's UID lifetime, or 30 days without one, and then looked up again. A
-provider UID that an older build stored without an expiry expires at its row's
-creation time plus that lifetime; reading the row again never extends it. With
-pull sync turned off, a pull-sync source without `uid_lifetime_days` is no
-longer stable, so such a UID gets the 30-day bound.
+A partner's generated pull-sync owner stays configured while the
+`[[ec.partners]]` entry keeps a `pull_sync_url`, even with
+`pull_sync_enabled = false`. Turning pull sync off
+keeps the 365-day stable default while the URL remains and no enabled identity
+provider owns the source. An explicit `uid_lifetime_days` takes precedence.
+Removing the URL or the partner withholds the UIDs pull sync stored and prunes
+them on the next write. The generated pull-sync owner ID includes the configured
+spelling of `source_domain`. Changing only its capitalization or trailing dot
+counts as an owner rename, so previously pulled UIDs are withheld and pruned
+even when the normalized source and URL are the same.
+
+Every provider UID expires. One whose provider states no expiry, such as a
+pulled UID, is kept for its source's UID lifetime, or 30 days without one, and
+then looked up again. A provider UID that an older build stored without an
+expiry expires at its row's creation time plus that lifetime; reading the row
+again never extends it. A legacy pulled UID refiled between SharedID aliases
+uses the lifetime of the partner that pulled it.
 
 Identity providers run through the shared application on Fastly and Axum.
 `ts config validate`, `push` and `diff` build every enabled provider and reject

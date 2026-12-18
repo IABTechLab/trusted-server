@@ -17,7 +17,7 @@ use super::eid_types::{
     AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MAX_EXPIRY_SECS, MatchMethod, ProviderId,
     RawJson, UidValue, UnixSeconds, optional_exp,
 };
-use super::registry::{PartnerConfig, PartnerRegistry};
+use super::registry::{PULL_SYNC_PROVIDER_ID_PREFIX, PartnerConfig, PartnerRegistry};
 use crate::consent::ConsentContext;
 use crate::geo::GeoInfo;
 
@@ -248,9 +248,10 @@ impl KvPartnerId {
     /// resyncs `uid`. An owned UID stored with no expiry, which only a build
     /// from before every provider UID had one wrote, expires at `created`
     /// plus the source's lifetime, or [`MAX_EXPIRY_SECS`] without one: the
-    /// bound validation gives a new UID with no stated expiry. `created`
-    /// never moves, so applying the policy again never extends it. Ownerless
-    /// UIDs are kept as they are.
+    /// bound validation gives a new UID with no stated expiry. Legacy pulled
+    /// UIDs use the pulling partner's lifetime even after `SharedID` refiling.
+    /// `created` never moves, so applying the policy again never extends it.
+    /// Ownerless UIDs are kept as they are.
     pub(crate) fn apply_provider_policy(
         &mut self,
         source: &str,
@@ -258,14 +259,17 @@ impl KvPartnerId {
         created: UnixSeconds,
     ) {
         self.retain_uids(|uid| registry.uid_owner_configured(source, uid));
-        let lifetime = registry
-            .find_by_source_domain(source)
-            .and_then(PartnerConfig::uid_lifetime)
-            .map_or(MAX_EXPIRY_SECS, |lifetime| lifetime.as_secs());
-        let bound = Expiry::At(created.saturating_add_secs(lifetime));
         for uid in self.eids.iter_mut().flat_map(|eid| eid.uids.iter_mut()) {
-            if uid.owner.is_some() && uid.expiry.is_never() {
-                uid.expiry = bound;
+            if let Some(owner) = uid.owner().filter(|_| uid.expiry.is_never()) {
+                let lifetime_source = owner
+                    .as_str()
+                    .strip_prefix(PULL_SYNC_PROVIDER_ID_PREFIX)
+                    .unwrap_or(source);
+                let lifetime = registry
+                    .find_by_source_domain(lifetime_source)
+                    .and_then(PartnerConfig::uid_lifetime)
+                    .map_or(MAX_EXPIRY_SECS, |lifetime| lifetime.as_secs());
+                uid.expiry = Expiry::At(created.saturating_add_secs(lifetime));
             }
         }
     }
@@ -315,6 +319,19 @@ impl KvPartnerId {
             .iter()
             .flat_map(KvEid::uids)
             .any(|uid| uid.is_live(now))
+    }
+
+    /// Whether the primary UID matches the submitted value and is still live.
+    /// A provider record whose expiry cannot be checked is not a live match.
+    pub(crate) fn matches_live_uid(&self, value: &str, now: Option<UnixSeconds>) -> bool {
+        self.uid == value
+            && (self.eids.is_empty()
+                || now.is_some_and(|now| {
+                    self.eids
+                        .iter()
+                        .flat_map(KvEid::uids)
+                        .any(|uid| uid.id().as_str() == value && uid.is_live(now))
+                }))
     }
 
     /// Drops expired UIDs and empty entries, then resyncs `uid`.

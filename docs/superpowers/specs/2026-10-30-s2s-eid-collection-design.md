@@ -1352,6 +1352,8 @@ unaffected.
 > its source's UID lifetime, or 30 days without one. An owned UID that an older
 > build stored without `exp` expires at the row's `created` plus the same
 > lifetime; `created` never moves, so reading the row again never extends it.
+> A legacy pulled UID refiled between SharedID aliases uses the lifetime of
+> its recorded pulling partner.
 
 A stored UID's recorded owner must remain configured for its source, and that
 owner's vendor consent must allow egress, in addition to the source's aggregate
@@ -1360,7 +1362,9 @@ vendor gates (§8.6). A partner's generated pull-sync provider,
 for the partner's source while the partner keeps a `pull_sync_url`, whether or
 not `pull_sync_enabled` is set, so turning pull sync off behaves like disabling
 a provider. Its UIDs are withheld and pruned once the partner or its URL is
-removed. Disabled owners retain their gate;
+removed. Spelling-only edits to `source_domain` (capitalization or a trailing
+dot) also rename the generated owner, even when the normalized source remains
+the same. Disabled owners retain their gate;
 duplicate disabled IDs retain every applicable vendor gate. Removed or renamed
 owners are withheld immediately and pruned on the next successful row write,
 including batch and cluster-cache writes. Scheduling,

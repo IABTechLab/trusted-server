@@ -154,36 +154,15 @@ struct ConfiguredOwner {
 }
 
 impl ConfiguredProviders {
-    /// Builds the owners of `ec`: its identity providers, and the
-    /// generated pull-sync provider of every partner with a
-    /// `pull_sync_url`.
-    ///
-    /// A pull-sync owner stays configured while pull sync is turned off, as
-    /// a disabled provider does, so its stored UIDs are withheld and pruned
-    /// only once the partner or its URL is removed. Its ID keeps the
-    /// partner's configured spelling, which pull sync writes, while its
-    /// source is normalized like a row key.
-    fn for_ec(ec: &Ec) -> Self {
-        let mut configured = Self::default();
+    /// Adds the configured identity providers, including disabled instances.
+    fn register_identity_providers(&mut self, ec: &Ec) {
         for provider in &ec.identity_providers {
-            configured.insert(
+            self.insert(
                 ProviderId::new(&provider.id),
                 provider.sources.iter().map(String::as_str),
                 provider.tcf_vendor_id,
             );
         }
-        for partner in ec
-            .partners
-            .iter()
-            .filter(|partner| partner.pull_sync_url.is_some())
-        {
-            configured.insert(
-                ProviderId::new(&pull_sync_provider_id(&partner.source_domain)),
-                [partner.source_domain.as_str()],
-                None,
-            );
-        }
-        configured
     }
 
     fn insert<'s>(
@@ -390,6 +369,7 @@ impl PartnerRegistry {
         let mut by_source_domain = HashMap::with_capacity(partners.len());
         let mut by_api_key_hash = HashMap::with_capacity(partners.len());
         let mut order = Vec::with_capacity(partners.len());
+        let mut providers = ConfiguredProviders::default();
 
         for partner in partners {
             let normalized_source = normalize_partner_source_domain(&partner.source_domain)
@@ -445,6 +425,15 @@ impl PartnerRegistry {
             if let Some(api_key_hash) = api_key_hash {
                 by_api_key_hash.insert(api_key_hash, normalized_source.clone());
             }
+            // A disabled pull-sync owner stays configured while its URL remains.
+            // Its ID retains the configured spelling used by the provider.
+            if config.pull_sync_url.is_some() {
+                providers.insert(
+                    ProviderId::new(&pull_sync_provider_id(&partner.source_domain)),
+                    [normalized_source.as_str()],
+                    None,
+                );
+            }
             order.push(normalized_source.clone());
             by_source_domain.insert(normalized_source, config);
         }
@@ -453,7 +442,7 @@ impl PartnerRegistry {
             by_source_domain,
             by_api_key_hash,
             order,
-            providers: ConfiguredProviders::default(),
+            providers,
         })
     }
 
@@ -469,7 +458,7 @@ impl PartnerRegistry {
     /// Returns the same errors as [`Self::from_config`].
     pub fn from_ec(ec: &Ec) -> Result<Self, Report<TrustedServerError>> {
         let mut registry = Self::from_config(&ec.partners)?;
-        registry.providers = ConfiguredProviders::for_ec(ec);
+        registry.providers.register_identity_providers(ec);
         registry.keep_default_vendor_gates();
         Ok(registry)
     }
@@ -596,8 +585,8 @@ impl PartnerRegistry {
         self.get(domain)
     }
 
-    /// Marks `source` as owned by an enabled identity provider, recording the
-    /// provider's TCF vendor ID, if any.
+    /// Marks `source` as owned by an enabled identity provider, registering
+    /// the owner for stored UIDs and recording its TCF vendor ID, if any.
     ///
     /// Returns `false` when the source has no `[[ec.partners]]` entry.
     ///
@@ -636,6 +625,14 @@ impl PartnerRegistry {
         };
         match self.by_source_domain.get_mut(&normalized) {
             Some(partner) => {
+                // Full EC construction already registered this owner's exact
+                // source and vendor. Manual registration must do so as well.
+                if !self.providers.claiming(&owner, &normalized).any(|policy| {
+                    policy.sources.contains(&normalized) && policy.vendor == tcf_vendor_id
+                }) {
+                    self.providers
+                        .insert(owner.clone(), [normalized.as_str()], tcf_vendor_id);
+                }
                 partner.owner_provider_id = Some(owner);
                 partner.owner_tcf_vendor_ids.extend(tcf_vendor_id);
                 true
@@ -1375,6 +1372,37 @@ mod tests {
                 .uid_lifetime(),
             None,
             "should not treat a provider-owned pull-sync source as stable"
+        );
+    }
+
+    #[test]
+    fn manually_marked_provider_owner_can_serve_its_stored_uid() {
+        // Arrange
+        let source = "ids.example.com";
+        let partner = make_partner(source, &valid_api_token("example-partner"));
+        let mut registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
+        let owner = ProviderId::new("example-provider");
+        let uid = serde_json::from_value::<KvUid>(serde_json::json!({
+            "id": "provider-uid", "atype": 1, "owner": "example-provider", "exp": 5000
+        }))
+        .expect("should decode UID");
+
+        // Act
+        let marked = registry.mark_provider_owned(source, owner, None);
+
+        // Assert
+        assert!(marked, "should mark registered source");
+        assert!(
+            registry.is_provider_owned(source),
+            "should block browser ingest"
+        );
+        assert!(
+            registry.uid_owner_configured(source, &uid),
+            "should retain the marked owner's UID"
+        );
+        assert!(
+            registry.uid_allowed(source, &uid, &ConsentContext::default()),
+            "should permit egress with the recorded owner"
         );
     }
 
