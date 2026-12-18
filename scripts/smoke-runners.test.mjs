@@ -63,8 +63,8 @@ if [ "$1 $2 $3" = 'config init --app-config' ]; then
   exit 0
 fi
 if [ "$1 $2" = 'config push' ]; then
-  case "$(readlink "$PWD/cloudflare/build")" in /*) ;; *) exit 43 ;; esac
-  grep -q synthetic-bundle-marker "$PWD/cloudflare/build/index.js" || exit 44
+  case "$(readlink "$PWD/crates/trusted-server-adapter-cloudflare/build")" in /*) ;; *) exit 43 ;; esac
+  grep -q synthetic-bundle-marker "$PWD/crates/trusted-server-adapter-cloudflare/build/index.js" || exit 44
   printf witnessed > "$WITNESS"
   exit 42
 fi
