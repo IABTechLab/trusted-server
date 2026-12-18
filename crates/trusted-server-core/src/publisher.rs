@@ -5603,9 +5603,12 @@ pub async fn handle_publisher_request(
     if !range_associated_html_bypass
         && (is_html_content_type(&origin_content_type) || is_not_modified)
     {
-        // A GPC-honored document carries a reader-specific value; a shared cache must
-        // not serve it to a reader whose signal was not honored.
-        if should_run_ad_stack || assembled_response_must_be_private || gpc_honored {
+        // A GPC-honored HTML document carries a reader-specific value; a shared cache
+        // must not serve it to a reader whose signal was not honored. The decision holds
+        // for every request this reader makes, so an image's or script's 304 carries no
+        // value and keeps the origin's caching policy and validators.
+        let gpc_honored_html = gpc_honored && is_html_content_type(&origin_content_type);
+        if should_run_ad_stack || assembled_response_must_be_private || gpc_honored_html {
             enforce_synthesized_html_cache_privacy(&mut response);
         } else if is_server_side_ad_eligible_navigation(
             is_get,
@@ -12748,6 +12751,66 @@ mod tests {
                     expect_private,
                     "should make the document private exactly when it carries the decision \
                      (gpc={gpc}): {cache_control}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_readers_asset_revalidation_keeps_the_origin_cache_policy() {
+            let settings = Arc::new(settings_with_mode("inline"));
+            for gpc in [false, true] {
+                let stub = PublisherUpstream::new();
+                let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                stub.queue_origin(
+                    304,
+                    Vec::new(),
+                    vec![
+                        ("cache-control", "public, max-age=600"),
+                        ("etag", "\"logo-v1\""),
+                    ],
+                );
+                let request = HttpRequest::builder()
+                    .method(Method::GET)
+                    .uri("https://ts.example.com/images/logo.png")
+                    .header(header::HOST, "ts.example.com")
+                    .header("sec-fetch-dest", "image")
+                    .header(header::IF_NONE_MATCH, "\"logo-v1\"")
+                    .body(EdgeBody::empty())
+                    .expect("should build an image revalidation");
+                let (response, _) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    request,
+                    gpc_reader(
+                        crate::consent::jurisdiction::Jurisdiction::UsState("CA".to_owned()),
+                        gpc,
+                    ),
+                    Finalizer::Buffered,
+                )
+                .await;
+                assert!(
+                    stub.origin_requests()
+                        .first()
+                        .is_some_and(|request| request.headers.contains_key(header::IF_NONE_MATCH)),
+                    "should forward the asset's validator to the origin (gpc={gpc})"
+                );
+                assert_eq!(
+                    response.status(),
+                    StatusCode::NOT_MODIFIED,
+                    "should pass the origin's 304 through (gpc={gpc})"
+                );
+                assert_eq!(
+                    cache_control(&response),
+                    "public, max-age=600",
+                    "should keep the asset's caching policy (gpc={gpc})"
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::ETAG)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("\"logo-v1\""),
+                    "should keep the asset's validator (gpc={gpc})"
                 );
             }
         }
