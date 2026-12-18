@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 describe('render', () => {
-  beforeEach(async () => {
-    await vi.resetModules();
+  beforeEach(() => {
+    vi.resetModules();
     document.body.innerHTML = '';
   });
 
@@ -39,119 +39,65 @@ describe('render', () => {
     expect(sandbox).not.toContain('allow-same-origin');
   });
 
-  it('preserves dollar sequences when building the creative document', async () => {
+  it('stamps an immutable origin before the creative without changing its markup', async () => {
     const { buildCreativeDocument } = await import('../../src/core/render');
-    const creativeHtml = "<div>$& $$ $1 $` $'</div>";
-    const documentHtml = buildCreativeDocument(creativeHtml);
-
-    expect(documentHtml).toContain(creativeHtml);
-  });
-
-  it('stamps the first-party origin ahead of the creative markup', async () => {
-    // The srcdoc document has an opaque origin and an about:srcdoc location, so
-    // the parent stamps its own origin before any bidder markup can install a
-    // <base>. This pins legacy relative click resolution and the endpoint
-    // fallback, not the higher-priority currentScript endpoint origin.
-    const { buildCreativeDocument } = await import('../../src/core/render');
-    const creativeHtml = '<div>creative</div>';
-    const documentHtml = buildCreativeDocument(creativeHtml);
-
+    const creative = '<div id="creative">$& $$ $1 $` $\'</div>';
+    const documentHtml = buildCreativeDocument(creative);
+    expect(documentHtml).toContain(creative);
     expect(documentHtml).toContain(`value: '${location.origin}'`);
-    expect(documentHtml.indexOf('__tsCreativeOrigin')).toBeLessThan(
-      documentHtml.indexOf(creativeHtml)
-    );
-  });
 
-  it('defines the stamped origin so creative script cannot overwrite it', async () => {
-    // Creative markup can carry its own <head> script, whose content executes
-    // before the runtime injected at the top of <body>. The stamp stays fixed,
-    // but does not prevent that script from shadowing document.currentScript
-    // and choosing the runtime's higher-priority endpoint origin.
-    const { buildCreativeDocument } = await import('../../src/core/render');
-    const documentHtml = buildCreativeDocument('<div>creative</div>');
-
-    expect(documentHtml).toContain("Object.defineProperty(window, '__tsCreativeOrigin'");
-    expect(documentHtml).toContain('writable: false');
-    expect(documentHtml).toContain('configurable: false');
-
-    // Execute the stamp exactly as the browser would, then try to overwrite it.
-    // Parse rather than regex out the script: tag-matching patterns miss case
-    // and attribute variations, and the DOM is what the browser actually uses.
     const parsed = new DOMParser().parseFromString(documentHtml, 'text/html');
-    const stamp = parsed.querySelector('head script')?.textContent;
-    expect(stamp, 'document should carry the stamping script').toBeTruthy();
+    const stamp = parsed.querySelector('head script');
+    expect(stamp?.textContent, 'document should carry the stamping script').toBeTruthy();
+    const inserted = parsed.getElementById('creative')!;
+    expect(
+      stamp!.compareDocumentPosition(inserted) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+
     const host: Record<string, unknown> = {};
-    new Function('window', stamp as string)(host);
+    new Function('window', stamp!.textContent!)(host);
+    expect(Object.getOwnPropertyDescriptor(host, '__tsCreativeOrigin')).toMatchObject({
+      value: location.origin,
+      writable: false,
+      configurable: false,
+    });
+    expect(Reflect.set(host, '__tsCreativeOrigin', 'https://other.example.com')).toBe(false);
     expect(host.__tsCreativeOrigin).toBe(location.origin);
-    try {
-      host.__tsCreativeOrigin = 'https://attacker.example';
-    } catch {
-      // strict-mode assignment throws; either way the value must not change
-    }
-    expect(host.__tsCreativeOrigin).toBe(location.origin);
   });
 
-  it('accepts safe static markup during sanitization', async () => {
+  it('accepts safe static markup and keeps inline styles and URI attributes', async () => {
     const { sanitizeCreativeHtml } = await import('../../src/core/render');
-    const sanitization = sanitizeCreativeHtml(
-      '<div><a href="mailto:test@example.com">Contact</a><img src="https://example.com/ad.png" alt="ad creative"></div>'
-    );
+    const markup =
+      '<div style="color: red"><a href="mailto:test@example.com">Contact</a><img src="https://example.com/ad.png" alt="ad creative"></div>';
+    const sanitization = sanitizeCreativeHtml(markup);
+    expect(sanitization).toMatchObject({
+      kind: 'accepted',
+      sanitizedHtml: markup,
+      removedCount: 0,
+    });
+    if (sanitization.kind !== 'accepted') throw new Error('should accept static creative markup');
 
-    expect(sanitization.kind).toBe('accepted');
-    if (sanitization.kind !== 'accepted') {
-      throw new Error('should accept safe static creative HTML');
-    }
-
-    expect(sanitization.sanitizedHtml).toContain('<img');
-    expect(sanitization.sanitizedHtml).toContain('mailto:test@example.com');
-    expect(sanitization.removedCount).toBe(0);
+    const parsed = new DOMParser().parseFromString(sanitization.sanitizedHtml, 'text/html');
+    expect(parsed.querySelector('div')?.getAttribute('style')).toBe('color: red');
+    expect(parsed.querySelector('a')?.getAttribute('href')).toBe('mailto:test@example.com');
+    expect(parsed.querySelector('img')?.getAttribute('src')).toBe('https://example.com/ad.png');
   });
 
-  it('accepts safe inline styles during sanitization', async () => {
+  it('rejects malformed and blank creative HTML with distinct reasons', async () => {
     const { sanitizeCreativeHtml } = await import('../../src/core/render');
-    const sanitization = sanitizeCreativeHtml('<div style="color: red">styled creative</div>');
-
-    expect(sanitization.kind).toBe('accepted');
-    if (sanitization.kind !== 'accepted') {
-      throw new Error('should accept safe inline styles');
-    }
-
-    expect(sanitization.sanitizedHtml).toContain('style=');
-    expect(sanitization.removedCount).toBe(0);
-  });
-
-  it('accepts server-sanitized creative HTML (content-based checks are server-side)', async () => {
-    const { sanitizeCreativeHtml } = await import('../../src/core/render');
-    // The server strips dangerous markup before adm reaches the client.
-    // The client only validates type and emptiness — content passes through.
-    const sanitization = sanitizeCreativeHtml(
-      '<div><img src="https://cdn.example.com/ad.png" alt="ad"></div>'
-    );
-
-    expect(sanitization.kind).toBe('accepted');
-  });
-
-  it('rejects malformed non-string creative HTML', async () => {
-    const { sanitizeCreativeHtml } = await import('../../src/core/render');
-    const sanitization = sanitizeCreativeHtml({ html: '<div>bad</div>' });
-
-    expect(sanitization).toEqual(
-      expect.objectContaining({
+    const cases = [
+      {
+        name: 'non-string markup',
+        input: { html: '<div>bad</div>' },
+        reason: 'invalid-creative-html',
+      },
+      { name: 'whitespace', input: '   ', reason: 'empty-after-sanitize' },
+    ];
+    for (const { name, input, reason } of cases) {
+      expect(sanitizeCreativeHtml(input), name).toMatchObject({
         kind: 'rejected',
-        rejectionReason: 'invalid-creative-html',
-      })
-    );
-  });
-
-  it('rejects creatives that sanitize to empty markup', async () => {
-    const { sanitizeCreativeHtml } = await import('../../src/core/render');
-    const sanitization = sanitizeCreativeHtml('   ');
-
-    expect(sanitization).toEqual(
-      expect.objectContaining({
-        kind: 'rejected',
-        rejectionReason: 'empty-after-sanitize',
-      })
-    );
+        rejectionReason: reason,
+      });
+    }
   });
 });

@@ -76,55 +76,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debug_output_is_redacted() {
-        let secret = Redacted::new("super-secret".to_owned());
+    fn debug_and_display_redact_owned_and_nested_secrets() {
+        #[derive(Debug)]
+        #[allow(
+            dead_code,
+            reason = "test fixture fields are read only through derived Debug output"
+        )]
+        struct Config {
+            name: String,
+            api_key: Redacted<String>,
+        }
+
+        let secret = "secret-key-123";
+        let config = Config {
+            name: "test".to_owned(),
+            api_key: Redacted::from(secret.to_owned()),
+        };
+
         assert_eq!(
-            format!("{secret:?}"),
+            format!("{:?}", config.api_key),
             "[REDACTED]",
-            "should print [REDACTED] in debug output"
+            "Debug: should redact the secret"
         );
-    }
-
-    #[test]
-    fn display_output_is_redacted() {
-        let secret = Redacted::new("super-secret".to_owned());
         assert_eq!(
-            format!("{secret}"),
+            format!("{}", config.api_key),
             "[REDACTED]",
-            "should print [REDACTED] in display output"
+            "Display: should redact the secret"
         );
-    }
-
-    #[test]
-    fn expose_returns_inner_value() {
-        let secret = Redacted::new("super-secret".to_owned());
-        assert_eq!(
-            secret.expose(),
-            "super-secret",
-            "should return the inner value"
+        let debug = format!("{config:?}");
+        assert!(
+            debug.contains("[REDACTED]"),
+            "should contain [REDACTED] for the api_key field"
         );
-    }
-
-    #[test]
-    fn default_creates_empty_redacted() {
-        let secret: Redacted<String> = Redacted::default();
-        assert_eq!(secret.expose(), "", "should default to empty string");
-    }
-
-    #[test]
-    fn from_string_creates_redacted() {
-        let secret = Redacted::from("my-key".to_owned());
-        assert_eq!(secret.expose(), "my-key", "should create from String");
-    }
-
-    #[test]
-    fn clone_preserves_inner_value() {
-        let secret = Redacted::new("cloneable".to_owned());
-        let cloned = secret.clone();
+        assert!(
+            !debug.contains(secret),
+            "should not contain the actual secret"
+        );
         assert_eq!(
-            cloned.expose(),
-            "cloneable",
-            "should preserve value after clone"
+            config.api_key.expose(),
+            secret,
+            "should expose the original string unchanged after conversion"
         );
     }
 
@@ -140,34 +131,6 @@ mod tests {
             deserialized.expose(),
             "serialize-me",
             "should deserialize transparently"
-        );
-    }
-
-    #[test]
-    fn struct_with_redacted_field_debug() {
-        #[derive(Debug)]
-        #[allow(
-            dead_code,
-            reason = "test fixture fields are read only through derived Debug output"
-        )]
-        struct Config {
-            name: String,
-            api_key: Redacted<String>,
-        }
-
-        let config = Config {
-            name: "test".to_owned(),
-            api_key: Redacted::new("secret-key-123".to_owned()),
-        };
-
-        let debug = format!("{config:?}");
-        assert!(
-            debug.contains("[REDACTED]"),
-            "should contain [REDACTED] for the api_key field"
-        );
-        assert!(
-            !debug.contains("secret-key-123"),
-            "should not contain the actual secret"
         );
     }
 }

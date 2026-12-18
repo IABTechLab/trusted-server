@@ -300,7 +300,6 @@ mod tests {
     use edgezero_core::body::Body;
     use edgezero_core::http::{StatusCode, header};
     use edgezero_core::router::RouterService;
-    use futures::executor::block_on;
     use serde_json::json;
 
     use super::*;
@@ -330,42 +329,47 @@ mod tests {
         app.mount(RouterService::builder()).build()
     }
 
-    fn get(router: &RouterService, path: &str) -> Response {
+    async fn get(router: &RouterService, path: &str) -> Response {
         let request = http::Request::builder()
             .method(Method::GET)
             .uri(path)
             .body(Body::empty())
             .expect("should build request");
-        block_on(router.oneshot(request)).expect("should dispatch request")
+        router
+            .oneshot(request)
+            .await
+            .expect("should dispatch request")
     }
 
-    #[test]
-    fn mounted_admin_ec_lookup_reads_the_record_store() {
-        let router = router_for(store_platform());
-
-        let response = get(&router, &format!("/_ts/admin/ec/{MISSING_EC_ID}"));
-
-        assert_eq!(
-            response.status(),
-            StatusCode::NOT_FOUND,
-            "should look the EC up in the record store"
-        );
-    }
-
-    #[test]
-    fn mounted_admin_ec_lookup_without_store_answers_not_implemented() {
-        let router = router_for(IdentityPlatform::default());
-
-        for path in [
-            "/_ts/admin/ec".to_owned(),
-            format!("/_ts/admin/ec/{MISSING_EC_ID}"),
+    #[tokio::test]
+    async fn mounted_admin_ec_lookup_checks_the_supplied_store() {
+        let path = format!("/_ts/admin/ec/{MISSING_EC_ID}");
+        for (case, platform, path, expected) in [
+            (
+                "missing row with store",
+                store_platform(),
+                path.as_str(),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                "bare path without store",
+                IdentityPlatform::default(),
+                "/_ts/admin/ec",
+                StatusCode::NOT_IMPLEMENTED,
+            ),
+            (
+                "ID path without store",
+                IdentityPlatform::default(),
+                path.as_str(),
+                StatusCode::NOT_IMPLEMENTED,
+            ),
         ] {
-            let response = get(&router, &path);
-
+            let router = router_for(platform);
+            let response = get(&router, path).await;
             assert_eq!(
                 response.status(),
-                StatusCode::NOT_IMPLEMENTED,
-                "should answer 501 for {path} without a record store"
+                expected,
+                "{case}: should report the lookup outcome"
             );
         }
     }
@@ -409,8 +413,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mounted_admin_routes_fail_closed_when_diagnostics_preparation_fails() {
+    #[tokio::test]
+    async fn mounted_admin_routes_fail_closed_when_diagnostics_preparation_fails() {
         let mut settings = create_test_settings();
         settings
             .integrations
@@ -428,7 +432,7 @@ mod tests {
             "/_ts/admin/ec".to_owned(),
             format!("/_ts/admin/ec/{MISSING_EC_ID}"),
         ] {
-            let response = get(&router, &path);
+            let response = get(&router, &path).await;
 
             assert_eq!(
                 response.status(),
@@ -438,11 +442,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn mounted_admin_eids_lookup_answers_locally() {
+    #[tokio::test]
+    async fn mounted_admin_eids_lookup_answers_locally() {
         let router = router_for(IdentityPlatform::default());
 
-        let response = get(&router, "/_ts/admin/eids");
+        let response = get(&router, "/_ts/admin/eids").await;
 
         assert_eq!(
             response.status(),
@@ -452,24 +456,21 @@ mod tests {
     }
 
     #[test]
-    fn build_rejects_unknown_consent_hash_format() {
-        let mut settings = create_test_settings();
-        settings
-            .integrations
-            .insert_config("prebid", &json!({"consent_hash_format": "unknown"}))
-            .expect("should insert the invalid Prebid configuration");
-
-        assert!(
-            IdentityApp::build(Arc::new(settings), IdentityPlatform::default()).is_err(),
-            "should fail startup instead of falling back to legacy hashing"
-        );
-    }
-
-    #[test]
-    fn build_selects_consent_hash_format_only_for_enabled_prebid() {
-        for (enabled, expected) in [
-            (true, PrebidConsentHashFormat::WithAddtlConsent),
-            (false, PrebidConsentHashFormat::Legacy),
+    fn build_validates_consent_hash_format_and_uses_it_only_for_enabled_prebid() {
+        for (case, enabled, format, expected) in [
+            (
+                "enabled",
+                true,
+                "with-addtl-consent",
+                Some(PrebidConsentHashFormat::WithAddtlConsent),
+            ),
+            (
+                "disabled",
+                false,
+                "with-addtl-consent",
+                Some(PrebidConsentHashFormat::Legacy),
+            ),
+            ("unknown format", true, "unknown", None),
         ] {
             let mut settings = create_test_settings();
             settings
@@ -478,18 +479,24 @@ mod tests {
                     "prebid",
                     &json!({
                         "enabled": enabled,
-                        "consent_hash_format": "with-addtl-consent",
+                        "consent_hash_format": format,
                     }),
                 )
-                .expect("should configure the consent hash format");
+                .expect("should configure consent hash format");
 
-            let app = IdentityApp::build(Arc::new(settings), IdentityPlatform::default())
-                .expect("should build the identity app");
-
-            assert_eq!(
-                app.consent_hash_format, expected,
-                "should preserve disabled integration semantics"
-            );
+            let result = IdentityApp::build(Arc::new(settings), IdentityPlatform::default());
+            if let Some(expected) = expected {
+                let app = result.expect("should build the identity app");
+                assert_eq!(
+                    app.consent_hash_format, expected,
+                    "{case}: should use the expected hash format"
+                );
+            } else {
+                assert!(
+                    result.is_err(),
+                    "{case}: should fail startup rather than fall back to legacy hashing"
+                );
+            }
         }
     }
 
@@ -525,64 +532,66 @@ mod tests {
     }
 
     #[test]
-    fn build_without_platform_services_has_no_store_and_no_limit() {
+    fn build_requires_a_limiter_when_a_record_store_is_supplied() {
         let settings = Arc::new(create_test_settings());
-
-        let app = IdentityApp::build(settings, IdentityPlatform::default())
-            .expect("should build the identity app");
-
-        assert!(
-            app.identity_graph().is_none(),
-            "should have no identity graph without a record store"
-        );
-        assert!(
-            !app.rate_limiter()
-                .exceeded("partner", 1)
-                .expect("should check the rate limit"),
-            "should apply no rate limit without a limiter"
-        );
-    }
-
-    #[test]
-    fn build_keeps_the_supplied_record_store() {
-        let settings = Arc::new(create_test_settings());
-        let app =
-            IdentityApp::build(settings, store_platform()).expect("should build the identity app");
-
-        let graph = app.identity_graph();
-
-        assert_eq!(
-            graph.as_ref().map(KvIdentityGraph::store_name),
-            Some("ec_store"),
-            "should keep the supplied record store"
-        );
-    }
-
-    #[test]
-    fn build_refuses_a_record_store_without_a_rate_limiter() {
-        let settings = Arc::new(create_test_settings());
-        let platform = IdentityPlatform {
-            record_store: Some(Arc::new(InMemoryEcKv::new("ec_store"))),
+        let store_without_limiter = IdentityPlatform {
             rate_limiter: None,
-            providers: None,
+            ..store_platform()
         };
 
-        let result = IdentityApp::build(settings, platform);
-
-        let Err(report) = result else {
-            panic!("should refuse a record store without a rate limiter");
-        };
-        assert!(
-            matches!(
-                report.current_context(),
-                TrustedServerError::Configuration { .. }
+        for (case, platform, expected_store, allowed) in [
+            (
+                "no platform services",
+                IdentityPlatform::default(),
+                None,
+                true,
             ),
-            "should report a configuration error"
-        );
+            (
+                "record store and limiter",
+                store_platform(),
+                Some("ec_store"),
+                true,
+            ),
+            (
+                "record store without limiter",
+                store_without_limiter,
+                None,
+                false,
+            ),
+        ] {
+            let result = IdentityApp::build(Arc::clone(&settings), platform);
+            if allowed {
+                let app = result.expect("should build the identity app");
+                assert_eq!(
+                    app.identity_graph()
+                        .as_ref()
+                        .map(KvIdentityGraph::store_name),
+                    expected_store,
+                    "{case}: should keep only the supplied store"
+                );
+                assert!(
+                    !app.rate_limiter()
+                        .exceeded("partner", 1)
+                        .expect("should check the rate limit"),
+                    "{case}: should use the no-limit policy"
+                );
+            } else {
+                let Err(report) = result else {
+                    panic!("{case}: should not start without limiter");
+                };
+                assert!(
+                    matches!(
+                        report.current_context(),
+                        TrustedServerError::Configuration { .. }
+                    ),
+                    "{case}: should report a configuration error"
+                );
+            }
+        }
     }
 
-    #[test]
-    fn mounted_routes_share_the_supplied_store_across_requests() {
+    #[tokio::test]
+    async fn mounted_routes_share_the_supplied_store_across_requests() {
         let store: Arc<dyn EcKvStore + Send + Sync> = Arc::new(InMemoryEcKv::new("ec_store"));
         let graph = KvIdentityGraph::from_shared(Arc::clone(&store) as Arc<dyn EcKvStore>);
         let router = router_for(IdentityPlatform {
@@ -590,15 +599,22 @@ mod tests {
             rate_limiter: Some(Arc::new(NoRateLimit)),
             providers: None,
         });
-        block_on(graph.create(
-            SEEDED_EC_ID,
-            &KvEntry::minimal("partner.example", "uid-1", 1_741_824_000),
-        ))
-        .expect("should seed the supplied record store");
+        graph
+            .create(
+                SEEDED_EC_ID,
+                &KvEntry::minimal("partner.example", "uid-1", 1_741_824_000),
+            )
+            .await
+            .expect("should seed the supplied record store");
 
-        let statuses: Vec<_> = (0..2)
-            .map(|_| get(&router, &format!("/_ts/admin/ec/{SEEDED_EC_ID}")).status())
-            .collect();
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            statuses.push(
+                get(&router, &format!("/_ts/admin/ec/{SEEDED_EC_ID}"))
+                    .await
+                    .status(),
+            );
+        }
 
         assert_eq!(
             statuses,
@@ -607,8 +623,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn identity_graph_applies_the_owner_policy_of_the_supplied_registry() {
+    #[tokio::test]
+    async fn identity_graph_applies_the_owner_policy_of_the_supplied_registry() {
         // Arrange: the settings configure no provider; only the supplied
         // registry knows `example-provider`.
         let store: Arc<dyn EcKvStore + Send + Sync> = Arc::new(InMemoryEcKv::new("ec_store"));
@@ -624,11 +640,10 @@ mod tests {
             }))
             .expect("should build a mixed-owner record"),
         );
-        block_on(
-            KvIdentityGraph::from_shared(Arc::clone(&store) as Arc<dyn EcKvStore>)
-                .create(SEEDED_EC_ID, &row),
-        )
-        .expect("should seed the row");
+        KvIdentityGraph::from_shared(Arc::clone(&store) as Arc<dyn EcKvStore>)
+            .create(SEEDED_EC_ID, &row)
+            .await
+            .expect("should seed the row");
         let partners = Arc::new(PartnerRegistry::empty().with_stored_owner(
             "example-provider",
             &["ids.example.com"],
@@ -649,13 +664,13 @@ mod tests {
         .expect("should build the identity app");
 
         // Act
-        let (entry, _) = block_on(
-            app.identity_graph()
-                .expect("should open the identity graph")
-                .get(SEEDED_EC_ID),
-        )
-        .expect("should read the row")
-        .expect("should hold the row");
+        let (entry, _) = app
+            .identity_graph()
+            .expect("should open the identity graph")
+            .get(SEEDED_EC_ID)
+            .await
+            .expect("should read the row")
+            .expect("should hold the row");
 
         // Assert
         let ids: Vec<&str> = entry.ids["ids.example.com"]

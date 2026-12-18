@@ -119,80 +119,52 @@ mod tests {
     }
 
     #[test]
-    fn gdpr_detected_for_eu_country() {
+    fn detects_default_jurisdictions_from_geo() {
         let config = ConsentConfig::default();
-        let geo = make_geo("DE", None);
-        assert_eq!(
-            detect_jurisdiction(Some(&geo), &config),
-            Jurisdiction::Gdpr,
-            "Germany should trigger GDPR"
-        );
-    }
-
-    #[test]
-    fn gdpr_detected_for_eea_country() {
-        let config = ConsentConfig::default();
-        let geo = make_geo("NO", None);
-        assert_eq!(
-            detect_jurisdiction(Some(&geo), &config),
-            Jurisdiction::Gdpr,
-            "Norway (EEA) should trigger GDPR"
-        );
-    }
-
-    #[test]
-    fn gdpr_detected_for_uk() {
-        let config = ConsentConfig::default();
-        let geo = make_geo("GB", None);
-        assert_eq!(
-            detect_jurisdiction(Some(&geo), &config),
-            Jurisdiction::Gdpr,
-            "UK should trigger GDPR"
-        );
-    }
-
-    #[test]
-    fn us_state_detected_for_california() {
-        let config = ConsentConfig::default();
-        let geo = make_geo("US", Some("CA"));
-        assert_eq!(
-            detect_jurisdiction(Some(&geo), &config),
-            Jurisdiction::UsState("CA".to_owned()),
-            "California should trigger US state privacy"
-        );
-    }
-
-    #[test]
-    fn us_non_privacy_state_is_non_regulated() {
-        let config = ConsentConfig::default();
-        let geo = make_geo("US", Some("WY"));
-        assert_eq!(
-            detect_jurisdiction(Some(&geo), &config),
-            Jurisdiction::NonRegulated,
-            "Wyoming should be non-regulated"
-        );
-    }
-
-    #[test]
-    fn us_no_region_uses_strict_us_rules() {
-        let config = ConsentConfig::default();
-        let geo = make_geo("US", None);
-        assert_eq!(
-            detect_jurisdiction(Some(&geo), &config),
-            Jurisdiction::UsState("US".to_owned()),
-            "should apply strict US rules without a resolved region"
-        );
-    }
-
-    #[test]
-    fn us_unreadable_region_uses_strict_us_rules() {
-        let config = ConsentConfig::default();
-        for region in ["", "?", "NO REGION", "US-CA", " CA", "CÄ"] {
-            let geo = make_geo("us", Some(region));
-            assert_eq!(
-                detect_jurisdiction(Some(&geo), &config),
+        let cases = [
+            ("EU", Some(("DE", None)), Jurisdiction::Gdpr),
+            ("EEA", Some(("NO", None)), Jurisdiction::Gdpr),
+            ("UK", Some(("GB", None)), Jurisdiction::Gdpr),
+            (
+                "California",
+                Some(("US", Some("CA"))),
+                Jurisdiction::UsState("CA".to_owned()),
+            ),
+            (
+                "unlisted Wyoming",
+                Some(("US", Some("WY"))),
+                Jurisdiction::NonRegulated,
+            ),
+            (
+                "US without a region",
+                Some(("US", None)),
                 Jurisdiction::UsState("US".to_owned()),
-                "should apply strict US rules for unreadable region {region:?}"
+            ),
+            (
+                "unlisted Japan",
+                Some(("JP", None)),
+                Jurisdiction::NonRegulated,
+            ),
+            ("missing geolocation", None, Jurisdiction::Unknown),
+            (
+                "lowercase country code",
+                Some(("de", None)),
+                Jurisdiction::Gdpr,
+            ),
+        ];
+        let unreadable = ["", "?", "NO REGION", "US-CA", " CA", "CÄ"].map(|region| {
+            (
+                "unreadable US region",
+                Some(("us", Some(region))),
+                Jurisdiction::UsState("US".to_owned()),
+            )
+        });
+        for (case, location, expected) in cases.into_iter().chain(unreadable) {
+            let geo = location.map(|(country, region)| make_geo(country, region));
+            assert_eq!(
+                detect_jurisdiction(geo.as_ref(), &config),
+                expected,
+                "{case} ({location:?}): should detect the applicable jurisdiction"
             );
         }
     }
@@ -218,78 +190,31 @@ mod tests {
     }
 
     #[test]
-    fn non_gdpr_non_us_is_non_regulated() {
-        let config = ConsentConfig::default();
-        let geo = make_geo("JP", None);
-        assert_eq!(
-            detect_jurisdiction(Some(&geo), &config),
-            Jurisdiction::NonRegulated,
-            "Japan should be non-regulated"
-        );
-    }
-
-    #[test]
-    fn no_geo_returns_unknown() {
-        let config = ConsentConfig::default();
-        assert_eq!(
-            detect_jurisdiction(None, &config),
-            Jurisdiction::Unknown,
-            "missing geo should return unknown"
-        );
-    }
-
-    #[test]
-    fn case_insensitive_country_matching() {
-        let config = ConsentConfig::default();
-        let geo = make_geo("de", None);
-        assert_eq!(
-            detect_jurisdiction(Some(&geo), &config),
-            Jurisdiction::Gdpr,
-            "lowercase country code should still match"
-        );
-    }
-
-    #[test]
-    fn publisher_country_list_is_authoritative() {
+    fn publisher_jurisdiction_lists_are_authoritative() {
         let mut config = ConsentConfig::default();
         config.gdpr.applies_in = vec!["xk".to_owned(), "T1".to_owned()];
-        for country in ["XK", "t1"] {
-            assert_eq!(
-                detect_jurisdiction(Some(&make_geo(country, None)), &config),
-                Jurisdiction::Gdpr,
-                "should apply the publisher's GDPR list without an SDK country catalogue"
-            );
-        }
-        for country in ["DE", "", "XX", "ZZ", "UK", "USA"] {
-            assert_eq!(
-                detect_jurisdiction(Some(&make_geo(country, None)), &config),
-                Jurisdiction::NonRegulated,
-                "should retain the baseline fallback for countries outside the publisher's list"
-            );
-        }
-    }
-
-    #[test]
-    fn publisher_state_list_is_authoritative() {
-        let mut config = ConsentConfig::default();
         config.us_states.privacy_states = vec!["zz".to_owned()];
-        assert_eq!(
-            detect_jurisdiction(Some(&make_geo("us", Some("ZZ"))), &config),
-            Jurisdiction::UsState("ZZ".to_owned()),
-            "should use the publisher's state list without an additional subdivision catalogue"
-        );
-        for region in ["CA", "01"] {
+
+        let country_cases = ["XK", "t1"].map(|country| (country, None, Jurisdiction::Gdpr));
+        let excluded = ["DE", "", "XX", "ZZ", "UK", "USA"]
+            .map(|country| (country, None, Jurisdiction::NonRegulated));
+        let state_cases = [
+            ("us", Some("ZZ"), Jurisdiction::UsState("ZZ".to_owned())),
+            ("US", Some("CA"), Jurisdiction::NonRegulated),
+            ("US", Some("01"), Jurisdiction::NonRegulated),
+        ];
+        let unreadable = ["US-CA", "", " CA"]
+            .map(|region| ("US", Some(region), Jurisdiction::UsState("US".to_owned())));
+        for (country, region, expected) in country_cases
+            .into_iter()
+            .chain(excluded)
+            .chain(state_cases)
+            .chain(unreadable)
+        {
             assert_eq!(
-                detect_jurisdiction(Some(&make_geo("US", Some(region))), &config),
-                Jurisdiction::NonRegulated,
-                "should retain the baseline fallback for readable regions outside the publisher's list"
-            );
-        }
-        for region in ["US-CA", "", " CA"] {
-            assert_eq!(
-                detect_jurisdiction(Some(&make_geo("US", Some(region))), &config),
-                Jurisdiction::UsState("US".to_owned()),
-                "should apply strict US rules for unreadable region {region:?}"
+                detect_jurisdiction(Some(&make_geo(country, region)), &config),
+                expected,
+                "{country:?}/{region:?}: should use publisher lists and the unreadable-region fallback"
             );
         }
     }

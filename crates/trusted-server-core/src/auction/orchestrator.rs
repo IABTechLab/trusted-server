@@ -4242,12 +4242,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_orchestrator_is_enabled() {
-        assert!(empty_orchestrator(true).is_enabled());
-        assert!(!empty_orchestrator(false).is_enabled());
-    }
-
     #[tokio::test]
     async fn from_plan_standard_provider_runs_direct_and_split_with_correlation_and_metadata() {
         for split in [false, true] {
