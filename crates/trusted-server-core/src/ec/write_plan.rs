@@ -171,8 +171,10 @@ fn apply_lookups(
         // a vendor's server reported leaves a remembered opt-out with an end
         // time the dispatch did not see. Only an opt-out the dispatch saw is
         // one an opt-back-in may forget. An opt-out of its own still applies.
-        let revoked_since = entry.revocations.get(&lookup.provider).copied()
-            != lookups.revocation_at_dispatch(&lookup.provider);
+        let revoked_since = entry
+            .revocations
+            .get(&lookup.provider)
+            .is_some_and(|at| Some(*at) != lookups.revocation_at_dispatch(&lookup.provider));
         let remembered_since = opted_out
             && entry.opt_outs.get(&lookup.provider).copied()
                 != lookups.opt_out_at_dispatch(&lookup.provider);
@@ -382,7 +384,9 @@ mod tests {
     use crate::ec::coordinator::results::{DropCounts, LookupStatus, ProviderLookup, SkipReason};
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue};
     use crate::ec::kv::KvIdentityGraph;
-    use crate::ec::kv_types::{KvEid, KvPartnerId, KvUid, OPT_OUT_MEMORY_SECONDS};
+    use crate::ec::kv_types::{
+        KvEid, KvPartnerId, KvUid, OPT_OUT_MEMORY_SECONDS, REVOCATION_MEMORY_SECONDS,
+    };
     use crate::settings::EcPartner;
 
     const EC_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ABC123";
@@ -1520,6 +1524,67 @@ mod tests {
         .dispatched_with_opt_outs(
             std::iter::once((ProviderId::new("example-provider"), dispatched_until)).collect(),
         )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pruned_revocation_does_not_supersede_an_opt_back_in() {
+        // Arrange: dispatch saw the old revocation and the still-live opt-out.
+        let registry = registry(&["ids.example.com"]);
+        let provider = ProviderId::new("example-provider");
+        let mut entry = live_entry();
+        entry.revocations.insert(provider.clone(), 1000);
+        entry.remember_opt_out(&provider, UnixSeconds::new(1000), &[]);
+        let lookups = opt_back_in_dispatched_with(entry.opt_outs[&provider])
+            .dispatched_with(entry.revocations.clone());
+        let now = UnixSeconds::new(1000 + REVOCATION_MEMORY_SECONDS + 1);
+
+        // Act
+        let change = plan_write(&WritePlanInput {
+            now,
+            ..input(&present(&entry).await, None, &[], &lookups, &registry)
+        });
+
+        // Assert
+        let Some(RowChange::Update { entry, .. }) = change else {
+            panic!("should write the opt-back-in despite the expired revocation")
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "c-1",
+            "should store the fresh UID"
+        );
+        assert!(
+            !entry.revocations.contains_key(&provider),
+            "should prune the expired revocation"
+        );
+        assert!(
+            !entry.opted_out(&provider, now),
+            "should forget the opt-out seen at dispatch"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn newer_remembered_opt_out_still_wins_when_a_revocation_is_pruned() {
+        // Arrange: the newer opt-out removed no UIDs, so it left the old revocation alone.
+        let registry = registry(&["ids.example.com"]);
+        let provider = ProviderId::new("example-provider");
+        let mut entry = live_entry();
+        entry.revocations.insert(provider.clone(), 1000);
+        let stale = opt_back_in_dispatched_with(1000 + OPT_OUT_MEMORY_SECONDS)
+            .dispatched_with(entry.revocations.clone());
+        let now = UnixSeconds::new(1000 + REVOCATION_MEMORY_SECONDS + 1);
+        entry.remember_opt_out(&provider, now, &[]);
+
+        // Act
+        let change = plan_write(&WritePlanInput {
+            now,
+            ..input(&present(&entry).await, None, &[], &stale, &registry)
+        });
+
+        // Assert
+        assert!(
+            change.is_none(),
+            "should neither forget the newer opt-out nor store the stale UID"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
