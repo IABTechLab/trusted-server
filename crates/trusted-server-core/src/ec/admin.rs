@@ -159,8 +159,8 @@ struct AdminEcLookupResponse {
     /// Store generation marker for the entry.
     generation: u64,
     /// `true` when the entry is a consent-withdrawal tombstone
-    /// (`consent.ok = false`). Absent when the body failed to parse as JSON or
-    /// deserialize as a [`KvEntry`].
+    /// (`consent.ok = false`). Absent when the body does not deserialize as a
+    /// [`KvEntry`], whether or not the `entry` display could parse it.
     #[serde(skip_serializing_if = "Option::is_none")]
     tombstone: Option<bool>,
     /// The stored entry, preserved as raw JSON except for derived
@@ -182,8 +182,9 @@ struct AdminEcLookupResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     metadata_error: Option<String>,
     /// Derived auction view. Present only when the entry deserializes and
-    /// validates, even if the raw `entry` display could not be parsed — the same precondition the auction read path applies, so
-    /// its absence means the auction would attach no KV-derived EIDs.
+    /// validates, even if the raw `entry` display could not be parsed. That is
+    /// the same precondition the auction read path applies, so its absence
+    /// means the auction would attach no KV-derived EIDs.
     /// Live requests additionally gate on per-request consent, which is not
     /// reproducible here.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1125,6 +1126,10 @@ mod tests {
             "should keep the display error"
         );
         assert!(json["raw_body"].is_string(), "should show the raw body");
+        assert_eq!(
+            json["tombstone"], false,
+            "should report the tombstone state from the typed read"
+        );
         assert_eq!(
             json["auction"]["eids"][0]["uids"][0]["id"], "uid-live",
             "should still preview the UID the typed read keeps"
