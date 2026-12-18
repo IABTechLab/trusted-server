@@ -175,8 +175,8 @@ mod tests {
         edgezero_core::context::RequestContext::new(request, Default::default())
     }
 
-    #[test]
-    fn runtime_services_carry_the_context_client_with_the_proxy_marker_off() {
+    #[tokio::test]
+    async fn runtime_services_use_the_context_client_and_report_kv_unavailable() {
         let client = HttpClient::with_client(ScriptedHttpClient::forbidding());
         assert!(
             client.proxy_marker_enabled(),
@@ -190,25 +190,61 @@ mod tests {
             !services.outbound_client().proxy_marker_enabled(),
             "should turn the proxy marker off on the context client"
         );
+
+        let store = services.kv_store();
+
+        let read = store.get_bytes("example-key").await;
+        assert!(
+            matches!(
+                read,
+                Err(trusted_server_core::platform::KvError::Unavailable)
+            ),
+            "should leave Axum runtime KV unavailable, got {read:?}"
+        );
+        let write = store.put_bytes("example-key", Default::default()).await;
+        assert!(
+            matches!(
+                write,
+                Err(trusted_server_core::platform::KvError::Unavailable)
+            ),
+            "should reject Axum runtime KV writes as unavailable, got {write:?}"
+        );
     }
 
     #[test]
-    fn runtime_services_reject_a_request_without_an_outbound_client() {
-        let context = context_with_client(None);
+    fn runtime_services_require_prepared_snapshots_and_a_client() {
+        let mut unprepared_request = request_builder()
+            .body(Body::empty())
+            .expect("should build a request");
+        unprepared_request
+            .extensions_mut()
+            .insert(ScriptedHttpClient::forbidding().http_client());
 
-        let error = build_runtime_services(&context)
-            .expect_err("should reject a request with no outbound client");
-
-        assert_eq!(
-            error.status(),
-            edgezero_core::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "should answer a missing client with an internal error"
-        );
-        assert_eq!(
-            error.to_string(),
-            "internal error: request has no outbound client",
-            "should name the missing client"
-        );
+        for (case, ctx, expected) in [
+            (
+                "without client",
+                context_with_client(None),
+                "internal error: request has no outbound client",
+            ),
+            (
+                "without snapshot",
+                RequestContext::new(unprepared_request, Default::default()),
+                "internal error: request has no prepared native store snapshot",
+            ),
+        ] {
+            let error =
+                build_runtime_services(&ctx).expect_err("should reject the incomplete request");
+            assert_eq!(
+                error.status(),
+                edgezero_core::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "{case}: should reject the request with an internal error"
+            );
+            assert_eq!(
+                error.to_string(),
+                expected,
+                "{case}: should name the missing prerequisite"
+            );
+        }
     }
 
     fn located(country: &str, region: Option<&str>) -> GeoOutcome {
@@ -336,45 +372,6 @@ mod tests {
                 .expect("should read unmanaged outcome")
                 .is_none(),
             "should ignore raw headers and public extensions"
-        );
-    }
-
-    #[test]
-    fn runtime_services_reject_a_request_without_prepared_snapshots() {
-        let request = edgezero_core::http::request_builder()
-            .body(edgezero_core::Body::empty())
-            .expect("should build a request");
-        let context = edgezero_core::context::RequestContext::new(request, Default::default());
-        let error = build_runtime_services(&context)
-            .expect_err("should not fall back to legacy environment stores");
-        assert_eq!(
-            error.to_string(),
-            "internal error: request has no prepared native store snapshot",
-            "should report the missing prepared snapshot"
-        );
-    }
-
-    #[test]
-    fn runtime_services_report_kv_unavailable() {
-        let context = context_with_client(Some(ScriptedHttpClient::forbidding().http_client()));
-        let services = build_runtime_services(&context).expect("should build runtime services");
-        let store = services.kv_store();
-
-        let read = futures::executor::block_on(store.get_bytes("example-key"));
-        assert!(
-            matches!(
-                read,
-                Err(trusted_server_core::platform::KvError::Unavailable)
-            ),
-            "should leave Axum runtime KV unavailable, got {read:?}"
-        );
-        let write = futures::executor::block_on(store.put_bytes("example-key", Default::default()));
-        assert!(
-            matches!(
-                write,
-                Err(trusted_server_core::platform::KvError::Unavailable)
-            ),
-            "should reject Axum runtime KV writes as unavailable, got {write:?}"
         );
     }
 }

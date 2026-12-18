@@ -5081,6 +5081,7 @@ pub async fn handle_publisher_request(
                     request_path: &request_path,
                 },
                 bidder_ec,
+                settings.ec.send_to_bidders,
                 &consent_context,
                 &request_info,
                 &settings.publisher.domain,
@@ -5140,6 +5141,7 @@ pub async fn handle_publisher_request(
                 build_auction_request(
                     &slots_ctx,
                     bidder_ec,
+                    settings.ec.send_to_bidders,
                     &consent_context,
                     &request_info,
                     &settings.publisher.domain,
@@ -5895,10 +5897,11 @@ fn apply_auction_eids_and_device(
 /// Build an [`AuctionRequest`] from matched creative opportunity slots.
 ///
 /// The request ID is always random. `ec_id` becomes `user.id` only when
-/// `consent_context` also allows it; see [`UserInfo::for_auction`].
+/// forwarding is enabled and `consent_context` allows it. See [`UserInfo::for_auction`].
 pub(crate) fn build_auction_request(
     slots_ctx: &MatchedSlotsContext<'_>,
     ec_id: Option<&str>,
+    send_to_bidders: bool,
     consent_context: &crate::consent::ConsentContext,
     request_info: &crate::http_util::RequestInfo,
     publisher_domain: &str,
@@ -5943,12 +5946,12 @@ pub(crate) fn build_auction_request(
         }),
         context: std::collections::HashMap::new(),
     };
-    set_auction_ec_identity(&mut request, ec_id, consent_context);
+    set_auction_ec_identity(&mut request, ec_id, consent_context, send_to_bidders);
     request
 }
 
 /// Sets the auction's `user.id` to `ec_id` through [`UserInfo::for_auction`],
-/// which passes the EC only when `consent` also allows it.
+/// which requires both publisher opt-in and consent.
 ///
 /// The request ID stays random: bidders receive it even when they may not
 /// receive `user.id`, so it is never derived from the EC.
@@ -5956,8 +5959,9 @@ fn set_auction_ec_identity(
     request: &mut AuctionRequest,
     ec_id: Option<&str>,
     consent: &crate::consent::ConsentContext,
+    send_to_bidders: bool,
 ) {
-    request.user.id = UserInfo::for_auction(ec_id, consent.clone()).id;
+    request.user.id = UserInfo::for_auction(ec_id, consent.clone(), send_to_bidders).id;
 }
 
 /// Mint the browser-visible auction correlation token for GPT diagnostics.
@@ -7524,7 +7528,8 @@ pub async fn handle_page_bids(
                     matched_slots: &matched_slots,
                     request_path: &path_param,
                 },
-                ec_id.as_deref(),
+                None,
+                settings.ec.send_to_bidders,
                 &consent_context,
                 &request_info,
                 &settings.publisher.domain,
@@ -7586,12 +7591,18 @@ pub async fn handle_page_bids(
             let mut auction_request = match trace_request.take() {
                 // The trace request was built before the row was read.
                 Some(mut request) => {
-                    set_auction_ec_identity(&mut request, bidder_ec, &consent_context);
+                    set_auction_ec_identity(
+                        &mut request,
+                        bidder_ec,
+                        &consent_context,
+                        settings.ec.send_to_bidders,
+                    );
                     request
                 }
                 None => build_auction_request(
                     &slots_ctx,
                     bidder_ec,
+                    settings.ec.send_to_bidders,
                     &consent_context,
                     &request_info,
                     &settings.publisher.domain,
@@ -9588,7 +9599,7 @@ mod tests {
 
     /// Runs `body` through [`stream_publisher_body_async`] as an origin stream,
     /// with no dispatched auction.
-    fn process_origin_body(
+    async fn process_origin_body(
         body: impl AsRef<[u8]>,
         output: &mut Vec<u8>,
         params: &mut OwnedProcessResponseParams,
@@ -9597,7 +9608,7 @@ mod tests {
     ) -> Result<(), Report<TrustedServerError>> {
         let orchestrator = crate::auction::build_orchestrator(settings)
             .expect("should build the auction orchestrator");
-        futures::executor::block_on(stream_publisher_body_async(
+        stream_publisher_body_async(
             origin_stream(body),
             output,
             params,
@@ -9605,7 +9616,8 @@ mod tests {
             registry,
             &orchestrator,
             &noop_services(),
-        ))
+        )
+        .await
     }
 
     fn make_stream_params(
@@ -9980,8 +9992,8 @@ mod tests {
             .expect("should build test request")
     }
 
-    #[test]
-    fn stream_publisher_body_async_injects_active_diagnostics() {
+    #[tokio::test]
+    async fn stream_publisher_body_async_injects_active_diagnostics() {
         let mut settings = create_test_settings();
         settings
             .integrations
@@ -10016,6 +10028,7 @@ mod tests {
             &settings,
             &integration_registry,
         )
+        .await
         .expect("should process streamed HTML");
 
         let html = String::from_utf8(output).expect("should produce UTF-8 HTML");
@@ -10029,8 +10042,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stream_publisher_body_async_round_trips_gzip_json() {
+    #[tokio::test]
+    async fn stream_publisher_body_async_round_trips_gzip_json() {
         let settings = create_test_settings();
         let integration_registry = IntegrationRegistry::with_plan(
             &settings,
@@ -10052,6 +10065,7 @@ mod tests {
             &settings,
             &integration_registry,
         )
+        .await
         .expect("should stream gzip response through rewrite pipeline");
 
         let decoded = gzip_decode(&output);
@@ -10066,8 +10080,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stream_publisher_body_async_round_trips_brotli_json() {
+    #[tokio::test]
+    async fn stream_publisher_body_async_round_trips_brotli_json() {
         let settings = create_test_settings();
         let integration_registry = IntegrationRegistry::with_plan(
             &settings,
@@ -10089,6 +10103,7 @@ mod tests {
             &settings,
             &integration_registry,
         )
+        .await
         .expect("should stream brotli response through rewrite pipeline");
 
         let decoded = brotli_decode(&output);
@@ -10140,12 +10155,11 @@ mod tests {
         use std::net::{IpAddr, Ipv4Addr};
 
         use chrono::TimeZone as _;
-        use futures::executor::block_on;
 
         use crate::test_support::tests::run_pre_dispatch_hook;
         use crate::trace::{TracePreDispatchHook, TraceTerminalResponse};
 
-        fn gate_and_decision(
+        async fn gate_and_decision(
             settings: &Settings,
         ) -> (
             TraceCaptureGate,
@@ -10156,7 +10170,8 @@ mod tests {
                 Arc::new(settings.clone()),
                 Arc::new(|_| panic!("should not query setup metadata for a publisher document")),
             );
-            let mut request = block_on(run_pre_dispatch_hook(hook, request))
+            let mut request = run_pre_dispatch_hook(hook, request)
+                .await
                 .expect("should continue publisher routing");
             let decision =
                 crate::integrations::gpt_diagnostics::prepare_request(settings, &mut request)
@@ -10221,13 +10236,14 @@ mod tests {
             if let Some(cookie) = cookie {
                 request.headers_mut().insert(
                     header::COOKIE,
-                    HeaderValue::from_str(cookie).expect("should encode fictional cookie input"),
+                    HeaderValue::from_bytes(cookie.as_bytes())
+                        .expect("should encode fictional cookie input"),
                 );
             }
             request
         }
 
-        fn render(
+        async fn render_trace_document_fixture(
             settings: &Settings,
             request: Request<EdgeBody>,
             content_type: &str,
@@ -10248,7 +10264,8 @@ mod tests {
                     panic!("should not request setup metadata on ordinary publisher traffic")
                 }),
             );
-            let mut request = block_on(run_pre_dispatch_hook(hook, request))
+            let mut request = run_pre_dispatch_hook(hook, request)
+                .await
                 .expect("should continue ordinary publisher routing");
             crate::integrations::gpt_diagnostics::prepare_request(settings, &mut request)
                 .expect("should prepare effective diagnostics decision");
@@ -10262,12 +10279,12 @@ mod tests {
                         .any(|part| part == b"__Host-ts-console")),
                 "should exercise sanitized cookies rather than re-reading the original session"
             );
-            let (publisher, _owner) = block_on(run_publisher_proxy(settings, &services, request));
+            let (publisher, _owner) = run_publisher_proxy(settings, &services, request).await;
             let orchestrator = crate::auction::build_orchestrator(settings)
                 .expect("should build the auction orchestrator");
             let registry =
                 IntegrationRegistry::new(settings).expect("should build publisher registry");
-            let response = block_on(buffer_publisher_response_async(
+            let response = buffer_publisher_response_async(
                 publisher,
                 &Method::GET,
                 settings,
@@ -10275,7 +10292,8 @@ mod tests {
                 &orchestrator,
                 &services,
                 TEST_BUFFERED_INPUT_CAP,
-            ))
+            )
+            .await
             .expect("should finalize publisher response");
             let (parts, body) = response.into_parts();
             let text = String::from_utf8(
@@ -10287,8 +10305,8 @@ mod tests {
             (Response::from_parts(parts, EdgeBody::empty()), text)
         }
 
-        #[test]
-        fn trace_document_gate_uses_frozen_cookie_and_effective_navigation_decision() {
+        #[tokio::test]
+        async fn trace_document_gate_uses_frozen_cookie_and_effective_navigation_decision() {
             for (trace_enabled, cookie, query, destination, prefetch, bot, active) in [
                 (
                     true,
@@ -10418,7 +10436,9 @@ mod tests {
                         "should exercise the existing crawler opt-out policy"
                     );
                 }
-                let (response, html) = render(&settings, request, "text/html; charset=utf-8");
+                let (response, html) =
+                    render_trace_document_fixture(&settings, request, "text/html; charset=utf-8")
+                        .await;
                 assert_eq!(
                     html.contains("window.__tsjs_trace_active=true"),
                     active,
@@ -10462,8 +10482,8 @@ mod tests {
             }
         }
 
-        #[test]
-        fn trace_document_uses_authenticated_reader_ip_and_matching_geo() {
+        #[tokio::test]
+        async fn trace_document_uses_authenticated_reader_ip_and_matching_geo() {
             for authenticated in [false, true] {
                 let mut settings = settings(true);
                 settings.trusted_client_ip = Some(crate::settings::TrustedClientIpConfig {
@@ -10489,7 +10509,8 @@ mod tests {
                     .body(EdgeBody::empty())
                     .expect("should build publisher request");
                 *publisher_request.headers_mut() = request.headers().clone();
-                let (_, html) = render(&settings, publisher_request, "text/html");
+                let (_, html) =
+                    render_trace_document_fixture(&settings, publisher_request, "text/html").await;
                 assert!(
                     html.contains(if authenticated {
                         "198.51.100.0/24"
@@ -10502,7 +10523,8 @@ mod tests {
                     Arc::new(settings),
                     Arc::new(|_| panic!("should not fetch setup metadata for a document")),
                 );
-                let request = block_on(run_pre_dispatch_hook(hook, request))
+                let request = run_pre_dispatch_hook(hook, request)
+                    .await
                     .expect("should capture document gate");
                 let gate = request
                     .extensions()
@@ -10533,18 +10555,19 @@ mod tests {
             }
         }
 
-        #[test]
-        fn trace_document_non_html_responses_never_publish_bootstrap() {
+        #[tokio::test]
+        async fn trace_document_non_html_responses_never_publish_bootstrap() {
             for content_type in [
                 "application/json",
                 "text/x-component",
                 "application/octet-stream",
             ] {
-                let (_, html) = render(
+                let (_, html) = render_trace_document_fixture(
                     &settings(true),
                     request("", Some("__Host-ts-console=1"), "document"),
                     content_type,
-                );
+                )
+                .await;
                 assert!(
                     !html.contains("__tsjs_trace_"),
                     "should leave API, SPA Flight and binary responses without document globals"
@@ -10552,10 +10575,10 @@ mod tests {
             }
         }
 
-        #[test]
-        fn trace_document_context_is_script_safe_and_emitted_once_before_main_bundle() {
+        #[tokio::test]
+        async fn trace_document_context_is_script_safe_and_emitted_once_before_main_bundle() {
             let settings = settings(true);
-            let (gate, decision) = gate_and_decision(&settings);
+            let (gate, decision) = gate_and_decision(&settings).await;
             let sentinel = "</script><script>example\\\"&\u{2028}\u{2029}";
             let client = ClientInfo {
                 client_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))),
@@ -10599,7 +10622,7 @@ mod tests {
                 )),
             ]));
             let mut output = Vec::new();
-            block_on(stream_publisher_body_async(
+            stream_publisher_body_async(
                 body,
                 &mut output,
                 &mut params,
@@ -10607,7 +10630,8 @@ mod tests {
                 &registry,
                 &orchestrator,
                 &noop_services(),
-            ))
+            )
+            .await
             .expect("should preserve bootstrap across streamed head boundaries");
             let html = String::from_utf8(output).expect("should produce UTF8 HTML");
             assert_eq!(
@@ -10640,6 +10664,7 @@ mod tests {
                 &settings,
                 &registry,
             )
+            .await
             .expect("should preserve documents without a source head");
             let html = String::from_utf8(output).expect("should preserve UTF8 body-only document");
             assert!(
@@ -10648,8 +10673,8 @@ mod tests {
             );
         }
 
-        #[test]
-        fn trace_document_context_failure_retains_flag_advertising_and_terminal_privacy() {
+        #[tokio::test]
+        async fn trace_document_context_failure_retains_flag_advertising_and_terminal_privacy() {
             let mut settings = settings(true);
             settings.response_headers.insert(
                 "cache-control".to_owned(),
@@ -10658,7 +10683,7 @@ mod tests {
             settings
                 .response_headers
                 .insert("surrogate-control".to_owned(), "max-age=3600".to_owned());
-            let (gate, decision) = gate_and_decision(&settings);
+            let (gate, decision) = gate_and_decision(&settings).await;
             let invalid_clock = Utc
                 .with_ymd_and_hms(10000, 1, 1, 0, 0, 0)
                 .single()
@@ -10714,6 +10739,7 @@ mod tests {
                 &settings,
                 &IntegrationRegistry::new(&settings).expect("should build registry"),
             )
+            .await
             .expect("should preserve advertising after context failure");
             let html = String::from_utf8(output).expect("should preserve UTF8 document");
             assert!(
@@ -10724,8 +10750,8 @@ mod tests {
             );
         }
 
-        #[test]
-        fn trace_document_shared_esi_processor_drops_request_bootstrap_explicitly() {
+        #[tokio::test]
+        async fn trace_document_shared_esi_processor_drops_request_bootstrap_explicitly() {
             let mut settings = settings(true);
             settings.creative_opportunities = Some(
                 serde_json::from_value(
@@ -10733,7 +10759,7 @@ mod tests {
                 )
                 .expect("should configure fictional shared assembly"),
             );
-            let (gate, decision) = gate_and_decision(&settings);
+            let (gate, decision) = gate_and_decision(&settings).await;
             let registry = IntegrationRegistry::new(&settings).expect("should build registry");
             let mut processor = create_html_stream_processor(HtmlStreamProcessorParams {
                 origin_host: "origin.example.com",
@@ -10771,11 +10797,11 @@ mod tests {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
-        #[test]
+        #[tokio::test]
         #[ignore = "requires the declared Node toolchain for emitted-script execution"]
-        fn trace_document_emitted_script_deep_freezes_owned_context_in_node() {
+        async fn trace_document_emitted_script_deep_freezes_owned_context_in_node() {
             let settings = settings(true);
-            let (gate, _) = gate_and_decision(&settings);
+            let (gate, _) = gate_and_decision(&settings).await;
             let sentinel = "</script><script>example\\\"&\u{2028}\u{2029}";
             let client = ClientInfo {
                 server_hostname: Some(sentinel.to_owned()),
@@ -15987,6 +16013,7 @@ mod tests {
         #[tokio::test]
         async fn publisher_auction_withholds_an_ec_minted_on_this_request() {
             let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
+            Arc::make_mut(&mut settings).ec.send_to_bidders = true;
             Arc::make_mut(&mut settings).auction.providers =
                 crate::auction_config_types::AuctionConfig::legacy_provider_map(&[
                     SCHEDULING_PROVIDER,
@@ -16070,6 +16097,7 @@ mod tests {
             for with_ec_store in [true, false] {
                 // Arrange
                 let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
+                Arc::make_mut(&mut settings).ec.send_to_bidders = true;
                 Arc::make_mut(&mut settings).auction.providers =
                     crate::auction_config_types::AuctionConfig::legacy_provider_map(&[
                         SCHEDULING_PROVIDER,
@@ -16170,6 +16198,7 @@ mod tests {
         async fn template_cookie_publisher_warm_variant_finalizes_ec_withdrawal() {
             for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
                 let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
+                Arc::make_mut(&mut settings).ec.send_to_bidders = true;
                 Arc::make_mut(&mut settings).auction.providers =
                     crate::auction_config_types::AuctionConfig::legacy_provider_map(&[
                         SCHEDULING_PROVIDER,
@@ -18260,58 +18289,41 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
 
         #[test]
-        fn a_private_directive_on_a_second_cache_control_line_is_refused() {
-            // `HeaderMap::get` returns the first value only. An origin that sends
-            // `Cache-Control: public, max-age=300` and then `Cache-Control: private` on a
-            // separate line means exactly what one comma-joined line would mean, but the
-            // second line was invisible — so a response the origin marked private was
-            // written to a cache shared between readers. The `Vary` reads a few lines up
-            // already use `get_all` for the same reason.
-            let mut split = edgezero_core::http::HeaderMap::new();
-            split.append(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=300"),
-            );
-            split.append(header::CACHE_CONTROL, HeaderValue::from_static("private"));
-
-            assert_eq!(
-                template_cache_bypass_reason(
-                    AssemblyMode::Esi,
-                    false,
-                    false,
-                    StatusCode::OK,
-                    "text/html",
-                    &split,
-                    &nothing_covered(),
+        fn every_cache_control_line_contributes_to_template_admission() {
+            // Reading just the first value would let a later private or no-store
+            // directive leak through into a shared cache.
+            for (label, first, second, expected) in [
+                (
+                    "private on second line",
+                    "public, max-age=300",
+                    "private",
+                    Some(TemplateCacheBypassReason::OriginNotShareable),
                 ),
-                Some(TemplateCacheBypassReason::OriginNotShareable),
-                "a directive on any Cache-Control line must disqualify the response"
-            );
-        }
-
-        #[test]
-        fn a_no_store_directive_on_a_second_cache_control_line_is_refused() {
-            // Same defect, the other directive that matters — `no-store` is the one an
-            // origin uses for a response that must not be written down anywhere.
-            let mut split = edgezero_core::http::HeaderMap::new();
-            split.append(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("max-age=60"),
-            );
-            split.append(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-
-            assert_eq!(
-                template_cache_bypass_reason(
-                    AssemblyMode::Esi,
-                    false,
-                    false,
-                    StatusCode::OK,
-                    "text/html",
-                    &split,
-                    &nothing_covered(),
+                (
+                    "no-store on second line",
+                    "max-age=60",
+                    "no-store",
+                    Some(TemplateCacheBypassReason::OriginNotShareable),
                 ),
-                Some(TemplateCacheBypassReason::OriginNotShareable)
-            );
+                ("both lines permit caching", "public", "max-age=60", None),
+            ] {
+                let mut headers = edgezero_core::http::HeaderMap::new();
+                headers.append(header::CACHE_CONTROL, HeaderValue::from_static(first));
+                headers.append(header::CACHE_CONTROL, HeaderValue::from_static(second));
+                assert_eq!(
+                    template_cache_bypass_reason(
+                        AssemblyMode::Esi,
+                        false,
+                        false,
+                        StatusCode::OK,
+                        "text/html",
+                        &headers,
+                        &nothing_covered()
+                    ),
+                    expected,
+                    "{label}: should apply all cache directives to shared template admission"
+                );
+            }
         }
 
         #[test]
@@ -18573,32 +18585,6 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 ),
                 Ok(Duration::from_secs(300)),
                 "Fastly edge freshness should not require browser freshness"
-            );
-        }
-
-        #[test]
-        fn repeated_cache_control_lines_without_a_disqualifier_still_cache() {
-            // The other direction: reading every value must not turn an ordinary
-            // multi-line `Cache-Control` into a bypass, or the fix would disable the
-            // cache instead of tightening it.
-            let mut split = edgezero_core::http::HeaderMap::new();
-            split.append(header::CACHE_CONTROL, HeaderValue::from_static("public"));
-            split.append(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("max-age=60"),
-            );
-
-            assert_eq!(
-                template_cache_bypass_reason(
-                    AssemblyMode::Esi,
-                    false,
-                    false,
-                    StatusCode::OK,
-                    "text/html",
-                    &split,
-                    &nothing_covered(),
-                ),
-                None
             );
         }
 
@@ -20994,7 +20980,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         };
 
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response_body_string(response), "origin response");
+        assert_eq!(response_body_string(response).await, "origin response");
         assert_eq!(
             stub.origin_requests().len(),
             1,
@@ -21266,7 +21252,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         )
         .await
         .expect("should buffer publisher response");
-        let html = response_body_string(response);
+        let html = response_body_string(response).await;
 
         assert!(!html.contains("window.ddjskey"));
         assert!(!html.contains("/integrations/datadome/tags.js"));
@@ -21277,8 +21263,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         );
     }
 
-    #[test]
-    fn suppressed_datadome_tag_reaches_publisher_html_pipeline() {
+    #[tokio::test]
+    async fn suppressed_datadome_tag_reaches_publisher_html_pipeline() {
         let mut settings = create_test_settings();
         settings
             .integrations
@@ -21304,6 +21290,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             &settings,
             &registry,
         )
+        .await
         .expect("should process suppressed HTML");
 
         let html = String::from_utf8(output).expect("should produce UTF-8 HTML");
@@ -21564,10 +21551,12 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    fn response_body_string(response: http::Response<EdgeBody>) -> String {
-        let bytes =
-            futures::executor::block_on(response.into_body().into_bytes_bounded(usize::MAX))
-                .expect("should read the response body");
+    async fn response_body_string(response: http::Response<EdgeBody>) -> String {
+        let bytes = response
+            .into_body()
+            .into_bytes_bounded(usize::MAX)
+            .await
+            .expect("should read the response body");
         String::from_utf8(bytes.to_vec()).expect("response body should be valid UTF-8")
     }
 
@@ -21602,31 +21591,23 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     }
 
     #[test]
-    fn supported_content_encoding_accepts_known_values() {
-        assert!(is_supported_content_encoding(""), "should accept empty");
-        assert!(
-            is_supported_content_encoding("identity"),
-            "should accept identity"
-        );
-        assert!(is_supported_content_encoding("gzip"), "should accept gzip");
-        assert!(
-            is_supported_content_encoding("deflate"),
-            "should accept deflate"
-        );
-        assert!(is_supported_content_encoding("br"), "should accept br");
-    }
-
-    #[test]
-    fn supported_content_encoding_rejects_unknown_values() {
-        assert!(!is_supported_content_encoding("zstd"), "should reject zstd");
-        assert!(
-            !is_supported_content_encoding("compress"),
-            "should reject compress"
-        );
-        assert!(
-            !is_supported_content_encoding("snappy"),
-            "should reject snappy"
-        );
+    fn supported_content_encoding_classifies_coding_names() {
+        for (encoding, expected) in [
+            ("", true),
+            ("identity", true),
+            ("gzip", true),
+            ("deflate", true),
+            ("br", true),
+            ("zstd", false),
+            ("compress", false),
+            ("snappy", false),
+        ] {
+            assert_eq!(
+                is_supported_content_encoding(encoding),
+                expected,
+                "{encoding:?}: should recognize only handled content encodings"
+            );
+        }
     }
 
     #[tokio::test]
@@ -21989,221 +21970,113 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     }
 
     #[test]
-    fn test_publisher_origin_host_extraction() {
-        let settings = create_test_settings();
-        let origin_host = settings.publisher.origin_host();
-        assert_eq!(origin_host, "origin.test-publisher.com");
-
-        let mut settings_with_port = create_test_settings();
-        settings_with_port.publisher.origin_url = "origin.test-publisher.com:8080".to_string();
-        assert_eq!(
-            settings_with_port.publisher.origin_host(),
-            "origin.test-publisher.com:8080"
-        );
-    }
-
-    #[test]
-    fn test_invalid_utf8_handling() {
-        let invalid_utf8_bytes = vec![0xFF, 0xFE, 0xFD];
-        assert!(String::from_utf8(invalid_utf8_bytes.clone()).is_err());
-    }
-
-    #[test]
-    fn test_utf8_conversion_edge_cases() {
-        let test_cases = vec![
-            (vec![0xE2, 0x98, 0x83], true),
-            (vec![0xF0, 0x9F, 0x98, 0x80], true),
-            (vec![0xFF, 0xFE], false),
-            (vec![0xC0, 0x80], false),
-            (vec![0xED, 0xA0, 0x80], false),
-        ];
-
-        for (bytes, should_be_valid) in test_cases {
-            let result = String::from_utf8(bytes.clone());
-            assert_eq!(
-                result.is_ok(),
-                should_be_valid,
-                "UTF-8 validation failed for bytes: {:?}",
-                bytes
-            );
-        }
-    }
-
-    #[test]
-    fn route_streams_2xx_html_without_post_processors() {
-        assert_eq!(
-            classify_response_route(
+    fn response_route_depends_on_status_media_encoding_and_host() {
+        for (status, content_type, encoding, host, expected) in [
+            (
                 StatusCode::OK,
                 "text/html; charset=utf-8",
                 "gzip",
-                "example.com"
+                "example.com",
+                ResponseRoute::Stream,
             ),
-            ResponseRoute::Stream,
-        );
-    }
-
-    #[test]
-    fn route_streams_mixed_case_html_content_type() {
-        assert_eq!(
-            classify_response_route(
+            (
                 StatusCode::OK,
                 "Text/HTML; Charset=utf-8",
                 "gzip",
-                "example.com"
+                "example.com",
+                ResponseRoute::Stream,
             ),
-            ResponseRoute::Stream,
-            "HTML MIME type matching must be case-insensitive",
-        );
-    }
-
-    #[test]
-    fn route_streams_html_with_post_processors() {
-        assert_eq!(
-            classify_response_route(
+            (
                 StatusCode::OK,
-                "text/html; charset=utf-8",
+                "application/json",
                 "gzip",
-                "example.com"
+                "example.com",
+                ResponseRoute::Stream,
             ),
-            ResponseRoute::Stream,
-        );
-    }
-
-    #[test]
-    fn route_streams_non_html_even_with_post_processors_registered() {
-        assert_eq!(
-            classify_response_route(StatusCode::OK, "application/json", "gzip", "example.com"),
-            ResponseRoute::Stream,
-        );
-    }
-
-    #[test]
-    fn route_buffers_unmodified_on_unsupported_encoding() {
-        assert_eq!(
-            classify_response_route(StatusCode::OK, "text/html", "zstd", "example.com"),
-            ResponseRoute::BufferedUnmodified,
-        );
-    }
-
-    #[test]
-    fn route_passes_through_non_processable_2xx() {
-        assert_eq!(
-            classify_response_route(StatusCode::OK, "image/png", "", "example.com"),
-            ResponseRoute::PassThrough,
-        );
-    }
-
-    #[test]
-    fn route_buffers_non_processable_error_responses() {
-        assert_eq!(
-            classify_response_route(StatusCode::NOT_FOUND, "image/png", "", "example.com"),
-            ResponseRoute::BufferedUnmodified,
-        );
-    }
-
-    #[test]
-    fn route_excludes_204_from_pass_through() {
-        assert_eq!(
-            classify_response_route(StatusCode::NO_CONTENT, "image/png", "", "example.com"),
-            ResponseRoute::BufferedUnmodified,
-        );
-    }
-
-    #[test]
-    fn route_excludes_205_from_pass_through() {
-        assert_eq!(
-            classify_response_route(StatusCode::RESET_CONTENT, "image/png", "", "example.com"),
-            ResponseRoute::BufferedUnmodified,
-        );
-    }
-
-    #[test]
-    fn route_excludes_204_for_processable_content_types() {
-        assert_eq!(
-            classify_response_route(
+            (
+                StatusCode::OK,
+                "text/html",
+                "zstd",
+                "example.com",
+                ResponseRoute::BufferedUnmodified,
+            ),
+            (
+                StatusCode::OK,
+                "image/png",
+                "",
+                "example.com",
+                ResponseRoute::PassThrough,
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                "image/png",
+                "",
+                "example.com",
+                ResponseRoute::BufferedUnmodified,
+            ),
+            (
+                StatusCode::NO_CONTENT,
+                "image/png",
+                "",
+                "example.com",
+                ResponseRoute::BufferedUnmodified,
+            ),
+            (
+                StatusCode::RESET_CONTENT,
+                "image/png",
+                "",
+                "example.com",
+                ResponseRoute::BufferedUnmodified,
+            ),
+            (
                 StatusCode::NO_CONTENT,
                 "text/html; charset=utf-8",
                 "gzip",
-                "example.com"
+                "example.com",
+                ResponseRoute::BufferedUnmodified,
             ),
-            ResponseRoute::BufferedUnmodified,
-            "204 + HTML must not route to Stream",
-        );
-        assert_eq!(
-            classify_response_route(
-                StatusCode::NO_CONTENT,
-                "text/html; charset=utf-8",
-                "gzip",
-                "example.com"
-            ),
-            ResponseRoute::BufferedUnmodified,
-            "204 + HTML + post-processors must not route to Stream",
-        );
-    }
-
-    #[test]
-    fn route_excludes_205_for_processable_content_types() {
-        assert_eq!(
-            classify_response_route(
+            (
                 StatusCode::RESET_CONTENT,
                 "application/json",
                 "",
-                "example.com"
+                "example.com",
+                ResponseRoute::BufferedUnmodified,
             ),
-            ResponseRoute::BufferedUnmodified,
-            "205 + JSON must not route to Stream",
-        );
-    }
-
-    #[test]
-    fn route_streams_non_2xx_processable_content() {
-        assert_eq!(
-            classify_response_route(
+            (
                 StatusCode::NOT_FOUND,
                 "text/html; charset=utf-8",
                 "gzip",
-                "example.com"
+                "example.com",
+                ResponseRoute::Stream,
             ),
-            ResponseRoute::Stream,
-        );
-        assert_eq!(
-            classify_response_route(
+            (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "application/json",
                 "gzip",
-                "example.com"
+                "example.com",
+                ResponseRoute::Stream,
             ),
-            ResponseRoute::Stream,
-        );
-    }
-
-    #[test]
-    fn route_streams_non_2xx_html_with_post_processors() {
-        assert_eq!(
-            classify_response_route(
-                StatusCode::NOT_FOUND,
-                "text/html; charset=utf-8",
+            (
+                StatusCode::OK,
+                "image/png",
+                "",
+                "",
+                ResponseRoute::PassThrough,
+            ),
+            (
+                StatusCode::OK,
+                "text/html",
                 "gzip",
-                "example.com"
+                "",
+                ResponseRoute::BufferedUnmodified,
             ),
-            ResponseRoute::Stream,
-        );
-    }
-
-    #[test]
-    fn route_passes_through_non_processable_even_with_empty_request_host() {
-        assert_eq!(
-            classify_response_route(StatusCode::OK, "image/png", "", ""),
-            ResponseRoute::PassThrough,
-        );
-    }
-
-    #[test]
-    fn route_buffers_processable_content_with_empty_request_host() {
-        assert_eq!(
-            classify_response_route(StatusCode::OK, "text/html", "gzip", ""),
-            ResponseRoute::BufferedUnmodified,
-        );
+        ] {
+            assert_eq!(
+                classify_response_route(status, content_type, encoding, host),
+                expected,
+                "{status}, {content_type}, encoding {encoding:?}, host {host:?}: should select the expected response path"
+            );
+        }
     }
 
     #[test]
@@ -22236,93 +22109,33 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     }
 
     #[test]
-    fn publisher_proxy_does_not_add_accept_encoding_when_absent() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        // No Accept-Encoding header set by the client.
-
-        restrict_accept_encoding(&mut req);
-
-        assert_eq!(
-            req.headers().get(header::ACCEPT_ENCODING),
-            None,
-            "publisher proxy should not inject Accept-Encoding when the client sent none"
-        );
-    }
-
-    #[test]
     fn publisher_proxy_limits_accept_encoding_to_supported_values() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        req.headers_mut().insert(
-            header::ACCEPT_ENCODING,
-            http::HeaderValue::from_static("gzip, deflate, br, zstd"),
-        );
-
-        restrict_accept_encoding(&mut req);
-
-        assert_eq!(
-            req.headers()
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|value| value.to_str().ok()),
-            Some("gzip, deflate, br"),
-            "publisher fallback should only advertise encodings the rewrite pipeline supports"
-        );
-    }
-
-    #[test]
-    fn publisher_proxy_preserves_identity_only_accept_encoding() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        req.headers_mut().insert(
-            header::ACCEPT_ENCODING,
-            http::HeaderValue::from_static("identity"),
-        );
-
-        restrict_accept_encoding(&mut req);
-
-        assert_eq!(
-            req.headers()
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|value| value.to_str().ok()),
-            Some("identity"),
-            "publisher fallback should preserve identity-only clients"
-        );
-    }
-
-    #[test]
-    fn publisher_proxy_respects_supported_client_subset() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        req.headers_mut().insert(
-            header::ACCEPT_ENCODING,
-            http::HeaderValue::from_static("br, gzip;q=0, zstd"),
-        );
-
-        restrict_accept_encoding(&mut req);
-
-        assert_eq!(
-            req.headers()
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|value| value.to_str().ok()),
-            Some("br"),
-            "publisher fallback should only advertise the supported encodings the client accepts"
-        );
-    }
-
-    #[test]
-    fn publisher_proxy_falls_back_to_identity_for_unsupported_client_encodings() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        req.headers_mut().insert(
-            header::ACCEPT_ENCODING,
-            http::HeaderValue::from_static("zstd"),
-        );
-
-        restrict_accept_encoding(&mut req);
-
-        assert_eq!(
-            req.headers()
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|value| value.to_str().ok()),
-            Some("identity"),
-            "publisher fallback should request identity when the client only accepts unsupported encodings"
-        );
+        for (label, inbound, expected) in [
+            ("not sent", None, None),
+            (
+                "unsupported member",
+                Some("gzip, deflate, br, zstd"),
+                Some("gzip, deflate, br"),
+            ),
+            ("identity only", Some("identity"), Some("identity")),
+            ("client subset", Some("br, gzip;q=0, zstd"), Some("br")),
+            ("no supported codecs", Some("zstd"), Some("identity")),
+        ] {
+            let mut request = build_request(Method::GET, "https://test.example.com/page");
+            if let Some(inbound) = inbound {
+                request.headers_mut().insert(
+                    header::ACCEPT_ENCODING,
+                    http::HeaderValue::from_static(inbound),
+                );
+            }
+            restrict_accept_encoding(&mut request);
+            let expected = expected.map(http::HeaderValue::from_static);
+            assert_eq!(
+                request.headers().get(header::ACCEPT_ENCODING),
+                expected.as_ref(),
+                "{label}: should preserve the supported client encodings or explicit absence"
+            );
+        }
     }
 
     #[test]
@@ -22747,7 +22560,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 )
                 .await
                 .expect("should buffer processed publisher response");
-                let html = response_body_string(response);
+                let html = response_body_string(response).await;
                 let case = format!("{version:?} {uri} (empty Host: {empty_host})");
 
                 assert!(
@@ -22769,8 +22582,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     /// Empty origin stream on the streaming route must produce no output
     /// without erroring. Exercises the source's end of stream before any chunk
     /// plus the processor's `is_last=true, chunk=[]` terminal call.
-    #[test]
-    fn stream_publisher_body_async_handles_empty_body() {
+    #[tokio::test]
+    async fn stream_publisher_body_async_handles_empty_body() {
         let settings = create_test_settings();
         let registry = IntegrationRegistry::with_plan(
             &settings,
@@ -22810,7 +22623,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             .expect("should build the auction orchestrator");
 
         let mut output = Vec::new();
-        futures::executor::block_on(stream_publisher_body_async(
+        stream_publisher_body_async(
             EdgeBody::stream(futures::stream::empty::<bytes::Bytes>()),
             &mut output,
             &mut params,
@@ -22818,7 +22631,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             &registry,
             &orchestrator,
             &noop_services(),
-        ))
+        )
+        .await
         .expect("should succeed on empty body");
 
         assert!(
@@ -22840,111 +22654,94 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         );
     }
 
-    #[test]
-    fn body_chunk_source_preserves_stream_chunks() {
-        futures::executor::block_on(async {
-            let body = EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::from_static(b"first"),
-                bytes::Bytes::from_static(b"second"),
-            ]));
-            let mut source = BodyChunkSource::new(body)
-                .expect("should take the origin stream")
-                .with_max_bytes(16);
+    #[tokio::test]
+    async fn body_chunk_source_preserves_stream_chunks() {
+        let body = EdgeBody::stream(futures::stream::iter(vec![
+            bytes::Bytes::from_static(b"first"),
+            bytes::Bytes::from_static(b"second"),
+        ]));
+        let mut source = BodyChunkSource::new(body)
+            .expect("should take the origin stream")
+            .with_max_bytes(16);
 
-            assert_eq!(
-                source.next_chunk().await.expect("should read").as_deref(),
-                Some(&b"first"[..]),
-                "stream chunks should pass through without re-chunking"
-            );
-            assert_eq!(
-                source.next_chunk().await.expect("should read").as_deref(),
-                Some(&b"second"[..]),
-                "stream chunks should preserve upstream boundaries"
-            );
-            assert!(
-                source.next_chunk().await.expect("should read").is_none(),
-                "should end after stream is exhausted"
-            );
-        });
+        assert_eq!(
+            source.next_chunk().await.expect("should read").as_deref(),
+            Some(&b"first"[..]),
+            "stream chunks should pass through without re-chunking"
+        );
+        assert_eq!(
+            source.next_chunk().await.expect("should read").as_deref(),
+            Some(&b"second"[..]),
+            "stream chunks should preserve upstream boundaries"
+        );
+        assert!(
+            source.next_chunk().await.expect("should read").is_none(),
+            "should end after stream is exhausted"
+        );
     }
 
-    #[test]
-    fn body_chunk_source_enforces_cumulative_raw_cap() {
-        futures::executor::block_on(async {
-            let body = EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::from_static(b"1234"),
-                bytes::Bytes::from_static(b"5678"),
-            ]));
-            let mut source = BodyChunkSource::new(body)
-                .expect("should take the origin stream")
-                .with_max_bytes(6);
+    #[tokio::test]
+    async fn body_chunk_source_enforces_cumulative_raw_cap() {
+        let body = EdgeBody::stream(futures::stream::iter(vec![
+            bytes::Bytes::from_static(b"1234"),
+            bytes::Bytes::from_static(b"5678"),
+        ]));
+        let mut source = BodyChunkSource::new(body)
+            .expect("should take the origin stream")
+            .with_max_bytes(6);
 
-            assert!(
-                source
-                    .next_chunk()
-                    .await
-                    .expect("first chunk should pass")
-                    .is_some(),
-                "first chunk should stay under cap"
-            );
-            let err = source
+        assert!(
+            source
                 .next_chunk()
                 .await
-                .expect_err("second chunk should exceed cap");
+                .expect("first chunk should pass")
+                .is_some(),
+            "first chunk should stay under cap"
+        );
+        let err = source
+            .next_chunk()
+            .await
+            .expect_err("second chunk should exceed cap");
 
-            assert!(
-                format!("{err:?}").contains("publisher origin body exceeded"),
-                "should report cumulative cap: {err:?}"
-            );
-        });
+        assert!(
+            format!("{err:?}").contains("publisher origin body exceeded"),
+            "should report cumulative cap: {err:?}"
+        );
     }
 
-    #[test]
-    fn stream_publisher_body_async_processes_stream_without_auction() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let services = noop_services();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                input_cap: None,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: String::new(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/css".to_string(),
-                ad_slots_script: None,
-                ad_bids_state: AdBidsState::default(),
-                auction_observation: None,
-                auction_request: None,
-                dispatched_auction: None,
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                trace_bootstrap: None,
-                gpc_honored: false,
-                suppress_datadome_client_side_tag: false,
-            };
-            let body = EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::from_static(b"body{background:url('https://origin.example.com/"),
-                bytes::Bytes::from_static(b"asset.png')}"),
+    #[tokio::test]
+    async fn stream_publisher_body_rewrites_chunked_css_across_encodings() {
+        let settings = create_test_settings();
+        let registry = IntegrationRegistry::with_plan(
+            &settings,
+            Arc::new(
+                crate::auction::compile_auction_plan(&settings)
+                    .expect("should compile auction plan"),
+            ),
+        )
+        .expect("should create integration registry");
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
+        let services = noop_services();
+        let css = b"body{background:url('https://origin.example.com/asset.png')}";
+        for (encoding, encoded, decode, split) in [
+            (
+                "",
+                css.to_vec(),
+                <[u8]>::to_vec as fn(&[u8]) -> Vec<u8>,
+                Some(b"body{background:url('https://origin.example.com/".len()),
+            ),
+            ("gzip", gzip_encode(css), gzip_decode, None),
+            ("deflate", deflate_encode(css), deflate_decode, None),
+            ("br", brotli_encode(css), brotli_decode, None),
+        ] {
+            let split = split.unwrap_or(encoded.len() / 2);
+            let body = EdgeBody::stream(futures::stream::iter([
+                bytes::Bytes::copy_from_slice(&encoded[..split]),
+                bytes::Bytes::copy_from_slice(&encoded[split..]),
             ]));
+            let mut params = non_html_stream_params(encoding);
             let mut output = Vec::new();
-
             stream_publisher_body_async(
                 body,
                 &mut output,
@@ -22955,72 +22752,48 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 &services,
             )
             .await
-            .expect("stream body should process on async path");
-
-            let css = String::from_utf8(output).expect("should be valid UTF-8");
+            .expect("should process chunked CSS");
+            let rewritten = String::from_utf8(decode(&output)).expect("should decode UTF-8 CSS");
             assert!(
-                css.contains("proxy.example.com"),
-                "should rewrite origin host while streaming. Got: {css}"
+                rewritten.contains("proxy.example.com"),
+                "{encoding:?}: should rewrite the origin host: {rewritten}"
             );
             assert!(
-                !css.contains("origin.example.com"),
-                "should not leave origin host after rewrite. Got: {css}"
+                !rewritten.contains("origin.example.com"),
+                "{encoding:?}: should remove the original host: {rewritten}"
             );
-        });
+        }
     }
 
-    #[test]
-    fn stream_publisher_body_async_processes_gzip_stream_without_auction() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let services = noop_services();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                input_cap: None,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: "gzip".to_string(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/css".to_string(),
-                ad_slots_script: None,
-                ad_bids_state: AdBidsState::default(),
-                auction_observation: None,
-                auction_request: None,
-                dispatched_auction: None,
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                trace_bootstrap: None,
-                gpc_honored: false,
-                suppress_datadome_client_side_tag: false,
-            };
-            let compressed =
-                gzip_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-            let split_at = compressed.len() / 2;
-            let body = EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::copy_from_slice(&compressed[..split_at]),
-                bytes::Bytes::copy_from_slice(&compressed[split_at..]),
-            ]));
-            let mut output = Vec::new();
-
-            stream_publisher_body_async(
+    #[tokio::test]
+    async fn stream_publisher_body_rejects_truncated_encoded_css() {
+        let settings = create_test_settings();
+        let registry = IntegrationRegistry::with_plan(
+            &settings,
+            Arc::new(
+                crate::auction::compile_auction_plan(&settings)
+                    .expect("should compile auction plan"),
+            ),
+        )
+        .expect("should create integration registry");
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
+        let services = noop_services();
+        let css = b"body{background:url('https://origin.example.com/asset.png')}";
+        for (encoding, codec, encoded, removed) in [
+            ("br", "brotli", brotli_encode(css), Some(3)),
+            ("gzip", "gzip", gzip_encode(css), Some(3)),
+            ("deflate", "deflate", deflate_encode(css), None),
+        ] {
+            // For deflate, cut into the data itself rather than only the checksum.
+            let end = removed.map_or(encoded.len() / 2, |n| encoded.len() - n);
+            let body = EdgeBody::stream(futures::stream::iter([bytes::Bytes::copy_from_slice(
+                &encoded[..end],
+            )]));
+            let mut params = non_html_stream_params(encoding);
+            let error = stream_publisher_body_async(
                 body,
-                &mut output,
+                &mut Vec::new(),
                 &mut params,
                 &settings,
                 &registry,
@@ -23028,232 +22801,12 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 &services,
             )
             .await
-            .expect("gzip stream body should process on async path");
-
-            let css = String::from_utf8(gzip_decode(&output)).expect("should be valid UTF-8");
+            .expect_err("should fail rather than drop truncated bytes silently");
             assert!(
-                css.contains("proxy.example.com"),
-                "should rewrite origin host while streaming gzip. Got: {css}"
+                format!("{error:?}").contains(codec),
+                "{codec}: should surface the decompression error: {error:?}"
             );
-            assert!(
-                !css.contains("origin.example.com"),
-                "should not leave origin host after gzip rewrite. Got: {css}"
-            );
-        });
-    }
-
-    #[test]
-    fn stream_publisher_body_async_processes_deflate_stream_without_auction() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let services = noop_services();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                input_cap: None,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: "deflate".to_string(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/css".to_string(),
-                ad_slots_script: None,
-                ad_bids_state: AdBidsState::default(),
-                auction_observation: None,
-                auction_request: None,
-                dispatched_auction: None,
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                trace_bootstrap: None,
-                gpc_honored: false,
-                suppress_datadome_client_side_tag: false,
-            };
-            let compressed =
-                deflate_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-            let split_at = compressed.len() / 2;
-            let body = EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::copy_from_slice(&compressed[..split_at]),
-                bytes::Bytes::copy_from_slice(&compressed[split_at..]),
-            ]));
-            let mut output = Vec::new();
-
-            stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect("deflate stream body should process on async path");
-
-            let css = String::from_utf8(deflate_decode(&output)).expect("should be valid UTF-8");
-            assert!(
-                css.contains("proxy.example.com"),
-                "should rewrite origin host while streaming deflate. Got: {css}"
-            );
-            assert!(
-                !css.contains("origin.example.com"),
-                "should not leave origin host after deflate rewrite. Got: {css}"
-            );
-        });
-    }
-
-    #[test]
-    fn stream_publisher_body_async_processes_brotli_stream_without_auction() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let services = noop_services();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                input_cap: None,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: "br".to_string(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/css".to_string(),
-                ad_slots_script: None,
-                ad_bids_state: AdBidsState::default(),
-                auction_observation: None,
-                auction_request: None,
-                dispatched_auction: None,
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                trace_bootstrap: None,
-                gpc_honored: false,
-                suppress_datadome_client_side_tag: false,
-            };
-            let compressed =
-                brotli_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-            let split_at = compressed.len() / 2;
-            let body = EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::copy_from_slice(&compressed[..split_at]),
-                bytes::Bytes::copy_from_slice(&compressed[split_at..]),
-            ]));
-            let mut output = Vec::new();
-
-            stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect("brotli stream body should process on async path");
-
-            let css = String::from_utf8(brotli_decode(&output)).expect("should be valid UTF-8");
-            assert!(
-                css.contains("proxy.example.com"),
-                "should rewrite origin host while streaming brotli. Got: {css}"
-            );
-            assert!(
-                !css.contains("origin.example.com"),
-                "should not leave origin host after brotli rewrite. Got: {css}"
-            );
-        });
-    }
-
-    #[test]
-    fn stream_publisher_body_async_rejects_truncated_brotli_stream() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let services = noop_services();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                input_cap: None,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: "br".to_string(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/css".to_string(),
-                ad_slots_script: None,
-                ad_bids_state: AdBidsState::default(),
-                auction_observation: None,
-                auction_request: None,
-                dispatched_auction: None,
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                trace_bootstrap: None,
-                gpc_honored: false,
-                suppress_datadome_client_side_tag: false,
-            };
-            let compressed =
-                brotli_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-            let truncated = &compressed[..compressed.len() - 3];
-            let body =
-                EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::copy_from_slice(
-                    truncated,
-                )]));
-            let mut output = Vec::new();
-
-            let err = stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect_err("truncated brotli stream must fail instead of truncating silently");
-
-            assert!(
-                format!("{err:?}").contains("brotli"),
-                "should surface the brotli finalization failure: {err:?}"
-            );
-        });
+        }
     }
 
     fn non_html_stream_params(content_encoding: &str) -> OwnedProcessResponseParams {
@@ -23284,141 +22837,49 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    #[test]
-    fn stream_publisher_body_async_rejects_truncated_gzip_stream() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let services = noop_services();
-            let mut params = non_html_stream_params("gzip");
-            let compressed =
-                gzip_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-            let truncated = &compressed[..compressed.len() - 3];
-            let body =
-                EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::copy_from_slice(
-                    truncated,
-                )]));
-            let mut output = Vec::new();
+    #[tokio::test]
+    async fn stream_publisher_body_async_enforces_decoded_byte_cap() {
+        let mut settings = create_test_settings();
+        // Raw compressed input stays tiny (well under the cap); only the
+        // decoded expansion exceeds it — the decompression-bomb case the
+        // raw-byte cap alone cannot catch.
+        settings.publisher.max_buffered_body_bytes = 1024;
+        let registry = IntegrationRegistry::with_plan(
+            &settings,
+            Arc::new(
+                crate::auction::compile_auction_plan(&settings)
+                    .expect("should compile auction plan"),
+            ),
+        )
+        .expect("should create integration registry");
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
+        let services = noop_services();
+        let mut params = non_html_stream_params("gzip");
+        let compressed = gzip_encode(&vec![b'a'; 64 * 1024]);
+        assert!(
+            compressed.len() < 1024,
+            "test precondition: compressed input must stay under the raw cap"
+        );
+        let body = EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from(compressed)]));
+        let mut output = Vec::new();
 
-            let err = stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect_err("truncated gzip stream must fail instead of truncating silently");
+        let err = stream_publisher_body_async(
+            body,
+            &mut output,
+            &mut params,
+            &settings,
+            &registry,
+            &orchestrator,
+            &services,
+        )
+        .await
+        .expect_err("decoded expansion past the cap must fail");
 
-            assert!(
-                format!("{err:?}").contains("gzip"),
-                "should surface the gzip finalization failure: {err:?}"
-            );
-        });
-    }
-
-    #[test]
-    fn stream_publisher_body_async_rejects_truncated_deflate_stream() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let services = noop_services();
-            let mut params = non_html_stream_params("deflate");
-            let compressed =
-                deflate_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-            // Cut into the deflate data itself, not just the adler32 trailer.
-            let truncated = &compressed[..compressed.len() / 2];
-            let body =
-                EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::copy_from_slice(
-                    truncated,
-                )]));
-            let mut output = Vec::new();
-
-            let err = stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect_err("truncated deflate stream must fail instead of truncating silently");
-
-            assert!(
-                format!("{err:?}").contains("deflate"),
-                "should surface the deflate finalization failure: {err:?}"
-            );
-        });
-    }
-
-    #[test]
-    fn stream_publisher_body_async_enforces_decoded_byte_cap() {
-        futures::executor::block_on(async {
-            let mut settings = create_test_settings();
-            // Raw compressed input stays tiny (well under the cap); only the
-            // decoded expansion exceeds it — the decompression-bomb case the
-            // raw-byte cap alone cannot catch.
-            settings.publisher.max_buffered_body_bytes = 1024;
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let services = noop_services();
-            let mut params = non_html_stream_params("gzip");
-            let compressed = gzip_encode(&vec![b'a'; 64 * 1024]);
-            assert!(
-                compressed.len() < 1024,
-                "test precondition: compressed input must stay under the raw cap"
-            );
-            let body =
-                EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from(compressed)]));
-            let mut output = Vec::new();
-
-            let err = stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect_err("decoded expansion past the cap must fail");
-
-            assert!(
-                format!("{err:?}").contains("decoded size exceeded"),
-                "should report the cumulative decoded cap: {err:?}"
-            );
-        });
+        assert!(
+            format!("{err:?}").contains("decoded size exceeded"),
+            "should report the cumulative decoded cap: {err:?}"
+        );
     }
 
     #[test]
@@ -23467,248 +22928,242 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         });
     }
 
-    #[test]
-    fn stream_publisher_body_async_processes_stream_with_auction_hold() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let services = noop_services();
-            let state = AdBidsState::default();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                input_cap: None,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: String::new(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/html; charset=utf-8".to_string(),
-                ad_slots_script: Some(
-                    r#"<script>(window.tsjs=window.tsjs||{}).adSlots=JSON.parse("[]");</script>"#
-                        .to_string(),
-                ),
-                ad_bids_state: state,
-                auction_observation: None,
-                auction_request: Some(test_auction_request()),
-                dispatched_auction: Some(DispatchedAuction::empty_for_test(
-                    test_auction_request(),
-                    10,
-                )),
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                trace_bootstrap: None,
-                gpc_honored: false,
-                suppress_datadome_client_side_tag: false,
-            };
-            let body = EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::from_static(b"<html><head></head><body>hello"),
-                bytes::Bytes::from_static(b"</body></html>"),
-            ]));
-            let mut output = Vec::new();
+    #[tokio::test]
+    async fn stream_publisher_body_async_processes_stream_with_auction_hold() {
+        let settings = create_test_settings();
+        let registry = IntegrationRegistry::with_plan(
+            &settings,
+            Arc::new(
+                crate::auction::compile_auction_plan(&settings)
+                    .expect("should compile auction plan"),
+            ),
+        )
+        .expect("should create integration registry");
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
+        let services = noop_services();
+        let state = AdBidsState::default();
+        let mut params = OwnedProcessResponseParams {
+            response_status: StatusCode::OK,
+            range_associated: false,
+            input_cap: None,
+            csp_nonce_observed: None,
+            template_cache_key: None,
+            seam_ad_slots: None,
+            policy_headers: Vec::new(),
+            content_encoding: String::new(),
+            origin_host: "origin.example.com".to_string(),
+            origin_url: "https://origin.example.com".to_string(),
+            request_host: "proxy.example.com".to_string(),
+            request_scheme: "https".to_string(),
+            content_type: "text/html; charset=utf-8".to_string(),
+            ad_slots_script: Some(
+                r#"<script>(window.tsjs=window.tsjs||{}).adSlots=JSON.parse("[]");</script>"#
+                    .to_string(),
+            ),
+            ad_bids_state: state,
+            auction_observation: None,
+            auction_request: Some(test_auction_request()),
+            dispatched_auction: Some(DispatchedAuction::empty_for_test(
+                test_auction_request(),
+                10,
+            )),
+            price_granularity: crate::price_bucket::PriceGranularity::default(),
+            gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
+            suppress_datadome_client_side_tag: false,
+        };
+        let body = EdgeBody::stream(futures::stream::iter(vec![
+            bytes::Bytes::from_static(b"<html><head></head><body>hello"),
+            bytes::Bytes::from_static(b"</body></html>"),
+        ]));
+        let mut output = Vec::new();
 
-            stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect("stream body with auction should process on async path");
+        stream_publisher_body_async(
+            body,
+            &mut output,
+            &mut params,
+            &settings,
+            &registry,
+            &orchestrator,
+            &services,
+        )
+        .await
+        .expect("stream body with auction should process on async path");
 
-            let html = String::from_utf8(output).expect("should be valid UTF-8");
-            assert!(
-                html.contains("hello"),
-                "should preserve streamed HTML content. Got: {html}"
-            );
-            assert!(
-                html.contains(".adSlots=JSON.parse"),
-                "should still inject ad slots. Got: {html}"
-            );
-            assert!(
-                html.contains("var b=JSON.parse("),
-                "should collect auction and inject bids before body close. Got: {html}"
-            );
-        });
+        let html = String::from_utf8(output).expect("should be valid UTF-8");
+        assert!(
+            html.contains("hello"),
+            "should preserve streamed HTML content. Got: {html}"
+        );
+        assert!(
+            html.contains(".adSlots=JSON.parse"),
+            "should still inject ad slots. Got: {html}"
+        );
+        assert!(
+            html.contains("var b=JSON.parse("),
+            "should collect auction and inject bids before body close. Got: {html}"
+        );
     }
 
-    #[test]
-    fn stream_publisher_body_async_auction_hold_decodes_multi_member_gzip_stream() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let services = noop_services();
-            let state = AdBidsState::default();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                input_cap: None,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: "gzip".to_string(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/html; charset=utf-8".to_string(),
-                ad_slots_script: Some(
-                    r#"<script>(window.tsjs=window.tsjs||{}).adSlots=JSON.parse("[]");</script>"#
-                        .to_string(),
-                ),
-                ad_bids_state: state,
-                auction_observation: None,
-                auction_request: Some(test_auction_request()),
-                dispatched_auction: Some(DispatchedAuction::empty_for_test(
-                    test_auction_request(),
-                    10,
-                )),
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                trace_bootstrap: None,
-                gpc_honored: false,
-                suppress_datadome_client_side_tag: false,
-            };
-            // The `</body>` that triggers bid injection lives in the SECOND gzip
-            // member. `flate2::read::GzDecoder` decodes only the first member, so
-            // this origin stream, cut into chunks that straddle the member
-            // boundary, proves the auction hold decodes every member.
-            let mut compressed = gzip_encode(b"<html><head></head><body>hello");
-            compressed.extend(gzip_encode(b"</body></html>"));
-            let chunks: Vec<_> = compressed
-                .chunks(7)
-                .map(bytes::Bytes::copy_from_slice)
-                .collect();
-            let body = EdgeBody::stream(futures::stream::iter(chunks));
-            let mut output = Vec::new();
+    #[tokio::test]
+    async fn stream_publisher_body_async_auction_hold_decodes_multi_member_gzip_stream() {
+        let settings = create_test_settings();
+        let registry = IntegrationRegistry::with_plan(
+            &settings,
+            Arc::new(
+                crate::auction::compile_auction_plan(&settings)
+                    .expect("should compile auction plan"),
+            ),
+        )
+        .expect("should create integration registry");
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
+        let services = noop_services();
+        let state = AdBidsState::default();
+        let mut params = OwnedProcessResponseParams {
+            response_status: StatusCode::OK,
+            range_associated: false,
+            input_cap: None,
+            csp_nonce_observed: None,
+            template_cache_key: None,
+            seam_ad_slots: None,
+            policy_headers: Vec::new(),
+            content_encoding: "gzip".to_string(),
+            origin_host: "origin.example.com".to_string(),
+            origin_url: "https://origin.example.com".to_string(),
+            request_host: "proxy.example.com".to_string(),
+            request_scheme: "https".to_string(),
+            content_type: "text/html; charset=utf-8".to_string(),
+            ad_slots_script: Some(
+                r#"<script>(window.tsjs=window.tsjs||{}).adSlots=JSON.parse("[]");</script>"#
+                    .to_string(),
+            ),
+            ad_bids_state: state,
+            auction_observation: None,
+            auction_request: Some(test_auction_request()),
+            dispatched_auction: Some(DispatchedAuction::empty_for_test(
+                test_auction_request(),
+                10,
+            )),
+            price_granularity: crate::price_bucket::PriceGranularity::default(),
+            gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
+            suppress_datadome_client_side_tag: false,
+        };
+        // The `</body>` that triggers bid injection lives in the SECOND gzip
+        // member. `flate2::read::GzDecoder` decodes only the first member, so
+        // this origin stream, cut into chunks that straddle the member
+        // boundary, proves the auction hold decodes every member.
+        let mut compressed = gzip_encode(b"<html><head></head><body>hello");
+        compressed.extend(gzip_encode(b"</body></html>"));
+        let chunks: Vec<_> = compressed
+            .chunks(7)
+            .map(bytes::Bytes::copy_from_slice)
+            .collect();
+        let body = EdgeBody::stream(futures::stream::iter(chunks));
+        let mut output = Vec::new();
 
-            stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect("multi-member gzip auction stream should process");
+        stream_publisher_body_async(
+            body,
+            &mut output,
+            &mut params,
+            &settings,
+            &registry,
+            &orchestrator,
+            &services,
+        )
+        .await
+        .expect("multi-member gzip auction stream should process");
 
-            let html = String::from_utf8(gzip_decode(&output)).expect("should be valid UTF-8");
-            assert!(
-                html.contains("hello"),
-                "should decode the first gzip member. Got: {html}"
-            );
-            assert!(
-                html.contains("</body></html>"),
-                "should decode the second gzip member that a single-member decoder drops. Got: {html}"
-            );
-            assert!(
-                html.contains("var b=JSON.parse("),
-                "should inject bids before the </body> carried in the second member. Got: {html}"
-            );
-        });
+        let html = String::from_utf8(gzip_decode(&output)).expect("should be valid UTF-8");
+        assert!(
+            html.contains("hello"),
+            "should decode the first gzip member. Got: {html}"
+        );
+        assert!(
+            html.contains("</body></html>"),
+            "should decode the second gzip member that a single-member decoder drops. Got: {html}"
+        );
+        assert!(
+            html.contains("var b=JSON.parse("),
+            "should inject bids before the </body> carried in the second member. Got: {html}"
+        );
     }
 
-    #[test]
-    fn stream_publisher_body_async_processes_non_html_stream_after_auction_collect() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let services = noop_services();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                input_cap: None,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: String::new(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/css".to_string(),
-                ad_slots_script: None,
-                ad_bids_state: AdBidsState::default(),
-                auction_observation: None,
-                auction_request: Some(test_auction_request()),
-                dispatched_auction: Some(DispatchedAuction::empty_for_test(
-                    test_auction_request(),
-                    10,
-                )),
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                trace_bootstrap: None,
-                gpc_honored: false,
-                suppress_datadome_client_side_tag: false,
-            };
-            let body = EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from_static(
-                b"body{background:url('https://origin.example.com/asset.png')}",
-            )]));
-            let mut output = Vec::new();
+    #[tokio::test]
+    async fn stream_publisher_body_async_processes_non_html_stream_after_auction_collect() {
+        let settings = create_test_settings();
+        let registry = IntegrationRegistry::with_plan(
+            &settings,
+            Arc::new(
+                crate::auction::compile_auction_plan(&settings)
+                    .expect("should compile auction plan"),
+            ),
+        )
+        .expect("should create integration registry");
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
+        let services = noop_services();
+        let mut params = OwnedProcessResponseParams {
+            response_status: StatusCode::OK,
+            range_associated: false,
+            input_cap: None,
+            csp_nonce_observed: None,
+            template_cache_key: None,
+            seam_ad_slots: None,
+            policy_headers: Vec::new(),
+            content_encoding: String::new(),
+            origin_host: "origin.example.com".to_string(),
+            origin_url: "https://origin.example.com".to_string(),
+            request_host: "proxy.example.com".to_string(),
+            request_scheme: "https".to_string(),
+            content_type: "text/css".to_string(),
+            ad_slots_script: None,
+            ad_bids_state: AdBidsState::default(),
+            auction_observation: None,
+            auction_request: Some(test_auction_request()),
+            dispatched_auction: Some(DispatchedAuction::empty_for_test(
+                test_auction_request(),
+                10,
+            )),
+            price_granularity: crate::price_bucket::PriceGranularity::default(),
+            gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
+            suppress_datadome_client_side_tag: false,
+        };
+        let body = EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from_static(
+            b"body{background:url('https://origin.example.com/asset.png')}",
+        )]));
+        let mut output = Vec::new();
 
-            stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect("non-html stream body should process after auction collection");
+        stream_publisher_body_async(
+            body,
+            &mut output,
+            &mut params,
+            &settings,
+            &registry,
+            &orchestrator,
+            &services,
+        )
+        .await
+        .expect("non-html stream body should process after auction collection");
 
-            let css = String::from_utf8(output).expect("should be valid UTF-8");
-            assert!(
-                css.contains("proxy.example.com"),
-                "should rewrite non-html stream after auction collection. Got: {css}"
-            );
-            assert!(
-                !css.contains("origin.example.com"),
-                "should not leave origin host after rewrite. Got: {css}"
-            );
-        });
+        let css = String::from_utf8(output).expect("should be valid UTF-8");
+        assert!(
+            css.contains("proxy.example.com"),
+            "should rewrite non-html stream after auction collection. Got: {css}"
+        );
+        assert!(
+            !css.contains("origin.example.com"),
+            "should not leave origin host after rewrite. Got: {css}"
+        );
     }
 
-    fn drain_streaming_finalize_body(content_encoding: &str, body: EdgeBody) -> Vec<u8> {
+    async fn drain_streaming_finalize_body(content_encoding: &str, body: EdgeBody) -> Vec<u8> {
         let settings = Arc::new(create_test_settings());
         let registry = Arc::new(
             IntegrationRegistry::with_plan(
@@ -23761,14 +23216,15 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             params: Box::new(params),
         };
 
-        let response = futures::executor::block_on(publisher_response_into_streaming_response(
+        let response = publisher_response_into_streaming_response(
             publisher_response,
             &Method::GET,
             Arc::clone(&settings),
             registry.as_ref(),
             orchestrator,
             services,
-        ))
+        )
+        .await
         .expect("should build streaming response");
 
         assert!(
@@ -23776,23 +23232,23 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             "streaming finalize should keep a lazy Body::Stream"
         );
 
-        futures::executor::block_on(
-            response
-                .into_body()
-                .into_bytes_bounded(settings.publisher.max_buffered_body_bytes),
-        )
-        .expect("streaming body should drain")
-        .to_vec()
+        response
+            .into_body()
+            .into_bytes_bounded(settings.publisher.max_buffered_body_bytes)
+            .await
+            .expect("streaming body should drain")
+            .to_vec()
     }
 
-    #[test]
-    fn publisher_response_streaming_finalize_keeps_stream_body_lazy() {
+    #[tokio::test]
+    async fn publisher_response_streaming_finalize_keeps_stream_body_lazy() {
         let body_bytes = drain_streaming_finalize_body(
             "",
             EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from_static(
                 b"body{background:url('https://origin.example.com/asset.png')}",
             )])),
-        );
+        )
+        .await;
         let css = String::from_utf8(body_bytes).expect("should be valid UTF-8");
         assert!(
             css.contains("proxy.example.com"),
@@ -23897,8 +23353,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    #[test]
-    fn async_eof_factory_mismatch_rejects_before_stream_reads() {
+    #[tokio::test]
+    async fn async_eof_factory_mismatch_rejects_before_stream_reads() {
         let settings = create_test_settings();
         let reads = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
@@ -23912,7 +23368,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }));
         let mut output = Vec::new();
         let mut params = html_stream_params("", None);
-        let _ = futures::executor::block_on(stream_publisher_body_async(
+        let _ = stream_publisher_body_async(
             body,
             &mut output,
             &mut params,
@@ -23921,7 +23377,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             &crate::auction::build_orchestrator(&settings)
                 .expect("should build the auction orchestrator"),
             &noop_services(),
-        ))
+        )
+        .await
         .expect_err("should reject inconsistent EOF declarations before input effects");
         assert_eq!(
             reads.load(Ordering::SeqCst),
@@ -24109,6 +23566,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             body,
             params: Box::new(html_stream_params("", None)),
         };
+        // Use the Fastly executor here to exercise stream egress without a Tokio runtime.
         let response = futures::executor::block_on(publisher_response_into_streaming_response(
             publisher,
             &Method::GET,
@@ -24154,8 +23612,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "should start EOF I/O once");
     }
 
-    #[test]
-    fn html_finalization_applies_privacy_and_full_body_policy_without_an_auction() {
+    #[tokio::test]
+    async fn html_finalization_applies_privacy_and_full_body_policy_without_an_auction() {
         let settings = crate::publisher::allow_eof_test_settings(create_test_settings());
         let registry =
             IntegrationRegistry::from_html_stream_processors(vec![Arc::new(TerminalTestFactory)]);
@@ -24184,7 +23642,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             .header(header::IF_MATCH, "example-precondition")
             .body(EdgeBody::empty())
             .expect("should build a navigation");
-        let (result, _owner) = futures::executor::block_on(handle_publisher_request(
+        let (result, _owner) = handle_publisher_request(
             &settings,
             &services,
             None,
@@ -24201,7 +23659,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 input_cap: None,
                 response_decoding: ResponseDecoding::Original,
             },
-        ))
+        )
+        .await
         .expect("should fetch the origin");
         let PublisherResponse::Stream { response, .. } = result else {
             panic!("should select processable HTML");
@@ -24237,8 +23696,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         );
     }
 
-    #[test]
-    fn async_eof_driver_keeps_trace_bootstrap() {
+    #[tokio::test]
+    async fn async_eof_driver_keeps_trace_bootstrap() {
         let settings = crate::publisher::allow_eof_test_settings(create_test_settings());
         let calls = Arc::new(AtomicUsize::new(0));
         let registry = IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
@@ -24253,7 +23712,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         )]));
         let mut output = Vec::new();
 
-        futures::executor::block_on(stream_publisher_body_async(
+        stream_publisher_body_async(
             body,
             &mut output,
             &mut params,
@@ -24262,7 +23721,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             &crate::auction::build_orchestrator(&settings)
                 .expect("should build the auction orchestrator"),
             &noop_services(),
-        ))
+        )
+        .await
         .expect("should finish the document");
 
         assert_eq!(
@@ -24330,8 +23790,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    #[test]
-    fn html_finalization_preserves_range_associated_responses_on_both_sinks() {
+    #[tokio::test]
+    async fn html_finalization_preserves_range_associated_responses_on_both_sinks() {
         for (status, content_range) in [(206, true), (206, false), (200, true), (416, true)] {
             for streamed in [false, true] {
                 for buffered in [false, true] {
@@ -24402,7 +23862,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                                     .expect("should build the auction orchestrator"),
                             );
                             let response = if buffered {
-                                futures::executor::block_on(buffer_publisher_response_async(
+                                buffer_publisher_response_async(
                                     publisher,
                                     &Method::GET,
                                     &settings,
@@ -24410,18 +23870,18 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                                     &orchestrator,
                                     &services,
                                     TEST_BUFFERED_INPUT_CAP,
-                                ))
-                            } else {
-                                futures::executor::block_on(
-                                    publisher_response_into_streaming_response(
-                                        publisher,
-                                        &Method::GET,
-                                        settings,
-                                        &registry,
-                                        orchestrator,
-                                        services,
-                                    ),
                                 )
+                                .await
+                            } else {
+                                publisher_response_into_streaming_response(
+                                    publisher,
+                                    &Method::GET,
+                                    settings,
+                                    &registry,
+                                    orchestrator,
+                                    services,
+                                )
+                                .await
                             }
                             .expect("should preserve range-associated HTML");
                             assert_eq!(
@@ -24434,10 +23894,11 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                                 &headers,
                                 "should preserve range framing and policy"
                             );
-                            let actual = futures::executor::block_on(
-                                response.into_body().into_bytes_bounded(1024),
-                            )
-                            .expect("should drain the original range bytes");
+                            let actual = response
+                                .into_body()
+                                .into_bytes_bounded(1024)
+                                .await
+                                .expect("should drain the original range bytes");
                             assert_eq!(
                                 actual.as_ref(),
                                 encoded.as_slice(),
@@ -24478,8 +23939,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    #[test]
-    fn html_finalization_bypasses_ranged_fetches_and_unsolicited_partial_origins() {
+    #[tokio::test]
+    async fn html_finalization_bypasses_ranged_fetches_and_unsolicited_partial_origins() {
         for destination in ["empty", "document"] {
             for (status, content_range) in [(206, false), (206, true), (200, true), (416, true)] {
                 let settings = Arc::new(crate::publisher::allow_eof_test_settings(
@@ -24510,7 +23971,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                     .header(header::RANGE, "bytes=0-22")
                     .body(EdgeBody::empty())
                     .expect("should build a ranged fetch");
-                let (publisher, _owner) = futures::executor::block_on(handle_publisher_request(
+                let (publisher, _owner) = handle_publisher_request(
                     &settings,
                     &services,
                     None,
@@ -24527,21 +23988,24 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                         input_cap: None,
                         response_decoding: ResponseDecoding::Original,
                     },
-                ))
+                )
+                .await
                 .expect("should fetch a range-associated response");
-                let response =
-                    futures::executor::block_on(publisher_response_into_streaming_response(
-                        publisher,
-                        &Method::GET,
-                        settings,
-                        &registry,
-                        orchestrator,
-                        services,
-                    ))
-                    .expect("should bypass terminal work on partial origin HTML");
-                let actual =
-                    futures::executor::block_on(response.into_body().into_bytes_bounded(1024))
-                        .expect("should drain the range fragment");
+                let response = publisher_response_into_streaming_response(
+                    publisher,
+                    &Method::GET,
+                    settings,
+                    &registry,
+                    orchestrator,
+                    services,
+                )
+                .await
+                .expect("should bypass terminal work on partial origin HTML");
+                let actual = response
+                    .into_body()
+                    .into_bytes_bounded(1024)
+                    .await
+                    .expect("should drain the range fragment");
                 assert_eq!(
                     calls.load(Ordering::SeqCst),
                     0,
@@ -24559,8 +24023,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    #[test]
-    fn html_finalization_direct_helpers_copy_encoded_ranges_without_optional_work() {
+    #[tokio::test]
+    async fn html_finalization_direct_helpers_copy_encoded_ranges_without_optional_work() {
         for partial_status in [true, false] {
             let mut settings = crate::publisher::allow_eof_test_settings(create_test_settings());
             settings.publisher.max_buffered_body_bytes = 4;
@@ -24588,7 +24052,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             let orchestrator = crate::auction::build_orchestrator(&settings)
                 .expect("should build the auction orchestrator");
             let mut output = Vec::new();
-            futures::executor::block_on(stream_publisher_body_async(
+            stream_publisher_body_async(
                 body,
                 &mut output,
                 &mut params,
@@ -24596,7 +24060,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 &registry,
                 &orchestrator,
                 &noop_services(),
-            ))
+            )
+            .await
             .expect("should copy an encoded partial representation");
             assert_eq!(
                 output, encoded,
@@ -24610,8 +24075,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    #[test]
-    fn html_finalization_flushes_at_the_terminal_barrier_instead_of_each_replay_chunk() {
+    #[tokio::test]
+    async fn html_finalization_flushes_at_the_terminal_barrier_instead_of_each_replay_chunk() {
         struct FlushCounter {
             bytes: Vec<u8>,
             flushes: usize,
@@ -24640,7 +24105,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             bytes: Vec::new(),
             flushes: 0,
         };
-        futures::executor::block_on(stream_publisher_body_async(
+        stream_publisher_body_async(
             origin_stream(source),
             &mut output,
             &mut html_stream_params("", None),
@@ -24648,7 +24113,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             &registry,
             &orchestrator,
             &noop_services(),
-        ))
+        )
+        .await
         .expect("should replay a complete large HTML document");
         assert!(
             output.bytes.len() > 5 * STREAM_CHUNK_SIZE,
@@ -24837,8 +24303,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    #[test]
-    fn html_finalization_exposes_actual_success_and_error_status_on_both_sinks() {
+    #[tokio::test]
+    async fn html_finalization_exposes_actual_success_and_error_status_on_both_sinks() {
         for buffered in [false, true] {
             let statuses = Arc::new(Mutex::new(Vec::new()));
             let registry = IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
@@ -24865,31 +24331,31 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                     .header(header::ACCEPT, "text/html")
                     .body(EdgeBody::empty())
                     .expect("should build a complete document request");
-                let (mut publisher, _owner) =
-                    futures::executor::block_on(handle_publisher_request(
-                        &settings,
-                        &services,
-                        None,
-                        &mut EcContext::default(),
-                        AuctionDispatch {
-                            integration_registry: &registry,
-                            orchestrator: &orchestrator,
-                            slots: &[],
-                            registry: None,
-                        },
-                        request,
-                        PublisherOriginOptions {
-                            edge_header: EdgeCacheHeader::SurrogateControl,
-                            input_cap: None,
-                            response_decoding: ResponseDecoding::Original,
-                        },
-                    ))
-                    .expect("should fetch complete success or error HTML");
+                let (mut publisher, _owner) = handle_publisher_request(
+                    &settings,
+                    &services,
+                    None,
+                    &mut EcContext::default(),
+                    AuctionDispatch {
+                        integration_registry: &registry,
+                        orchestrator: &orchestrator,
+                        slots: &[],
+                        registry: None,
+                    },
+                    request,
+                    PublisherOriginOptions {
+                        edge_header: EdgeCacheHeader::SurrogateControl,
+                        input_cap: None,
+                        response_decoding: ResponseDecoding::Original,
+                    },
+                )
+                .await
+                .expect("should fetch complete success or error HTML");
                 if let PublisherResponse::Stream { response, .. } = &mut publisher {
                     response.headers_mut().remove(header::CACHE_CONTROL);
                 }
                 let response = if buffered {
-                    futures::executor::block_on(buffer_publisher_response_async(
+                    buffer_publisher_response_async(
                         publisher,
                         &Method::GET,
                         &settings,
@@ -24897,16 +24363,18 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                         &orchestrator,
                         &services,
                         TEST_BUFFERED_INPUT_CAP,
-                    ))
+                    )
+                    .await
                 } else {
-                    futures::executor::block_on(publisher_response_into_streaming_response(
+                    publisher_response_into_streaming_response(
                         publisher,
                         &Method::GET,
                         settings,
                         &registry,
                         orchestrator,
                         services,
-                    ))
+                    )
+                    .await
                 }
                 .expect("should finalize complete success or error HTML");
                 assert_eq!(
@@ -24919,10 +24387,11 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                     "no-store, private",
                     "should apply privacy in the finalizer for direct callers"
                 );
-                let _ = futures::executor::block_on(
-                    response.into_body().into_bytes_bounded(1024 * 1024),
-                )
-                .expect("should drive the complete terminal response");
+                let _ = response
+                    .into_body()
+                    .into_bytes_bounded(1024 * 1024)
+                    .await
+                    .expect("should drive the complete terminal response");
             }
             assert_eq!(
                 *statuses.lock().expect("should inspect observed statuses"),
@@ -24936,8 +24405,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    #[test]
-    fn html_finalization_handles_eligible_and_excluded_responses() {
+    #[tokio::test]
+    async fn html_finalization_handles_eligible_and_excluded_responses() {
         for (method, status, content_type, encoding) in [
             (Method::GET, 200, "text/html", ""),
             (Method::HEAD, 200, "text/html", ""),
@@ -24975,7 +24444,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 .header(header::ACCEPT, "text/html")
                 .body(EdgeBody::empty())
                 .expect("should build a fixture request");
-            let (response, _owner) = futures::executor::block_on(handle_publisher_request(
+            let (response, _owner) = handle_publisher_request(
                 &settings,
                 &services,
                 None,
@@ -24992,20 +24461,24 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                     input_cap: None,
                     response_decoding: ResponseDecoding::Original,
                 },
-            ))
+            )
+            .await
             .expect("should classify the origin response");
-            let response = futures::executor::block_on(publisher_response_into_streaming_response(
+            let response = publisher_response_into_streaming_response(
                 response,
                 &method,
                 Arc::clone(&settings),
                 &registry,
                 orchestrator,
                 services,
-            ))
+            )
+            .await
             .expect("should preserve excluded response behavior");
-            let _ =
-                futures::executor::block_on(response.into_body().into_bytes_bounded(1024 * 1024))
-                    .expect("should drain excluded output");
+            let _ = response
+                .into_body()
+                .into_bytes_bounded(1024 * 1024)
+                .await
+                .expect("should drain excluded output");
             let eligible = method == Method::GET
                 && status == 200
                 && content_type == "text/html"
@@ -25018,8 +24491,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    #[test]
-    fn html_finalization_collection_overflow_replays_rewritten_expansion_and_stays_private() {
+    #[tokio::test]
+    async fn html_finalization_collection_overflow_replays_rewritten_expansion_and_stays_private() {
         let mut settings = crate::publisher::allow_eof_test_settings(create_test_settings());
         settings.publisher.max_buffered_body_bytes = 128;
         let settings = Arc::new(settings);
@@ -25046,14 +24519,15 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             crate::auction::build_orchestrator(&settings)
                 .expect("should build the auction orchestrator"),
         );
-        let response = futures::executor::block_on(publisher_response_into_streaming_response(
+        let response = publisher_response_into_streaming_response(
             response,
             &Method::GET,
             Arc::clone(&settings),
             &registry,
             orchestrator,
             noop_services(),
-        ))
+        )
+        .await
         .expect("should create lazy overflow output");
         assert_eq!(
             response
@@ -25063,9 +24537,11 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             crate::cache_policy::NO_STORE_PRIVATE_CACHE_CONTROL,
             "should prevent caching even when collection bypasses I/O"
         );
-        let body =
-            futures::executor::block_on(response.into_body().into_bytes_bounded(1024 * 1024))
-                .expect("should replay overflow output");
+        let body = response
+            .into_body()
+            .into_bytes_bounded(1024 * 1024)
+            .await
+            .expect("should replay overflow output");
         let control_registry = IntegrationRegistry::from_html_stream_processors(Vec::new());
         let mut processor = create_html_stream_processor(HtmlStreamProcessorParams {
             origin_host: "origin.example.com",
@@ -25109,8 +24585,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         );
     }
 
-    #[test]
-    fn html_finalization_rejects_corrupt_codecs_without_starting_optional_io() {
+    #[tokio::test]
+    async fn html_finalization_rejects_corrupt_codecs_without_starting_optional_io() {
         let page = b"<html><head></head><body>Example</body></html>";
         for encoding in ["gzip", "deflate", "br"] {
             let mut encoded = match encoding {
@@ -25140,18 +24616,21 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 crate::auction::build_orchestrator(&settings)
                     .expect("should build the auction orchestrator"),
             );
-            let response = futures::executor::block_on(publisher_response_into_streaming_response(
+            let response = publisher_response_into_streaming_response(
                 response,
                 &Method::GET,
                 settings,
                 &registry,
                 orchestrator,
                 noop_services(),
-            ))
+            )
+            .await
             .expect("should create a lazy decode path");
-            let _ =
-                futures::executor::block_on(response.into_body().into_bytes_bounded(1024 * 1024))
-                    .expect_err("should fail corrupt input before terminal EOF");
+            let _ = response
+                .into_body()
+                .into_bytes_bounded(1024 * 1024)
+                .await
+                .expect_err("should fail corrupt input before terminal EOF");
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 0,
@@ -25308,8 +24787,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         );
     }
 
-    #[test]
-    fn html_finalization_fatal_read_decode_and_sink_failures_abandon_auction_once() {
+    #[tokio::test]
+    async fn html_finalization_fatal_read_decode_and_sink_failures_abandon_auction_once() {
         struct TestWriter {
             write_fails: bool,
             flush_fails: bool,
@@ -25375,7 +24854,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 write_fails: failure == "write",
                 flush_fails: failure == "flush",
             };
-            let _ = futures::executor::block_on(stream_publisher_body_async(
+            let _ = stream_publisher_body_async(
                 body,
                 &mut writer,
                 &mut params,
@@ -25383,7 +24862,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 &registry,
                 &orchestrator,
                 &services,
-            ))
+            )
+            .await
             .expect_err("should preserve fatal pipeline errors");
             let batches = sink.batches.lock().expect("should lock terminal telemetry");
             let summaries: Vec<_> = batches
@@ -25409,8 +24889,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    #[test]
-    fn async_eof_fatal_auction_suffix_overflow_abandons_once() {
+    #[tokio::test]
+    async fn async_eof_fatal_auction_suffix_overflow_abandons_once() {
         let mut settings = crate::publisher::allow_eof_test_settings(create_test_settings());
         settings.publisher.max_buffered_body_bytes = 256;
         let calls = Arc::new(AtomicUsize::new(0));
@@ -25447,7 +24927,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             "should reach suffix growth before the raw input cap"
         );
         let mut output = Vec::new();
-        let error = futures::executor::block_on(stream_publisher_body_async(
+        let error = stream_publisher_body_async(
             origin_stream(source),
             &mut output,
             &mut params,
@@ -25455,7 +24935,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             &registry,
             &orchestrator,
             &services,
-        ))
+        )
+        .await
         .expect_err("should preserve fatal suffix overflow");
         assert!(
             format!("{error:?}").contains("HTML auction suffix exceeds its retained-byte limit"),
@@ -25556,8 +25037,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    #[test]
-    fn html_finalization_runs_on_whole_and_split_origin_streams() {
+    #[tokio::test]
+    async fn html_finalization_runs_on_whole_and_split_origin_streams() {
         for source in [
             &b"<html><head></head><body><p>Example article</p></body></html>"[..],
             &b"<html><head></head><body><p>Example article</p>"[..],
@@ -25614,19 +25095,18 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                                 params: Box::new(html_stream_params(encoding, dispatched)),
                             };
                             let response = if lazy {
-                                futures::executor::block_on(
-                                    publisher_response_into_streaming_response(
-                                        response,
-                                        &Method::GET,
-                                        Arc::clone(&settings),
-                                        &registry,
-                                        Arc::clone(&orchestrator),
-                                        noop_services(),
-                                    ),
+                                publisher_response_into_streaming_response(
+                                    response,
+                                    &Method::GET,
+                                    Arc::clone(&settings),
+                                    &registry,
+                                    Arc::clone(&orchestrator),
+                                    noop_services(),
                                 )
+                                .await
                                 .expect("should build lazy response")
                             } else {
-                                futures::executor::block_on(buffer_publisher_response_async(
+                                buffer_publisher_response_async(
                                     response,
                                     &Method::GET,
                                     &settings,
@@ -25634,13 +25114,15 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                                     &orchestrator,
                                     &noop_services(),
                                     TEST_BUFFERED_INPUT_CAP,
-                                ))
+                                )
+                                .await
                                 .expect("should build buffered response")
                             };
-                            let body = futures::executor::block_on(
-                                response.into_body().into_bytes_bounded(1024 * 1024),
-                            )
-                            .expect("should drain body");
+                            let body = response
+                                .into_body()
+                                .into_bytes_bounded(1024 * 1024)
+                                .await
+                                .expect("should drain body");
                             let decoded = match encoding {
                                 "gzip" => gzip_decode(&body),
                                 "deflate" => deflate_decode(&body),
@@ -25663,15 +25145,19 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    fn streaming_finalize_response(params: OwnedProcessResponseParams, body: EdgeBody) -> EdgeBody {
+    async fn streaming_finalize_response(
+        params: OwnedProcessResponseParams,
+        body: EdgeBody,
+    ) -> EdgeBody {
         streaming_finalize_response_with_settings(
             params,
             body,
             crate::publisher::allow_eof_test_settings(create_test_settings()),
         )
+        .await
     }
 
-    fn streaming_finalize_response_with_settings(
+    async fn streaming_finalize_response_with_settings(
         params: OwnedProcessResponseParams,
         body: EdgeBody,
         settings: Settings,
@@ -25702,14 +25188,15 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             body,
             params: Box::new(params),
         };
-        futures::executor::block_on(publisher_response_into_streaming_response(
+        publisher_response_into_streaming_response(
             publisher_response,
             &Method::GET,
             Arc::clone(&settings),
             registry.as_ref(),
             orchestrator,
             services,
-        ))
+        )
+        .await
         .expect("should build streaming response")
         .into_body()
     }
@@ -25748,8 +25235,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    #[test]
-    fn streaming_finalize_emits_gam_attribution_head_before_origin_eof() {
+    #[tokio::test]
+    async fn streaming_finalize_emits_gam_attribution_head_before_origin_eof() {
         let mut settings = create_test_settings();
         settings
             .integrations
@@ -25768,7 +25255,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 b"<html><head></head><body><p>origin remains pending</p>",
             )),
             settings,
-        );
+        )
+        .await;
         let html = String::from_utf8(first_lazy_body_chunk(body).to_vec())
             .expect("should emit UTF-8 HTML");
 
@@ -25782,8 +25270,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         );
     }
 
-    #[test]
-    fn streaming_finalize_emits_compressed_html_before_origin_eof() {
+    #[tokio::test]
+    async fn streaming_finalize_emits_compressed_html_before_origin_eof() {
         // The FCP regression from #849: the lazy body must emit its first
         // rewritten, browser-decodable chunk as soon as the origin delivers one
         // block — not buffer the whole (compressed) response until EOF. The
@@ -25800,7 +25288,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         let body = streaming_finalize_response(
             params,
             origin_chunk_then_pending(bytes::Bytes::from(gzip_encode(&page))),
-        );
+        )
+        .await;
 
         let first = first_lazy_body_chunk(body);
         assert!(
@@ -25822,8 +25311,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         );
     }
 
-    #[test]
-    fn streaming_finalize_auction_hold_emits_prefix_before_origin_eof() {
+    #[tokio::test]
+    async fn streaming_finalize_auction_hold_emits_prefix_before_origin_eof() {
         // A body-close literal in script data must not stop streaming. Only the
         // request token emitted by lol_html at the structural end is a seam.
         let page = br#"<html><head></head><body><script>self.__next_f.push([1,'{"href":"https://origin.example.com/app","text":"</body>"}'])</script><article>still streaming</article>"#;
@@ -25849,7 +25338,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             params,
             origin_chunk_then_pending(bytes::Bytes::from(&page[..])),
             settings,
-        );
+        )
+        .await;
 
         let first = first_lazy_body_chunk(body);
         let html = String::from_utf8(first.to_vec()).expect("should be valid UTF-8");
@@ -25871,8 +25361,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         );
     }
 
-    #[test]
-    fn streaming_finalize_auction_hold_emits_small_compressed_page_before_collection() {
+    #[tokio::test]
+    async fn streaming_finalize_auction_hold_emits_small_compressed_page_before_collection() {
         // A small gzip page arrives as one origin chunk whose whole expansion
         // fits inside `flate2`'s internal decode buffer, and its `</body>` lands
         // in that same chunk. Both stages that could withhold it must not: the
@@ -25891,7 +25381,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         let body = streaming_finalize_response(
             params,
             origin_chunk_then_pending(bytes::Bytes::from(gzip_encode(page))),
-        );
+        )
+        .await;
 
         let first = first_lazy_body_chunk(body);
         // Decode the flushed (not finished) prefix the way a browser decodes the
@@ -25916,8 +25407,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     /// Endpoint of the `seam-test` bidder that `legacy_provider_map` configures.
     const SEAM_TEST_BIDDER: &str = "https://seam-test.example/openrtb2/auction";
 
-    #[test]
-    fn parser_confirmed_auction_seam_streams_nextjs_for_every_encoding() {
+    #[tokio::test]
+    async fn parser_confirmed_auction_seam_streams_nextjs_for_every_encoding() {
         for encoding in ["", "gzip", "deflate", "br"] {
             let mut settings = create_test_settings();
             settings.auction.enabled = true;
@@ -25944,16 +25435,18 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             let orchestrator = crate::auction::build_orchestrator(&settings)
                 .expect("should build the auction orchestrator");
             let request = Request::new(EdgeBody::empty());
-            let dispatched = futures::executor::block_on(orchestrator.dispatch_auction(
-                &test_auction_request(),
-                &AuctionContext {
-                    settings: &settings,
-                    request: &request,
-                    timeout_ms: 60_000,
-                    provider_responses: None,
-                    services: &services,
-                },
-            ));
+            let dispatched = orchestrator
+                .dispatch_auction(
+                    &test_auction_request(),
+                    &AuctionContext {
+                        settings: &settings,
+                        request: &request,
+                        timeout_ms: 60_000,
+                        provider_responses: None,
+                        services: &services,
+                    },
+                )
+                .await;
             let crate::auction::orchestrator::DispatchAuctionOutcome::Dispatched(dispatched) =
                 dispatched
             else {
@@ -25987,7 +25480,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 .header(header::CONTENT_TYPE, "text/html")
                 .body(EdgeBody::empty())
                 .expect("should build response");
-            let response = futures::executor::block_on(publisher_response_into_streaming_response(
+            let response = publisher_response_into_streaming_response(
                 PublisherResponse::Stream {
                     response,
                     body: EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from(
@@ -26000,7 +25493,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 &registry,
                 Arc::new(orchestrator),
                 services,
-            ))
+            )
+            .await
             .expect("should create lazy response");
             let mut stream = response
                 .into_body()
@@ -26045,11 +25539,9 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 "should keep auction unresolved at seam"
             );
             release.release();
-            futures::executor::block_on(async {
-                while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
-                    output.extend_from_slice(&chunk.expect("should stream completed auction"));
-                }
-            });
+            while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+                output.extend_from_slice(&chunk.expect("should stream completed auction"));
+            }
             let decoded = match encoding {
                 "gzip" => gzip_decode(&output),
                 "deflate" => deflate_decode(&output),
@@ -26173,8 +25665,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    #[test]
-    fn publisher_response_streaming_finalize_normalizes_bodiless_framing() {
+    #[tokio::test]
+    async fn publisher_response_streaming_finalize_normalizes_bodiless_framing() {
         // Fastly requests the origin body as a stream before classification, so
         // a buffered-unmodified response can hold an `EdgeBody::Stream`. The
         // adapter streams any `EdgeBody::Stream` to the client, so bodiless
@@ -26205,14 +25697,15 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             );
             let publisher_response = PublisherResponse::Buffered(response);
 
-            let response = futures::executor::block_on(publisher_response_into_streaming_response(
+            let response = publisher_response_into_streaming_response(
                 publisher_response,
                 &method,
                 Arc::clone(&settings),
                 registry.as_ref(),
                 Arc::clone(&orchestrator),
                 noop_services(),
-            ))
+            )
+            .await
             .expect("should finalize buffered response");
 
             assert!(
@@ -26221,13 +25714,12 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             );
             assert_bodiless_framing(&response, &method, status, expected_length);
 
-            let drained = futures::executor::block_on(
-                response
-                    .into_body()
-                    .into_bytes_bounded(settings.publisher.max_buffered_body_bytes),
-            )
-            .expect("body should drain")
-            .to_vec();
+            let drained = response
+                .into_body()
+                .into_bytes_bounded(settings.publisher.max_buffered_body_bytes)
+                .await
+                .expect("body should drain")
+                .to_vec();
             assert!(
                 drained.is_empty(),
                 "bodiless {method} {status} must deliver zero body bytes, got {} bytes",
@@ -26236,8 +25728,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    #[test]
-    fn buffer_publisher_response_normalizes_bodiless_framing() {
+    #[tokio::test]
+    async fn buffer_publisher_response_normalizes_bodiless_framing() {
         // The buffered finalizer (Axum/Cloudflare/Spin) must correct bodiless
         // framing identically to the streaming finalizer.
         let settings = create_test_settings();
@@ -26261,7 +25753,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             );
             let publisher_response = PublisherResponse::Buffered(response);
 
-            let response = futures::executor::block_on(buffer_publisher_response_async(
+            let response = buffer_publisher_response_async(
                 publisher_response,
                 &method,
                 &settings,
@@ -26269,18 +25761,18 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 &orchestrator,
                 &services,
                 TEST_BUFFERED_INPUT_CAP,
-            ))
+            )
+            .await
             .expect("should finalize buffered response");
 
             assert_bodiless_framing(&response, &method, status, expected_length);
 
-            let drained = futures::executor::block_on(
-                response
-                    .into_body()
-                    .into_bytes_bounded(settings.publisher.max_buffered_body_bytes),
-            )
-            .expect("body should drain")
-            .to_vec();
+            let drained = response
+                .into_body()
+                .into_bytes_bounded(settings.publisher.max_buffered_body_bytes)
+                .await
+                .expect("body should drain")
+                .to_vec();
             assert!(
                 drained.is_empty(),
                 "bodiless {method} {status} must deliver zero body bytes, got {} bytes",
@@ -26309,8 +25801,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
-    #[test]
-    fn finalizers_emit_abandoned_auction_for_bodiless_dispatched_response() {
+    #[tokio::test]
+    async fn finalizers_emit_abandoned_auction_for_bodiless_dispatched_response() {
         // A conditional navigation can dispatch an auction and receive a
         // processable HTML 304 that classification routes to Stream. The
         // bodiless response has no `</body>` to inject into, so the dispatched
@@ -26402,14 +25894,15 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
 
         // Streaming finalizer (Fastly).
         let streaming_sink = Arc::new(RecordingTelemetrySink::default());
-        let response = futures::executor::block_on(publisher_response_into_streaming_response(
+        let response = publisher_response_into_streaming_response(
             make_stream_response(),
             &Method::GET,
             Arc::clone(&settings),
             &registry,
             Arc::clone(&orchestrator),
             noop_services_with_telemetry_sink(Arc::clone(&streaming_sink) as _),
-        ))
+        )
+        .await
         .expect("streaming finalize should succeed");
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
         assert_bodiless_abandoned(&streaming_sink);
@@ -26417,7 +25910,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         // Buffered finalizer (Axum/Cloudflare/Spin).
         let buffered_sink = Arc::new(RecordingTelemetrySink::default());
         let buffered_services = noop_services_with_telemetry_sink(Arc::clone(&buffered_sink) as _);
-        let response = futures::executor::block_on(buffer_publisher_response_async(
+        let response = buffer_publisher_response_async(
             make_stream_response(),
             &Method::GET,
             settings.as_ref(),
@@ -26425,86 +25918,48 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             orchestrator.as_ref(),
             &buffered_services,
             TEST_BUFFERED_INPUT_CAP,
-        ))
+        )
+        .await
         .expect("buffered finalize should succeed");
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
         assert_bodiless_abandoned(&buffered_sink);
     }
 
-    #[test]
-    fn publisher_response_streaming_finalize_processes_gzip_stream() {
-        let compressed =
-            gzip_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-        let split_at = compressed.len() / 2;
-        let output = drain_streaming_finalize_body(
-            "gzip",
-            EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::copy_from_slice(&compressed[..split_at]),
-                bytes::Bytes::copy_from_slice(&compressed[split_at..]),
-            ])),
-        );
-
-        let css = String::from_utf8(gzip_decode(&output)).expect("should be valid UTF-8");
-        assert!(
-            css.contains("proxy.example.com"),
-            "streaming response finalize should rewrite gzip body. Got: {css}"
-        );
-        assert!(
-            !css.contains("origin.example.com"),
-            "streaming response finalize should not leave gzip origin URLs. Got: {css}"
-        );
+    #[tokio::test]
+    async fn publisher_response_streaming_finalize_rewrites_encoded_css() {
+        let css = b"body{background:url('https://origin.example.com/asset.png')}";
+        for (encoding, encoded, decode) in [
+            (
+                "gzip",
+                gzip_encode(css),
+                gzip_decode as fn(&[u8]) -> Vec<u8>,
+            ),
+            ("deflate", deflate_encode(css), deflate_decode),
+            ("br", brotli_encode(css), brotli_decode),
+        ] {
+            let split = encoded.len() / 2;
+            let output = drain_streaming_finalize_body(
+                encoding,
+                EdgeBody::stream(futures::stream::iter([
+                    bytes::Bytes::copy_from_slice(&encoded[..split]),
+                    bytes::Bytes::copy_from_slice(&encoded[split..]),
+                ])),
+            )
+            .await;
+            let rewritten = String::from_utf8(decode(&output)).expect("should decode UTF-8 CSS");
+            assert!(
+                rewritten.contains("proxy.example.com"),
+                "{encoding}: should rewrite the origin host: {rewritten}"
+            );
+            assert!(
+                !rewritten.contains("origin.example.com"),
+                "{encoding}: should remove the original host: {rewritten}"
+            );
+        }
     }
 
-    #[test]
-    fn publisher_response_streaming_finalize_processes_deflate_stream() {
-        let compressed =
-            deflate_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-        let split_at = compressed.len() / 2;
-        let output = drain_streaming_finalize_body(
-            "deflate",
-            EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::copy_from_slice(&compressed[..split_at]),
-                bytes::Bytes::copy_from_slice(&compressed[split_at..]),
-            ])),
-        );
-
-        let css = String::from_utf8(deflate_decode(&output)).expect("should be valid UTF-8");
-        assert!(
-            css.contains("proxy.example.com"),
-            "streaming response finalize should rewrite deflate body. Got: {css}"
-        );
-        assert!(
-            !css.contains("origin.example.com"),
-            "streaming response finalize should not leave deflate origin URLs. Got: {css}"
-        );
-    }
-
-    #[test]
-    fn publisher_response_streaming_finalize_processes_brotli_stream() {
-        let compressed =
-            brotli_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-        let split_at = compressed.len() / 2;
-        let output = drain_streaming_finalize_body(
-            "br",
-            EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::copy_from_slice(&compressed[..split_at]),
-                bytes::Bytes::copy_from_slice(&compressed[split_at..]),
-            ])),
-        );
-
-        let css = String::from_utf8(brotli_decode(&output)).expect("should be valid UTF-8");
-        assert!(
-            css.contains("proxy.example.com"),
-            "streaming response finalize should rewrite brotli body. Got: {css}"
-        );
-        assert!(
-            !css.contains("origin.example.com"),
-            "streaming response finalize should not leave brotli origin URLs. Got: {css}"
-        );
-    }
-
-    #[test]
-    fn publisher_response_streaming_finalize_holds_auction_and_keeps_gzip_tail() {
+    #[tokio::test]
+    async fn publisher_response_streaming_finalize_holds_auction_and_keeps_gzip_tail() {
         let settings = Arc::new(create_test_settings());
         let registry = Arc::new(
             IntegrationRegistry::with_plan(
@@ -26575,23 +26030,23 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             params: Box::new(params),
         };
 
-        let response = futures::executor::block_on(publisher_response_into_streaming_response(
+        let response = publisher_response_into_streaming_response(
             publisher_response,
             &Method::GET,
             Arc::clone(&settings),
             registry.as_ref(),
             orchestrator,
             services,
-        ))
+        )
+        .await
         .expect("should build streaming response");
 
-        let output = futures::executor::block_on(
-            response
-                .into_body()
-                .into_bytes_bounded(settings.publisher.max_buffered_body_bytes),
-        )
-        .expect("streaming body should drain")
-        .to_vec();
+        let output = response
+            .into_body()
+            .into_bytes_bounded(settings.publisher.max_buffered_body_bytes)
+            .await
+            .expect("streaming body should drain")
+            .to_vec();
 
         let html = String::from_utf8(gzip_decode(&output)).expect("should be valid UTF-8");
         assert!(
@@ -26610,8 +26065,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         );
     }
 
-    #[test]
-    fn stream_publisher_body_async_treats_mixed_case_html_as_html() {
+    #[tokio::test]
+    async fn stream_publisher_body_async_treats_mixed_case_html_as_html() {
         let settings = create_test_settings();
         let registry = IntegrationRegistry::with_plan(
             &settings,
@@ -26661,6 +26116,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             &settings,
             &registry,
         )
+        .await
         .expect("should process mixed-case HTML content type");
 
         let html = String::from_utf8(output).expect("should be valid UTF-8");
@@ -26679,8 +26135,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     /// `StreamingBody` so the client sees a truncated response. If a decode
     /// failure silently emitted bytes, the client would see a malformed
     /// document instead.
-    #[test]
-    fn stream_publisher_body_async_surfaces_mid_stream_decode_error() {
+    #[tokio::test]
+    async fn stream_publisher_body_async_surfaces_mid_stream_decode_error() {
         let settings = create_test_settings();
         let registry = IntegrationRegistry::with_plan(
             &settings,
@@ -26726,7 +26182,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             &mut params,
             &settings,
             &registry,
-        );
+        )
+        .await;
 
         assert!(
             result.is_err(),
@@ -26736,8 +26193,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
 
     /// Streaming dispatch contract: HTML with a registered stream processor
     /// routes through `Stream`, and the shared processor pipeline applies it.
-    #[test]
-    fn streaming_html_with_stream_processors_rewrites_body() {
+    #[tokio::test]
+    async fn streaming_html_with_stream_processors_rewrites_body() {
         // Configure nextjs so a stream processor is registered.
         let mut settings = create_test_settings();
         settings
@@ -26806,6 +26263,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         };
         let mut output = Vec::new();
         process_origin_body(html, &mut output, &mut params, &settings, &registry)
+            .await
             .expect("should process streaming HTML");
 
         assert!(
@@ -26827,8 +26285,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     /// `NextJsRscPlaceholderRewriter` writes into `IntegrationDocumentState`
     /// during parsing; the request-local stream processor reads it and substitutes.
     /// Regression test: placeholders must be inserted and removed from final output.
-    #[test]
-    fn document_state_placeholders_substitute_through_streaming_path() {
+    #[tokio::test]
+    async fn document_state_placeholders_substitute_through_streaming_path() {
         let mut settings = create_test_settings();
         settings
             .integrations
@@ -26879,6 +26337,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
 
         let mut output = Vec::new();
         process_origin_body(html, &mut output, &mut params, &settings, &registry)
+            .await
             .expect("should process RSC push");
 
         let processed = String::from_utf8(output).expect("valid UTF-8");
@@ -27063,61 +26522,30 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
 
         #[test]
-        fn build_slot_json_renders_section_from_request_path() {
-            let mut config = make_config();
-            config.gam_network_id = "99999".to_string();
-            config.section_root = Some("homepage".to_string());
+        fn build_slot_json_renders_default_and_configured_section_segments() {
             let mut slot = make_slot();
-            slot.gam_unit_path = Some("/{network_id}/example/{section}".to_string());
+            slot.gam_unit_path = Some("/{network_id}/example/{section}".to_owned());
             slot.compile_unit_template()
-                .expect("template should compile");
-
-            let news_section = config.section_for_path("/news/article-123");
-            let news = crate::publisher::build_slot_json(&slot, &config, &news_section)
-                .expect("should render slot");
-            assert_eq!(
-                news["gam_unit_path"], "/99999/example/news",
-                "section should derive from the first path segment"
-            );
-
-            let home_section = config.section_for_path("/");
-            let home = crate::publisher::build_slot_json(&slot, &config, &home_section)
-                .expect("should render slot");
-            assert_eq!(
-                home["gam_unit_path"], "/99999/example/homepage",
-                "root path should use section_root"
-            );
-        }
-
-        #[test]
-        fn build_slot_json_honours_configured_section_segment() {
-            // Locale-prefixed publisher: `/en/news/article` must resolve to the
-            // `news` unit, not `en`.
+                .expect("should compile template");
             let mut config = make_config();
-            config.gam_network_id = "99999".to_string();
-            config.section_root = Some("homepage".to_string());
-            config.section_segment = Some(1);
-            let mut slot = make_slot();
-            slot.gam_unit_path = Some("/{network_id}/example/{section}".to_string());
-            slot.compile_unit_template()
-                .expect("template should compile");
+            config.gam_network_id = "99999".to_owned();
+            config.section_root = Some("homepage".to_owned());
 
-            let news_section = config.section_for_path("/en/news/article-123");
-            let news = crate::publisher::build_slot_json(&slot, &config, &news_section)
-                .expect("should render slot");
-            assert_eq!(
-                news["gam_unit_path"], "/99999/example/news",
-                "section should derive from the configured segment index"
-            );
-
-            let locale_root_section = config.section_for_path("/en");
-            let locale_root =
-                crate::publisher::build_slot_json(&slot, &config, &locale_root_section)
+            for (path, segment, expected) in [
+                ("/news/article-123", None, "/99999/example/news"),
+                ("/", None, "/99999/example/homepage"),
+                ("/en/news/article-123", Some(1), "/99999/example/news"),
+                ("/en", Some(1), "/99999/example/homepage"),
+            ] {
+                config.section_segment = segment;
+                let section = config.section_for_path(path);
+                let json = crate::publisher::build_slot_json(&slot, &config, &section)
                     .expect("should render slot");
-            assert_eq!(
-                locale_root["gam_unit_path"], "/99999/example/homepage",
-                "a path with no segment at the configured index should use section_root"
-            );
+                assert_eq!(
+                    json["gam_unit_path"], expected,
+                    "{path} at index {segment:?}: should render the section or root fallback"
+                );
+            }
         }
 
         #[test]
@@ -27212,6 +26640,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             let mut auction_request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "publisher.example.com",
@@ -27306,77 +26735,51 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
 
         #[test]
-        fn bid_map_omits_zero_creative_dimensions() {
-            // Missing OpenRTB w/h parse to 0. Emitting w:0/h:0 would make the
-            // bridge (which nullish-coalesces) size the frame to 0 instead of
-            // falling back to the slot format, so a zero dimension must be omitted.
-            let mut winning_bids = HashMap::new();
-            let mut bid = make_bid(
-                "atf_sidebar_ad",
-                1.50,
-                "kargo",
-                "abc123",
-                "https://ssp/win",
-                "https://ssp/bill",
-            );
-            bid.width = 0;
-            bid.height = 0;
-            winning_bids.insert("atf_sidebar_ad".to_string(), bid);
-            let map = build_bid_map(
-                &winning_bids,
-                PriceGranularity::Dense,
-                &test_settings(),
-                "",
-                false,
-            );
-            let obj = map
-                .get("atf_sidebar_ad")
-                .expect("should have bid entry")
-                .as_object()
-                .expect("should be object");
-            assert!(obj.get("w").is_none(), "should omit zero width");
-            assert!(obj.get("h").is_none(), "should omit zero height");
-        }
-
-        #[test]
-        fn bid_map_includes_winning_creative_dimensions() {
-            // The bridge sizes the inline render from these dimensions; without
-            // them it falls back to the first configured slot format, which
-            // mis-sizes a multi-size slot whose winner is not the first format.
-            let mut winning_bids = HashMap::new();
-            let mut bid = make_bid(
-                "atf_sidebar_ad",
-                1.50,
-                "kargo",
-                "abc123",
-                "https://ssp/win",
-                "https://ssp/bill",
-            );
-            bid.width = 300;
-            bid.height = 600;
-            winning_bids.insert("atf_sidebar_ad".to_string(), bid);
-            let map = build_bid_map(
-                &winning_bids,
-                PriceGranularity::Dense,
-                &test_settings(),
-                "",
-                false,
-            );
-            let obj = map
-                .get("atf_sidebar_ad")
-                .expect("should have bid entry")
-                .as_object()
-                .expect("should be object");
-            assert_eq!(
-                obj.get("w").and_then(serde_json::Value::as_u64),
-                Some(300),
-                "should include winning creative width"
-            );
-            assert_eq!(
-                obj.get("h").and_then(serde_json::Value::as_u64),
-                Some(600),
-                "should include winning creative height"
-            );
+        fn bid_map_emits_dimensions_only_when_the_winner_supplies_them() {
+            // Width and height size the bridge's frame. Missing dimensions must
+            // not override the selected slot size with zero.
+            for (label, width, height, expected_width, expected_height) in [
+                (
+                    "winning size",
+                    300,
+                    600,
+                    Some(serde_json::json!(300)),
+                    Some(serde_json::json!(600)),
+                ),
+                ("no size", 0, 0, None, None),
+            ] {
+                let mut bid = make_bid(
+                    "atf_sidebar_ad",
+                    1.50,
+                    "bidder",
+                    "abc123",
+                    "https://ssp.example.com/win",
+                    "https://ssp.example.com/bill",
+                );
+                bid.width = width;
+                bid.height = height;
+                let map = build_bid_map(
+                    &HashMap::from([("atf_sidebar_ad".to_owned(), bid)]),
+                    PriceGranularity::Dense,
+                    &test_settings(),
+                    "",
+                    false,
+                );
+                let obj = map
+                    .get("atf_sidebar_ad")
+                    .and_then(serde_json::Value::as_object)
+                    .expect("should return an object for the winner");
+                assert_eq!(
+                    obj.get("w"),
+                    expected_width.as_ref(),
+                    "{label}: should preserve or omit the width"
+                );
+                assert_eq!(
+                    obj.get("h"),
+                    expected_height.as_ref(),
+                    "{label}: should preserve or omit the height"
+                );
+            }
         }
 
         #[test]
@@ -28015,17 +27418,35 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
 
         #[test]
-        fn bid_map_uses_cache_id_for_hb_adid_when_present() {
-            let mut winning_bids = HashMap::new();
-            winning_bids.insert(
-                "atf_sidebar_ad".to_string(),
-                Bid {
+        fn bid_map_prefers_the_cache_id_and_omits_missing_cache_fields() {
+            for (label, bidder, ad_id, cache_id, cache_host, cache_path, expected_id) in [
+                (
+                    "cache ID wins",
+                    "standard-bidder",
+                    Some("bid-impression-id"),
+                    Some("cached-bid"),
+                    Some("cache.example.com"),
+                    Some("/cache"),
+                    Some("cached-bid"),
+                ),
+                (
+                    "ad ID fallback",
+                    "amazon-aps",
+                    Some("aps-bid-token"),
+                    None,
+                    None,
+                    None,
+                    Some("aps-bid-token"),
+                ),
+                ("neither ID", "amazon-aps", None, None, None, None, None),
+            ] {
+                let bid = Bid {
                     slot_id: "atf_sidebar_ad".to_string(),
                     price: Some(1.50),
                     currency: "USD".to_string(),
                     creative: None,
                     adomain: None,
-                    bidder: "thetradedesk".to_string(),
+                    bidder: bidder.to_owned(),
                     returned_seat: None,
                     width: 300,
                     height: 250,
@@ -28034,94 +27455,36 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                     bid_id: None,
                     creative_id: None,
                     renderer: None,
-                    ad_id: Some("bid-impression-id".to_string()),
-                    cache_id: Some("f47447a0-b759-4f2f-9887-af458b79b570".to_string()),
-                    cache_host: Some("openads.adsrvr.org".to_string()),
-                    cache_path: Some("/cache".to_string()),
+                    ad_id: ad_id.map(String::from),
+                    cache_id: cache_id.map(String::from),
+                    cache_host: cache_host.map(String::from),
+                    cache_path: cache_path.map(String::from),
                     metadata: Default::default(),
-                },
-            );
-            let map = build_bid_map(
-                &winning_bids,
-                PriceGranularity::Dense,
-                &test_settings(),
-                "",
-                false,
-            );
-            let obj = map
-                .get("atf_sidebar_ad")
-                .expect("should have bid entry")
-                .as_object()
-                .expect("should be object");
-            assert_eq!(
-                obj.get("hb_adid").and_then(|v| v.as_str()),
-                Some("f47447a0-b759-4f2f-9887-af458b79b570"),
-                "should use cache_id for hb_adid, not ad_id"
-            );
-            assert_eq!(
-                obj.get("hb_cache_host").and_then(|v| v.as_str()),
-                Some("openads.adsrvr.org"),
-                "should emit hb_cache_host"
-            );
-            assert_eq!(
-                obj.get("hb_cache_path").and_then(|v| v.as_str()),
-                Some("/cache"),
-                "should emit hb_cache_path"
-            );
-        }
-
-        #[test]
-        fn bid_map_falls_back_to_ad_id_when_cache_id_absent() {
-            let mut winning_bids = HashMap::new();
-            winning_bids.insert(
-                "atf_sidebar_ad".to_string(),
-                Bid {
-                    slot_id: "atf_sidebar_ad".to_string(),
-                    price: Some(0.50),
-                    currency: "USD".to_string(),
-                    creative: None,
-                    adomain: None,
-                    bidder: "amazon-aps".to_string(),
-                    returned_seat: None,
-                    width: 300,
-                    height: 250,
-                    nurl: None,
-                    burl: None,
-                    bid_id: None,
-                    ad_id: Some("aps-bid-token".to_string()),
-                    creative_id: None,
-                    renderer: None,
-                    cache_id: None,
-                    cache_host: None,
-                    cache_path: None,
-                    metadata: Default::default(),
-                },
-            );
-            let map = build_bid_map(
-                &winning_bids,
-                PriceGranularity::Dense,
-                &test_settings(),
-                "",
-                false,
-            );
-            let obj = map
-                .get("atf_sidebar_ad")
-                .expect("should have bid entry")
-                .as_object()
-                .expect("should be object");
-            assert_eq!(
-                obj.get("hb_adid").and_then(|v| v.as_str()),
-                Some("aps-bid-token"),
-                "should fall back to ad_id when cache_id absent"
-            );
-            assert!(
-                obj.get("hb_cache_host").is_none(),
-                "should not emit hb_cache_host when absent"
-            );
-            assert!(
-                obj.get("hb_cache_path").is_none(),
-                "should not emit hb_cache_path when absent"
-            );
+                };
+                let map = build_bid_map(
+                    &HashMap::from([("atf_sidebar_ad".to_owned(), bid)]),
+                    PriceGranularity::Dense,
+                    &test_settings(),
+                    "",
+                    false,
+                );
+                let obj = map
+                    .get("atf_sidebar_ad")
+                    .and_then(serde_json::Value::as_object)
+                    .expect("should return an object for the winner");
+                for (field, expected) in [
+                    ("hb_adid", expected_id),
+                    ("hb_cache_host", cache_host),
+                    ("hb_cache_path", cache_path),
+                ] {
+                    let expected = expected.map(|text| serde_json::Value::String(text.to_owned()));
+                    assert_eq!(
+                        obj.get(field),
+                        expected.as_ref(),
+                        "{label}: should preserve or omit {field}"
+                    );
+                }
+            }
         }
 
         #[test]
@@ -28180,51 +27543,6 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             assert!(
                 !map.contains_key("atf_sidebar_ad"),
                 "should omit a bid whose only creative was rejected"
-            );
-        }
-
-        #[test]
-        fn bid_map_omits_hb_adid_when_both_cache_id_and_ad_id_absent() {
-            let mut winning_bids = HashMap::new();
-            winning_bids.insert(
-                "atf_sidebar_ad".to_string(),
-                Bid {
-                    slot_id: "atf_sidebar_ad".to_string(),
-                    price: Some(0.50),
-                    currency: "USD".to_string(),
-                    creative: None,
-                    adomain: None,
-                    bidder: "amazon-aps".to_string(),
-                    returned_seat: None,
-                    width: 300,
-                    height: 250,
-                    nurl: None,
-                    burl: None,
-                    bid_id: None,
-                    creative_id: None,
-                    renderer: None,
-                    ad_id: None,
-                    cache_id: None,
-                    cache_host: None,
-                    cache_path: None,
-                    metadata: Default::default(),
-                },
-            );
-            let map = build_bid_map(
-                &winning_bids,
-                PriceGranularity::Dense,
-                &test_settings(),
-                "",
-                false,
-            );
-            let obj = map
-                .get("atf_sidebar_ad")
-                .expect("should have bid entry")
-                .as_object()
-                .expect("should be object");
-            assert!(
-                obj.get("hb_adid").is_none(),
-                "should omit hb_adid when no cache_id and no ad_id"
             );
         }
 
@@ -28365,6 +27683,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             let request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "publisher.example.com",
@@ -28399,6 +27718,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             let request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "www.example.com",
@@ -28445,6 +27765,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             let request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "www.example.com",
@@ -28486,6 +27807,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             build_auction_request(
                 &slots_ctx,
                 Some("ec-abc"),
+                true,
                 consent,
                 &request_info,
                 "publisher.example.com",
@@ -29128,6 +28450,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         #[tokio::test]
         async fn page_bids_response_includes_auction_id_only_for_winning_bids() {
             let mut settings = settings_with_co();
+            settings.ec.send_to_bidders = true;
             settings.auction.providers =
                 crate::auction::AuctionConfig::legacy_provider_map(&[AUCTION_ID_TEST_PROVIDER]);
             settings
@@ -29717,137 +29040,92 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
 
         #[tokio::test]
-        async fn disabled_auction_returns_no_slots_or_bids() {
-            // [auction].enabled = false is a global kill switch: it must disable
-            // the entire server-side ad stack, not just SSP calls. Returning slot
-            // definitions would let the SPA hook assign `ts.adSlots` and call
-            // `adInit()`, creating/refreshing GPT slots client-side even though
-            // the auction is off. Consent is allowed here so the test isolates
-            // the kill switch.
-            let settings = settings_with_co_auction_disabled();
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let slots = article_slot();
-            let req = make_page_bids_request("/2024/01/my-article/");
-
-            let body = run_page_bids_consent_allowed(&settings, &orchestrator, &slots, req).await;
-
-            assert_eq!(
-                body["slots"]
-                    .as_array()
-                    .expect("slots should be array")
-                    .len(),
-                0,
-                "disabled auction must not return slot definitions (kill switch stops the ad stack)"
-            );
-            assert_eq!(
-                body["bids"]
-                    .as_object()
-                    .expect("bids should be object")
-                    .len(),
-                0,
-                "disabled auction must not produce bids"
-            );
-        }
-
-        #[tokio::test]
-        async fn disabled_server_side_ad_templates_return_no_slots_or_bids() {
-            // The dedicated template switch must suppress publisher/page-bids
-            // delivery without using the global auction switch.
-            let settings = settings_with_co_templates_disabled();
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let slots = article_slot();
-            let req = make_page_bids_request("/2024/01/my-article/");
-
-            let body = run_page_bids_consent_allowed(&settings, &orchestrator, &slots, req).await;
-
-            assert_eq!(
-                body["slots"]
-                    .as_array()
-                    .expect("slots should be array")
-                    .len(),
-                0,
-                "disabled server-side ad templates must not return slot definitions"
-            );
-            assert_eq!(
-                body["bids"]
-                    .as_object()
-                    .expect("bids should be object")
-                    .len(),
-                0,
-                "disabled server-side ad templates must not produce bids"
-            );
-        }
-
-        #[tokio::test]
-        async fn consent_denied_returns_no_slots_or_bids() {
-            // When consent denies the server-side auction (here: Jurisdiction
-            // Unknown fails closed), the endpoint must return no slots so the SPA
-            // hook does not create GPT slots client-side — matching the publisher
-            // navigation path's shared `evaluate_ad_stack_gate` gate.
-            let settings = settings_with_co();
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let slots = article_slot();
-            let req = make_page_bids_request("/2024/01/my-article/");
-
-            // run_page_bids uses the default EC context, which resolves to
-            // Jurisdiction::Unknown (consent denied).
-            let body = run_page_bids(&settings, &orchestrator, &slots, req).await;
-
-            assert_eq!(
-                body["slots"]
-                    .as_array()
-                    .expect("slots should be array")
-                    .len(),
-                0,
-                "consent denial must suppress slot definitions"
-            );
-            assert_eq!(
-                body["bids"]
-                    .as_object()
-                    .expect("bids should be object")
-                    .len(),
-                0,
-                "consent denial must produce no bids"
-            );
+        async fn page_bids_does_not_emit_slots_or_bids_when_a_gate_denies() {
+            // Rows that test a switch allow consent so each isolates its own gate.
+            for (label, settings, consent_allowed) in [
+                // `[auction].enabled = false` is a kill switch for the whole ad stack:
+                // returning slots would let the SPA hook call `adInit()` and create GPT slots.
+                (
+                    "auction disabled",
+                    settings_with_co_auction_disabled(),
+                    true,
+                ),
+                // The dedicated template switch suppresses page-bids delivery
+                // without using the global auction switch.
+                (
+                    "server ad templates disabled",
+                    settings_with_co_templates_disabled(),
+                    true,
+                ),
+                // Without `consent_allowed`, the default EC context resolves to
+                // `Jurisdiction::Unknown`, which fails the consent gate closed.
+                ("unknown jurisdiction", settings_with_co(), false),
+            ] {
+                let orchestrator = crate::auction::build_orchestrator(&settings)
+                    .expect("should build auction orchestrator");
+                let slots = article_slot();
+                let request = make_page_bids_request("/2024/01/my-article/");
+                let body = if consent_allowed {
+                    run_page_bids_consent_allowed(&settings, &orchestrator, &slots, request).await
+                } else {
+                    run_page_bids(&settings, &orchestrator, &slots, request).await
+                };
+                assert!(
+                    body["slots"].as_array().is_some_and(Vec::is_empty),
+                    "{label}: should return an empty slot array so the SPA cannot create slots"
+                );
+                assert!(
+                    body["bids"]
+                        .as_object()
+                        .is_some_and(serde_json::Map::is_empty),
+                    "{label}: should return an empty bid object"
+                );
+            }
         }
     }
 
     #[test]
-    fn bounded_writer_accepts_writes_within_limit() {
-        let mut writer = BoundedWriter::new(10);
-
-        writer
-            .write_all(b"12345")
-            .expect("should accept write within limit");
-        writer
-            .write_all(b"67890")
-            .expect("should accept write up to exact limit");
-
-        assert_eq!(
-            writer.into_inner(),
-            b"1234567890",
-            "should preserve all written bytes"
-        );
-    }
-
-    #[test]
-    fn bounded_writer_rejects_writes_exceeding_limit() {
-        let mut writer = BoundedWriter::new(8);
-
-        writer
-            .write_all(b"12345")
-            .expect("should accept write within limit");
-        let err = writer
-            .write_all(b"6789")
-            .expect_err("should reject write that exceeds the limit");
-
-        assert!(
-            err.to_string().contains("maximum buffered size"),
-            "should report the buffer cap in the error message"
-        );
+    fn bounded_writer_preserves_bytes_at_the_limit_and_after_rejection() {
+        for (label, capacity, extra, rejects, expected) in [
+            (
+                "exact boundary",
+                10,
+                b"67890".as_slice(),
+                false,
+                b"1234567890".as_slice(),
+            ),
+            (
+                "one past the limit",
+                8,
+                b"6789".as_slice(),
+                true,
+                b"12345".as_slice(),
+            ),
+        ] {
+            let mut writer = BoundedWriter::new(capacity);
+            writer
+                .write_all(b"12345")
+                .expect("should accept the first write");
+            let result = writer.write_all(extra);
+            if rejects {
+                let Err(error) = result else {
+                    panic!("{label}: should reject the oversized write");
+                };
+                assert!(
+                    error.to_string().contains("maximum buffered size"),
+                    "{label}: should explain the cap"
+                );
+            } else {
+                result.unwrap_or_else(|error| {
+                    panic!("{label}: should accept the write at the cap: {error:?}")
+                });
+            }
+            assert_eq!(
+                writer.into_inner(),
+                expected,
+                "{label}: should preserve exactly the accepted bytes"
+            );
+        }
     }
 
     /// Handler-level coverage that both navigation paths take the publisher
@@ -29861,11 +29139,12 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     mod navigation_publisher_domain_tests {
         use super::*;
 
-        use crate::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
+        use std::collections::HashMap;
+        use std::sync::Mutex;
 
+        use crate::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
         use crate::creative_opportunities::{CreativeOpportunityFormat, CreativeOpportunitySlot};
         use crate::test_support::tests::crate_test_settings_str;
-        use std::sync::Mutex;
 
         /// Trusted-server edge host the browser addresses on the SSAT proxy
         /// path — deliberately different from the configured publisher domain.
@@ -29882,11 +29161,15 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         /// The `OpenRTB` request the capturing provider's bidder received.
         fn sent_auction(bidder: &ScriptedHttpClient) -> serde_json::Value {
             let requests = bidder.requests();
-            let request = requests
+            let mut captures = requests
                 .iter()
-                .find(|request| request.uri == CAPTURING_ENDPOINT)
-                .expect("should dispatch an auction request");
-            serde_json::from_slice(&request.body).expect("should send a JSON bid request")
+                .filter(|request| request.uri == CAPTURING_ENDPOINT);
+            let capture = captures.next().expect("should dispatch an auction request");
+            assert!(
+                captures.next().is_none(),
+                "should dispatch only one auction request"
+            );
+            serde_json::from_slice(&capture.body).expect("should send a JSON bid request")
         }
 
         #[derive(Default)]
@@ -30143,6 +29426,10 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             if with_row {
                 let mut live = crate::ec::kv_types::KvEntry::tombstone(1000);
                 live.consent.ok = true;
+                live.ids.insert(
+                    "stored.example.com".to_owned(),
+                    crate::ec::kv_types::KvPartnerId::single("stored-uid"),
+                );
                 graph
                     .create(ec_id, &live)
                     .await
@@ -30362,144 +29649,318 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             }
         }
 
-        /// Runs `/_ts/page-bids` for a cookie EC and returns the bid request.
-        async fn page_bids_bid_request(ec_id: &str, with_row: bool) -> serde_json::Value {
-            let settings = settings_with_capturing_provider();
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
-            let (services, bidder) = services_with(&PublisherUpstream::new(), telemetry_sink);
-            let graph = graph_for(ec_id, with_row).await;
-            let mut ec_context = cookie_ec_context(ec_id);
-            let mut req = HttpRequest::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "https://{EDGE_HOST}/_ts/page-bids?path=/2024/01/my-article/"
-                ))
-                .header(header::HOST, EDGE_HOST)
-                .body(EdgeBody::empty())
-                .expect("should build test request");
-            req.headers_mut().insert(
-                header::HeaderName::from_static("sec-fetch-site"),
-                HeaderValue::from_static("same-origin"),
+        fn bidder_identity_settings(profile: &str, send_to_bidders: Option<bool>) -> Arc<Settings> {
+            let mut base = crate_test_settings_str();
+            if let Some(send_to_bidders) = send_to_bidders {
+                base = base.replace(
+                    "[ec]",
+                    &format!("[ec]\nsend_to_bidders = {send_to_bidders}"),
+                );
+            }
+            let (routing, profile_config, bidders) = match profile {
+                "prebid-server" => (
+                    "explicit",
+                    "{}",
+                    format!("[auction.bidders.exampleBidder]\nprovider = \"{CAPTURING_PROVIDER}\""),
+                ),
+                "aps" => (
+                    "all_eligible",
+                    r#"{ account_id = "example-account" }"#,
+                    String::new(),
+                ),
+                _ => ("all_eligible", "{}", String::new()),
+            };
+            let config = format!(
+                r#"
+                {base}
+
+                [[ec.partners]]
+                name = "Stored identity"
+                source_domain = "stored.example.com"
+                openrtb_atype = 1
+                bidstream_enabled = true
+
+                [auction]
+                enabled = true
+
+                [auction.providers.{CAPTURING_PROVIDER}]
+                protocol = "openrtb-2.6"
+                profile = "{profile}"
+                endpoint = "{CAPTURING_ENDPOINT}"
+                routing = "{routing}"
+                profile_config = {profile_config}
+
+                {bidders}
+
+                [creative_opportunities]
+                gam_network_id = "12345"
+
+                [integrations.gpt_diagnostics]
+                enabled = true
+                trace_page_enabled = true
+                "#,
             );
-
-            let _ = handle_page_bids(
-                &settings,
-                &services,
-                Some(&graph),
-                AuctionDispatch {
-                    integration_registry: &IntegrationRegistry::empty_for_tests(),
-                    orchestrator: &orchestrator,
-                    slots: &article_slot(),
-                    registry: None,
-                },
-                &mut ec_context,
-                req,
-            )
-            .await
-            .expect("should return ok response");
-
-            sent_auction(&bidder)
+            Arc::new(Settings::from_toml(&config).expect("should parse bidder identity settings"))
         }
 
-        /// Runs a publisher navigation for a cookie EC and returns the bid request.
-        async fn navigation_bid_request(ec_id: &str, with_row: bool) -> serde_json::Value {
-            let settings = settings_with_capturing_provider();
-            let orchestrator = crate::auction::build_orchestrator(&settings)
+        const ARTICLE_PATH: &str = "/2024/01/my-article/";
+        const PAGE_BIDS_ARTICLE_PATH: &str = "/_ts/page-bids?path=/2024/01/my-article/";
+
+        /// Captures the bid request on a navigation or page-bids with a browser EID.
+        async fn identity_bid_request(
+            settings: &Arc<Settings>,
+            path: &str,
+            graph: Option<&KvIdentityGraph>,
+            ec_context: &mut EcContext,
+            trace: bool,
+        ) -> serde_json::Value {
+            let orchestrator = crate::auction::build_orchestrator(settings)
                 .expect("should build the auction orchestrator");
-            let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
             let stub = PublisherUpstream::new();
-            stub.queue_origin(
-                200,
-                b"<html><head></head><body>ok</body></html>".to_vec(),
-                Vec::new(),
-            );
-            let (services, bidder) = services_with(&stub, telemetry_sink);
-            let graph = graph_for(ec_id, with_row).await;
-            let mut ec_context = cookie_ec_context(ec_id);
-            let req = HttpRequest::builder()
+            let (services, bidder) =
+                services_with(&stub, Arc::new(RecordingTelemetrySink::default()));
+            let partners = PartnerRegistry::from_ec(&settings.ec)
+                .expect("should build the auction partner registry");
+            let integrations = IntegrationRegistry::empty_for_tests();
+            let mut slots = article_slot();
+            slots[0].providers.prebid = Some(crate::creative_opportunities::PrebidSlotParams {
+                bidders: HashMap::from([(
+                    "exampleBidder".to_owned(),
+                    serde_json::json!({"placement": "example-placement"}),
+                )]),
+            });
+            let auction = AuctionDispatch {
+                integration_registry: &integrations,
+                orchestrator: &orchestrator,
+                slots: &slots,
+                registry: Some(&partners),
+            };
+            let browser_eids = serde_json::json!([
+                {"source": "browser.example.com", "uids": [{"id": "browser-uid", "atype": 1}]}
+            ]);
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode(browser_eids.to_string());
+            let ec_id = ec_context.ec_value().expect("should have a cookie EC");
+            let mut cookie = format!("ts-ec={ec_id}; ts-eids={encoded}");
+            if trace {
+                cookie.push_str("; __Host-ts-console=1");
+            }
+            let mut request = HttpRequest::builder()
                 .method(Method::GET)
-                .uri(format!("https://{EDGE_HOST}/2024/01/my-article/"))
+                .uri(format!("https://{EDGE_HOST}{path}"))
                 .header(header::HOST, EDGE_HOST)
-                .header("sec-fetch-dest", "document")
+                .header(header::COOKIE, cookie)
+                .header("sec-fetch-site", "same-origin")
                 .body(EdgeBody::empty())
-                .expect("should build test request");
-
-            let (_, _owner) = handle_publisher_request(
-                &settings,
-                &services,
-                Some(&graph),
-                &mut ec_context,
-                AuctionDispatch {
-                    integration_registry: &IntegrationRegistry::empty_for_tests(),
-                    orchestrator: &orchestrator,
-                    slots: &article_slot(),
-                    registry: None,
-                },
-                req,
-                PublisherOriginOptions {
-                    edge_header: EdgeCacheHeader::SMaxageFallback,
-                    input_cap: None,
-                    response_decoding: ResponseDecoding::Original,
-                },
-            )
-            .await
-            .expect("should proxy publisher request");
-
+                .expect("should build an auction request");
+            if trace {
+                let hook = crate::trace::TracePreDispatchHook::new(
+                    Arc::clone(settings),
+                    Arc::new(|_| panic!("should not load trace setup metadata")),
+                );
+                request = crate::test_support::tests::run_pre_dispatch_hook(hook, request)
+                    .await
+                    .expect("should freeze the trace gate");
+                assert!(
+                    request
+                        .extensions()
+                        .get::<TraceCaptureGate>()
+                        .is_some_and(TraceCaptureGate::base_active),
+                    "should activate the trace gate before dispatch"
+                );
+            }
+            if path == PAGE_BIDS_ARTICLE_PATH {
+                let response =
+                    handle_page_bids(settings, &services, graph, auction, ec_context, request)
+                        .await
+                        .expect("should complete page-bids");
+                assert_eq!(
+                    response.extensions().get::<TraceAuctionCarry>().is_some(),
+                    trace,
+                    "should retain the pre-dispatch trace on the traced SPA route"
+                );
+            } else {
+                stub.queue_origin(
+                    200,
+                    b"<html><head></head><body>ok</body></html>".to_vec(),
+                    Vec::new(),
+                );
+                request
+                    .headers_mut()
+                    .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+                if trace {
+                    let decision = crate::integrations::gpt_diagnostics::prepare_request(
+                        settings,
+                        &mut request,
+                    )
+                    .expect("should prepare document diagnostics");
+                    assert!(
+                        request
+                            .extensions()
+                            .get::<TraceCaptureGate>()
+                            .is_some_and(|gate| gate.document_eligible(&decision)),
+                        "should make the navigation document trace-eligible before dispatch"
+                    );
+                }
+                let (_, _owner) = handle_publisher_request(
+                    settings,
+                    &services,
+                    graph,
+                    ec_context,
+                    auction,
+                    request,
+                    PublisherOriginOptions {
+                        edge_header: EdgeCacheHeader::SMaxageFallback,
+                        input_cap: None,
+                        response_decoding: ResponseDecoding::Original,
+                    },
+                )
+                .await
+                .expect("should proxy publisher request");
+            }
             sent_auction(&bidder)
         }
 
-        fn assert_no_ec_identity(request: &serde_json::Value, ec_id: &str, path: &str) {
+        fn assert_no_ec_identity(request: &serde_json::Value, ec_id: &str, case: &str) {
             assert!(
-                request["user"]["id"].is_null(),
-                "{path} should not send a cookie EC with no row as user.id: {request}"
+                request["user"].get("id").is_none(),
+                "{case} should omit the user.id key: {request}"
             );
             assert!(
                 !request.to_string().contains(ec_id),
-                "{path} should not send the EC anywhere in the bid request, request.id included"
+                "{case} should omit the EC from the bid request"
             );
         }
 
-        fn assert_ec_identity(request: &serde_json::Value, ec_id: &str, path: &str) {
+        fn assert_ec_identity(request: &serde_json::Value, ec_id: &str, case: &str) {
             assert_eq!(
                 request["user"]["id"].as_str(),
                 Some(ec_id),
-                "{path} should send an EC with a consented row as user.id"
+                "{case} should send the exact EC as user.id"
             );
-            let request_id = request["id"].as_str().unwrap_or_default();
+            let request_id = request["id"].as_str().expect("should send a request ID");
             assert!(
                 request_id.starts_with("ts-req-") && !request_id.contains(ec_id),
-                "{path} should never derive request.id from the EC, got {request_id}"
+                "{case} should use a random request ID, got {request_id}"
+            );
+            assert_eq!(
+                request.to_string().matches(ec_id).count(),
+                1,
+                "{case} should send the EC only as user.id"
             );
         }
 
         #[tokio::test]
-        async fn page_bids_sends_user_id_only_for_a_cookie_ec_with_a_row() {
-            // Arrange
-            let ec_id = format!("{}.pbrow1", "a".repeat(64));
+        async fn navigation_bidder_ec_is_opt_in_across_openrtb_profiles() {
+            let ec_id = format!("{}.navrw1", "a".repeat(64));
+            let graph = graph_for(&ec_id, true).await;
+            for path in [ARTICLE_PATH, PAGE_BIDS_ARTICLE_PATH] {
+                for profile in ["prebid-server", "aps", "standard"] {
+                    for enabled in [None, Some(false), Some(true)] {
+                        let case = format!("{path}, {profile}, send_to_bidders = {enabled:?}");
+                        let settings = bidder_identity_settings(profile, enabled);
+                        let mut context = EcContext::new_for_test(
+                            Some(ec_id.clone()),
+                            crate::test_support::tests::purpose_one_and_four_consent(),
+                        );
 
-            // Act
-            let without_row = page_bids_bid_request(&ec_id, false).await;
-            let with_row = page_bids_bid_request(&ec_id, true).await;
+                        let sent = identity_bid_request(
+                            &settings,
+                            path,
+                            Some(&graph),
+                            &mut context,
+                            false,
+                        )
+                        .await;
 
-            // Assert
-            assert_no_ec_identity(&without_row, &ec_id, "page-bids");
-            assert_ec_identity(&with_row, &ec_id, "page-bids");
+                        if enabled == Some(true) {
+                            assert_ec_identity(&sent, &ec_id, &case);
+                        } else {
+                            assert_no_ec_identity(&sent, &ec_id, &case);
+                            let eids = serde_json::json!([
+                                {"source": "stored.example.com", "uids": [{"id": "stored-uid", "atype": 1}]},
+                                {"source": "browser.example.com", "uids": [{"id": "browser-uid", "atype": 1}]}
+                            ]);
+                            assert_eq!(
+                                sent["user"]["eids"], eids,
+                                "{case} should still send the stored and browser EIDs"
+                            );
+                            if profile == "aps" {
+                                assert_eq!(
+                                    sent["user"]["ext"]["eids"], eids,
+                                    "{case} should preserve the APS EID extension"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         #[tokio::test]
-        async fn initial_navigation_sends_user_id_only_for_a_cookie_ec_with_a_row() {
-            // Arrange
-            let ec_id = format!("{}.navrw1", "a".repeat(64));
+        async fn navigation_bidder_ec_opt_in_keeps_row_and_consent_checks() {
+            let ec_id = format!("{}.navctl", "a".repeat(64));
+            let empty = graph_for(&ec_id, false).await;
+            let live = graph_for(&ec_id, true).await;
+            let withdrawn = graph_for(&ec_id, false).await;
+            withdrawn
+                .create(&ec_id, &crate::ec::kv_types::KvEntry::tombstone(1000))
+                .await
+                .expect("should seed the prior withdrawal");
+            let settings = bidder_identity_settings("standard", Some(true));
+            for path in [ARTICLE_PATH, PAGE_BIDS_ARTICLE_PATH] {
+                for (graph, granted, expected, control) in [
+                    (Some(&empty), true, false, "missing row"),
+                    (Some(&withdrawn), true, false, "withdrawal tombstone"),
+                    (Some(&live), false, false, "Purpose 4 refused"),
+                    (None, true, true, "no store"),
+                ] {
+                    let consent = if granted {
+                        crate::test_support::tests::purpose_one_and_four_consent()
+                    } else {
+                        crate::test_support::tests::purpose_one_only_consent()
+                    };
+                    let mut context = EcContext::new_for_test(Some(ec_id.clone()), consent);
+                    let case = format!("{path}, {control}");
 
-            // Act
-            let without_row = navigation_bid_request(&ec_id, false).await;
-            let with_row = navigation_bid_request(&ec_id, true).await;
+                    let sent =
+                        identity_bid_request(&settings, path, graph, &mut context, false).await;
 
-            // Assert
-            assert_no_ec_identity(&without_row, &ec_id, "navigation");
-            assert_ec_identity(&with_row, &ec_id, "navigation");
+                    if expected {
+                        assert_ec_identity(&sent, &ec_id, &case);
+                    } else {
+                        assert_no_ec_identity(&sent, &ec_id, &case);
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn traced_requests_apply_bidder_ec_opt_in_after_reading_row() {
+            let ec_id = format!("{}.pbtrc1", "a".repeat(64));
+            let live = graph_for(&ec_id, true).await;
+            let empty = graph_for(&ec_id, false).await;
+            for path in [ARTICLE_PATH, PAGE_BIDS_ARTICLE_PATH] {
+                for (enabled, graph, expected, control) in [
+                    (false, &live, false, "opted out"),
+                    (true, &live, true, "opted in"),
+                    (true, &empty, false, "without a row"),
+                ] {
+                    let settings = bidder_identity_settings("standard", Some(enabled));
+                    let mut context = cookie_ec_context(&ec_id);
+                    let case = format!("traced {path}, {control}");
+
+                    let sent =
+                        identity_bid_request(&settings, path, Some(graph), &mut context, true)
+                            .await;
+
+                    if expected {
+                        assert_ec_identity(&sent, &ec_id, &case);
+                    } else {
+                        assert_no_ec_identity(&sent, &ec_id, &case);
+                    }
+                }
+            }
         }
 
         #[tokio::test]
@@ -31197,63 +30658,38 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
 
         #[tokio::test]
-        async fn host_override_differing_from_authority_sets_host_authority_override() {
-            let mut settings = create_test_settings();
-            settings.publisher.origin_host_header_override = Some("www.example.com".to_owned());
-            let fixture = OriginFixture::new(settings);
-            fixture.reply(
-                Method::GET,
-                "/page",
-                ScriptedReply::status(StatusCode::OK).header("content-type", "image/png"),
-            );
-
-            fixture
-                .buffered(request(Method::GET, "/page"), CAP)
-                .await
-                .expect("should fetch the origin with the override");
-
-            let forwarded = only_request(&fixture.origin);
-            assert_eq!(
-                (
-                    forwarded.uri.to_string(),
-                    forwarded.host_authority.as_str(),
-                    forwarded.has_host_authority_override
-                ),
-                (
-                    format!("{}/page", fixture.settings.publisher.origin_url),
-                    "www.example.com",
-                    true
-                ),
-                "should connect to the origin URI and send the override as its authority"
-            );
-        }
-
-        #[tokio::test]
-        async fn equivalent_host_override_sets_none() {
-            for equivalent in ["Example.COM", "example.com:443"] {
+        async fn origin_host_override_only_changes_different_authorities() {
+            for (override_host, expected_host, expected_override) in [
+                ("www.example.com", "www.example.com", true),
+                ("Example.COM", "example.com", false),
+                ("example.com:443", "example.com", false),
+            ] {
                 let mut settings = create_test_settings();
                 settings.publisher.origin_url = "https://example.com".to_owned();
-                settings.publisher.origin_host_header_override = Some(equivalent.to_owned());
+                settings.publisher.origin_host_header_override = Some(override_host.to_owned());
                 let fixture = OriginFixture::new(settings);
                 fixture.reply(
                     Method::GET,
                     "/page",
                     ScriptedReply::status(StatusCode::OK).header("content-type", "image/png"),
                 );
-
                 fixture
                     .buffered(request(Method::GET, "/page"), CAP)
                     .await
                     .expect("should fetch the origin");
-
                 let forwarded = only_request(&fixture.origin);
+                assert_eq!(
+                    forwarded.uri.to_string(),
+                    "https://example.com/page",
+                    "{override_host}: should still connect to the origin URI"
+                );
                 assert_eq!(
                     (
                         forwarded.host_authority.as_str(),
                         forwarded.has_host_authority_override
                     ),
-                    ("example.com", false),
-                    "should set no override for the equivalent authority {equivalent}"
+                    (expected_host, expected_override),
+                    "{override_host}: should override only when the authority differs"
                 );
             }
         }

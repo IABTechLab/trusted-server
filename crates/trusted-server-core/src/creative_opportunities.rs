@@ -1265,83 +1265,68 @@ mod tests {
     use crate::auction::types::{AuctionRequest, PublisherInfo, UserInfo};
 
     #[test]
-    fn ad_stack_gate_passes_for_eligible_navigation() {
-        let result = evaluate_ad_stack_gate(AdStackGateInput {
-            method_get: true,
-            navigation: true,
-            prefetch: false,
-            bot: false,
-            matched_slots: true,
-            consent_allows_auction: Some(true),
-            auction_enabled: true,
-            ad_templates_enabled: true,
-        });
-
-        assert_eq!(result.expected, RuntimeAdStackExpected::Yes);
-        assert_eq!(result.blocking_gates().count(), 0);
-    }
-
-    #[test]
-    fn ad_stack_gate_blocks_known_kill_switch() {
-        let result = evaluate_ad_stack_gate(AdStackGateInput {
-            method_get: true,
-            navigation: true,
-            prefetch: false,
-            bot: false,
-            matched_slots: true,
-            consent_allows_auction: Some(true),
-            auction_enabled: false,
-            ad_templates_enabled: true,
-        });
-
-        assert_eq!(result.expected, RuntimeAdStackExpected::No);
-        assert!(
-            result
-                .blocking_gates()
-                .any(|gate| gate == AdStackGateName::AuctionEnabled)
-        );
-    }
-
-    #[test]
-    fn ad_stack_gate_blocks_disabled_ad_templates() {
-        let result = evaluate_ad_stack_gate(AdStackGateInput {
-            method_get: true,
-            navigation: true,
-            prefetch: false,
-            bot: false,
-            matched_slots: true,
-            consent_allows_auction: Some(true),
-            auction_enabled: true,
-            ad_templates_enabled: false,
-        });
-
-        assert_eq!(
-            result.expected,
-            RuntimeAdStackExpected::No,
-            "a disabled [creative_opportunities].enabled switch should block the ad stack"
-        );
-        assert!(
-            result
-                .blocking_gates()
-                .any(|gate| gate == AdStackGateName::AdTemplatesEnabled),
-            "the template switch should be named as the blocking gate"
-        );
-    }
-
-    #[test]
-    fn ad_stack_gate_is_unknown_when_consent_is_unknown() {
-        let result = evaluate_ad_stack_gate(AdStackGateInput {
-            method_get: true,
-            navigation: true,
-            prefetch: false,
-            bot: false,
-            matched_slots: true,
-            consent_allows_auction: None,
-            auction_enabled: true,
-            ad_templates_enabled: true,
-        });
-
-        assert_eq!(result.expected, RuntimeAdStackExpected::Unknown);
+    fn ad_stack_gate_reports_navigation_eligibility_and_its_blocking_gate() {
+        for (
+            case,
+            auction_enabled,
+            ad_templates_enabled,
+            consent_allows_auction,
+            expected,
+            blocker,
+        ) in [
+            (
+                "eligible",
+                true,
+                true,
+                Some(true),
+                RuntimeAdStackExpected::Yes,
+                None,
+            ),
+            (
+                "auction disabled",
+                false,
+                true,
+                Some(true),
+                RuntimeAdStackExpected::No,
+                Some(AdStackGateName::AuctionEnabled),
+            ),
+            (
+                "templates disabled",
+                true,
+                false,
+                Some(true),
+                RuntimeAdStackExpected::No,
+                Some(AdStackGateName::AdTemplatesEnabled),
+            ),
+            (
+                "unknown consent",
+                true,
+                true,
+                None,
+                RuntimeAdStackExpected::Unknown,
+                None,
+            ),
+        ] {
+            let result = evaluate_ad_stack_gate(AdStackGateInput {
+                method_get: true,
+                navigation: true,
+                prefetch: false,
+                bot: false,
+                matched_slots: true,
+                consent_allows_auction,
+                auction_enabled,
+                ad_templates_enabled,
+            });
+            assert_eq!(
+                result.expected, expected,
+                "{case}: should report tri-state eligibility"
+            );
+            assert_eq!(
+                result.blocking_gates().collect::<Vec<_>>(),
+                blocker.into_iter().collect::<Vec<_>>(),
+                "{case}: should report only the applicable blocker"
+            );
+        }
     }
 
     // Locks the spec §5.2 mirror invariant: with Some(consent) supplied for every
@@ -1479,20 +1464,27 @@ mod tests {
     }
 
     #[test]
-    fn glob_matches_article_path() {
-        let slot = make_slot("atf", vec!["/20**"]);
-        assert!(
-            slot.matches_path("/2024/01/my-article/"),
-            "should match article path"
-        );
-        assert!(!slot.matches_path("/"), "should not match root");
-    }
-
-    #[test]
-    fn exact_match_homepage() {
-        let slot = make_slot("home", vec!["/"]);
-        assert!(slot.matches_path("/"), "should match root");
-        assert!(!slot.matches_path("/about"), "should not match /about");
+    fn slot_page_patterns_match_glob_and_exact_paths() {
+        for (case, slot_id, pattern, matched_path, unmatched_path) in [
+            (
+                "glob article path",
+                "atf",
+                "/20**",
+                "/2024/01/my-article/",
+                "/",
+            ),
+            ("exact homepage", "home", "/", "/", "/about"),
+        ] {
+            let slot = make_slot(slot_id, vec![pattern]);
+            assert!(
+                slot.matches_path(matched_path),
+                "{case}: should match {matched_path} against {pattern}"
+            );
+            assert!(
+                !slot.matches_path(unmatched_path),
+                "{case}: should not match {unmatched_path} against {pattern}"
+            );
+        }
     }
 
     #[test]
@@ -1514,141 +1506,144 @@ mod tests {
     }
 
     #[test]
-    fn parse_unit_template_accepts_known_placeholders() {
-        let parts = parse_unit_template("/{network_id}/example/{section}")
+    fn parses_unit_template_literals_and_known_placeholders_only() {
+        let template = parse_unit_template("/{network_id}/example/{section}")
             .expect("should parse valid template");
-        assert_eq!(parts.len(), 4, "should split into literal+ph+literal+ph");
-    }
-
-    #[test]
-    fn parse_unit_template_accepts_static_path() {
-        let parts = parse_unit_template("/99999/example/homepage")
-            .expect("should parse a static path as a single literal");
-        assert!(
-            matches!(parts.as_slice(), [UnitTemplatePart::Literal(s)] if s == "/99999/example/homepage"),
-            "should be one literal part"
-        );
-    }
-
-    #[test]
-    fn parse_unit_template_rejects_unknown_placeholder() {
-        let err = parse_unit_template("/{network_id}/{oops}")
-            .expect_err("should reject unknown placeholder");
-        assert!(
-            err.contains("oops"),
-            "error should name the bad placeholder"
-        );
-    }
-
-    #[test]
-    fn parse_unit_template_rejects_unmatched_brace() {
-        parse_unit_template("/{network_id}/{section").expect_err("should reject unmatched '{'");
-        parse_unit_template("/a}b").expect_err("should reject stray '}'");
-    }
-
-    #[test]
-    fn parse_unit_template_rejects_nested_brace() {
-        parse_unit_template("/{net{work}_id}").expect_err("should reject nested '{'");
-    }
-
-    #[test]
-    fn parse_unit_template_rejects_empty() {
-        parse_unit_template("").expect_err("should reject empty template");
-    }
-
-    #[test]
-    fn derive_section_uses_first_segment() {
-        assert_eq!(derive_section("/news", "home", 0), "news");
-        assert_eq!(derive_section("/news/article-123", "home", 0), "news");
-        assert_eq!(derive_section("/my-section/x", "home", 0), "my-section");
-    }
-
-    #[test]
-    fn derive_section_uses_configured_segment_index() {
-        // A locale-prefixed site sets section_segment = 1.
-        assert_eq!(derive_section("/en/news/article", "home", 1), "news");
-        assert_eq!(derive_section("/en/news", "home", 1), "news");
-        // Repeated separators are not counted as segments.
-        assert_eq!(derive_section("//en//news//x", "home", 1), "news");
-    }
-
-    #[test]
-    fn derive_section_uses_root_when_segment_index_out_of_range() {
-        // Section landing page of a locale-prefixed site: no segment 1 exists,
-        // so the root value stands in rather than reusing the locale.
-        assert_eq!(derive_section("/en", "home", 1), "home");
-        assert_eq!(derive_section("/", "home", 1), "home");
-    }
-
-    #[test]
-    fn derive_section_uses_root_when_no_segment() {
-        assert_eq!(derive_section("/", "homepage", 0), "homepage");
-        assert_eq!(derive_section("///", "homepage", 0), "homepage");
-    }
-
-    #[test]
-    fn derive_section_sanitizes_unsafe_runs_to_single_underscore() {
-        // Not decoded: in "new%20s" only '%' is disallowed ('2' and '0' are
-        // alphanumeric), so it collapses to a single '_' -> "new_20s". This is
-        // exactly the no-decode contract: had we decoded, %20 would be a space
-        // and yield "new_s"; we do NOT decode.
-        assert_eq!(derive_section("/new%20s", "home", 0), "new_20s");
-        // A run of disallowed chars collapses to one '_'.
-        assert_eq!(derive_section("/a..b", "home", 0), "a_b");
-    }
-
-    #[test]
-    fn derive_section_caps_safe_segment_at_one_hundred_ascii_bytes() {
-        let path = format!("/{}", "a".repeat(150));
-
-        let section = derive_section(&path, "home", 0);
-
         assert_eq!(
-            section,
-            "a".repeat(100),
-            "should cap a safe request segment at 100 ASCII bytes"
+            template.len(),
+            4,
+            "known placeholders: should split into literal, placeholder, literal, placeholder"
         );
-        assert!(section.is_ascii(), "section output should remain ASCII");
-        assert_eq!(
-            section.len(),
-            100,
-            "section should contain exactly 100 bytes"
+        let literal = "/99999/example/homepage";
+        let static_template = parse_unit_template(literal).expect("should parse static template");
+        assert!(
+            matches!(static_template.as_slice(), [UnitTemplatePart::Literal(part)] if part == literal),
+            "static path: should be one literal part"
         );
+        for (case, input, error_fragment) in [
+            ("unknown placeholder", "/{network_id}/{oops}", Some("oops")),
+            ("unmatched opening brace", "/{network_id}/{section", None),
+            ("unmatched closing brace", "/a}b", None),
+            ("nested brace", "/{net{work}_id}", None),
+            ("empty", "", None),
+        ] {
+            let error = parse_unit_template(input)
+                .err()
+                .unwrap_or_else(|| panic!("{case}: should reject invalid template"));
+            if let Some(fragment) = error_fragment {
+                assert!(
+                    error.contains(fragment),
+                    "{case}: should name the bad placeholder: {error}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn derive_section_caps_disallowed_run_to_one_underscore() {
-        let path = format!("/{}%!?z", "a".repeat(99));
-
-        let section = derive_section(&path, "home", 0);
-
-        assert_eq!(
-            section,
-            format!("{}_", "a".repeat(99)),
-            "a disallowed run at the cap should emit one underscore and stop"
-        );
-        assert_eq!(section.len(), 100, "section should stop at the byte cap");
-        assert!(
-            !section.contains('z'),
-            "a safe character beyond the cap should not leak into the section"
-        );
-    }
-
-    #[test]
-    fn derive_section_stops_before_disallowed_run_when_cap_is_full() {
-        let path = format!("/{}%!?z", "a".repeat(100));
-
-        let section = derive_section(&path, "home", 0);
-
-        assert_eq!(
-            section,
-            "a".repeat(100),
-            "a full safe prefix should prevent scanning or emitting the later run"
-        );
-        assert!(
-            !section.contains('_') && !section.contains('z'),
-            "nothing beyond the full safe prefix should be emitted"
-        );
+    fn derives_sections_from_paths_with_root_fallback_and_ascii_cap() {
+        for (case, path, root, index, expected) in [
+            ("single segment", "/news", "home", 0, "news"),
+            (
+                "first of multiple segments",
+                "/news/article-123",
+                "home",
+                0,
+                "news",
+            ),
+            (
+                "hyphenated segment",
+                "/my-section/x",
+                "home",
+                0,
+                "my-section",
+            ),
+            (
+                "configured locale prefix",
+                "/en/news/article",
+                "home",
+                1,
+                "news",
+            ),
+            ("locale landing section", "/en/news", "home", 1, "news"),
+            (
+                "repeated slash is not a segment",
+                "//en//news//x",
+                "home",
+                1,
+                "news",
+            ),
+            ("second segment absent", "/en", "home", 1, "home"),
+            ("root with a configured index", "/", "home", 1, "home"),
+            (
+                "root defaults to configured value",
+                "/",
+                "homepage",
+                0,
+                "homepage",
+            ),
+            (
+                "root with repeated slashes",
+                "///",
+                "homepage",
+                0,
+                "homepage",
+            ),
+            // The no-decode contract: only '%' is disallowed, so it collapses
+            // to '_'. Decoding first would turn %20 into a space and yield
+            // "new_s".
+            (
+                "percent encoding is not decoded",
+                "/new%20s",
+                "home",
+                0,
+                "new_20s",
+            ),
+            (
+                "unsafe run becomes one underscore",
+                "/a..b",
+                "home",
+                0,
+                "a_b",
+            ),
+            ("all characters disallowed", "/%%%/x", "home", 0, "_"),
+        ] {
+            assert_eq!(
+                derive_section(path, root, index),
+                expected,
+                "{case}: should derive the configured section"
+            );
+        }
+        let cap = "a".repeat(100);
+        let one_short = "a".repeat(99);
+        for (case, path, expected) in [
+            (
+                "safe segment exceeds cap",
+                format!("/{}", "a".repeat(150)),
+                cap.clone(),
+            ),
+            (
+                "unsafe run fills last byte",
+                format!("/{one_short}%!?z"),
+                format!("{one_short}_"),
+            ),
+            (
+                "full safe prefix leaves no room",
+                format!("/{cap}%!?z"),
+                cap,
+            ),
+        ] {
+            let actual = derive_section(&path, "home", 0);
+            assert_eq!(
+                actual, expected,
+                "{case}: should keep only the allowed prefix"
+            );
+            assert!(actual.is_ascii(), "{case}: should output ASCII");
+            assert_eq!(
+                actual.len(),
+                100,
+                "{case}: should stop at the 100-byte limit"
+            );
+        }
     }
 
     #[test]
@@ -1683,11 +1678,6 @@ mod tests {
             value.get("section_segment").is_none(),
             "unset section_segment should not be serialized, got {value}"
         );
-    }
-
-    #[test]
-    fn derive_section_is_non_empty_for_all_disallowed_segment() {
-        assert_eq!(derive_section("/%%%/x", "home", 0), "_");
     }
 
     #[test]
@@ -1740,116 +1730,100 @@ mod tests {
     }
 
     #[test]
-    fn render_gam_unit_path_substitutes_placeholders() {
-        let mut slot = make_slot("ad-header-0", vec!["/news/*"]);
-        slot.gam_unit_path = Some("/{network_id}/example/{section}".to_string());
-        slot.compile_unit_template()
-            .expect("should compile template");
+    fn renders_unit_paths_with_or_without_the_template_cache() {
+        let long_section = "a".repeat(60);
+        let long_static = format!("/{}", "a".repeat(100));
+        let multibyte = "é".repeat(49);
+        let exact = format!("{multibyte}ax");
+        let over = format!("{multibyte}abx");
         assert_eq!(
-            slot.render_gam_unit_path("99999", "news"),
-            Some("/99999/example/news".to_string())
-        );
-    }
-
-    #[test]
-    fn render_gam_unit_path_omits_over_limit_compiled_dynamic_template() {
-        let mut slot = make_slot("ad-header-0", vec!["/news/*"]);
-        slot.gam_unit_path = Some("/{section}/{section}".to_string());
-        slot.compile_unit_template()
-            .expect("should compile template");
-
-        let rendered = slot.render_gam_unit_path("99999", &"a".repeat(60));
-
-        assert_eq!(
-            rendered, None,
-            "a compiled dynamic path over 100 bytes should be omitted"
-        );
-    }
-
-    #[test]
-    fn render_gam_unit_path_omits_over_limit_raw_dynamic_template() {
-        let mut slot = make_slot("ad-header-0", vec!["/news/*"]);
-        slot.gam_unit_path = Some("/{section}/{section}".to_string());
-        assert!(
-            slot.compiled_unit.is_none(),
-            "test should exercise the raw parsing fallback"
-        );
-
-        let rendered = slot.render_gam_unit_path("99999", &"a".repeat(60));
-
-        assert_eq!(
-            rendered, None,
-            "a raw dynamic path over 100 bytes should be omitted"
-        );
-    }
-
-    #[test]
-    fn render_gam_unit_path_accepts_exact_multibyte_byte_limit() {
-        let expected = format!("{}ax", "é".repeat(49));
-        assert_eq!(
-            expected.len(),
+            exact.len(),
             100,
-            "test fixture should render to exactly 100 UTF-8 bytes"
+            "exact UTF-8 boundary: should supply exactly 100 bytes"
         );
-
-        for compile_template in [true, false] {
-            let cache_kind = if compile_template { "compiled" } else { "raw" };
-            let mut slot = make_slot("x", vec!["/"]);
-            slot.gam_unit_path = Some(format!("{}a{{slot_id}}", "é".repeat(49)));
-            if compile_template {
-                slot.compile_unit_template()
-                    .expect("should compile multibyte template");
-            }
-            assert_eq!(
-                slot.compiled_unit.is_some(),
-                compile_template,
-                "test should exercise the {cache_kind} template path"
-            );
-
-            let rendered = slot.render_gam_unit_path("unused", "unused");
-
-            assert_eq!(
-                rendered,
-                Some(expected.clone()),
-                "{cache_kind} dynamic template should accept exactly 100 UTF-8 bytes"
-            );
-        }
-    }
-
-    #[test]
-    fn render_gam_unit_path_rejects_multibyte_byte_limit_plus_one() {
-        let hypothetical_render = format!("{}abx", "é".repeat(49));
         assert_eq!(
-            hypothetical_render.len(),
+            over.len(),
             101,
-            "test fixture should render to 101 UTF-8 bytes"
+            "over UTF-8 boundary: should supply 101 bytes"
         );
         assert!(
-            hypothetical_render.chars().count() < 100,
-            "fixture should fail if rendering counts characters instead of UTF-8 bytes"
+            over.chars().count() < 100,
+            "over UTF-8 boundary: should distinguish bytes from characters"
         );
-
-        for compile_template in [true, false] {
-            let cache_kind = if compile_template { "compiled" } else { "raw" };
-            let mut slot = make_slot("x", vec!["/"]);
-            slot.gam_unit_path = Some(format!("{}ab{{slot_id}}", "é".repeat(49)));
-            if compile_template {
-                slot.compile_unit_template()
-                    .expect("should compile multibyte template");
+        let exact_template = format!("{multibyte}a{{slot_id}}");
+        let over_template = format!("{multibyte}ab{{slot_id}}");
+        for (case, template, section, expected) in [
+            (
+                "network and section placeholders",
+                "/{network_id}/example/{section}",
+                "news",
+                Some("/99999/example/news"),
+            ),
+            (
+                "ASCII over cap",
+                "/{section}/{section}",
+                long_section.as_str(),
+                None,
+            ),
+            (
+                "exact UTF-8 boundary",
+                exact_template.as_str(),
+                "unused",
+                Some(exact.as_str()),
+            ),
+            (
+                "over UTF-8 boundary",
+                over_template.as_str(),
+                "unused",
+                None,
+            ),
+            (
+                "static path",
+                "/99999/example/homepage",
+                "news",
+                Some("/99999/example/homepage"),
+            ),
+            (
+                "long static path",
+                long_static.as_str(),
+                "news",
+                Some(long_static.as_str()),
+            ),
+        ] {
+            // A raw slot never ran `compile_unit_templates` and must still
+            // render its explicit path: dropping to `/<network>/<id>` would
+            // bid the wrong inventory.
+            for (cache, compile) in [("compiled", true), ("raw", false)] {
+                let mut slot: CreativeOpportunitySlot = serde_json::from_value(serde_json::json!({
+                    "id": "x", "gam_unit_path": template, "page_patterns": ["/news/*"],
+                    "formats": [{ "width": 728, "height": 90 }],
+                }))
+                .unwrap_or_else(|error| panic!("{case} {cache}: should deserialize slot: {error}"));
+                if compile {
+                    slot.compile_unit_template().unwrap_or_else(|error| {
+                        panic!("{case} {cache}: should compile template: {error}")
+                    });
+                }
+                assert_eq!(
+                    slot.compiled_unit.is_some(),
+                    compile,
+                    "{case} {cache}: should exercise the selected cache path"
+                );
+                assert_eq!(
+                    slot.render_gam_unit_path("99999", section).as_deref(),
+                    expected,
+                    "{case} {cache}: should render a valid path without truncating it"
+                );
             }
-            assert_eq!(
-                slot.compiled_unit.is_some(),
-                compile_template,
-                "test should exercise the {cache_kind} template path"
-            );
-
-            let rendered = slot.render_gam_unit_path("unused", "unused");
-
-            assert_eq!(
-                rendered, None,
-                "{cache_kind} dynamic template should reject 101 UTF-8 bytes"
-            );
         }
+
+        let mut malformed = make_slot("atf", vec!["/"]);
+        malformed.gam_unit_path = Some("/{unknown}".to_string());
+        assert_eq!(
+            malformed.render_gam_unit_path("99999", "news").as_deref(),
+            Some("/{unknown}"),
+            "malformed raw template: should preserve direct-caller compatibility"
+        );
     }
 
     #[test]
@@ -1866,163 +1840,66 @@ mod tests {
     }
 
     #[test]
-    fn render_gam_unit_path_uses_static_template_verbatim() {
-        let mut slot = make_slot("atf", vec!["/"]);
-        slot.gam_unit_path = Some("/99999/example/homepage".to_string());
-        slot.compile_unit_template()
-            .expect("should compile static template");
-        assert_eq!(
-            slot.render_gam_unit_path("99999", "news"),
-            Some("/99999/example/homepage".to_string())
-        );
-    }
-
-    #[test]
-    fn render_gam_unit_path_preserves_over_limit_static_template() {
-        let static_path = format!("/{}", "a".repeat(100));
-        let mut slot = make_slot("atf", vec!["/"]);
-        slot.gam_unit_path = Some(static_path.clone());
-        slot.compile_unit_template()
-            .expect("should compile static template");
-
-        let rendered = slot.render_gam_unit_path("99999", "news");
-
-        assert_eq!(
-            rendered,
-            Some(static_path),
-            "an explicit static path should retain pre-template behavior"
-        );
-    }
-
-    #[test]
-    fn validate_runtime_requires_section_root_when_template_uses_section() {
-        let mut config = make_config_with_section_template(None);
-        config.compile_slots();
-        config
-            .compile_unit_templates()
-            .expect("templates should compile");
-        let err = config
-            .validate_runtime()
-            .expect_err("should require section_root");
-        assert!(
-            err.contains("section_root"),
-            "error should mention section_root"
-        );
-    }
-
-    #[test]
-    fn validate_runtime_rejects_invalid_section_root() {
-        let mut config = make_config_with_section_template(Some("has space"));
-        config.compile_slots();
-        config
-            .compile_unit_templates()
-            .expect("templates should compile");
-        config
-            .validate_runtime()
-            .expect_err("should reject non [A-Za-z0-9_-] root");
-    }
-
-    #[test]
-    fn validate_runtime_accepts_section_template_with_valid_root() {
-        let mut config = make_config_with_section_template(Some("homepage"));
-        config.compile_slots();
-        config
-            .compile_unit_templates()
-            .expect("templates should compile");
-        config
-            .validate_runtime()
-            .expect("should accept valid section_root");
-    }
-
-    #[test]
-    fn validate_runtime_rejects_dynamic_template_over_limit_with_configured_root() {
-        let root = "a".repeat(60);
-        let mut config = make_config_with_section_template(Some(&root));
-        config.slot[0].gam_unit_path = Some("/{section}/{section}".to_string());
-        config.compile_slots();
-        config
-            .compile_unit_templates()
-            .expect("templates should compile");
-
-        let err = config
-            .validate_runtime()
-            .expect_err("should reject a configured dynamic path over 100 bytes");
-
-        assert!(
-            err.contains("ad-header-0"),
-            "error should identify the over-limit slot, got: {err}"
-        );
-        assert!(
-            err.contains("100"),
-            "error should identify the dynamic path byte limit, got: {err}"
-        );
-    }
-
-    #[test]
-    fn render_gam_unit_path_honours_raw_template_without_compiled_cache() {
-        // A slot deserialized straight from JSON (or built by a test helper)
-        // never ran `compile_unit_templates`. It must still render its explicit
-        // path — dropping to `/<network>/<id>` would bid the wrong inventory.
-        let slot: CreativeOpportunitySlot = serde_json::from_value(serde_json::json!({
-            "id": "ad-header-0",
-            "gam_unit_path": "/{network_id}/example/{section}",
-            "page_patterns": ["/news/*"],
-            "formats": [{ "width": 728, "height": 90 }],
-        }))
-        .expect("should deserialize slot");
-        assert!(
-            slot.compiled_unit.is_none(),
-            "direct deserialization should leave the template cache empty"
-        );
-        assert_eq!(
-            slot.render_gam_unit_path("99999", "news"),
-            Some("/99999/example/news".to_string()),
-            "uncompiled slot should still substitute placeholders"
-        );
-    }
-
-    #[test]
-    fn render_gam_unit_path_honours_static_path_without_compiled_cache() {
-        let mut slot = make_slot("atf", vec!["/"]);
-        slot.gam_unit_path = Some("/99999/example/homepage".to_string());
-        assert_eq!(
-            slot.render_gam_unit_path("99999", "news"),
-            Some("/99999/example/homepage".to_string()),
-            "uncompiled static path should render verbatim, not the default"
-        );
-    }
-
-    #[test]
-    fn render_gam_unit_path_preserves_malformed_raw_template() {
-        let mut slot = make_slot("atf", vec!["/"]);
-        slot.gam_unit_path = Some("/{unknown}".to_string());
-
-        let rendered = slot.render_gam_unit_path("99999", "news");
-
-        assert_eq!(
-            rendered,
-            Some("/{unknown}".to_string()),
-            "a malformed raw template should retain direct-caller compatibility"
-        );
-    }
-
-    #[test]
-    fn validate_runtime_requires_section_root_for_uncompiled_template() {
-        // `template_uses_section` must read the raw template, otherwise an
-        // uncompiled config silently skips the section_root requirement.
-        let mut config = make_config_with_section_template(None);
-        config.compile_slots();
-        assert!(
-            config.slot[0].compiled_unit.is_none(),
-            "test precondition: template cache is empty"
-        );
-        let err = config
-            .validate_runtime()
-            .expect_err("should require section_root even without compiled templates");
-        assert!(
-            err.contains("section_root"),
-            "error should mention section_root"
-        );
+    fn runtime_validates_section_root_and_rendered_length_for_dynamic_templates() {
+        let long = "a".repeat(60);
+        let cases: [(_, Option<&str>, _, _, &[&str]); 5] = [
+            (
+                "compiled without a root",
+                None,
+                None,
+                true,
+                &["section_root"],
+            ),
+            (
+                "invalid root",
+                Some("has space"),
+                None,
+                true,
+                &["section_root"],
+            ),
+            ("valid root", Some("homepage"), None, true, &[]),
+            (
+                "over-limit output",
+                Some(&long),
+                Some("/{section}/{section}"),
+                true,
+                &["ad-header-0", "100"],
+            ),
+            // `template_uses_section` must read the raw template, otherwise an
+            // uncompiled config silently skips the section_root requirement.
+            ("raw without a root", None, None, false, &["section_root"]),
+        ];
+        for (case, root, template, compile, error_parts) in cases {
+            let mut config = make_config_with_section_template(root);
+            if let Some(template) = template {
+                config.slot[0].gam_unit_path = Some(template.to_owned());
+            }
+            config.compile_slots();
+            if compile {
+                config
+                    .compile_unit_templates()
+                    .unwrap_or_else(|err| panic!("{case}: should compile: {err}"));
+            }
+            assert_eq!(
+                config.slot[0].compiled_unit.is_some(),
+                compile,
+                "{case}: should have the selected cache state"
+            );
+            let result = config.validate_runtime();
+            assert_eq!(
+                result.is_ok(),
+                error_parts.is_empty(),
+                "{case}: should validate only complete and bounded config: {result:?}"
+            );
+            if let Err(error) = result {
+                for fragment in error_parts {
+                    assert!(
+                        error.contains(fragment),
+                        "{case}: should name {fragment}: {error}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -2659,48 +2536,41 @@ mod tests {
     }
 
     #[test]
-    fn template_cache_max_age_accepts_a_positive_value_up_to_one_day() {
-        for seconds in [1_u32, 1_200, 86_400] {
+    fn template_cache_max_age_is_positive_and_at_most_one_day() {
+        for (case, seconds, accepted) in [
+            ("minimum", 1_u32, true),
+            ("typical", 1_200, true),
+            ("one day", 86_400, true),
+            ("zero", 0, false),
+            ("one second over", 86_401, false),
+        ] {
             let config: CreativeOpportunitiesConfig = toml::from_str(&format!(
-                r#"
-                    gam_network_id = "99999"
-                    template_cache_max_age_seconds = {seconds}
-                "#
+                "gam_network_id = \"99999\"\ntemplate_cache_max_age_seconds = {seconds}"
             ))
-            .unwrap_or_else(|error| panic!("{seconds}s should deserialize: {error}"));
-
-            config
-                .validate_runtime()
-                .unwrap_or_else(|error| panic!("{seconds}s should validate: {error}"));
-            let serialized = serde_json::to_value(config).expect("should serialize config");
-            assert_eq!(
-                serialized
-                    .get("template_cache_max_age_seconds")
-                    .and_then(serde_json::Value::as_u64),
-                Some(u64::from(seconds)),
-                "the configured ceiling must survive typed configuration"
-            );
-        }
-    }
-
-    #[test]
-    fn template_cache_max_age_rejects_zero_and_more_than_one_day() {
-        for seconds in [0_u32, 86_401] {
-            let config: CreativeOpportunitiesConfig = toml::from_str(&format!(
-                r#"
-                    gam_network_id = "99999"
-                    template_cache_max_age_seconds = {seconds}
-                "#
-            ))
-            .unwrap_or_else(|error| panic!("shape should deserialize before validation: {error}"));
-
-            let error = config
-                .validate_runtime()
-                .expect_err("an unsafe template-cache ceiling must fail startup validation");
-            assert!(
-                error.contains("template_cache_max_age_seconds"),
-                "unexpected validation error: {error}"
-            );
+            .unwrap_or_else(|error| {
+                panic!("{case}: should deserialize before startup validation: {error}")
+            });
+            match config.validate_runtime() {
+                Ok(()) => {
+                    assert!(accepted, "{case}: should reject out-of-range durations");
+                    let serialized = serde_json::to_value(config).expect("should serialize config");
+                    assert_eq!(
+                        serialized["template_cache_max_age_seconds"].as_u64(),
+                        Some(u64::from(seconds)),
+                        "{case}: should preserve the typed ceiling"
+                    );
+                }
+                Err(error) => {
+                    assert!(
+                        !accepted,
+                        "{case}: should accept in-range duration: {error}"
+                    );
+                    assert!(
+                        error.contains("template_cache_max_age_seconds"),
+                        "{case}: should identify the unsafe field: {error}"
+                    );
+                }
+            }
         }
     }
 
