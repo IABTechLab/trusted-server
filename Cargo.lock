@@ -7168,6 +7168,8 @@ dependencies = [
  "edgezero-store-celld",
  "error-stack",
  "futures",
+ "iab_gpp",
+ "libc",
  "log",
  "rcgen",
  "reqwest 0.12.28",
