@@ -684,7 +684,7 @@ curl -I "https://edge.example.com/first-party/click?tsurl=https://advertiser.com
 
 ### GET/POST /first-party/sign
 
-URL signing endpoint. Returns a signed first-party proxy URL for a valid HTTP or HTTPS target. When `proxy.allowed_domains` is non-empty, the endpoint checks the parsed target host before signing. An empty list permits every valid host.
+URL signing endpoint. Returns a signed first-party proxy URL for a valid HTTP or HTTPS target. When `proxy.allowed_domains` is non-empty, the endpoint checks the parsed target host before signing. An empty list permits every valid host except an IP-literal host that is not publicly routable, such as a loopback, private or link-local address. Host names are not resolved, so a name whose DNS points at such an address is still signed.
 
 **Contract:** Auth: none unless an operator adds a handler. GET accepts a `url`
 query value; POST accepts `{ "url": "..." }` and is limited to 64 KiB. `200`
@@ -733,7 +733,7 @@ warning. `base` is the normalized target without its query or fragment.
 
 **Error Responses:**
 
-- `403 Forbidden`: The target has a valid host that does not match a non-empty `proxy.allowed_domains` list
+- `403 Forbidden`: The target has a valid host that does not match a non-empty `proxy.allowed_domains` list, or, with an empty list, an IP-literal host that is not publicly routable
 - `404 Not Found`: `[auction].rewrite_creatives` is off
 - `413 Payload Too Large`: The POST body exceeds 64 KiB
 - `502 Bad Gateway`: The target host matches `rewrite.exclude_domains` or is outside a non-empty `rewrite.include_domains`

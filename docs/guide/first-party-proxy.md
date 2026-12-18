@@ -197,7 +197,7 @@ POST /first-party/sign
 
 A host excluded by `rewrite.exclude_domains`, or outside a non-empty `rewrite.include_domains`, returns `502`. The creative runtime treats it as a non-policy failure and loads the URL directly. These checks run before `proxy.allowed_domains`.
 
-A valid host outside a non-empty allowlist returns `403 Forbidden`. The creative runtime treats this response as a policy rejection and does not assign the attempted raw image or iframe URL. Network failures, malformed success responses, and non-403 errors keep the existing direct-load fallback. An empty allowlist permits every valid host.
+A valid host outside a non-empty allowlist returns `403 Forbidden`. The creative runtime treats this response as a policy rejection and does not assign the attempted raw image or iframe URL. Network failures, malformed success responses, and non-403 errors keep the existing direct-load fallback. An empty allowlist permits every valid host except a non-public IP literal; see [Proxy Allowlist](#proxy-allowlist).
 
 This blocked-assignment behavior applies when the runtime intercepts a `src` setter or `setAttribute` call before native assignment. Markup inserted through `innerHTML` or `document.write` may begin a native load before the `MutationObserver` requests a signature. A later `403` does not retract that existing attribute.
 
@@ -425,8 +425,9 @@ through its response API. Click redirects retain their separate existing navigat
 An empty or omitted `proxy.identity_endpoints` grants no EC disclosure. Images,
 CSS, scripts, and iframe HTML receive no automatic EC merely because they are
 proxied. File extensions and pixel detection do not grant identity. Fetch
-permission remains separate: empty `allowed_domains` permits valid hosts, while
-empty `identity_endpoints` denies identity everywhere.
+permission remains separate: empty `allowed_domains` permits valid hosts other
+than non-public IP literals, while empty `identity_endpoints` denies identity
+everywhere.
 
 Configure only reviewed HTTPS origin/path destinations:
 
@@ -575,7 +576,7 @@ allowed_domains = [
 Matching uses ASCII case-folding (`to_ascii_lowercase`). Internationalized domain names in Punycode form, such as `xn--bcher-kva.example.com`, are matched literally. The Unicode label and its Punycode equivalent are different strings, so add the Punycode form to `allowed_domains` when needed.
 :::
 
-**Default behavior**: When `allowed_domains` is omitted or empty, every valid host is permitted for signing, the initial fetch, and redirects. This default exists for development convenience and **must be overridden in production**.
+**Default behavior**: When `allowed_domains` is omitted or empty, every valid host is permitted for signing, the initial fetch, and redirects, except an IP-literal host that is not publicly routable, such as a loopback, private or link-local address. Host names are not resolved, so Trusted Server does not refuse a name whose DNS points at such an address. This default exists for development convenience and **must be overridden in production**, especially on Axum and self-hosted Spin, where the proxy fetches from inside your network.
 
 ::: danger Production Recommendation
 Always set `allowed_domains` explicitly in production deployments. Without an allowlist, clients can sign and fetch valid URLs for arbitrary hosts, including redirect targets.
