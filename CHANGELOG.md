@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- HTML documents Trusted Server rewrites now set `window.tsjs.privacy.gpcHonored = true` when the reader's `Sec-GPC: 1` was honored as an opt-out of sale or sharing: the jurisdiction is a US state, including an unresolved one, and `consent.us_privacy_defaults.gpc_implies_optout` is on (#1691). Publishers can read it to show what California's 11 CCR §7025(c)(6) requires them to display. A document carrying the value is served `Cache-Control: private, no-store` even where the ad stack doesn't run, and that reader's document requests reach the origin without `If-None-Match`, `If-Modified-Since` and `Range`. See [Showing that GPC was honored](docs/guide/gdpr-compliance.md#showing-that-gpc-was-honored).
+
 ### Changed
 
 - **Breaking (bidder-visible):** After upgrade, publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the Edge Cookie from OpenRTB `user.id` by default (#1790). Set `send_to_bidders = true` under `[ec]` to restore forwarding subject to the existing consent and EC record checks. Deploy supporting runtimes before publishing the opt-in. See [Sending the EC to bidders](docs/guide/configuration.md#sending-the-ec-to-bidders) for rollout and rollback.
