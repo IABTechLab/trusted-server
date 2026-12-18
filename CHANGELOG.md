@@ -10,12 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Breaking (bidder-visible):** After upgrade, publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the Edge Cookie from OpenRTB `user.id` by default (#1790). Set `send_to_bidders = true` under `[ec]` to restore forwarding subject to the existing consent and EC record checks. Deploy supporting runtimes before publishing the opt-in. See [Sending the EC to bidders](docs/guide/configuration.md#sending-the-ec-to-bidders) for rollout and rollback.
-- **Partner-visible:** The `id5` provider follows ID5's revised `/gs/v2` fetch contract. `provider` now defaults to `trusted-server-<partner_id>` instead of the publisher domain; set `provider_name` to keep the old value. A hashed email is sent as the top-level `hem` instead of the deprecated partner data `pd`, and the previous reply's signature as `signature` instead of `s`.
+- **Partner-visible:** The `id5` provider follows ID5's revised `/gs/v2` fetch contract (#1821). `provider` now defaults to `trusted-server-<partner_id>` instead of the publisher domain; set `provider_name` to keep the old value. A hashed email is sent as the top-level `hem` instead of the deprecated partner data `pd`, and the previous reply's signature as `signature` instead of `s`.
 
 ### Fixed
 
 - An identity provider lookup whose vendor cookies showed an opt-back-in can no longer erase an opt-out the vendor's server reported after the lookup was dispatched (#1723). Dispatch now captures the row's remembered opt-outs alongside its revocations, and a result for a provider whose remembered opt-out changed since dispatch is discarded, also on the after-response retry. A server opt-out that knows a UID an earlier, still-remembered opt-out did not, such as one reported after a renewed cookie ID opted the visitor back in, now restarts the 30-day memory and adds that UID's hash to the remembered ones, so the newer opt-out supersedes earlier lookups and a cookie that only repeats the renewed UID no longer calls the vendor on every navigation. A vendor repeating an opt-out for the same UIDs still does not extend the memory.
-- An `id5` fetch reply without a `signature` now keeps the signature the fetch sent, as ID5 asks, instead of dropping it and leaving the IDs without refresh state.
+- An `id5` fetch reply without a `signature` now keeps the signature the fetch sent, as ID5 asks, instead of dropping it and leaving the IDs without refresh state (#1821).
 
 ## [1.1.0] - 2026-12-17
 
