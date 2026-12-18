@@ -1131,15 +1131,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn emit_lazy_skips_builder_when_sink_is_disabled() {
+    #[tokio::test]
+    async fn emit_lazy_skips_builder_when_sink_is_disabled() {
         let services = crate::platform::test_support::noop_services();
         let builder_called = Cell::new(false);
 
-        futures::executor::block_on(emit_auction_events_best_effort_lazy(&services, || {
+        emit_auction_events_best_effort_lazy(&services, || {
             builder_called.set(true);
             AuctionEventBatch::default()
-        }));
+        })
+        .await;
 
         assert!(
             !builder_called.get(),

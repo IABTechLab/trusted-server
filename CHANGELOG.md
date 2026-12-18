@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (bidder-visible):** After upgrade, publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the Edge Cookie from OpenRTB `user.id` by default (#1790). Set `send_to_bidders = true` under `[ec]` to restore forwarding subject to the existing consent and EC record checks. Deploy supporting runtimes before publishing the opt-in. See [Sending the EC to bidders](docs/guide/configuration.md#sending-the-ec-to-bidders) for rollout and rollback.
+
+### Fixed
+
+- An identity provider lookup whose vendor cookies showed an opt-back-in can no longer erase an opt-out the vendor's server reported after the lookup was dispatched (#1723). Dispatch now captures the row's remembered opt-outs alongside its revocations, and a result for a provider whose remembered opt-out changed since dispatch is discarded, also on the after-response retry. A server opt-out that knows a UID an earlier, still-remembered opt-out did not, such as one reported after a renewed cookie ID opted the visitor back in, now restarts the 30-day memory and adds that UID's hash to the remembered ones, so the newer opt-out supersedes earlier lookups and a cookie that only repeats the renewed UID no longer calls the vendor on every navigation. A vendor repeating an opt-out for the same UIDs still does not extend the memory.
+
+## [1.1.0] - 2026-12-17
+
+### Added
+
+- Add `ts keys rotate` and `ts keys deactivate` to drive a deployed service's signing-key admin routes, reading the admin password from `TRUSTED_SERVER_ADMIN_PASSWORD` only. `ts keys deactivate --delete` asks for confirmation first; runs whose stdin or stderr is not a terminal must pass `--yes` (#1430). The shared admin client behind `ts cache purge` and `ts ec` now tells an unreachable service apart from a lost reply, warns that a lost write may have been applied, and gives up on a connection after 10 s.
+
+### Changed
+
+- Upgraded to EdgeZero `v1.0.1` and its toolchain: Rust 1.100.1, Node.js 26.15.0, Fastly CLI 17.3.0, Viceroy 0.23.0, Spin 4.3.1, Wrangler 4.172.1, `worker` 0.9 and `http` 1.6 (#1801). The Cloudflare Worker moves to `compatibility_date = "2026-12-07"`.
+- **Breaking (local development):** `fastly.toml` moved to `crates/trusted-server-adapter-fastly/fastly.toml` (#1801), because EdgeZero `v1.0.1` requires each adapter manifest inside its crate for `config push --local`. Run `fastly compute serve -C crates/trusted-server-adapter-fastly` instead of `fastly compute serve` from the repository root.
+- Publisher-body Brotli coding moved from `brotli` 8 to `brotli` 9, the version EdgeZero `v1.0.1` pins, so the Wasm builds carry one Brotli stack (#1801, #1890). Its decoder is strict (RFC 7932): a publisher `br` body that uses the large-window extension (RFC 9841) now fails to decode on every adapter, as it already did on Cloudflare through EdgeZero.
+
+### Fixed
+
+- The Sourcepoint proxy now sends the reader's location to Sourcepoint and no longer shares its API answers between readers (#1755). Sourcepoint decides `gdpr.applies` and its US state rules from the connecting IP, which for proxied requests is the Fastly POP, so a German reader served from Berlin was told GDPR doesn't apply and a Serbian reader served from Frankfurt that it does. Fastly then cached that answer for every reader at the POP for up to an hour. Dynamic Sourcepoint calls, meaning every proxied path that isn't a static asset (`/unified/*`, or a `.js`, `.mjs`, `.css`, image or font file), now carry Sourcepoint's `geoOverride=<country>-<region>` query parameter from Trusted Server's geo lookup, with `XX` for a missing region outside the US. They skip the platform cache, and their responses always get `Cache-Control: no-store, private`. A `geoOverride` already on the request, as Sourcepoint's `_sp_geo_override` test parameter produces, is forwarded unchanged. Without a usable country, Trusted Server sends no `geoOverride`, logs a warning, and Sourcepoint decides from the POP as before. A US reader without a region also gets no `geoOverride`, because Sourcepoint turns off its US rules for `US-XX`. Static assets keep their cache behavior, and `cache_ttl_seconds` now applies only to them. See [Reader location](docs/guide/integrations/sourcepoint.md#reader-location).
+
+## [1.0.0] - 2026-12-08
+
 ### Added
 
 - Added `[ec.storage]`, which selects the EC record store by logical store ID (#1537). On Fastly a provider-less `store` names the KV store's resource link, as `ec_store` does; on Axum, `provider = "records"` persists ECs through the native record binding, `aws-dynamodb-records` or `celld-records`, built with the `aws-dynamodb-ec` or `celld-ec` feature. Cloudflare and Spin have no EC storage and refuse an explicit provider; they and Axum ignore the provider-less form with a warning. The example config now selects `[ec.storage] store = "trusted_server_kv"` in place of `ec_store = "ec_identity_store"`. `ec_store` stays supported on Fastly and cannot be combined with `[ec.storage]`.
@@ -164,7 +190,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Implemented basic authentication for configurable endpoint paths (#73)
 - Added integrations guide with example `testlight` integration
 
-## [1.2.0] - 2025-10-14
+## [0.0.20] - 2025-10-14
 
 ### Changed
 
@@ -176,7 +202,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added `.rust-analyzer.json` for improved development environment support with Neovim/rust-analyzer
 
-## [1.1.0] - 2025-10-05
+## [0.0.10] - 2025-10-05
 
 ### Added
 
@@ -206,7 +232,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Rebuild when `TRUSTED_SERVER__*` env variables change
 
-## [1.0.6] - 2025-05-29
+## [0.0.6] - 2025-05-29
 
 ### Changed
 
@@ -214,7 +240,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated README to better describe what Trusted Server does and high-level goal
 - Use Rust toolchain version from .tool-versions for GitHub actions
 
-## [1.0.5] - 2025-05-19
+## [0.0.5] - 2025-05-19
 
 ### Changed
 
@@ -226,44 +252,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Implemented GDPR consent for creating and passing synth headers
 
-## [1.0.4] - 2025-04-29
+## [0.0.4] - 2025-04-29
 
 ### Added
 
 - Implemented GDPR consent for creating and passing synth headers
 
-## [1.0.3] - 2025-04-23
+## [0.0.3] - 2025-04-23
 
 ### Changed
 
 - Upgraded to Fastly CLI v11.2.0
 
-## [1.0.2] - 2025-03-28
+## [0.0.2] - 2025-03-28
 
 ### Added
 
 - Documented project gogernance in [ProjectGovernance.md]
 - Document FAQ for POC [FAQ_POC.md]
 
-## [1.0.1] - 2025-03-27
+## [0.0.1] - 2025-03-27
 
 ### Changed
 
 - Allow to templatize synthetic cookies
 
-## [1.0.0] - 2025-03-26
+## [0.0.0] - 2025-03-26
 
 ### Added
 
 - Initial implementation of Trusted Server
 
-[Unreleased]: https://github.com/IABTechLab/trusted-server/compare/v1.2.0...HEAD
-[1.2.0]: https://github.com/IABTechLab/trusted-server/compare/v1.1.0...v1.2.0
-[1.1.0]: https://github.com/IABTechLab/trusted-server/compare/v1.0.6...v1.1.0
-[1.0.6]: https://github.com/IABTechLab/trusted-server/compare/v1.0.5...v1.0.6
-[1.0.5]: https://github.com/IABTechLab/trusted-server/compare/v1.0.4...v1.0.5
-[1.0.4]: https://github.com/IABTechLab/trusted-server/compare/v1.0.3...v1.0.4
-[1.0.3]: https://github.com/IABTechLab/trusted-server/compare/v1.0.2...v1.0.3
-[1.0.2]: https://github.com/IABTechLab/trusted-server/compare/v1.0.1...v1.0.2
-[1.0.1]: https://github.com/IABTechLab/trusted-server/compare/v1.0.0...v1.0.1
+[Unreleased]: https://github.com/IABTechLab/trusted-server/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/IABTechLab/trusted-server/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/IABTechLab/trusted-server/releases/tag/v1.0.0

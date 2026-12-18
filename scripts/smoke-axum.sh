@@ -150,10 +150,12 @@ AXUM_BINARY=$(node -e 'process.stdout.write(require("node:fs").realpathSync(proc
 smoke_start_origin "$WORKSPACE" "$ORIGIN_PORT"
 ORIGIN_PID=$SMOKE_ORIGIN_PID
 smoke_initialize_config "$REPO_ROOT" "$WORKSPACE" "$ORIGIN_PORT" "$((BASE_PORT + 4))" "axum"
-# Rewrite only the fixture's path fields and Axum launcher. Keep its real
-# declarations, and reject syntax this bounded source editor cannot identify.
+# Rewrite only the Axum launcher. Keep its real declarations, and reject syntax
+# this bounded source editor cannot identify.
 node "$REPO_ROOT/scripts/smoke-axum-manifest.mjs" \
-    "$REPO_ROOT/edgezero.toml" "$WORKSPACE/edgezero.toml" "$REPO_ROOT"
+    "$REPO_ROOT/edgezero.toml" "$WORKSPACE/edgezero.toml"
+smoke_mirror_manifest "$REPO_ROOT" "$WORKSPACE" crates/trusted-server-adapter-axum/axum.toml
+smoke_mirror_manifest "$REPO_ROOT" "$WORKSPACE" crates/trusted-server-adapter-spin/spin.toml
 (
     cd "$WORKSPACE"
     "$SMOKE_TS_BIN" config push \

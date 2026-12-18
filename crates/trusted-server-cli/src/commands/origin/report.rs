@@ -237,120 +237,92 @@ mod tests {
     }
 
     #[test]
-    fn identical_bodies_have_no_difference() {
-        assert_eq!(
-            first_difference(b"<html>ok</html>", b"<html>ok</html>"),
-            None
-        );
-    }
-
-    #[test]
-    fn difference_reports_the_first_diverging_byte() {
-        let difference = first_difference(b"<html>aaa</html>", b"<html>bbb</html>")
-            .expect("should report a difference");
-        assert_eq!(difference.offset, 6, "divergence starts after `<html>`");
-        assert!(difference.left.starts_with("aaa"));
-        assert!(difference.right.starts_with("bbb"));
-    }
-
-    #[test]
-    fn difference_handles_one_body_being_a_prefix_of_the_other() {
-        let difference =
-            first_difference(b"<html>", b"<html>more").expect("should report a difference");
-        assert_eq!(difference.offset, 6);
-        assert_eq!(
-            difference.left, "<end of body>",
-            "a truncated arm must say so rather than render an empty window"
-        );
-    }
-
-    #[test]
-    fn context_window_escapes_bytes_that_would_corrupt_a_terminal() {
-        let difference = first_difference(b"a\x00\x01", b"b\x00\x01").expect("should differ");
-        assert_eq!(difference.left, "a\\x00\\x01");
-    }
-
-    #[test]
-    fn context_window_is_bounded() {
+    fn first_difference_reports_byte_offset_and_safe_context() {
         let long = vec![b'x'; 500];
         let mut other = long.clone();
         other[0] = b'y';
-        let difference = first_difference(&long, &other).expect("should differ");
-        assert!(
-            difference.left.chars().count() <= 49,
-            "a 500-byte body must not dump 500 bytes into the terminal"
-        );
-        assert!(
-            difference.left.ends_with('…'),
-            "truncation should be visible"
-        );
+        let bound = format!("{}…", "x".repeat(48));
+        let differing = format!("y{}…", "x".repeat(47));
+        let cases = [
+            (
+                "identical",
+                b"<html>ok</html>".as_slice(),
+                b"<html>ok</html>".as_slice(),
+                None,
+            ),
+            (
+                "different suffix",
+                b"<html>aaa</html>",
+                b"<html>bbb</html>",
+                Some((6, "aaa</html>", "bbb</html>")),
+            ),
+            (
+                "shorter left",
+                b"<html>",
+                b"<html>more",
+                Some((6, "<end of body>", "more")),
+            ),
+            (
+                "nonprintable context",
+                b"a\x00\x01",
+                b"b\x00\x01",
+                Some((0, r"a\x00\x01", r"b\x00\x01")),
+            ),
+            (
+                "bounded excerpt",
+                long.as_slice(),
+                other.as_slice(),
+                Some((0, bound.as_str(), differing.as_str())),
+            ),
+        ];
+        for (case, left, right, expected) in cases {
+            let difference = first_difference(left, right);
+            assert_eq!(
+                difference.as_ref().map(|difference| (
+                    difference.offset,
+                    difference.left.as_str(),
+                    difference.right.as_str()
+                )),
+                expected,
+                "{case}: should report exact first difference and readable excerpts"
+            );
+        }
     }
 
     #[test]
-    fn one_failing_axis_fails_the_whole_report() {
-        let report = ProbeReport {
-            urls: vec![UrlReport {
-                url: "https://example.com/a".to_owned(),
-                axes: vec![
-                    axis("cookie", None),
-                    axis(
-                        "user-agent",
-                        Some(Difference {
-                            offset: 0,
-                            left: "a".to_owned(),
-                            right: "b".to_owned(),
-                        }),
-                    ),
-                ],
-                verdicts: vec![verdict("freshness", true)],
-            }],
-        };
-
-        assert!(
-            !report.passed(),
-            "any axis failing must fail the run; the verdicts are the only control on this path"
-        );
-    }
-
-    #[test]
-    fn one_failing_verdict_fails_the_whole_report() {
-        let report = ProbeReport {
-            urls: vec![UrlReport {
-                url: "https://example.com/a".to_owned(),
-                axes: vec![axis("cookie", None)],
-                verdicts: vec![verdict("freshness", true), verdict("set-cookie", false)],
-            }],
-        };
-
-        assert!(!report.passed());
-    }
-
-    #[test]
-    fn one_failing_url_fails_a_multi_url_run() {
+    fn shareability_requires_observations_and_every_url_axis_and_verdict_to_pass() {
         let good = UrlReport {
             url: "https://example.com/a".to_owned(),
             axes: vec![axis("cookie", None)],
             verdicts: vec![verdict("freshness", true)],
         };
-        let mut bad = good.clone();
-        bad.url = "https://example.com/b".to_owned();
-        bad.verdicts = vec![verdict("freshness", false)];
-
-        assert!(
-            !ProbeReport {
-                urls: vec![good, bad]
-            }
-            .passed(),
-            "a clean result on one URL says nothing about another"
-        );
-    }
-
-    #[test]
-    fn an_empty_run_is_not_a_pass() {
-        assert!(
-            !ProbeReport { urls: Vec::new() }.passed(),
-            "probing nothing must not read as evidence of shareability"
-        );
+        let mut failed_axis = good.clone();
+        failed_axis.axes.push(axis(
+            "user-agent",
+            Some(Difference {
+                offset: 0,
+                left: "a".to_owned(),
+                right: "b".to_owned(),
+            }),
+        ));
+        let mut failed_verdict = good.clone();
+        failed_verdict.verdicts.push(verdict("set-cookie", false));
+        let mut failed_url = good.clone();
+        failed_url.url = "https://example.com/b".to_owned();
+        failed_url.verdicts = vec![verdict("freshness", false)];
+        for (case, urls, expected) in [
+            ("failed axis", vec![failed_axis], false),
+            ("failed verdict", vec![failed_verdict], false),
+            ("one failed URL", vec![good.clone(), failed_url], false),
+            ("empty run", vec![], false),
+            ("all controls pass", vec![good], true),
+        ] {
+            assert_eq!(
+                ProbeReport { urls }.passed(),
+                expected,
+                "{case}: should classify shareability across observations"
+            );
+        }
     }
 
     #[test]
