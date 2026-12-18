@@ -645,105 +645,102 @@ mod tests {
     }
 
     #[test]
-    fn reply_refresh_state_requires_a_signature() {
+    fn reply_refresh_state_uses_the_reply_or_the_sent_signature() {
         let provider = provider();
         let headers = HeaderMap::new();
-        for (case, payload, signature) in [
+        let shapes = [
             (
-                "signed",
-                json!({"universal_uid": "id5-example", "signature": "signature-example", "cache_control": {"max_age_sec": 36_000}}),
-                Some("signature-example"),
+                "universal_uid",
+                json!({ "universal_uid": "id5-example" }),
+                1,
             ),
             (
-                "empty signature",
-                json!({"universal_uid": "id5-example", "signature": ""}),
-                None,
+                "complete ids",
+                json!({
+                    "ids": {
+                        "id5": { "eid": { "source": "id5.example.com", "uids": [{ "id": "id5-example", "atype": 1 }, { "id": "id5-second", "atype": 1 }] } },
+                        "link": { "eid": { "source": "id5-link.example.com", "uids": [{ "id": "link-example", "atype": 1 }] } },
+                    },
+                }),
+                3,
             ),
-        ] {
-            let body = payload.to_string();
-            let LookupOutcome::Found(eids) = respond(&*provider, &headers, body.as_bytes()) else {
-                panic!("{case}: should find the ID5 ID");
-            };
-            let uid = &eids[0].uids[0];
-            assert_eq!(
-                uid.refresh.as_ref().map(|refresh| refresh.state.as_ref()),
-                signature,
-                "{case}: should store only a nonempty signature"
-            );
-            if let Some(refresh) = &uid.refresh {
-                assert!(
-                    matches!(refresh.from, ProviderExpiry::After(after) if after == REFRESH_AFTER),
-                    "{case}: should refresh 8 hours after reply"
+        ];
+        for (shape, reply, uid_count) in shapes {
+            for (case, reply_signature, sent_signature, expected) in [
+                (
+                    "reply signature",
+                    Some("signature-reply"),
+                    None,
+                    Some("signature-reply"),
+                ),
+                ("empty reply signature", Some(""), None, None),
+                ("no signature", None, None, None),
+                (
+                    "sent signature only",
+                    None,
+                    Some("signature-sent"),
+                    Some("signature-sent"),
+                ),
+                (
+                    "reply and sent signatures",
+                    Some("signature-reply"),
+                    Some("signature-sent"),
+                    Some("signature-reply"),
+                ),
+                (
+                    "empty reply signature and a sent one",
+                    Some(""),
+                    Some("signature-sent"),
+                    Some("signature-sent"),
+                ),
+            ] {
+                let mut payload = reply.clone();
+                payload["cache_control"] = json!({ "max_age_sec": 36_000 });
+                if let Some(signature) = reply_signature {
+                    payload["signature"] = json!(signature);
+                }
+                let body = payload.to_string();
+
+                let outcome = provider
+                    .parse_response(ProviderResponse {
+                        status: StatusCode::OK,
+                        headers: &headers,
+                        body: body.as_bytes(),
+                        context: sent_signature,
+                    })
+                    .unwrap_or_else(|error| {
+                        panic!("{shape}, {case}: should parse the reply: {error:?}")
+                    });
+
+                let LookupOutcome::Found(eids) = outcome else {
+                    panic!("{shape}, {case}: should find the ID5 IDs");
+                };
+                let uids: Vec<_> = eids.iter().flat_map(|eid| &eid.uids).collect();
+                assert_eq!(
+                    uids.len(),
+                    uid_count,
+                    "{shape}, {case}: should keep every UID"
                 );
+                for uid in uids {
+                    assert_eq!(
+                        uid.refresh.as_ref().map(|refresh| refresh.state.as_ref()),
+                        expected,
+                        "{shape}, {case}: should keep the expected signature on {}",
+                        uid.id
+                    );
+                    if let Some(refresh) = &uid.refresh {
+                        assert!(
+                            matches!(refresh.from, ProviderExpiry::After(after) if after == REFRESH_AFTER),
+                            "{shape}, {case}: should refresh 8 hours after the reply"
+                        );
+                    }
+                    assert!(
+                        matches!(uid.expiry, ProviderExpiry::After(ttl) if ttl == REPLY_TTL),
+                        "{shape}, {case}: should keep the UID for 30 days"
+                    );
+                }
             }
-            assert!(
-                matches!(uid.expiry, ProviderExpiry::After(ttl) if ttl == REPLY_TTL),
-                "{case}: should keep UID for 30 days"
-            );
         }
-    }
-
-    #[test]
-    fn keeps_the_sent_signature_when_the_reply_has_none() {
-        // Arrange
-        let provider = provider();
-        let headers = HeaderMap::new();
-        let body = json!({ "universal_uid": "id5-example" }).to_string();
-
-        // Act
-        let outcome = provider
-            .parse_response(ProviderResponse {
-                status: StatusCode::OK,
-                headers: &headers,
-                body: body.as_bytes(),
-                context: Some("signature-example"),
-            })
-            .expect("should parse the response");
-
-        // Assert
-        let LookupOutcome::Found(eids) = outcome else {
-            panic!("should find the ID5 ID");
-        };
-        assert_eq!(
-            eids[0].uids[0]
-                .refresh
-                .as_ref()
-                .map(|refresh| &*refresh.state),
-            Some("signature-example"),
-            "should keep the signature the fetch sent"
-        );
-    }
-
-    #[test]
-    fn prefers_the_reply_signature_to_the_sent_one() {
-        // Arrange
-        let provider = provider();
-        let headers = HeaderMap::new();
-        let body =
-            json!({ "universal_uid": "id5-example", "signature": "signature-new" }).to_string();
-
-        // Act
-        let outcome = provider
-            .parse_response(ProviderResponse {
-                status: StatusCode::OK,
-                headers: &headers,
-                body: body.as_bytes(),
-                context: Some("signature-old"),
-            })
-            .expect("should parse the response");
-
-        // Assert
-        let LookupOutcome::Found(eids) = outcome else {
-            panic!("should find the ID5 ID");
-        };
-        assert_eq!(
-            eids[0].uids[0]
-                .refresh
-                .as_ref()
-                .map(|refresh| &*refresh.state),
-            Some("signature-new"),
-            "should store the reply's signature"
-        );
     }
 
     #[test]
@@ -875,6 +872,31 @@ mod tests {
         let body = fetch_body(&*hashed_email_provider(), None);
 
         assert!(body.get("hem").is_none(), "should omit hem");
+    }
+
+    #[test]
+    fn sends_a_configured_provider_name_instead_of_the_default() {
+        // Arrange
+        let config: IdentityProviderConfig = serde_json::from_value(json!({
+            "id": "id5",
+            "kind": "id5",
+            "endpoint": "https://id5.example.com/gs/v2",
+            "allowed_domains": ["id5.example.com"],
+            "sources": ["id5.example.com"],
+            "settings": { "partner_id": 1234, "provider_name": "publisher.example.com" },
+        }))
+        .expect("should parse provider config");
+        let provider =
+            build_kind::<Id5>(&config, &ProviderSecrets::default()).expect("should build provider");
+
+        // Act
+        let body = fetch_body(&*provider, None);
+
+        // Assert
+        assert_eq!(
+            body["provider"], "publisher.example.com",
+            "should send the configured provider_name"
+        );
     }
 
     #[test]
