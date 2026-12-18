@@ -395,52 +395,31 @@ mod tests {
     }
 
     #[test]
-    fn extract_client_ip_reads_spin_request_context() {
-        let mut req = request_builder()
-            .method("GET")
-            .uri("https://example.com/")
-            .body(Body::empty())
-            .expect("should build request");
-        edgezero_adapter_spin::context::SpinRequestContext::insert(
-            &mut req,
-            edgezero_adapter_spin::context::SpinRequestContext {
-                client_addr: Some("203.0.113.42".parse().expect("should parse test IP")),
-                full_url: None,
-            },
-        );
-        let ctx = RequestContext::new(req, PathParams::default());
+    fn extract_client_ip_uses_spin_request_context() {
+        let ip = "203.0.113.42".parse().expect("should parse test IP");
+        for (case, expected) in [("Spin context", Some(ip)), ("missing context", None)] {
+            let mut request = request_builder()
+                .method("GET")
+                .uri("https://example.com/")
+                .body(Body::empty())
+                .expect("should build request");
+            if expected.is_some() {
+                edgezero_adapter_spin::context::SpinRequestContext::insert(
+                    &mut request,
+                    edgezero_adapter_spin::context::SpinRequestContext {
+                        client_addr: Some(ip),
+                        full_url: None,
+                    },
+                );
+            }
+            let ctx = RequestContext::new(request, PathParams::default());
 
-        assert_eq!(
-            extract_client_ip(&ctx),
-            Some("203.0.113.42".parse().expect("should parse test IP")),
-            "should read Spin client IP from request context"
-        );
-    }
-
-    #[test]
-    fn extract_client_ip_returns_none_without_spin_context() {
-        let ctx = make_ctx_without_spin_context();
-
-        assert!(
-            extract_client_ip(&ctx).is_none(),
-            "should return None when Spin context is absent"
-        );
-    }
-
-    #[test]
-    fn null_geo_always_returns_none() {
-        let geo = NullGeo;
-
-        assert!(
-            geo.lookup(None).expect("should not fail").is_none(),
-            "should return None without a client IP"
-        );
-        assert!(
-            geo.lookup(Some("127.0.0.1".parse().expect("should parse IP")))
-                .expect("should not fail")
-                .is_none(),
-            "should return None for any client IP"
-        );
+            assert_eq!(
+                extract_client_ip(&ctx),
+                expected,
+                "{case}: should report the runtime IP"
+            );
+        }
     }
 
     #[test]
@@ -468,16 +447,42 @@ mod tests {
 
     #[test]
     fn spin_variable_name_encodes_secret_key_components() {
+        let kid = "ts-2026-05-25";
         assert_eq!(
-            spin_variable_name("ts-2026-05-25", PlatformError::SecretStore)
+            spin_variable_name(kid, PlatformError::SecretStore)
                 .expect("should encode generated kid"),
-            "v_ts_x2d2026_x2d05_x2d25"
+            "v_ts_x2d2026_x2d05_x2d25",
+            "should escape punctuation in the generated key"
         );
-        // Digit-leading keys are rejected at the encoder boundary.
-        assert!(
-            spin_variable_name("2026-key", PlatformError::SecretStore).is_err(),
-            "should reject digit-leading key"
+        assert_eq!(
+            spin_secret_variable_name(&StoreName::from("signing_keys"), kid)
+                .expect("should encode secret variable name"),
+            "v_signing_x5fkeys_v_ts_x2d2026_x2d05_x2d25",
+            "should prefix the variable with the escaped store name"
         );
+
+        for (case, key, error) in [
+            (
+                "secret starting with a digit",
+                "2026-key",
+                PlatformError::SecretStore,
+            ),
+            (
+                "unsupported secret delimiter",
+                "kid/name",
+                PlatformError::SecretStore,
+            ),
+            (
+                "config starting with a digit",
+                "1foo",
+                PlatformError::ConfigStore,
+            ),
+        ] {
+            assert!(
+                spin_variable_name(key, error).is_err(),
+                "{case}: should reject the key"
+            );
+        }
     }
 
     #[test]
@@ -519,23 +524,6 @@ mod tests {
     }
 
     #[test]
-    fn spin_secret_variable_name_prefixes_store_name() {
-        assert_eq!(
-            spin_secret_variable_name(&StoreName::from("signing_keys"), "ts-2026-05-25")
-                .expect("should encode secret variable name"),
-            "v_signing_x5fkeys_v_ts_x2d2026_x2d05_x2d25"
-        );
-    }
-
-    #[test]
-    fn spin_variable_name_rejects_unsupported_characters() {
-        assert!(
-            spin_variable_name("kid/name", PlatformError::SecretStore).is_err(),
-            "should reject characters outside the supported Spin variable mapping"
-        );
-    }
-
-    #[test]
     fn spin_variable_name_does_not_collapse_distinct_allowed_kids() {
         let mut names = std::collections::BTreeSet::new();
         // Only lowercase-leading keys are accepted; "KidA" is rejected at the boundary.
@@ -566,8 +554,8 @@ mod tests {
         RequestContext::new(req, PathParams::default())
     }
 
-    #[test]
-    fn build_runtime_services_carries_the_context_client_with_the_proxy_marker_off() {
+    #[tokio::test]
+    async fn build_runtime_services_use_the_context_client_and_noop_stores() {
         let client = HttpClient::with_client(ScriptedHttpClient::forbidding());
         assert!(
             client.proxy_marker_enabled(),
@@ -580,6 +568,37 @@ mod tests {
         assert!(
             !services.outbound_client().proxy_marker_enabled(),
             "should turn the proxy marker off on the context client"
+        );
+        assert!(
+            services.client_info().client_ip.is_none(),
+            "should not set client IP without Spin request context"
+        );
+        for (case, peer) in [
+            ("no client IP", None),
+            (
+                "known client IP",
+                Some("127.0.0.1".parse().expect("should parse IP")),
+            ),
+        ] {
+            assert!(
+                services
+                    .geo()
+                    .lookup(peer)
+                    .expect("should look up geo")
+                    .is_none(),
+                "{case}: should have no geographic information"
+            );
+        }
+        assert!(
+            services
+                .config_store()
+                .get(&StoreName::from("config"), "missing")
+                .is_err(),
+            "should return typed config error without injected handle"
+        );
+        assert!(
+            services.kv_store().get_bytes("missing").await.is_err(),
+            "should return typed KV error without injected handle"
         );
     }
 
@@ -599,56 +618,6 @@ mod tests {
             error.to_string(),
             "internal error: request has no outbound client",
             "should name the missing client"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn build_runtime_services_uses_noop_native_stores_without_handles() {
-        let ctx = make_ctx_with_outbound_client(ScriptedHttpClient::forbidding().http_client());
-        let services = build_runtime_services(&ctx).expect("should build runtime services");
-
-        assert!(
-            services.client_info().client_ip.is_none(),
-            "should not set client IP without Spin request context"
-        );
-        assert!(
-            services
-                .geo()
-                .lookup(None)
-                .expect("should not fail")
-                .is_none(),
-            "should use null geo"
-        );
-        assert!(
-            services
-                .config_store()
-                .get(&StoreName::from("config"), "missing")
-                .is_err(),
-            "should return typed config error without injected handle"
-        );
-        assert!(
-            services.kv_store().get_bytes("missing").await.is_err(),
-            "should return typed KV error without injected handle"
-        );
-    }
-
-    #[test]
-    fn spin_variable_name_rejects_digit_leading_key() {
-        // Encoder enforces the lowercase-letter start contract at the boundary so
-        // no caller can produce aliasing (e.g. "1foo" and "n1foo" would collide).
-        let result = spin_variable_name("1foo", PlatformError::ConfigStore);
-        assert!(
-            result.is_err(),
-            "should reject digit-leading key at the encoder boundary"
-        );
-    }
-
-    #[test]
-    fn spin_variable_name_rejects_uppercase_leading_key() {
-        let result = spin_variable_name("Foo", PlatformError::ConfigStore);
-        assert!(
-            result.is_err(),
-            "should reject uppercase-leading key at the encoder boundary"
         );
     }
 }

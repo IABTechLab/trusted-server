@@ -68,22 +68,22 @@ mod tests {
     }
 
     #[test]
-    fn header_value_from_valid_version() {
-        assert_eq!(
-            header_value_from(Some("v1.2.3")),
-            Some(HeaderValue::from_static("v1.2.3")),
-            "should convert a valid version"
-        );
-    }
-
-    #[test]
-    fn header_value_from_unknown_or_invalid_version() {
-        assert_eq!(header_value_from(None), None, "should be None when unknown");
-        assert_eq!(
-            header_value_from(Some("bad\nvalue")),
-            None,
-            "should be None for a non-header-safe version"
-        );
+    fn header_value_requires_a_header_safe_version() {
+        for (label, version, expected) in [
+            (
+                "valid",
+                Some("v1.2.3"),
+                Some(HeaderValue::from_static("v1.2.3")),
+            ),
+            ("unknown", None, None),
+            ("not header safe", Some("bad\nvalue"), None),
+        ] {
+            assert_eq!(
+                header_value_from(version),
+                expected,
+                "{label}: should match the expected header value"
+            );
+        }
     }
 
     #[test]
@@ -95,76 +95,7 @@ mod tests {
             TS_GIT_VERSION,
             "should convert the compiled-in TS_GIT_VERSION"
         );
-    }
 
-    #[test]
-    fn sets_header_from_version() {
-        let mut response = empty_response();
-        apply_git_version_header_from(Some("v1.2.3"), &mut response);
-        assert_eq!(
-            version_of(&response),
-            Some("v1.2.3"),
-            "should set x-ts-version"
-        );
-    }
-
-    #[test]
-    fn omits_header_when_version_unknown() {
-        let mut response = empty_response();
-        apply_git_version_header_from(None, &mut response);
-        assert_eq!(
-            version_of(&response),
-            None,
-            "should omit x-ts-version when unknown"
-        );
-    }
-
-    #[test]
-    fn skips_invalid_header_value() {
-        let mut response = empty_response();
-        apply_git_version_header_from(Some("bad\nvalue"), &mut response);
-        assert_eq!(
-            version_of(&response),
-            None,
-            "should skip a non-header-safe version"
-        );
-    }
-
-    #[test]
-    fn replaces_upstream_header_with_version() {
-        let mut response = response_with_upstream_version();
-        apply_git_version_header_from(Some("v2.0.0"), &mut response);
-        assert_eq!(
-            version_of(&response),
-            Some("v2.0.0"),
-            "should replace an upstream x-ts-version with ours"
-        );
-    }
-
-    #[test]
-    fn removes_upstream_header_when_version_unknown() {
-        let mut response = response_with_upstream_version();
-        apply_git_version_header_from(None, &mut response);
-        assert_eq!(
-            version_of(&response),
-            None,
-            "should remove an upstream x-ts-version when ours is unknown"
-        );
-    }
-
-    #[test]
-    fn removes_upstream_header_when_version_invalid() {
-        let mut response = response_with_upstream_version();
-        apply_git_version_header_from(Some("bad\nvalue"), &mut response);
-        assert_eq!(
-            version_of(&response),
-            None,
-            "should remove an upstream x-ts-version when ours is invalid"
-        );
-    }
-
-    #[test]
-    fn default_uses_compiled_in_version() {
         let mut response = empty_response();
         apply_git_version_header(&mut response);
         assert_eq!(
@@ -172,5 +103,26 @@ mod tests {
             TS_GIT_VERSION,
             "should report the compiled-in TS_GIT_VERSION"
         );
+    }
+
+    #[test]
+    fn response_version_header_depends_only_on_the_local_version() {
+        for (label, local, expected) in [
+            ("valid", Some("v1.2.3"), Some("v1.2.3")),
+            ("unknown", None, None),
+            ("not header safe", Some("bad\nvalue"), None),
+        ] {
+            for (upstream, mut response) in [
+                ("absent", empty_response()),
+                ("present", response_with_upstream_version()),
+            ] {
+                apply_git_version_header_from(local, &mut response);
+                assert_eq!(
+                    version_of(&response),
+                    expected,
+                    "local {label}, upstream {upstream}: should match the expected header"
+                );
+            }
+        }
     }
 }
