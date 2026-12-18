@@ -55,7 +55,7 @@ pub struct VerifyArgs {
     pub service: String,
 
     /// Key identifier the signature was made with.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub kid: String,
 
     /// Canonical payload that was signed.

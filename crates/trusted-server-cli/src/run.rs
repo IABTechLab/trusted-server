@@ -316,7 +316,7 @@ mod tests {
             "--service",
             "https://edge.example.com",
             "--kid",
-            "ts-2024-01-15",
+            "-legacy",
             "--payload",
             "-example-payload",
             "--signature",
@@ -330,6 +330,7 @@ mod tests {
             "should keep the payload"
         );
         assert_eq!(verify.signature, "-LRTQNDx", "should keep the signature");
+        assert_eq!(verify.kid, "-legacy", "should keep a legacy key ID");
     }
 
     #[test]

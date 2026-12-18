@@ -86,9 +86,8 @@ fn list_json_prints_the_discovery_document_unchanged() {
 
     let rendered = String::from_utf8(out).expect("output should be UTF-8");
     assert_eq!(
-        rendered,
-        format!("{body}\n"),
-        "should print the service's document byte for byte, plus a final newline"
+        rendered, body,
+        "should print the service's document byte for byte"
     );
 }
 

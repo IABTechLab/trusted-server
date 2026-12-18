@@ -83,8 +83,8 @@ Both subcommands send one request through a private `send` helper:
    tabs, each passed through `escape_terminal_text`. A missing field prints
    `<no kid>` or `-`. An empty key set prints
    `no active signing keys are published`.
-5. `--json` prints the document exactly as received, with a trailing newline
-   added if it has none.
+5. `--json` prints the document exactly as received, byte for byte, without
+   adding a trailing newline.
 
 `--json` is meant for piping into another program such as `jq`, so it does not
 escape control characters. The `--help` text and the key rotation guide say
@@ -95,7 +95,7 @@ so. The default table output is the one for reading in a terminal.
 1. `POST <service>/verify-signature` with
    `{"payload", "signature", "kid"}` as JSON. `payload` is the signed message
    itself, not an encoding of it, because the service verifies its UTF-8
-   bytes. `--payload` and `--signature` accept values that start with `-`.
+   bytes. `--kid`, `--payload` and `--signature` accept values that start with `-`.
 2. A non-success status is an error.
 3. The response must parse as `{verified, kid, message, error?}`. Every field
    the service controls is escaped before it is printed.

@@ -75,11 +75,10 @@ pub fn run_list(args: &ListArgs, out: &mut impl std::io::Write) -> CliResult<()>
 
     // Validated even for --json, so a script never mistakes an error page for keys.
     let rendered = render_keys(&body)?;
-    let mut output = if args.json { body } else { rendered };
-    if !output.ends_with('\n') {
-        output.push('\n');
-    }
-    write!(out, "{output}").map_err(|error| format!("failed to write the key list: {error}"))
+    // --json writes the document byte for byte; the table already ends each line.
+    let output = if args.json { body } else { rendered };
+    out.write_all(output.as_bytes())
+        .map_err(|error| format!("failed to write the key list: {error}"))
 }
 
 #[cfg(test)]
