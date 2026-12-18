@@ -11549,6 +11549,7 @@ mod tests {
 
         use super::*;
         use crate::auction::test_support::{assert_no_user_eids, user_eids};
+        use crate::consent::jurisdiction::Jurisdiction;
         use crate::platform::ClientInfo;
         use crate::test_support::tests::crate_test_settings_str;
         use std::collections::HashMap;
@@ -12449,10 +12450,7 @@ mod tests {
         }
 
         /// A reader with the given jurisdiction and `Sec-GPC` state.
-        fn gpc_reader(
-            jurisdiction: crate::consent::jurisdiction::Jurisdiction,
-            gpc: bool,
-        ) -> crate::consent::ConsentContext {
+        fn gpc_reader(jurisdiction: Jurisdiction, gpc: bool) -> crate::consent::ConsentContext {
             crate::consent::ConsentContext {
                 jurisdiction,
                 gpc,
@@ -12496,7 +12494,6 @@ mod tests {
 
         #[tokio::test]
         async fn a_shared_template_exposes_gpc_honored_only_to_honored_readers() {
-            use crate::consent::jurisdiction::Jurisdiction;
             for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
                 let stub = PublisherUpstream::new();
                 let cache = Arc::new(MemoryTemplateCache::default());
@@ -12593,7 +12590,6 @@ mod tests {
 
         #[tokio::test]
         async fn an_inline_document_exposes_gpc_honored_in_the_head() {
-            use crate::consent::jurisdiction::Jurisdiction;
             for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
                 let settings = Arc::new(settings_with_mode("inline"));
                 for (consent, expected, case) in [
@@ -12648,7 +12644,6 @@ mod tests {
 
         #[tokio::test]
         async fn a_transformed_template_bypass_delivers_gpc_honored_through_the_seam() {
-            use crate::consent::jurisdiction::Jurisdiction;
             for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
                 let stub = PublisherUpstream::new();
                 let cache = Arc::new(MemoryTemplateCache::default());
@@ -12699,7 +12694,6 @@ mod tests {
 
         #[tokio::test]
         async fn gpc_is_not_exposed_when_the_operator_disables_the_gpc_opt_out() {
-            use crate::consent::jurisdiction::Jurisdiction;
             let mut settings = settings_with_mode("inline");
             settings.consent.us_privacy_defaults.gpc_implies_optout = false;
             let settings = Arc::new(settings);
@@ -12726,7 +12720,6 @@ mod tests {
 
         #[tokio::test]
         async fn a_gpc_honored_document_is_private_even_when_the_ad_stack_is_off() {
-            use crate::consent::jurisdiction::Jurisdiction;
             let settings = Arc::new(settings_with_mode("inline"));
             for (gpc, expect_private, finalizer) in [
                 (true, true, Finalizer::Buffered),
@@ -12786,10 +12779,7 @@ mod tests {
                     &settings,
                     &services,
                     request,
-                    gpc_reader(
-                        crate::consent::jurisdiction::Jurisdiction::UsState("CA".to_owned()),
-                        gpc,
-                    ),
+                    gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
                     Finalizer::Buffered,
                 )
                 .await;
@@ -12852,10 +12842,7 @@ mod tests {
                         &settings,
                         &services,
                         request,
-                        gpc_reader(
-                            crate::consent::jurisdiction::Jurisdiction::UsState("CA".to_owned()),
-                            gpc,
-                        ),
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
                         Finalizer::Buffered,
                     )
                     .await;
