@@ -262,13 +262,13 @@ store = "trusted_server_kv"
 # [ec.identity_providers.settings]
 # partner_id = 1234
 # Optional: who operates this integration, sent to ID5 as `provider`.
-# Defaults to the publisher domain.
-# provider_name = "publisher.example.com"
+# Defaults to `trusted-server-<partner_id>`.
+# provider_name = "trusted-server-1234"
 # cookie_names = ["id5id"]
 # [ec.identity_providers.settings.lockr]
 # enabled = true
 # cookie_names = ["example_lockr_id5"]
-# Optional: send the hashed email as ID5 partner data (`pd`).
+# Optional: send the hashed email to ID5 as `hem`.
 # [ec.identity_providers.settings.hashed_email]
 # enabled = true
 # path = ".user.sha256"
