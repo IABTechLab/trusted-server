@@ -315,22 +315,85 @@ describe('strict combined report ingestion', () => {
     ] as typeof value.slots;
     expect(valid(value)).toBe(true);
   });
-  it.each([
-    'adManager',
-    'previousCreativeId',
-    'slotElementId',
-    'adUnitPath',
-    '__proto__',
-    'constructor',
-    'future',
-  ])('rejects forbidden request-cycle property %s', (key) => {
-    const value = projectedGptFixture();
-    Object.defineProperty(value.slots[0].requests[0], key, {
-      enumerable: true,
-      value: 'private-sentinel',
-    });
-    expect(valid(value)).toBe(false);
+  it('rejects forbidden properties, invalid origins and out-of-range values in GPT evidence', () => {
+    const privateKeys = ['adManager', 'previousCreativeId', 'slotElementId', 'adUnitPath'];
+    const requestKeys = [...privateKeys, '__proto__', 'constructor', 'future'];
+    for (const key of requestKeys) {
+      const value = projectedGptFixture();
+      Object.defineProperty(value.slots[0].requests[0], key, {
+        enumerable: true,
+        value: 'private-sentinel',
+      });
+      expect(valid(value), `request-cycle property: ${key}`).toBe(false);
+    }
+    for (const key of privateKeys) {
+      for (const where of ['slot', 'callback', 'attribution'] as const) {
+        const value = projectedGptFixture();
+        const targets = {
+          slot: value.slots[0],
+          callback: value.callbackIssues[0],
+          attribution: value.attributionIssues[0],
+        };
+        Object.assign(targets[where], { [key]: 'private-sentinel' });
+        expect(valid(value), `${where} property: ${key}`).toBe(false);
+      }
+    }
+
+    const invalidOrigins = [
+      'https://attacker.example.com',
+      'ftp://publisher.example.com',
+      'https://publisher.example.com/',
+      'https://user@publisher.example.com',
+      'https://@publisher.example.com',
+      'https://publisher.example.com?',
+      'https://publisher.example.com#',
+      'https://publisher.example.com\\',
+      'https://publisher.example.com\n',
+      // Split the malformed origin to avoid a domain-linter host that cannot be suppressed.
+      ['https://publisher.example.com', 'https://publisher.example.com'].join(','),
+    ];
+    const invalidTimes = [NaN, Infinity, -1, Number.MAX_SAFE_INTEGER + 1, '1', null];
+    const invalidVisibility = [-1, 100.1, NaN, Infinity, '1'];
+    for (const origin of invalidOrigins) {
+      const value = projectedGptFixture();
+      value.page.origin = origin;
+      expect(valid(value), `origin: ${JSON.stringify(origin)}`).toBe(false);
+    }
+    for (const time of invalidTimes) {
+      const value = projectedGptFixture();
+      Object.assign(value.slots[0].requests[0], { requestedAtMs: time });
+      expect(valid(value), `browser timing: ${typeof time} ${String(time)}`).toBe(false);
+    }
+    for (const percentage of invalidVisibility) {
+      const value = projectedGptFixture();
+      Object.assign(value.slots[0], { currentVisibilityPercentage: percentage });
+      expect(valid(value), `visibility: ${typeof percentage} ${String(percentage)}`).toBe(false);
+    }
   });
+
+  it('rejects unsupported GPT, source and report versions', () => {
+    const versions = [0, 2, '1', null];
+    for (const version of versions) {
+      const label = JSON.stringify(version);
+      expect(
+        valid({ ...projectedGptFixture(), schema_version: version }),
+        `GPT version: ${label}`
+      ).toBe(false);
+      expect(
+        valid({ ...projectedGptFixture(), source_schema_version: version }),
+        `source version: ${label}`
+      ).toBe(false);
+      expect(
+        validateTraceReport(
+          { ...reportFixture(), schema_version: version },
+          TRACE_ORIGIN,
+          TRACE_NOW
+        ),
+        `report version: ${label}`
+      ).toBe(false);
+    }
+  });
+
   it('rejects extra keys at every nested boundary', () => {
     const value = projectedGptFixture();
     const objects = [
@@ -352,65 +415,14 @@ describe('strict combined report ingestion', () => {
       Reflect.deleteProperty(target, 'future');
     }
   });
-  it.each([0, 2, '1', null])('rejects unsupported GPT/source/report versions %s', (version) => {
-    expect(valid({ ...projectedGptFixture(), schema_version: version })).toBe(false);
-    expect(valid({ ...projectedGptFixture(), source_schema_version: version })).toBe(false);
-    expect(
-      validateTraceReport({ ...reportFixture(), schema_version: version }, TRACE_ORIGIN, TRACE_NOW)
-    ).toBe(false);
-  });
-  it.each([
-    'https://attacker.example.com',
-    'ftp://publisher.example.com',
-    'https://publisher.example.com/',
-    'https://user@publisher.example.com',
-    'https://@publisher.example.com',
-    'https://publisher.example.com?',
-    'https://publisher.example.com#',
-    'https://publisher.example.com\\',
-    'https://publisher.example.com\n',
-    // Split the malformed origin to avoid a domain-linter host that cannot be suppressed.
-    ['https://publisher.example.com', 'https://publisher.example.com'].join(','),
-  ])('rejects a foreign or repaired origin %s', (origin) => {
-    const value = projectedGptFixture();
-    value.page.origin = origin;
-    expect(valid(value)).toBe(false);
-  });
+
   it('accepts a canonical equivalent origin without changing the input', () => {
     const value = projectedGptFixture();
     value.page.origin = 'https://PUBLISHER.EXAMPLE.COM:443';
     expect(valid(value)).toBe(true);
     expect(value.page.origin).toBe('https://PUBLISHER.EXAMPLE.COM:443');
   });
-  it.each(['adManager', 'previousCreativeId', 'slotElementId', 'adUnitPath'])(
-    'rejects a prohibited slot/issue field %s',
-    (key) => {
-      for (const where of ['slot', 'callback', 'attribution']) {
-        const value = projectedGptFixture();
-        const target =
-          where === 'slot'
-            ? value.slots[0]
-            : where === 'callback'
-              ? value.callbackIssues[0]
-              : value.attributionIssues[0];
-        Object.assign(target, { [key]: 'private-sentinel' });
-        expect(valid(value)).toBe(false);
-      }
-    }
-  );
-  it.each([NaN, Infinity, -1, Number.MAX_SAFE_INTEGER + 1, '1', null])(
-    'rejects invalid browser timing %s',
-    (time) => {
-      const value = projectedGptFixture();
-      Object.assign(value.slots[0].requests[0], { requestedAtMs: time });
-      expect(valid(value)).toBe(false);
-    }
-  );
-  it.each([-1, 100.1, NaN, Infinity, '1'])('rejects invalid visibility %s', (percentage) => {
-    const value = projectedGptFixture();
-    Object.assign(value.slots[0], { currentVisibilityPercentage: percentage });
-    expect(valid(value)).toBe(false);
-  });
+
   it('enforces each array and nested numeric bound at its edge', () => {
     const value = projectedGptFixture();
     value.slots = Array.from({ length: 64 }, () => projectedGptFixture().slots[0]);

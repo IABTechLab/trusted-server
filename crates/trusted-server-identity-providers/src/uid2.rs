@@ -482,39 +482,86 @@ mod tests {
     }
 
     #[test]
-    fn reads_only_the_advertising_token_until_identity_expiry() {
-        let header = identity_cookie(&json!({
-            "advertising_token": "AgAAAAexampletoken+/=",
-            "refresh_token": "example-refresh-token",
-            "identity_expires": 1_800_000_000_123_u64,
-            "refresh_from": 4_699_990_000_000_u64,
-            "refresh_expires": 4_702_000_000_000_u64,
-            "refresh_response_key": "example-response-key",
-        }));
+    fn reads_uid2_tokens_and_rejects_non_token_values() {
+        let default = provider(&json!({}));
+        let configured = provider(&json!({"cookie_names": ["example_lockr_uid2"]}));
+        for (case, provider, header, token, absolute_expiry) in [
+            (
+                "SDK identity",
+                &*default,
+                identity_cookie(&json!({
+                    "advertising_token": "AgAAAAexampletoken+/=",
+                    "refresh_token": "example-refresh-token",
+                    "identity_expires": 1_800_000_000_123_u64,
+                    "refresh_from": 4_699_990_000_000_u64,
+                    "refresh_expires": 4_702_000_000_000_u64,
+                    "refresh_response_key": "example-response-key",
+                })),
+                "AgAAAAexampletoken+/=",
+                Some(1_800_000_000),
+            ),
+            (
+                "plain fallback",
+                &*default,
+                "__uid_2=%7Bbroken; __uid2_advertising_token=AgAAAAexampletoken".to_owned(),
+                "AgAAAAexampletoken",
+                None,
+            ),
+            (
+                "latest Prebid token",
+                &*default,
+                prebid_cookie(&json!({
+                    "originalToken": {
+                        "advertising_token": "AgAAAAoriginaltoken",
+                        "identity_expires": 1_600_000_000_000_u64,
+                    },
+                    "latestToken": {
+                        "advertising_token": "AgAAAAlatesttoken",
+                        "refresh_token": "example-refresh-token",
+                        "refresh_response_key": "example-response-key",
+                        "identity_expires": 1_800_000_000_456_u64,
+                        "refresh_from": 4_699_990_000_000_u64,
+                        "refresh_expires": 4_702_000_000_000_u64,
+                    },
+                })),
+                "AgAAAAlatesttoken",
+                Some(1_800_000_000),
+            ),
+            (
+                "configured cookie name",
+                &*configured,
+                "example_lockr_uid2=AgAAAAexampletoken".to_owned(),
+                "AgAAAAexampletoken",
+                None,
+            ),
+        ] {
+            let (actual, expiry) =
+                read(provider, &header).unwrap_or_else(|| panic!("{case}: should read token"));
+            assert_eq!(actual, token, "{case}: should store only the token");
+            match (expiry, absolute_expiry) {
+                (ProviderExpiry::At(at), Some(expected)) => {
+                    assert_eq!(at.get(), expected, "{case}: should use identity expiry")
+                }
+                (ProviderExpiry::After(_), None) => {}
+                _ => panic!("{case}: should use the expected expiry form"),
+            }
+        }
 
-        let (token, expiry) = read(&*provider(&json!({})), &header).expect("should read");
-
-        assert_eq!(
-            token, "AgAAAAexampletoken+/=",
-            "should store only the token"
-        );
-        assert!(
-            matches!(expiry, ProviderExpiry::At(at) if at.get() == 1_800_000_000),
-            "should expire at identity_expires"
-        );
-    }
-
-    #[test]
-    fn falls_back_to_the_raw_token_cookie() {
-        let header = "__uid_2=%7Bbroken; __uid2_advertising_token=AgAAAAexampletoken";
-
-        let (token, expiry) = read(&*provider(&json!({})), header).expect("should read");
-
-        assert_eq!(token, "AgAAAAexampletoken", "should read the raw token");
-        assert!(
-            matches!(expiry, ProviderExpiry::After(_)),
-            "should use the default TTL"
-        );
+        for header in [
+            "__uid2_advertising_token=%7Bbroken".to_owned(),
+            "__uid2_advertising_token={\"latestToken\":{}}".to_owned(),
+            prebid_cookie(&json!({ "originalToken": {} })),
+            prebid_cookie(&json!({ "latestToken": { "advertising_token": "" } })),
+            prebid_cookie(&json!({ "latestToken": 7 })),
+        ] {
+            assert!(
+                matches!(
+                    default.read_request_cookies(RequestCookies::new(&header).at(NOW)),
+                    CookieRead::Absent
+                ),
+                "{header:?}: should not store malformed JSON as a token"
+            );
+        }
     }
 
     fn prebid_cookie(tokens: &serde_json::Value) -> String {
@@ -525,98 +572,45 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_latest_token_from_prebid_stored_tokens() {
-        let header = prebid_cookie(&json!({
-            "originalToken": {
-                "advertising_token": "AgAAAAoriginaltoken",
-                "identity_expires": 1_600_000_000_000_u64,
-            },
-            "latestToken": {
-                "advertising_token": "AgAAAAlatesttoken",
-                "refresh_token": "example-refresh-token",
-                "refresh_response_key": "example-response-key",
-                "identity_expires": 1_800_000_000_456_u64,
-                "refresh_from": 4_699_990_000_000_u64,
-                "refresh_expires": 4_702_000_000_000_u64,
-            },
-        }));
-
-        let (token, expiry) = read(&*provider(&json!({})), &header).expect("should read");
-
-        assert_eq!(
-            token, "AgAAAAlatesttoken",
-            "should store only the latest advertising token"
-        );
-        assert!(
-            matches!(expiry, ProviderExpiry::At(at) if at.get() == 1_800_000_000),
-            "should expire at the latest identity_expires"
-        );
-    }
-
-    #[test]
-    fn reports_a_prebid_opt_out() {
-        let provider = provider(&json!({}));
-        let own = identity_cookie(&json!({
-            "advertising_token": "AgAAAAowntoken",
-            "identity_expires": 1_800_000_000_000_u64,
-        }));
-        let opt_out = prebid_cookie(&json!({
-            "originalToken": { "advertising_token": "AgAAAAoriginaltoken" },
-            "latestToken": "optout",
-        }));
-
-        let header = format!("{own}; {opt_out}");
-
-        let read = provider.read_request_cookies(RequestCookies::new(&header).at(NOW));
-
-        assert!(
-            matches!(read, CookieRead::OptedOut),
-            "should report the opt-out over any token"
-        );
-    }
-
-    #[test]
-    fn reports_an_sdk_opt_out_over_a_fallback_token() {
+    fn uid2_cookie_opt_out_wins_over_live_tokens() {
         let provider = provider(&json!({}));
         let live = identity_cookie(&json!({
             "advertising_token": "AgAAAAowntoken",
             "identity_expires": 1_800_000_000_000_u64,
         }));
-        let opt_out = identity_cookie(&json!({ "status": "optout" }));
+        let sdk_opt_out = identity_cookie(&json!({ "status": "optout" }));
         let fallback = prebid_cookie(&json!({
             "latestToken": {
                 "advertising_token": "AgAAAAlatesttoken",
                 "identity_expires": 1_800_000_000_000_u64,
             },
         }));
-        let header = format!("{live}; {opt_out}; {fallback}");
-
-        let read = provider.read_request_cookies(RequestCookies::new(&header).at(NOW));
-
-        assert!(
-            matches!(read, CookieRead::OptedOut),
-            "should report the SDK opt-out over every token"
-        );
-    }
-
-    #[test]
-    fn reports_an_opt_out_in_a_later_duplicate_cookie() {
-        let provider = provider(&json!({}));
-        let token = prebid_cookie(&json!({
-            "latestToken": {
-                "advertising_token": "AgAAAAlatesttoken",
-                "identity_expires": 1_800_000_000_000_u64,
-            },
+        let prebid_with_original = prebid_cookie(&json!({
+            "originalToken": { "advertising_token": "AgAAAAoriginaltoken" },
+            "latestToken": "optout",
         }));
-        let opt_out = prebid_cookie(&json!({ "latestToken": "optout" }));
-        let header = format!("{token}; {opt_out}");
+        let prebid_opt_out = prebid_cookie(&json!({ "latestToken": "optout" }));
 
-        let read = provider.read_request_cookies(RequestCookies::new(&header).at(NOW));
-
-        assert!(
-            matches!(read, CookieRead::OptedOut),
-            "should see the opt-out in a later cookie of the same name"
-        );
+        for (case, header) in [
+            (
+                "SDK opt-out with live token and fallback",
+                format!("{live}; {sdk_opt_out}; {fallback}"),
+            ),
+            (
+                "Prebid opt-out with original and SDK tokens",
+                format!("{live}; {prebid_with_original}"),
+            ),
+            (
+                "later duplicate Prebid cookie opts out",
+                format!("{fallback}; {prebid_opt_out}"),
+            ),
+        ] {
+            let read = provider.read_request_cookies(RequestCookies::new(&header).at(NOW));
+            assert!(
+                matches!(read, CookieRead::OptedOut),
+                "{case}: should honor explicit opt-out"
+            );
+        }
     }
 
     #[test]
@@ -640,39 +634,6 @@ mod tests {
             read.map(|(token, _)| token).as_deref(),
             Some("AgAAAAlivetoken"),
             "should skip the expired identity"
-        );
-    }
-
-    #[test]
-    fn never_stores_json_as_a_token() {
-        let provider = provider(&json!({}));
-        for header in [
-            "__uid2_advertising_token=%7Bbroken".to_owned(),
-            "__uid2_advertising_token={\"latestToken\":{}}".to_owned(),
-            prebid_cookie(&json!({ "originalToken": {} })),
-            prebid_cookie(&json!({ "latestToken": { "advertising_token": "" } })),
-            prebid_cookie(&json!({ "latestToken": 7 })),
-        ] {
-            assert!(
-                matches!(
-                    provider.read_request_cookies(RequestCookies::new(&header).at(NOW)),
-                    CookieRead::Absent
-                ),
-                "should read nothing from {header:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn reads_configured_cookie_names() {
-        let provider = provider(&json!({ "cookie_names": ["example_lockr_uid2"] }));
-
-        let read = read(&*provider, "example_lockr_uid2=AgAAAAexampletoken");
-
-        assert_eq!(
-            read.map(|(token, _)| token).as_deref(),
-            Some("AgAAAAexampletoken"),
-            "should read the configured cookie"
         );
     }
 
@@ -761,27 +722,31 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_refresh_state_when_refresh_is_enabled() {
-        let (state, from) = refresh_of(&*refreshing_provider(), &sdk_identity_header())
-            .expect("should keep the refresh state");
-
-        let state: RefreshState = serde_json::from_str(&state).expect("should parse the state");
-        assert_eq!(
-            state.token, "example-refresh-token",
-            "should keep the refresh token"
-        );
-        assert!(
-            matches!(from, ProviderExpiry::At(at) if at.get() == 4_699_990_000),
-            "should ask for a refresh at refresh_from"
-        );
-    }
-
-    #[test]
-    fn stores_no_refresh_state_without_an_endpoint() {
-        assert!(
-            refresh_of(&*provider(&json!({})), &sdk_identity_header()).is_none(),
-            "should not keep the refresh token when refresh is disabled"
-        );
+    fn refresh_state_is_kept_only_with_an_endpoint() {
+        let header = sdk_identity_header();
+        for (case, provider, enabled) in [
+            ("endpoint configured", refreshing_provider(), true),
+            ("no endpoint", provider(&json!({})), false),
+        ] {
+            let state = refresh_of(&*provider, &header);
+            assert_eq!(
+                state.is_some(),
+                enabled,
+                "{case}: should keep only usable refresh state"
+            );
+            if let Some((state, from)) = state {
+                let state: RefreshState = serde_json::from_str(&state)
+                    .unwrap_or_else(|error| panic!("{case}: should parse state: {error:?}"));
+                assert_eq!(
+                    state.token, "example-refresh-token",
+                    "{case}: should keep the refresh token"
+                );
+                assert!(
+                    matches!(from, ProviderExpiry::At(at) if at.get() == 4_699_990_000),
+                    "{case}: should set exact refresh_from"
+                );
+            }
+        }
     }
 
     fn stored_entry() -> KvEntry {
@@ -835,6 +800,11 @@ mod tests {
             now: trusted_server_core::ec::eid_types::UnixSeconds::new(1_700_000_000),
         };
 
+        assert!(
+            provider(&json!({})).build_request(&lookup).is_err(),
+            "no endpoint: should not generate a request even with a stored token"
+        );
+
         let request = refreshing_provider()
             .build_request(&lookup)
             .expect("should build the refresh request");
@@ -854,35 +824,6 @@ mod tests {
             request.context,
             Some(BASE64.encode([7_u8; 32])),
             "should keep the response key for decryption"
-        );
-    }
-
-    #[test]
-    fn makes_no_request_without_an_endpoint() {
-        let entry = stored_entry();
-        let sources = [SourceDomain::try_from("uid2.example.com").expect("should build source")];
-        let owner = ProviderId::new("uid2");
-        let consent = ConsentContext::default();
-        let lookup = LookupInput {
-            ec_id: "ec-example",
-            consent: &consent,
-            client: ClientSignals {
-                ip: None,
-                user_agent: None,
-                referer: None,
-                accept_language: None,
-            },
-            publisher_domain: "www.example.com",
-            due_sources: &sources,
-            current: OwnedEntries::new(Some(&entry), &sources, &owner),
-            cookies: RequestCookies::default(),
-            hashed_email: None,
-            now: trusted_server_core::ec::eid_types::UnixSeconds::new(1_700_000_000),
-        };
-
-        assert!(
-            provider(&json!({})).build_request(&lookup).is_err(),
-            "should never generate a token"
         );
     }
 
@@ -919,8 +860,10 @@ mod tests {
     }
 
     #[test]
-    fn decrypts_a_refreshed_identity() {
-        let (body, key) = encrypted_reply(&json!({
+    fn uid2_encrypted_refresh_distinguishes_new_identity_and_opt_out() {
+        let provider = refreshing_provider();
+        let headers = HeaderMap::new();
+        let success = json!({
             "status": "success",
             "body": {
                 "advertising_token": "AgAAAArefreshedtoken",
@@ -930,67 +873,66 @@ mod tests {
                 "refresh_expires": 4_700_200_000_000_u64,
                 "refresh_response_key": BASE64.encode([9_u8; 32]),
             },
-        }));
+        });
 
-        let headers = HeaderMap::new();
+        for (case, payload, use_correct_key, success) in [
+            ("refreshed identity", success, true, true),
+            (
+                "explicit opt-out",
+                json!({ "status": "optout" }),
+                true,
+                false,
+            ),
+            ("wrong key", json!({ "status": "optout" }), false, false),
+        ] {
+            let (body, key) = encrypted_reply(&payload);
+            let key = if use_correct_key { key } else { random_key() };
+            let result = provider.parse_response(reply(&body, &key, &headers));
 
-        let outcome = refreshing_provider()
-            .parse_response(reply(&body, &key, &headers))
-            .expect("should parse the reply");
+            if !use_correct_key {
+                assert!(
+                    result.is_err(),
+                    "{case}: should reject a reply that does not decrypt"
+                );
+                continue;
+            }
+            let outcome = result
+                .unwrap_or_else(|error| panic!("{case}: should parse refresh reply: {error:?}"));
+            if !success {
+                assert!(
+                    matches!(outcome, LookupOutcome::OptedOut),
+                    "{case}: should remove stored token"
+                );
+                continue;
+            }
 
-        let LookupOutcome::Found(eids) = outcome else {
-            panic!("should find the refreshed token");
-        };
-        let uid = &eids[0].uids[0];
-        assert_eq!(uid.id, "AgAAAArefreshedtoken", "should store the new token");
-        assert!(
-            matches!(uid.expiry, ProviderExpiry::At(at) if at.get() == 4_700_100_000),
-            "should expire at the new identity_expires"
-        );
-        let refresh = uid
-            .refresh
-            .as_ref()
-            .expect("should keep the next refresh state");
-        let state: RefreshState =
-            serde_json::from_str(&refresh.state).expect("should parse the state");
-        assert_eq!(
-            state.token, "next-refresh-token",
-            "should keep the next refresh token"
-        );
-        assert_eq!(
-            state.key,
-            BASE64.encode([9_u8; 32]),
-            "should keep the next key"
-        );
-    }
-
-    #[test]
-    fn reports_an_opt_out_from_the_refresh() {
-        let (body, key) = encrypted_reply(&json!({ "status": "optout" }));
-
-        let headers = HeaderMap::new();
-
-        let outcome = refreshing_provider()
-            .parse_response(reply(&body, &key, &headers))
-            .expect("should parse the reply");
-
-        assert!(
-            matches!(outcome, LookupOutcome::OptedOut),
-            "should remove the stored token on opt-out"
-        );
-    }
-
-    #[test]
-    fn rejects_a_reply_under_another_key() {
-        let (body, _) = encrypted_reply(&json!({ "status": "optout" }));
-
-        let (key, headers) = (random_key(), HeaderMap::new());
-
-        assert!(
-            refreshing_provider()
-                .parse_response(reply(&body, &key, &headers))
-                .is_err(),
-            "should reject a reply that does not decrypt"
-        );
+            let LookupOutcome::Found(eids) = outcome else {
+                panic!("{case}: should find the refreshed token");
+            };
+            let uid = &eids[0].uids[0];
+            assert_eq!(
+                uid.id, "AgAAAArefreshedtoken",
+                "{case}: should store the new token"
+            );
+            assert!(
+                matches!(uid.expiry, ProviderExpiry::At(at) if at.get() == 4_700_100_000),
+                "{case}: should expire at the new identity_expires"
+            );
+            let refresh = uid
+                .refresh
+                .as_ref()
+                .unwrap_or_else(|| panic!("{case}: should keep the next refresh state"));
+            let state: RefreshState = serde_json::from_str(&refresh.state)
+                .unwrap_or_else(|error| panic!("{case}: should parse the state: {error:?}"));
+            assert_eq!(
+                state.token, "next-refresh-token",
+                "{case}: should keep the next refresh token"
+            );
+            assert_eq!(
+                state.key,
+                BASE64.encode([9_u8; 32]),
+                "{case}: should keep the next key"
+            );
+        }
     }
 }
