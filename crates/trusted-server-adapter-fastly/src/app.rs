@@ -3713,12 +3713,43 @@ mod tests {
                     "should withhold the source only when the provider's cookies opt out \
                      (after_response={after_response}, cookie={cookie})"
                 );
-                assert_eq!(
-                    fixture.sends(),
-                    0,
-                    "should call no identity provider while reading cookie opt-outs"
-                );
             }
+        }
+    }
+
+    #[test]
+    fn provider_cookie_opt_out_skips_the_page_lookup() {
+        for (cookie, suffix, expected_sends) in [
+            ("vendor_id=optout", "oo0001", 0),
+            ("vendor_id=c-1", "oo0002", 1),
+        ] {
+            // Arrange
+            let fixture = identity_fixture(false);
+            let ec_id = format!("{}.{suffix}", "a".repeat(64));
+            seed_live_row(&fixture.graph, &ec_id);
+            let mut request = consented_request(navigation_request("/article"), Some(&ec_id));
+            // `consented_request` replaces the Cookie header, so the vendor
+            // cookie joins the consent and EC cookies in one header.
+            request.headers_mut().insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("us_privacy=1YNN; ts-ec={ec_id}; {cookie}"))
+                    .expect("should build the cookie header"),
+            );
+
+            // Act
+            let (response, _, _) = finalized_response(&fixture, request);
+
+            // Assert
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "should serve the document (cookie={cookie})"
+            );
+            assert_eq!(
+                fixture.sends(),
+                expected_sends,
+                "should look up only when the provider's cookies do not opt out (cookie={cookie})"
+            );
         }
     }
 
