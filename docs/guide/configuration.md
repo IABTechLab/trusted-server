@@ -1716,6 +1716,10 @@ whose `http-equiv` is `refresh`, `Content-Security-Policy` or
 would be, including the loop guard for a refresh to the current URL under
 another scheme.
 
+Browsers ignore a report-only policy delivered in a meta tag, so rewriting
+one has no effect in the browser. Send `Content-Security-Policy-Report-Only`
+as a response header to monitor a policy.
+
 ::: warning CSP and injected scripts
 Host rewriting only adds serving-host sources. It does not authorize inline
 content Trusted Server inserts without a nonce, or the `/static/tsjs=` bundle

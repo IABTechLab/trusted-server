@@ -376,7 +376,7 @@ fn rewrite_refresh(value: &str, rewrite: &OriginHeaderRewrite<'_>) -> Option<Str
                 .map_or(value.len(), |offset| start + offset);
             (start, end)
         }
-        Some(_) => (index, value.trim_end().len()),
+        Some(_) => (index, index + value[index..].trim_end().len()),
         None => return None,
     };
 
@@ -984,6 +984,17 @@ mod tests {
                 single(&header::REFRESH, value),
                 value,
                 "should not rewrite `{value}`"
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_leaves_unicode_whitespace_target_unchanged() {
+        for value in ["0 \u{3000}", "0; url= \u{3000}", "0;\u{a0}"] {
+            assert_eq!(
+                rewrite_refresh(value, &REWRITE),
+                None,
+                "should leave `{value}` alone without panicking"
             );
         }
     }
