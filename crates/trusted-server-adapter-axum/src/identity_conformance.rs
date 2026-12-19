@@ -766,17 +766,14 @@ fn held_follow_up_for_a_returning_reader(withdraw: bool) -> (ProviderFixture, St
     (fixture, identity)
 }
 
-/// An after-response provider sends no lookup behind the `502` that Trusted
-/// Server generates when the publisher origin is unreachable: that plain-text
-/// error is not an eligible document, so finalize issues no follow-up permit.
-#[test]
-fn held_follow_up_calls_no_provider_behind_a_generated_502() {
-    let fixture = ProviderFixture::with_origin(
-        ScriptedReply::error(EdgeError::bad_gateway("example connection failure")),
-        Duration::ZERO,
-        "after_response",
-        Geo::Gdpr,
-    );
+/// Sends a returning, consented reader's navigation to a publisher origin
+/// answering `origin`, then runs the navigation's held follow-up.
+///
+/// Returns the fixture, the navigation's response and the reader's EC.
+fn returning_navigation_behind(
+    origin: ScriptedReply,
+) -> (ProviderFixture, edgezero_core::http::Response, String) {
+    let fixture = ProviderFixture::with_origin(origin, Duration::ZERO, "after_response", Geo::Gdpr);
     let granted = tcf_consent_cookie(true);
     let (grant, _) = fixture.send(ec_post(&granted, ""));
     let identity = set_value(&grant, "ts-ec").expect("should mint an EC for the grant");
@@ -786,6 +783,17 @@ fn held_follow_up_calls_no_provider_behind_a_generated_502() {
 
     let (page, _) = fixture.send(navigation_with(&format!("{granted}; {cookies}")));
     fixture.run_held_tasks();
+    (fixture, page, identity)
+}
+
+/// An after-response provider sends no lookup behind the `502` that Trusted
+/// Server generates when the publisher origin is unreachable: that plain-text
+/// error is not an eligible document, so finalize issues no follow-up permit.
+#[test]
+fn held_follow_up_calls_no_provider_behind_a_generated_502() {
+    let (fixture, page, identity) = returning_navigation_behind(ScriptedReply::error(
+        EdgeError::bad_gateway("example connection failure"),
+    ));
 
     assert_eq!(
         page.status(),
@@ -810,6 +818,45 @@ fn held_follow_up_calls_no_provider_behind_a_generated_502() {
             .ids
             .contains_key("id5.example.com"),
         "should store no follow-up UID"
+    );
+}
+
+/// Control for [`held_follow_up_calls_no_provider_behind_a_generated_502`]: an
+/// HTML `502` page that the origin sends is an eligible document, so the held
+/// follow-up still calls ID5 and stores its UID.
+#[test]
+fn held_follow_up_calls_the_provider_behind_an_origin_html_502() {
+    let (fixture, page, identity) = returning_navigation_behind(
+        ScriptedReply::status(StatusCode::BAD_GATEWAY)
+            .header("content-type", "text/html")
+            .body(DOCUMENT),
+    );
+
+    assert_eq!(
+        page.status(),
+        StatusCode::BAD_GATEWAY,
+        "should pass the origin's 502 through"
+    );
+    assert_eq!(
+        page.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/html"),
+        "should keep the origin's HTML error document"
+    );
+    assert_eq!(
+        fixture.id5_lookups(),
+        1,
+        "should call ID5 behind an origin-sent 502"
+    );
+    assert_eq!(
+        fixture
+            .record(&identity)
+            .ids
+            .get("id5.example.com")
+            .map(|id| id.uid.as_str()),
+        Some(ID5_UID),
+        "should store the follow-up's UID"
     );
 }
 
