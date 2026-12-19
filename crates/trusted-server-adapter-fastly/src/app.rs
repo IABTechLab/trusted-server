@@ -4352,8 +4352,10 @@ mod tests {
     fn unreachable_origin_answers_502_without_writing_identity() {
         // Arrange: the other identity tests get a normal origin response; this
         // one covers the origin-unreachable path on purpose.
-        // Mirroring is on and the row holds a stored UID, so a successful
-        // navigation would set the mirror cookie.
+        // The row holds a stored UID, so the UID check also catches a 502 that
+        // rewrites or drops the row. Mirroring is on, but a navigation sets the
+        // mirror cookie only after its own lookup returns a UID, so the cookie
+        // check overlaps the write check rather than adding to it.
         let mut fixture = mirrored_page_identity_fixture(Duration::ZERO);
         fixture.client = ScriptedHttpClient::new(&fixture.clock);
         let origin_url = format!("{}/article", fixture.state.settings.publisher.origin_url);
