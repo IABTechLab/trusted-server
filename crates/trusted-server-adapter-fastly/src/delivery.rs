@@ -204,6 +204,7 @@ pub(crate) mod tests {
         else {
             panic!("should admit the example request");
         };
+        // Match Fastly's runtime-free executor at the admitted dispatch boundary.
         block_on(app.dispatch_admitted(prepared, request))
     }
 
@@ -353,179 +354,118 @@ pub(crate) mod tests {
         )
     }
 
-    #[test]
-    fn delivery_no_attempt_head_conversion_sends_native_500() {
-        let delivery = no_attempt(FastlyNoAttemptReason::RequestHeadConversion(
-            FastlyRequestHeadFailure::InvalidUri,
-        ));
-
-        assert_eq!(
-            delivery_action(delivery, &counters()),
-            DeliveryAction::SendNativeError,
-            "should answer an unconvertible request head with a native 500"
+    fn assembly_error_delivery(
+        deliver: impl FnOnce(ResponseEgressEnvelope) -> FastlyResponseDelivery,
+    ) -> FastlyRequestDelivery<u8> {
+        let clock = MonotonicClock::default();
+        let assembly = App::assembly_error_egress(
+            EdgeError::service_unavailable("example settings unavailable"),
+            Method::GET,
+            clock.now(),
+            clock.clone(),
         );
+        deliver_with_hooks(
+            Dispatch::Detached(assembly),
+            |_| panic!("should never finalize an assembly error"),
+            deliver,
+        )
     }
 
     #[test]
-    fn delivery_no_attempt_required_store_sends_native_500() {
-        let delivery = no_attempt(FastlyNoAttemptReason::RequiredStore(
-            edgezero_core::key_value_store::KvStoreOpenFailure::MissingBinding,
-        ));
-
-        assert_eq!(
-            delivery_action(delivery, &counters()),
-            DeliveryAction::SendNativeError,
-            "should answer the unreachable required-store failure with a native 500"
-        );
-    }
-
-    #[test]
-    fn delivery_routed_committed_application_body_runs_post_delivery() {
-        let delivery = routed_delivery(committed);
-
-        assert_eq!(
-            delivery_action(delivery, &counters()),
-            DeliveryAction::RunPostDelivery(ROUTED_STATE),
-            "should run post-delivery work with the finalize state"
-        );
-    }
-
-    #[test]
-    fn delivery_routed_committed_application_body_with_error_runs_post_delivery() {
-        for error in [
-            DeliveryError::Conversion,
-            DeliveryError::Deadline,
-            DeliveryError::Source,
-            DeliveryError::Transport,
+    fn delivery_sends_native_500_when_no_response_committed() {
+        let app = app();
+        for (case, delivery) in [
+            (
+                "head conversion",
+                no_attempt(FastlyNoAttemptReason::RequestHeadConversion(
+                    FastlyRequestHeadFailure::InvalidUri,
+                )),
+            ),
+            (
+                "required store",
+                no_attempt(FastlyNoAttemptReason::RequiredStore(
+                    edgezero_core::key_value_store::KvStoreOpenFailure::MissingBinding,
+                )),
+            ),
+            ("uncommitted routed", routed_delivery(not_committed)),
+            (
+                "uncommitted detached",
+                detached_delivery(detached(&app), not_committed),
+            ),
+            (
+                "uncommitted assembly error",
+                assembly_error_delivery(not_committed),
+            ),
         ] {
-            let delivery = routed_delivery(|envelope| committed_then_failed(envelope, error));
+            assert_eq!(
+                delivery_action(delivery, &counters()),
+                DeliveryAction::SendNativeError,
+                "{case}: should answer with a native 500"
+            );
+        }
+    }
+
+    #[test]
+    fn delivery_runs_post_delivery_for_committed_application_body() {
+        for error in [
+            None,
+            Some(DeliveryError::Conversion),
+            Some(DeliveryError::Deadline),
+            Some(DeliveryError::Source),
+            Some(DeliveryError::Transport),
+        ] {
+            let delivery = routed_delivery(|envelope| match error {
+                Some(error) => committed_then_failed(envelope, error),
+                None => committed(envelope),
+            });
 
             assert_eq!(
                 delivery_action(delivery, &counters()),
                 DeliveryAction::RunPostDelivery(ROUTED_STATE),
-                "should still run post-delivery work after a {error:?} failure once committed"
+                "{error:?}: should run post-delivery once the application body is committed"
             );
         }
     }
 
     #[test]
-    fn delivery_routed_not_committed_sends_native_500() {
-        let delivery = routed_delivery(not_committed);
-
-        assert_eq!(
-            delivery_action(delivery, &counters()),
-            DeliveryAction::SendNativeError,
-            "should replace an uncommitted routed response with a native 500"
-        );
-    }
-
-    #[test]
-    fn delivery_detached_not_committed_sends_native_500() {
-        let delivery = detached_delivery(detached(&app()), not_committed);
-
-        assert_eq!(
-            delivery_action(delivery, &counters()),
-            DeliveryAction::SendNativeError,
-            "should replace an uncommitted detached response with a native 500"
-        );
-    }
-
-    #[test]
-    fn delivery_routed_unknown_commit_sends_nothing_more() {
-        let delivery = routed_delivery(unknown_commit);
-
-        assert_eq!(
-            delivery_action(delivery, &counters()),
-            DeliveryAction::Done,
-            "should neither resend nor run post-delivery work when commitment is unknown"
-        );
-    }
-
-    #[test]
-    fn delivery_routed_committed_fallback_body_sends_nothing_more() {
-        let delivery = routed_delivery(committed_fallback);
-
-        assert_eq!(
-            delivery_action(delivery, &counters()),
-            DeliveryAction::Done,
-            "should run no post-delivery work for a delivered fallback"
-        );
-    }
-
-    #[test]
-    fn delivery_detached_committed_sends_nothing_more() {
-        for envelope in [detached(&app()), admitted_source_error(&app())] {
-            let delivery = detached_delivery(envelope, committed);
-
+    fn delivery_stops_without_resending_or_scheduling_follow_up() {
+        let app = app();
+        for (case, delivery) in [
+            ("unknown commit", routed_delivery(unknown_commit)),
+            ("framing fallback", routed_delivery(committed_fallback)),
+            (
+                "committed detached",
+                detached_delivery(detached(&app), committed),
+            ),
+            (
+                "committed admission source error",
+                detached_delivery(admitted_source_error(&app), committed),
+            ),
+            (
+                "detached body source failure",
+                detached_delivery(detached(&app), |envelope| {
+                    committed_then_failed(envelope, DeliveryError::Source)
+                }),
+            ),
+            (
+                "aborted admission",
+                deliver_with_hooks(
+                    Dispatch::Aborted,
+                    |_| panic!("aborted admission: should never finalize"),
+                    |_| panic!("aborted admission: should never deliver"),
+                ),
+            ),
+            (
+                "committed assembly error",
+                assembly_error_delivery(committed),
+            ),
+        ] {
             assert_eq!(
                 delivery_action(delivery, &counters()),
                 DeliveryAction::Done,
-                "should only log a delivered detached response"
+                "{case}: should send nothing more"
             );
         }
-    }
-
-    #[test]
-    fn delivery_detached_source_error_sends_nothing_more() {
-        let delivery = detached_delivery(detached(&app()), |envelope| {
-            committed_then_failed(envelope, DeliveryError::Source)
-        });
-
-        assert_eq!(
-            delivery_action(delivery, &counters()),
-            DeliveryAction::Done,
-            "should only log a detached response whose body source failed"
-        );
-    }
-
-    #[test]
-    fn delivery_aborted_sends_nothing_more() {
-        let delivery = deliver_with_hooks::<u8, _, _>(
-            Dispatch::Aborted,
-            |_| panic!("should never finalize an aborted request"),
-            |_| panic!("should never deliver an aborted request"),
-        );
-
-        assert_eq!(
-            delivery_action(delivery, &counters()),
-            DeliveryAction::Done,
-            "should never answer a request admission aborted"
-        );
-    }
-
-    #[test]
-    fn assembly_error_delivery_is_handled_like_any_other() {
-        let clock = MonotonicClock::default();
-        let assembly = || {
-            App::assembly_error_egress(
-                EdgeError::service_unavailable("example settings unavailable"),
-                Method::GET,
-                clock.now(),
-                clock.clone(),
-            )
-        };
-
-        let delivered = deliver_with_hooks::<(), _, _>(
-            Dispatch::Detached(assembly()),
-            |_| panic!("should never finalize an assembly error"),
-            committed,
-        );
-        let not_delivered = deliver_with_hooks::<(), _, _>(
-            Dispatch::Detached(assembly()),
-            |_| panic!("should never finalize an assembly error"),
-            not_committed,
-        );
-
-        assert_eq!(
-            delivery_action(delivered, &counters()),
-            DeliveryAction::Done,
-            "should only log a delivered assembly error"
-        );
-        assert_eq!(
-            delivery_action(not_delivered, &counters()),
-            DeliveryAction::SendNativeError,
-            "should replace an uncommitted assembly error with a native 500"
-        );
     }
 
     #[test]

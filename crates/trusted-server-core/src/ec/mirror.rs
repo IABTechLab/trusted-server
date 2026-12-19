@@ -451,39 +451,8 @@ mod tests {
     }
 
     #[test]
-    fn caps_a_uid_without_stated_expiry_at_thirty_days_from_the_utc_day_start() {
-        // Arrange
-        let day_start = 1_767_225_600;
-        let now = UnixSeconds::new(day_start + 13 * 60 * 60);
-        let entry = row(vec![uid("never", Expiry::Never)]);
-
-        // Act
-        let MirrorCookie::Set(value) =
-            build_mirror(Some(&entry), &context(granting()), &partners(true), now)
-        else {
-            panic!("should set the mirror");
-        };
-
-        // Assert
-        let exp = decode(&value)["eids"][0]["uids"][0]["exp"]
-            .as_u64()
-            .expect("should carry a numeric exp");
-        assert_eq!(
-            exp,
-            day_start + MIRROR_MAX_EXPIRY_SECS,
-            "should expire 30 days after the start of the current UTC day"
-        );
-        assert!(
-            exp > now.get() && exp <= now.get() + MIRROR_MAX_EXPIRY_SECS,
-            "should expire within 30 days of now"
-        );
-    }
-
-    #[test]
-    fn caps_each_source_at_its_own_uid_lifetime() {
-        // Arrange: a partner that keeps its UIDs for 365 days, holding one UID
-        // with no stated expiry, one stated past the lifetime and one within
-        // it.
+    fn mirror_expiry_uses_source_limits_rounded_to_the_utc_day() {
+        // A partner that keeps its UIDs for 365 days.
         let partner = serde_json::from_value(json!({
             "name": "ids", "source_domain": "ids.example.com",
             "bidstream_enabled": true, "mirror_enabled": true,
@@ -491,150 +460,65 @@ mod tests {
         }))
         .expect("should build partner");
         let registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
+
+        let default_registry = partners(true);
         let day_start = 1_767_225_600;
         let now = UnixSeconds::new(day_start + 13 * 60 * 60);
-        let far = now.saturating_add_secs(400 * SECONDS_PER_DAY);
-        let near = now.saturating_add_secs(200 * SECONDS_PER_DAY);
-        let entry = row(vec![
-            uid("never", Expiry::Never),
-            uid("far", Expiry::At(far)),
-            uid("near", Expiry::At(near)),
-        ]);
+        for (case, registry, lifetime_secs, far, near) in [
+            // A stated expiry 40 days out, past the 30-day cap, and one 10 days
+            // out, within it.
+            (
+                "default cap",
+                &default_registry,
+                MIRROR_MAX_EXPIRY_SECS,
+                40,
+                10,
+            ),
+            // One stated expiry past the 365-day lifetime and one within it but
+            // past 30 days.
+            ("configured cap", &registry, 365 * SECONDS_PER_DAY, 400, 200),
+        ] {
+            let far = now.saturating_add_secs(far * SECONDS_PER_DAY);
+            let near = now.saturating_add_secs(near * SECONDS_PER_DAY);
+            let entry = row(vec![
+                uid("never", Expiry::Never),
+                uid("far", Expiry::At(far)),
+                uid("near", Expiry::At(near)),
+            ]);
 
-        // Act
-        let MirrorCookie::Set(value) =
-            build_mirror(Some(&entry), &context(granting()), &registry, now)
-        else {
-            panic!("should set the mirror");
-        };
+            let MirrorCookie::Set(value) =
+                build_mirror(Some(&entry), &context(granting()), registry, now)
+            else {
+                panic!("{case}: should build mirror");
+            };
+            let json = decode(&value);
+            let uids = json["eids"][0]["uids"]
+                .as_array()
+                .expect("should decode UIDs");
+            let expiries: Vec<_> = uids.iter().map(|uid| uid["exp"].as_u64()).collect();
+            let cap = day_start + lifetime_secs;
+            assert_eq!(
+                expiries,
+                [Some(cap), Some(cap), Some(near.get())],
+                "{case}: should cap missing and far expiries and preserve earlier expiry"
+            );
+            assert!(
+                cap > now.get() && cap <= now.get() + lifetime_secs,
+                "{case}: should expire within the source lifetime"
+            );
+        }
 
-        // Assert
-        let mirror = decode(&value);
-        let uids = &mirror["eids"][0]["uids"];
-        let cap = day_start + 365 * SECONDS_PER_DAY;
-        assert_eq!(
-            uids[0]["exp"].as_u64(),
-            Some(cap),
-            "should give a UID with no stated expiry the source's 365-day lifetime"
-        );
-        assert_eq!(
-            uids[1]["exp"].as_u64(),
-            Some(cap),
-            "should cap a stated expiry past the lifetime at the lifetime"
-        );
-        assert_eq!(
-            uids[2]["exp"].as_u64(),
-            Some(near.get()),
-            "should keep a stated expiry past 30 days that is within the lifetime"
-        );
-    }
-
-    #[test]
-    fn caps_a_stated_expiry_at_thirty_days_from_the_utc_day_start() {
-        // Arrange: a provider-stated expiry 40 days out, past the 30-day cap,
-        // and one 10 days out, within it.
-        let day_start = 1_767_225_600;
-        let now = UnixSeconds::new(day_start + 13 * 60 * 60);
-        let far = now.saturating_add_secs(40 * SECONDS_PER_DAY);
-        let near = now.saturating_add_secs(10 * SECONDS_PER_DAY);
-        let entry = row(vec![
-            uid("far", Expiry::At(far)),
-            uid("near", Expiry::At(near)),
-        ]);
-
-        // Act
-        let MirrorCookie::Set(value) =
-            build_mirror(Some(&entry), &context(granting()), &partners(true), now)
-        else {
-            panic!("should set the mirror");
-        };
-
-        // Assert
-        let mirror = decode(&value);
-        let uids = &mirror["eids"][0]["uids"];
-        assert_eq!(
-            uids[0]["exp"].as_u64(),
-            Some(day_start + MIRROR_MAX_EXPIRY_SECS),
-            "should cap a stated expiry past 30 days at the start of the UTC day plus 30 days"
-        );
-        assert_eq!(
-            uids[1]["exp"].as_u64(),
-            Some(near.get()),
-            "should keep a stated expiry within the cap"
-        );
-    }
-
-    #[test]
-    fn added_exp_drops_a_uid_that_fit_the_budget_without_it() {
-        // Arrange: four equal UIDs whose mirror JSON fits the budget without
-        // `exp`, but not with the 17 bytes `,"exp":<10 digits>` adds to each.
-        let ids: Vec<String> = (0..4).map(|i| format!("{i}{}", "x".repeat(629))).collect();
-        let without_exp = json!({ "v": 1, "eids": [{
-            "source": "ids.example.com",
-            "uids": ids.iter().map(|id| json!({ "id": id, "atype": 1 })).collect::<Vec<_>>()
-        }] })
-        .to_string();
-        assert!(
-            encoded_len(without_exp.len()) <= MAX_MIRROR_BYTES,
-            "should fit all four UIDs without exp"
-        );
-        let entry = row(ids.iter().map(|id| uid(id, Expiry::Never)).collect());
-
-        // Act
-        let MirrorCookie::Set(value) = build_mirror(
-            Some(&entry),
-            &context(granting()),
-            &partners(true),
-            UnixSeconds::new(1_767_225_600),
-        ) else {
-            panic!("should set the mirror");
-        };
-
-        // Assert
-        assert!(
-            value.as_str().len() <= MAX_MIRROR_BYTES,
-            "should fit the size limit"
-        );
-        let kept: Vec<_> = decode(&value)["eids"][0]["uids"]
-            .as_array()
-            .expect("should hold uids")
-            .iter()
-            .map(|uid| uid["id"].as_str().expect("should carry an id").to_owned())
-            .collect();
-        assert_eq!(
-            kept,
-            ids[..3],
-            "should drop the UID that no longer fits once each UID carries exp"
-        );
-    }
-
-    #[test]
-    fn uid_without_stated_expiry_keeps_its_exp_within_a_utc_day_and_moves_on_the_next() {
-        // Arrange
-        let day_start = 1_767_225_600;
         let entry = row(vec![uid("never", Expiry::Never)]);
-        let build = |now: u64| {
-            build_mirror(
-                Some(&entry),
-                &context(granting()),
-                &partners(true),
-                UnixSeconds::new(now),
-            )
-        };
-
-        // Act
-        let morning = build(day_start + 60);
-        let evening = build(day_start + SECONDS_PER_DAY - 1);
-        let next_day = build(day_start + SECONDS_PER_DAY);
-
-        // Assert
+        let morning = built_at(&entry, day_start + 60);
+        let evening = built_at(&entry, day_start + SECONDS_PER_DAY - 1);
+        let next_day = built_at(&entry, day_start + SECONDS_PER_DAY);
         assert_eq!(
             morning, evening,
-            "should build the same mirror throughout one UTC day"
+            "same UTC day: should build the same mirror"
         );
         assert_ne!(
             evening, next_day,
-            "should move the exp forward on the next UTC day"
+            "next UTC day: should move expiry forward"
         );
     }
 
@@ -651,263 +535,147 @@ mod tests {
     }
 
     #[test]
-    fn keeps_a_carried_mirror_whose_earlier_exp_is_not_yet_near() {
-        // Arrange
+    fn carried_mirror_is_reused_only_if_valid_current_and_not_near_expiry() {
         let day_start = 1_767_225_600;
-        let entry = row(vec![uid("never", Expiry::Never)]);
-        let carried = built_at(&entry, day_start + 60);
-        let now = day_start + 22 * SECONDS_PER_DAY + 60;
-        let rebuilt = built_at(&entry, now);
-        assert_ne!(carried, rebuilt, "should move the rebuilt exp forward");
-
-        // Act
-        let kept = current_carried_mirror(carried.as_str(), &rebuilt, UnixSeconds::new(now));
-
-        // Assert
-        assert_eq!(
-            kept.as_ref(),
-            Some(&carried),
-            "should keep the carried value and its JSON"
+        let original = || row(vec![uid("never", Expiry::Never)]);
+        let carried = built_at(&original(), day_start + 60);
+        let without_exp = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            r#"{"v":1,"eids":[{"source":"ids.example.com","uids":[{"id":"never","atype":1}]}]}"#,
         );
-    }
-
-    #[test]
-    fn refreshes_a_carried_mirror_whose_exp_is_within_seven_days() {
-        let day_start = 1_767_225_600;
-        let entry = row(vec![uid("never", Expiry::Never)]);
-        let carried = built_at(&entry, day_start + 60);
-        let now = day_start + 23 * SECONDS_PER_DAY + 61;
-        let rebuilt = built_at(&entry, now);
-
-        assert_eq!(
-            current_carried_mirror(carried.as_str(), &rebuilt, UnixSeconds::new(now)),
-            None,
-            "should re-set a mirror whose exp is within 7 days"
-        );
-    }
-
-    #[test]
-    fn refreshes_a_carried_mirror_whose_uids_or_stated_expiry_changed() {
-        let day_start = 1_767_225_600;
-        let now = day_start + SECONDS_PER_DAY;
-        let carried = built_at(&row(vec![uid("never", Expiry::Never)]), day_start + 60);
-        let cases = [
-            (row(vec![uid("other", Expiry::Never)]), "a different UID"),
+        for (case, previous, entry, now, keep) in [
             (
+                "same IDs, more than seven days left",
+                carried.as_str(),
+                original(),
+                day_start + 22 * SECONDS_PER_DAY + 60,
+                true,
+            ),
+            (
+                "same IDs, within seven days",
+                carried.as_str(),
+                original(),
+                day_start + 23 * SECONDS_PER_DAY + 61,
+                false,
+            ),
+            (
+                "different UID",
+                carried.as_str(),
+                row(vec![uid("other", Expiry::Never)]),
+                day_start + SECONDS_PER_DAY,
+                false,
+            ),
+            (
+                "added UID",
+                carried.as_str(),
                 row(vec![
                     uid("never", Expiry::Never),
                     uid("added", Expiry::Never),
                 ]),
-                "an added UID",
+                day_start + SECONDS_PER_DAY,
+                false,
             ),
             (
+                "earlier stated expiry",
+                carried.as_str(),
                 row(vec![uid(
                     "never",
                     Expiry::At(UnixSeconds::new(day_start + 20 * SECONDS_PER_DAY)),
                 )]),
-                "a stated expiry earlier than the carried exp",
+                day_start + SECONDS_PER_DAY,
+                false,
             ),
-        ];
-
-        for (entry, case) in cases {
+            ("not base64", "not base64!", original(), day_start, false),
+            ("missing mirror fields", "e30", original(), day_start, false),
+            (
+                "missing exp",
+                without_exp.as_str(),
+                original(),
+                day_start,
+                false,
+            ),
+        ] {
             let rebuilt = built_at(&entry, now);
+            if keep {
+                assert_ne!(
+                    carried, rebuilt,
+                    "{case}: should move expiry forward when rebuilding"
+                );
+            }
             assert_eq!(
-                current_carried_mirror(carried.as_str(), &rebuilt, UnixSeconds::new(now)),
-                None,
-                "should re-set the mirror for {case}"
+                current_carried_mirror(previous, &rebuilt, UnixSeconds::new(now)).as_ref(),
+                keep.then_some(&carried),
+                "{case}: should keep only a valid current mirror"
             );
         }
     }
 
     #[test]
-    fn refreshes_a_carried_value_that_is_not_a_mirror() {
-        let day_start = 1_767_225_600;
-        let rebuilt = built_at(&row(vec![uid("never", Expiry::Never)]), day_start);
-        let without_exp = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-            r#"{"v":1,"eids":[{"source":"ids.example.com","uids":[{"id":"never","atype":1}]}]}"#,
-        );
-
-        for carried in ["not base64!", "e30", without_exp.as_str()] {
+    fn mirror_requires_a_consented_live_row_and_enabled_partner() {
+        let entry = row(vec![uid("live", Expiry::Never)]);
+        let mut withdrawn = entry.clone();
+        withdrawn.consent.ok = false;
+        for (case, entry, consent, registry) in [
+            (
+                "no verified consent",
+                Some(&entry),
+                ConsentContext::default(),
+                partners(true),
+            ),
+            (
+                "bidstream disabled",
+                Some(&entry),
+                granting(),
+                partners_with(false, false),
+            ),
+            (
+                "mirror disabled",
+                Some(&entry),
+                granting(),
+                partners_with(true, false),
+            ),
+            ("no row", None, granting(), partners(true)),
+            (
+                "withdrawn row",
+                Some(&withdrawn),
+                granting(),
+                partners(true),
+            ),
+        ] {
+            let result = build_mirror(entry, &context(consent), &registry, UnixSeconds::new(1000));
             assert_eq!(
-                current_carried_mirror(carried, &rebuilt, UnixSeconds::new(day_start)),
-                None,
-                "should re-set a carried value that does not decode as a mirror: {carried}"
+                result,
+                MirrorCookie::Expire,
+                "{case}: should expire a carried mirror"
             );
         }
-    }
-
-    #[test]
-    fn expires_without_consent_bidstream_or_uids() {
-        let entry = row(vec![uid("live", Expiry::Never)]);
-        let now = UnixSeconds::new(1000);
-
-        assert!(
-            matches!(
-                build_mirror(
-                    Some(&entry),
-                    &context(ConsentContext::default()),
-                    &partners(true),
-                    now
-                ),
-                MirrorCookie::Expire
-            ),
-            "should expire without consent"
-        );
-        assert!(
-            matches!(
-                build_mirror(
-                    Some(&entry),
-                    &context(granting()),
-                    &partners_with(false, false),
-                    now
-                ),
-                MirrorCookie::Expire
-            ),
-            "should expire for non-bidstream sources"
-        );
-        assert!(
-            matches!(
-                build_mirror(None, &context(granting()), &partners(true), now),
-                MirrorCookie::Expire
-            ),
-            "should expire without a row"
-        );
-    }
-
-    #[test]
-    fn withholds_uids_of_a_source_opted_out_in_provider_cookies() {
-        // Arrange: the row still holds the UID; the provider's cookies on this
-        // request record an opt-out that a later write clears it for.
-        let entry = row(vec![uid("live", Expiry::Never)]);
-        let mut opted_out = context(granting());
-        opted_out.set_cookie_opted_out_sources(vec!["IDS.example.com".to_owned()]);
-        let mut other_opted_out = context(granting());
-        other_opted_out.set_cookie_opted_out_sources(vec!["other.example.com".to_owned()]);
-
-        // Act
-        let withheld = build_mirror(
-            Some(&entry),
-            &opted_out,
-            &partners(true),
-            UnixSeconds::new(1000),
-        );
-        let kept = build_mirror(
-            Some(&entry),
-            &other_opted_out,
-            &partners(true),
-            UnixSeconds::new(1000),
-        );
-
-        // Assert
-        assert_eq!(
-            withheld,
-            MirrorCookie::Expire,
-            "should not mirror a source its provider's cookies opt out of"
-        );
-        assert!(
-            matches!(kept, MirrorCookie::Set(_)),
-            "should still mirror when another source is opted out"
-        );
-    }
-
-    #[test]
-    fn mirror_is_off_unless_the_partner_opts_in() {
-        let entry = row(vec![uid("live", Expiry::Never)]);
-
-        let mirror = build_mirror(
-            Some(&entry),
-            &context(granting()),
-            &partners_with(true, false),
-            UnixSeconds::new(1000),
-        );
-
-        assert_eq!(
-            mirror,
-            MirrorCookie::Expire,
-            "should not mirror a bidstream partner without mirror_enabled"
-        );
         assert!(
             !serde_json::from_value::<crate::settings::EcPartner>(json!({
                 "name": "ids", "source_domain": "ids.example.com"
             }))
             .expect("should build partner")
             .mirror_enabled,
-            "should default mirror_enabled to off"
+            "default partner: should disable mirroring"
         );
     }
 
     #[test]
-    fn withholds_uids_whose_owner_lacks_vendor_consent() {
+    fn mirror_honors_source_policy_and_cookie_opt_outs() {
         let entry = row(vec![uid("live", Expiry::Never)]);
-        let mut registry = partners(true);
+        let ordinary = partners(true);
+        let mut vendor = partners(true);
+        let mut regional = partners(true);
         assert!(
-            registry.mark_provider_owned(
+            vendor.mark_provider_owned(
                 "ids.example.com",
-                crate::ec::eid_types::ProviderId::new("example-provider"),
+                ProviderId::new("example-provider"),
                 NonZeroU16::new(9999)
             ),
-            "should mark the source"
-        );
-        let now = UnixSeconds::new(1000);
-
-        let denied = build_mirror(
-            Some(&entry),
-            &context(consent_granting_vendors(vec![1])),
-            &registry,
-            now,
-        );
-        let granted = build_mirror(
-            Some(&entry),
-            &context(consent_granting_vendors(vec![9999])),
-            &registry,
-            now,
-        );
-
-        assert_eq!(
-            denied,
-            MirrorCookie::Expire,
-            "should not mirror a UID whose owner's vendor consent is denied"
+            "vendor cases: should mark source owned"
         );
         assert!(
-            matches!(granted, MirrorCookie::Set(_)),
-            "should mirror the UID once the vendor has consent"
+            regional.exclude_where_gdpr_applies("ids.example.com"),
+            "region cases: should exclude source under GDPR"
         );
-    }
-
-    #[test]
-    fn withholds_uids_of_a_source_excluded_where_gdpr_applies() {
-        let entry = row(vec![uid("live", Expiry::Never)]);
-        let mut registry = partners(true);
-        assert!(
-            registry.exclude_where_gdpr_applies("ids.example.com"),
-            "should exclude the source"
-        );
-        let now = UnixSeconds::new(1000);
-
-        let gdpr = build_mirror(
-            Some(&entry),
-            &context(consent_granting_vendors(Vec::new())),
-            &registry,
-            now,
-        );
-        let elsewhere = build_mirror(Some(&entry), &context(granting()), &registry, now);
-
-        assert_eq!(
-            gdpr,
-            MirrorCookie::Expire,
-            "should not mirror a source excluded where GDPR applies on a GDPR visit"
-        );
-        assert!(
-            matches!(elsewhere, MirrorCookie::Set(_)),
-            "should mirror the source outside GDPR"
-        );
-    }
-
-    #[test]
-    fn withholds_uids_while_a_disabled_providers_vendor_lacks_consent() {
-        // Arrange: enabled provider `new` (vendor 7) owns the source that
-        // disabled provider `old` (vendor 42) claimed, so both vendors gate it.
-        let entry = row(vec![uid("live", Expiry::Never)]);
         let mut ec = crate::test_support::tests::create_test_settings().ec;
         ec.partners = vec![
             serde_json::from_value(json!({
@@ -916,6 +684,8 @@ mod tests {
             }))
             .expect("should build partner"),
         ];
+        // Enabled provider `new` (vendor 7) owns the source that disabled
+        // provider `old` (vendor 42) claimed, so both vendors gate it.
         ec.identity_providers = vec![
             toml::from_str(
                 "id = \"new\"\nkind = \"k\"\ntcf_vendor_id = 7\nendpoint = \"https://ids.example.com/\"\nsources = [\"ids.example.com\"]",
@@ -926,34 +696,100 @@ mod tests {
             )
             .expect("should parse disabled provider"),
         ];
-        let registry = PartnerRegistry::from_ec_with_kinds(&ec, |kind| kind == "k")
+        let several_vendors = PartnerRegistry::from_ec_with_kinds(&ec, |kind| kind == "k")
             .expect("should build registry");
-        let now = UnixSeconds::new(1000);
 
-        // Act
-        let owner_only = build_mirror(
-            Some(&entry),
-            &context(consent_granting_vendors(vec![7])),
-            &registry,
-            now,
-        );
-        let both = build_mirror(
-            Some(&entry),
-            &context(consent_granting_vendors(vec![7, 42])),
-            &registry,
-            now,
-        );
+        let mut browser_ingest = KvEntry::tombstone(1000);
+        browser_ingest.consent.ok = true;
+        browser_ingest
+            .ids
+            .insert("ids.example.com".to_owned(), KvPartnerId::single("browser"));
+        let pull_partner = serde_json::from_value(json!({
+            "name": "ids", "source_domain": "ids.example.com", "bidstream_enabled": true,
+            "mirror_enabled": true, "pull_sync_enabled": true, "pull_sync_url": "https://sync.example.com/pull",
+            "pull_sync_allowed_domains": ["sync.example.com"],
+            "ts_pull_token": "example-pull-token-32-bytes-minimum"
+        }))
+        .expect("should build partner");
+        let pull = PartnerRegistry::from_config(&[pull_partner]).expect("should build registry");
 
-        // Assert
-        assert_eq!(
-            owner_only,
-            MirrorCookie::Expire,
-            "should withhold the source while the disabled provider's vendor lacks consent"
-        );
-        assert!(
-            matches!(both, MirrorCookie::Set(_)),
-            "should mirror the source once every gating vendor has consent"
-        );
+        let mut opted_out = context(granting());
+        opted_out.set_cookie_opted_out_sources(vec!["IDS.example.com".to_owned()]);
+        let mut other_opted_out = context(granting());
+        other_opted_out.set_cookie_opted_out_sources(vec!["other.example.com".to_owned()]);
+
+        for (case, entry, registry, context, allowed) in [
+            (
+                "missing vendor grant",
+                &entry,
+                &vendor,
+                context(consent_granting_vendors(vec![1])),
+                false,
+            ),
+            (
+                "matching vendor grant",
+                &entry,
+                &vendor,
+                context(consent_granting_vendors(vec![9999])),
+                true,
+            ),
+            (
+                "regional exclusion with GDPR",
+                &entry,
+                &regional,
+                context(consent_granting_vendors(Vec::new())),
+                false,
+            ),
+            (
+                "same source outside GDPR",
+                &entry,
+                &regional,
+                context(granting()),
+                true,
+            ),
+            (
+                "missing disabled owner's grant",
+                &entry,
+                &several_vendors,
+                context(consent_granting_vendors(vec![7])),
+                false,
+            ),
+            (
+                "both vendor grants",
+                &entry,
+                &several_vendors,
+                context(consent_granting_vendors(vec![7, 42])),
+                true,
+            ),
+            (
+                "cookie opt-out of same source",
+                &entry,
+                &ordinary,
+                opted_out,
+                false,
+            ),
+            (
+                "cookie opt-out of another source",
+                &entry,
+                &ordinary,
+                other_opted_out,
+                true,
+            ),
+            (
+                "browser UID for pull-sync source",
+                &browser_ingest,
+                &pull,
+                context(granting()),
+                false,
+            ),
+        ] {
+            let decision = build_mirror(Some(entry), &context, registry, UnixSeconds::new(1000));
+            assert_eq!(
+                matches!(decision, MirrorCookie::Set(_)),
+                allowed,
+                "{case}: should mirror only permitted UID sources"
+            );
+        }
     }
 
     #[test]
@@ -1026,114 +862,90 @@ mod tests {
     }
 
     #[test]
-    fn does_not_mirror_browser_ingested_uid_of_pull_sync_source() {
-        let mut entry = KvEntry::tombstone(1000);
-        entry.consent.ok = true;
-        entry
-            .ids
-            .insert("ids.example.com".to_owned(), KvPartnerId::single("browser"));
-        let pull_partner = serde_json::from_value(json!({
-            "name": "ids", "source_domain": "ids.example.com", "bidstream_enabled": true,
-            "mirror_enabled": true, "pull_sync_enabled": true, "pull_sync_url": "https://sync.example.com/pull",
-            "pull_sync_allowed_domains": ["sync.example.com"],
-            "ts_pull_token": "example-pull-token-32-bytes-minimum"
-        }))
-        .expect("should build partner");
-        let pull = PartnerRegistry::from_config(&[pull_partner]).expect("should build registry");
-
-        let mirror = build_mirror(
-            Some(&entry),
-            &context(granting()),
-            &pull,
-            UnixSeconds::new(1000),
-        );
-
-        assert_eq!(
-            mirror,
-            MirrorCookie::Expire,
-            "should not mirror an ownerless browser-ingested UID"
-        );
-    }
-
-    #[test]
-    fn tombstoned_row_expires_the_mirror_even_with_consent_on_the_request() {
-        let mut entry = row(vec![uid("live", Expiry::Never)]);
-        entry.consent.ok = false;
-
-        let decision = build_mirror(
-            Some(&entry),
-            &context(granting()),
-            &partners(true),
-            UnixSeconds::new(1000),
-        );
-
-        assert!(
-            matches!(decision, MirrorCookie::Expire),
-            "should expire the mirror for a withdrawn row"
-        );
-    }
-
-    #[test]
-    fn mirrors_several_eids_as_valid_json() {
-        let mut entry = row(vec![uid("one", Expiry::Never), uid("two", Expiry::Never)]);
-        let record = KvPartnerId::from_eids(
-            vec![
-                KvEid::new(EidFields::default(), vec![uid("a", Expiry::Never)]),
-                KvEid::new(EidFields::default(), vec![uid("b", Expiry::Never)]),
-            ],
-            UnixSeconds::new(0),
-        )
-        .expect("should build record");
-        entry.ids.insert("ids.example.com".to_owned(), record);
-
-        let MirrorCookie::Set(value) = build_mirror(
-            Some(&entry),
-            &context(granting()),
-            &partners(true),
-            UnixSeconds::new(1000),
-        ) else {
-            panic!("should set the mirror");
+    fn mirror_serialization_keeps_complete_eids_within_budget() {
+        let registry = partners(true);
+        let context = context(granting());
+        let build = |case: &str, entry: &KvEntry, now| {
+            let MirrorCookie::Set(value) = build_mirror(Some(entry), &context, &registry, now)
+            else {
+                panic!("{case}: should set the mirror");
+            };
+            assert!(
+                value.as_str().len() <= MAX_MIRROR_BYTES,
+                "{case}: should fit the byte cap"
+            );
+            value
         };
+        {
+            let case = "expiry bytes exceed budget";
+            // Arrange: four equal UIDs whose mirror JSON fits the budget without
+            // `exp`, but not with the 17 bytes `,"exp":<10 digits>` adds to each.
+            let ids: Vec<String> = (0..4).map(|i| format!("{i}{}", "x".repeat(629))).collect();
+            let without_exp = json!({ "v": 1, "eids": [{
+            "source": "ids.example.com",
+            "uids": ids.iter().map(|id| json!({ "id": id, "atype": 1 })).collect::<Vec<_>>()
+        }] })
+            .to_string();
+            assert!(
+                encoded_len(without_exp.len()) <= MAX_MIRROR_BYTES,
+                "{case}: should fit all four UIDs without exp"
+            );
+            let entry = row(ids.iter().map(|id| uid(id, Expiry::Never)).collect());
 
-        assert_eq!(
-            decode(&value),
-            json!({ "v": 1, "eids": [
+            let value = build(case, &entry, UnixSeconds::new(1_767_225_600));
+            let kept: Vec<_> = decode(&value)["eids"][0]["uids"]
+                .as_array()
+                .expect("should hold uids")
+                .iter()
+                .map(|uid| uid["id"].as_str().expect("should carry an id").to_owned())
+                .collect();
+            assert_eq!(
+                kept,
+                ids[..3],
+                "{case}: should drop the UID that no longer fits once each UID carries exp"
+            );
+        }
+        {
+            let case = "many oversized UIDs";
+            let big: Vec<KvUid> = (0..20)
+                .map(|i| uid(&format!("{i:02}{}", "x".repeat(300)), Expiry::Never))
+                .collect();
+            let entry = row(big);
+
+            let value = build(case, &entry, UnixSeconds::new(1000));
+            let kept = decode(&value)["eids"][0]["uids"]
+                .as_array()
+                .expect("should hold uids")
+                .len();
+            assert!(
+                kept > 0 && kept < 20,
+                "{case}: should keep a prefix that fits"
+            );
+        }
+        {
+            let case = "multiple EIDs";
+            let mut entry = row(vec![uid("one", Expiry::Never), uid("two", Expiry::Never)]);
+            let record = KvPartnerId::from_eids(
+                vec![
+                    KvEid::new(EidFields::default(), vec![uid("a", Expiry::Never)]),
+                    KvEid::new(EidFields::default(), vec![uid("b", Expiry::Never)]),
+                ],
+                UnixSeconds::new(0),
+            )
+            .expect("should build record");
+            entry.ids.insert("ids.example.com".to_owned(), record);
+
+            let value = build(case, &entry, UnixSeconds::new(1000));
+            assert_eq!(
+                decode(&value),
+                json!({ "v": 1, "eids": [
                 { "source": "ids.example.com", "uids": [{ "id": "a", "atype": 1, "exp": 2_592_000 }] },
                 { "source": "ids.example.com", "uids": [{ "id": "b", "atype": 1, "exp": 2_592_000 }] }
             ] }),
-            "should join EIDs into valid JSON"
-        );
-    }
+                "{case}: should join EIDs into valid JSON"
+            );
+        }
 
-    #[test]
-    fn skips_uids_that_do_not_fit() {
-        let big: Vec<KvUid> = (0..20)
-            .map(|i| uid(&format!("{i:02}{}", "x".repeat(300)), Expiry::Never))
-            .collect();
-        let entry = row(big);
-
-        let MirrorCookie::Set(value) = build_mirror(
-            Some(&entry),
-            &context(granting()),
-            &partners(true),
-            UnixSeconds::new(1000),
-        ) else {
-            panic!("should set the mirror");
-        };
-
-        assert!(
-            value.as_str().len() <= MAX_MIRROR_BYTES,
-            "should fit the size limit"
-        );
-        let kept = decode(&value)["eids"][0]["uids"]
-            .as_array()
-            .expect("should hold uids")
-            .len();
-        assert!(kept > 0 && kept < 20, "should keep a prefix that fits");
-    }
-
-    #[test]
-    fn several_uids_of_one_eid_respect_the_cap_at_every_boundary() {
         // Three fixed UIDs fill most of the budget; growing the last UID one
         // byte at a time crosses the cap at every possible offset.
         for tail in 1..400 {
@@ -1143,19 +955,8 @@ mod tests {
             uids.push(uid(&"y".repeat(tail), Expiry::Never));
             let entry = row(uids);
 
-            let MirrorCookie::Set(value) = build_mirror(
-                Some(&entry),
-                &context(granting()),
-                &partners(true),
-                UnixSeconds::new(1000),
-            ) else {
-                panic!("should set the mirror");
-            };
-
-            assert!(
-                value.as_str().len() <= MAX_MIRROR_BYTES,
-                "should fit the size limit with tail {tail}"
-            );
+            let case = format!("tail {tail}");
+            let value = build(&case, &entry, UnixSeconds::new(1000));
             let kept = decode(&value)["eids"][0]["uids"]
                 .as_array()
                 .expect("should hold uids")

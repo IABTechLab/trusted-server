@@ -124,7 +124,7 @@ flowchart TD
     J -- "Unknown<br/>(no geo data)" --> Deny
 ```
 
-- **GDPR**: Opt-in required. TCF Purpose 1 (store/access device) must be explicitly consented. Writing browser-supplied Prebid EIDs into the identity graph additionally requires TCF Purpose 4 (personalized ads); see [Prebid EID Flow](#prebid-eid-flow). Without Purpose 4, server-side pull sync is also skipped, so the EC ID is not sent to pull-sync partners, and the built-in auction paths (publisher navigation, `/_ts/page-bids`, and `/auction`) omit `user.id`, so their bidders do not receive the EC ID. Publisher navigation and `/_ts/page-bids` use `ts-req-<random>` for the bid request `id`; `/auction` keeps its random UUID. These request IDs are never derived from the EC ID. The Testlight integration proxy is outside this guarantee and still forwards the `ts-ec` cookie as upstream `user.id` without a consent check.
+- **GDPR**: Opt-in required. TCF Purpose 1 (store/access device) must be explicitly consented. Writing browser-supplied Prebid EIDs into the identity graph additionally requires TCF Purpose 4 (personalized ads). A Purpose 4 refusal also skips server-side pull sync and withholds the EC from bid requests. See [Prebid EID Flow](#prebid-eid-flow).
 - **US State**: Opt-out model with three-tier fallback — GPC always blocks, then TCF if a CMP uses it, then US Privacy string, then fail-closed.
 - **Non-regulated**: EC always allowed.
 - **Unknown**: Fail-closed when jurisdiction cannot be determined.
@@ -139,6 +139,24 @@ non-regulated rules unless `consent.us_states.all_states` is enabled. With no
 geolocation data, jurisdiction remains unknown.
 
 The shared record service selected by `ec.storage` is the EC lifecycle store. It holds identity graph state, source-domain keyed partner UIDs, a minimal consent snapshot used for EC entry metadata, withdrawal tombstones, and completion markers that prevent stale point-read misses from rewriting completed tombstones. A marker key records the original tombstone's validity bound and is ignored at or after that time, even if its KV row has not expired yet. If the clock is unusable, the marker is ignored and withdrawal falls back to a strong root-existence check; only a confirmed existing root can be written. This prevents a stale marker from suppressing withdrawal when an expired EC key is created again. With a healthy store, repeated withdrawal of an already tombstoned EC ID leaves the row unchanged instead of refreshing its 24-hour TTL. Consent interpretation for each request remains based on the live request signals listed above.
+
+## Sending the EC to bidders
+
+Publisher navigation auctions, `/_ts/page-bids` and `/auction` omit OpenRTB
+`user.id` by default. With `send_to_bidders = true` under `[ec]`, a bidder can
+receive the EC in that field when the current request permits it, including
+TCF Purposes 1 and 4 when applicable. When an EC store is configured, the
+request must also read a matching live, consented record. Stored and
+browser-supplied EIDs remain subject to their existing consent rules.
+See [Configuration](/guide/configuration#sending-the-ec-to-bidders).
+
+Publisher navigation and `/_ts/page-bids` use `ts-req-<random>` for the bid
+request `id`. The `/auction` endpoint uses a random UUID.
+
+The disabled-by-default [Testlight integration](/guide/integrations/testlight)
+is a separate development proxy. When enabled, it sends an accepted `ts-ec`
+cookie value as upstream `user.id` independently of `[ec].send_to_bidders`,
+request consent and EC record checks.
 
 ## Partner Sync Channels
 
