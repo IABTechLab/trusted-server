@@ -1167,6 +1167,19 @@ mod tests {
     }
 
     #[test]
+    fn meta_refresh_keeps_entity_encoded_scheme_change_to_current_request() {
+        let html = r#"<html><head><meta http-equiv="refresh" content="0; url=http://origin.example.com/current?a=1&amp;b=2"></head><body></body></html>"#;
+        let config = create_test_config().with_request_path_and_query("/current?a=1&b=2");
+
+        let processed = process_with_config(config, html);
+
+        assert!(
+            processed.contains(r#"content="0; url=http://origin.example.com/current?a=1&amp;b=2""#),
+            "should decode entities before the loop guard and keep the target: {processed}"
+        );
+    }
+
+    #[test]
     fn meta_refresh_rewrites_same_scheme_reload_of_current_request() {
         let html = r#"<html><head><meta http-equiv="refresh" content="30; url=https://origin.example.com/current?page=1"></head><body></body></html>"#;
         let config = create_test_config().with_request_path_and_query("/current?page=1");
