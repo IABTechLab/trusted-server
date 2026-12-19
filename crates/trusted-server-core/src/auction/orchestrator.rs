@@ -227,7 +227,10 @@ fn provider_error_response(
         .with_metadata("message", serde_json::json!(provider_error_message(error)))
 }
 
-fn provider_launch_failed_response(provider_name: &str, response_time_ms: u64) -> AuctionResponse {
+pub(crate) fn provider_launch_failed_response(
+    provider_name: &str,
+    response_time_ms: u64,
+) -> AuctionResponse {
     AuctionResponse::error(provider_name, response_time_ms)
         .with_metadata("error_type", serde_json::json!(ERROR_TYPE_LAUNCH_FAILED))
         .with_metadata("message", serde_json::json!("Provider launch failed"))
@@ -251,11 +254,20 @@ fn provider_timeout_response(provider_name: &str, response_time_ms: u64) -> Auct
         .with_metadata("message", serde_json::json!("Provider request timed out"))
 }
 
-fn provider_skipped_response(provider_name: &str) -> AuctionResponse {
+pub(crate) fn provider_skipped_response(provider_name: &str) -> AuctionResponse {
     AuctionResponse::no_bid(provider_name, 0).with_metadata(
         "routing",
         serde_json::json!({"skipped_no_eligible_slots": true}),
     )
+}
+
+/// Return whether `response` is a routing placeholder for a provider that was never called.
+pub(crate) fn is_routing_placeholder(response: &AuctionResponse) -> bool {
+    response
+        .metadata
+        .get("routing")
+        .and_then(|routing| routing.get("skipped_no_eligible_slots"))
+        .is_some_and(|skipped| skipped == &serde_json::json!(true))
 }
 
 /// Whether `error` failed the request before any byte of it left: a failed
@@ -400,7 +412,7 @@ impl AuctionOrchestrator {
                 .collect_dispatched_auction(dispatched, context.services, context)
                 .await),
             DispatchAuctionOutcome::DispatchFailed {
-                mut provider_responses,
+                provider_responses,
                 fatal_admission_error,
                 ..
             } => {
@@ -416,14 +428,6 @@ impl AuctionOrchestrator {
                             .to_string(),
                     }),
                 };
-                // Routing placeholders have no bidder call to attribute.
-                provider_responses.retain(|response| {
-                    response
-                        .metadata
-                        .get("error_type")
-                        .and_then(serde_json::Value::as_str)
-                        == Some(ERROR_TYPE_LAUNCH_FAILED)
-                });
                 Err(error.attach_opaque(FailedDispatchResponses(provider_responses)))
             }
             DispatchAuctionOutcome::NotStarted => {

@@ -10,6 +10,8 @@ The request entry point derives coarse `DeviceSignals`. Auction execution
 combines those signals with request and navigation facts in an
 `AuctionObservationContext`. The terminal auction outcome is converted into
 an `AuctionEventBatch` containing summary, provider-call, and bid rows.
+Provider-call rows cover the bidders the auction called or tried to call. A
+bidder that routing skipped because none of its slots were eligible gets none.
 Fastly serializes the batch as NDJSON and queues it for the request. After the
 response is delivered, the entry point sends one Tinybird Events API request
 per queued batch to the configured auction datasource. It sends nothing when

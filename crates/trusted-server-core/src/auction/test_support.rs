@@ -42,6 +42,10 @@ pub(crate) fn assert_launch_failure_telemetry(
     expected_providers: &[&str],
 ) {
     assert_eq!(batches.len(), 1, "should emit one terminal batch");
+    assert!(
+        batches[0].is_synchronous_launch_failure(),
+        "should mark the batch as a synchronous launch failure"
+    );
     let (summary, provider_rows) = batches[0]
         .rows()
         .split_first()

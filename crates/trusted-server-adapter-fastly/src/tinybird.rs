@@ -15,7 +15,7 @@ use edgezero_core::error::EdgeError;
 use edgezero_core::http::{Method, header};
 use edgezero_core::outbound::{HttpClient, OutboundCachePolicy, ResponseDecoding};
 use edgezero_core::time::MonotonicClock;
-use error_stack::{Report, ResultExt as _};
+use error_stack::Report;
 use trusted_server_core::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
 use trusted_server_core::error::TrustedServerError;
 use trusted_server_core::outbound::{
@@ -84,35 +84,44 @@ impl QueueingTelemetrySink {
         Ok(())
     }
 
-    /// Keep the summary first and as many provider rows as fit within the
-    /// body, row and request limits for a synchronous launch failure.
+    /// Packs a synchronous launch failure within the body, row and request
+    /// limits, encoding each row once.
     ///
-    /// Returns no bodies when the summary row alone exceeds the body limit,
-    /// so provider rows are never queued without their summary.
-    fn split_launch_failure(
+    /// The summary leads the first body, followed by as many provider rows as
+    /// fit; the rest are logged as dropped. A batch that fits produces the one
+    /// body [`AuctionEventBatch::to_ndjson`] would.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a row cannot be serialized, or when the summary
+    /// row alone exceeds the body limit, so provider rows are never queued
+    /// without their summary.
+    fn pack_launch_failure(
         &self,
         batch: &AuctionEventBatch,
     ) -> Result<Vec<String>, Report<TrustedServerError>> {
+        let Some((summary, provider_rows)) = batch.rows().split_first() else {
+            return Ok(Vec::new());
+        };
+        let mut body = summary.to_ndjson_line()?;
+        if body.len() > self.max_body_bytes {
+            // Provider rows without their summary would count failures for an
+            // auction the overview never records.
+            return Err(Report::new(TrustedServerError::Proxy {
+                message: format!(
+                    "auction telemetry summary row exceeds {} byte limit",
+                    self.max_body_bytes
+                ),
+            }));
+        }
         let mut bodies = Vec::new();
-        let mut body = String::new();
-        let mut queued_rows = 0;
-        for (index, row) in batch
-            .rows()
+        let mut queued_rows = 1;
+        for row in provider_rows
             .iter()
-            .take(TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH)
-            .enumerate()
+            .take(TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH - 1)
         {
-            let mut line =
-                serde_json::to_string(row).change_context(TrustedServerError::Proxy {
-                    message: "Failed to serialize auction telemetry row".to_owned(),
-                })?;
-            line.push('\n');
+            let line = row.to_ndjson_line()?;
             if line.len() > self.max_body_bytes {
-                // Provider rows without their summary would count failures
-                // for an auction the overview never records.
-                if index == 0 {
-                    return Ok(Vec::new());
-                }
                 continue;
             }
             if line.len() > self.max_body_bytes - body.len() {
@@ -148,17 +157,11 @@ impl AuctionTelemetrySink for QueueingTelemetrySink {
             return Ok(());
         }
 
-        let body = Self::validate_batch(&batch).and_then(|()| batch.to_ndjson(self.max_body_bytes));
-        let bodies = match body {
-            Ok(body) => vec![body],
-            Err(error) if is_synchronous_launch_failure(&batch) => {
-                let bodies = self.split_launch_failure(&batch)?;
-                if bodies.is_empty() {
-                    return Err(error);
-                }
-                bodies
-            }
-            Err(error) => return Err(error),
+        let bodies = if batch.is_synchronous_launch_failure() {
+            self.pack_launch_failure(&batch)?
+        } else {
+            Self::validate_batch(&batch)?;
+            vec![batch.to_ndjson(self.max_body_bytes)?]
         };
         if !bodies.is_empty() {
             log::info!(
@@ -171,14 +174,6 @@ impl AuctionTelemetrySink for QueueingTelemetrySink {
         }
         Ok(())
     }
-}
-
-fn is_synchronous_launch_failure(batch: &AuctionEventBatch) -> bool {
-    let [summary, first_provider, ..] = batch.rows() else {
-        return false;
-    };
-    summary.terminal_reason.as_deref() == Some("execution_failed")
-        && first_provider.status.as_deref() == Some("launch_error")
 }
 
 /// Sends every body queued on `queue` to `config`'s Events API, one request each.
@@ -319,6 +314,7 @@ pub(crate) mod tests {
     use trusted_server_core::test_support::scripted_client::{
         ExpectedTransport, ScriptedHttpClient, ScriptedReply, TestClock,
     };
+    use trusted_server_core::test_support::telemetry::launch_failure_batch;
 
     use super::*;
     use crate::platform::{
@@ -501,6 +497,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// Encoded length of `row`, newline included.
+    fn line_len(row: &AuctionEventRow) -> usize {
+        row.to_ndjson_line().expect("should encode the row").len()
+    }
+
+    /// Encoded `rows`, one line each.
+    fn lines(rows: &[AuctionEventRow]) -> Vec<String> {
+        rows.iter()
+            .map(|row| row.to_ndjson_line().expect("should encode the row"))
+            .collect()
+    }
+
+    /// A user agent that grows the longest row of the launch failure for
+    /// `providers` to exactly `max_body_bytes`.
+    fn filling_user_agent(max_body_bytes: usize, providers: &[&str]) -> String {
+        let longest = launch_failure_batch("", providers)
+            .rows()
+            .iter()
+            .map(line_len)
+            .max()
+            .expect("should build a summary row");
+        "x".repeat(max_body_bytes - longest)
+    }
+
     #[tokio::test]
     async fn sink_splits_launch_failures_at_the_minimum_body_limit() {
         let client = ScriptedHttpClient::forbidding();
@@ -508,57 +528,35 @@ pub(crate) mod tests {
         let mut config = enabled_config();
         config.max_body_bytes = 1024;
         let sink = QueueingTelemetrySink::new(&config, queue.clone());
-        let summary = AuctionEventRow {
-            terminal_status: Some("execution_failed".to_owned()),
-            terminal_reason: Some("execution_failed".to_owned()),
-            ..test_row()
-        };
-        let mut rows = vec![
-            summary,
-            AuctionEventRow {
-                event_kind: "provider_call".to_owned(),
-                provider: Some("first".to_owned()),
-                provider_role: Some("bidder".to_owned()),
-                status: Some("launch_error".to_owned()),
-                terminal_status: None,
-                ..test_row()
-            },
-            AuctionEventRow {
-                event_kind: "provider_call".to_owned(),
-                provider: Some("second".to_owned()),
-                provider_role: Some("bidder".to_owned()),
-                status: Some("launch_error".to_owned()),
-                terminal_status: None,
-                ..test_row()
-            },
-        ];
+        let user_agent = filling_user_agent(config.max_body_bytes, &["first", "second"]);
+        let batch = launch_failure_batch(&user_agent, &["first", "second"]);
+        let expected = lines(batch.rows());
 
-        sink.emit_auction_events(
-            &test_services(&client),
-            AuctionEventBatch::new(rows.clone()),
-        )
-        .await
-        .expect("should queue summaries and provider rows in separate bounded bodies");
+        sink.emit_auction_events(&test_services(&client), batch)
+            .await
+            .expect("should queue the summary and provider rows in separate bounded bodies");
 
         let groups = queue.take();
         let [bodies] = groups.as_slice() else {
             panic!("should queue one auction group");
         };
-        assert_eq!(bodies.len(), 3, "should queue one body per row at 1 KiB");
-        for (body, row) in bodies.iter().zip(&rows) {
-            let expected = AuctionEventBatch::new(vec![row.clone()])
-                .to_ndjson(config.max_body_bytes)
-                .expect("each row should fit by itself");
-            assert_eq!(*body, expected, "should preserve row and ordering");
-        }
+        assert_eq!(
+            *bodies, expected,
+            "should queue one row per body at 1 KiB, summary first"
+        );
 
-        let oversized = AuctionEventRow {
-            user_agent: Some("x".repeat(config.max_body_bytes)),
-            ..rows[1].clone()
-        };
-        rows.insert(1, oversized);
-        rows.extend(std::iter::repeat_n(rows[2].clone(), 5));
-        sink.emit_auction_events(&test_services(&client), AuctionEventBatch::new(rows))
+        let oversized = "x".repeat(config.max_body_bytes);
+        let mut providers = vec!["first", oversized.as_str(), "second"];
+        providers.extend(["third"; 5]);
+        let batch = launch_failure_batch(&user_agent, &providers);
+        let fitting = batch
+            .rows()
+            .iter()
+            .filter(|row| line_len(row) <= config.max_body_bytes)
+            .take(TINYBIRD_MAX_LAUNCH_FAILURE_BODIES)
+            .cloned()
+            .collect::<Vec<_>>();
+        sink.emit_auction_events(&test_services(&client), batch)
             .await
             .expect("should queue fitting rows despite an oversized one");
 
@@ -566,32 +564,33 @@ pub(crate) mod tests {
         let [capped] = groups.as_slice() else {
             panic!("should queue one capped group");
         };
-        assert_eq!(capped.len(), 4, "should bound the backend requests");
         assert_eq!(
-            &capped[..3],
-            bodies,
-            "should preserve the first three fitting rows"
+            *capped,
+            lines(&fitting),
+            "should skip the oversized row and bound the backend requests"
         );
     }
 
-    /// A failure summary with `terminal` as its status and reason, followed by
-    /// one bidder row per `(provider, status)`.
-    fn failure_rows(terminal: &str, providers: &[(&str, &str)]) -> Vec<AuctionEventRow> {
-        let summary = AuctionEventRow {
-            terminal_status: Some(terminal.to_owned()),
-            terminal_reason: Some(terminal.to_owned()),
-            ..test_row()
-        };
-        std::iter::once(summary)
-            .chain(providers.iter().map(|(provider, status)| AuctionEventRow {
-                event_kind: "provider_call".to_owned(),
-                provider: Some((*provider).to_owned()),
-                provider_role: Some("bidder".to_owned()),
-                status: Some((*status).to_owned()),
-                terminal_status: None,
-                ..test_row()
-            }))
-            .collect()
+    #[tokio::test]
+    async fn sink_queues_a_fitting_launch_failure_as_one_unsplit_body() {
+        let client = ScriptedHttpClient::forbidding();
+        let queue = TelemetryQueue::default();
+        let config = enabled_config();
+        let sink = QueueingTelemetrySink::new(&config, queue.clone());
+        let batch = launch_failure_batch(TEST_USER_AGENT, &["first", "second"]);
+        let expected = batch
+            .to_ndjson(config.max_body_bytes)
+            .expect("should fit the default body limit");
+
+        sink.emit_auction_events(&test_services(&client), batch)
+            .await
+            .expect("should queue the launch failure");
+
+        assert_eq!(
+            queue.take(),
+            [vec![expected]],
+            "should queue the one body to_ndjson produces"
+        );
     }
 
     #[tokio::test]
@@ -601,37 +600,25 @@ pub(crate) mod tests {
         let mut config = enabled_config();
         config.max_body_bytes = 1024;
         let sink = QueueingTelemetrySink::new(&config, queue.clone());
-        let rows_with = |user_agent: &str| {
-            failure_rows("execution_failed", &[("a", "launch_error")])
-                .into_iter()
-                .map(|row| AuctionEventRow {
-                    user_agent: Some(user_agent.to_owned()),
-                    ..row
-                })
-                .collect::<Vec<_>>()
-        };
-        let line_len = |row: &AuctionEventRow| {
-            serde_json::to_string(row)
-                .expect("should serialize the row")
-                .len()
-                + 1
-        };
         // Pad the shared user agent until the bidder row exactly fits. The
         // summary row is longer, so it alone exceeds the limit.
-        let padding = config.max_body_bytes - line_len(&rows_with("")[1]);
-        let rows = rows_with(&"x".repeat(padding));
+        let bidder_len = line_len(&launch_failure_batch("", &["a"]).rows()[1]);
+        let batch = launch_failure_batch(&"x".repeat(config.max_body_bytes - bidder_len), &["a"]);
+        let [summary, bidder] = batch.rows() else {
+            panic!("should build a summary and one bidder row");
+        };
         assert!(
-            line_len(&rows[0]) > config.max_body_bytes,
+            line_len(summary) > config.max_body_bytes,
             "the summary row should exceed the body limit"
         );
         assert_eq!(
-            line_len(&rows[1]),
+            line_len(bidder),
             config.max_body_bytes,
             "the bidder row should fit the body limit"
         );
 
         let error = sink
-            .emit_auction_events(&test_services(&client), AuctionEventBatch::new(rows))
+            .emit_auction_events(&test_services(&client), batch)
             .await
             .expect_err("should reject the batch like any other oversized batch");
 
@@ -646,36 +633,26 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn sink_splits_only_synchronous_launch_failures() {
-        for (case, rows) in [
-            (
-                "split-phase dispatch failure",
-                failure_rows(
-                    "dispatch_failed",
-                    &[("first", "launch_error"), ("second", "launch_error")],
-                ),
-            ),
-            (
-                "non-launch row first",
-                failure_rows(
-                    "execution_failed",
-                    &[("skipped", "nobid"), ("second", "launch_error")],
-                ),
-            ),
-        ] {
-            let client = ScriptedHttpClient::forbidding();
-            let queue = TelemetryQueue::default();
-            let mut config = enabled_config();
-            config.max_body_bytes = 1024;
-            let sink = QueueingTelemetrySink::new(&config, queue.clone());
+    async fn sink_splits_only_batches_core_marks_as_launch_failures() {
+        let client = ScriptedHttpClient::forbidding();
+        let queue = TelemetryQueue::default();
+        let mut config = enabled_config();
+        config.max_body_bytes = 1024;
+        let sink = QueueingTelemetrySink::new(&config, queue.clone());
+        // The same rows in the same order, without core's mark.
+        let marked = launch_failure_batch(TEST_USER_AGENT, &["first", "second"]);
+        assert!(
+            marked.to_ndjson(config.max_body_bytes).is_err(),
+            "the rows together should exceed the body limit"
+        );
+        let look_alike = AuctionEventBatch::new(marked.rows().to_vec());
 
-            let result = sink
-                .emit_auction_events(&test_services(&client), AuctionEventBatch::new(rows))
-                .await;
+        let result = sink
+            .emit_auction_events(&test_services(&client), look_alike)
+            .await;
 
-            assert!(result.is_err(), "{case}: should reject the oversized batch");
-            assert!(queue.take().is_empty(), "{case}: should queue nothing");
-        }
+        assert!(result.is_err(), "should reject an unmarked oversized batch");
+        assert!(queue.take().is_empty(), "should queue nothing");
     }
 
     #[test]
