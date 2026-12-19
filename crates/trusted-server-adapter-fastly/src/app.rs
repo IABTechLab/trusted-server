@@ -4178,6 +4178,24 @@ mod tests {
         bool,
         Option<super::AfterResponseLookups>,
     ) {
+        let (ec_state, page_dispatched, lookups, _) =
+            finalized_navigation_with_response(fixture, path, ec_id, client_ip);
+        (ec_state, page_dispatched, lookups)
+    }
+
+    /// Like [`finalized_navigation_to`], and also returns the finalized
+    /// response.
+    fn finalized_navigation_with_response(
+        fixture: &AfterResponseFixture,
+        path: &str,
+        ec_id: Option<&str>,
+        client_ip: IpAddr,
+    ) -> (
+        super::EcFinalizeState,
+        bool,
+        Option<super::AfterResponseLookups>,
+        Response,
+    ) {
         let router = TrustedServerApp::routes_for_state(&fixture.state);
         let mut request = navigation_request(path);
         request.extensions_mut().insert(ClientInfo {
@@ -4205,7 +4223,7 @@ mod tests {
             &mut ec_state,
             &mut response,
         ));
-        (ec_state, page_dispatched, lookups)
+        (ec_state, page_dispatched, lookups, response)
     }
 
     #[test]
@@ -4903,6 +4921,104 @@ mod tests {
 
         // Assert
         assert_eq!(fixture.sends(), 0, "should send nothing");
+    }
+
+    /// An after-response fixture whose publisher origin answers `origin`.
+    fn after_response_fixture_with_origin(origin: ScriptedReply) -> AfterResponseFixture {
+        let mut fixture = after_response_fixture();
+        fixture.client = ScriptedHttpClient::new(&fixture.clock);
+        fixture.client.respond_to(
+            Method::GET,
+            &format!("{}/article", fixture.state.settings.publisher.origin_url),
+            origin,
+        );
+        fixture.client.respond_to(
+            Method::GET,
+            LOOKUP_URL,
+            ScriptedReply::status(StatusCode::OK).body("p-1"),
+        );
+        fixture
+    }
+
+    #[test]
+    fn after_response_lookups_skip_a_generated_502_for_an_unreachable_origin() {
+        // Arrange
+        let fixture = after_response_fixture_with_origin(ScriptedReply::error(
+            edgezero_core::error::EdgeError::bad_gateway("example connection failure"),
+        ));
+        let ec_id = format!("{}.ar0502", "5".repeat(64));
+        seed_live_row(&fixture.graph, &ec_id);
+
+        // Act
+        let (mut ec_state, _, lookups, response) = finalized_navigation_with_response(
+            &fixture,
+            "/article",
+            Some(&ec_id),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        assert!(lookups.is_some(), "should capture after-response work");
+        run_after_response(&fixture, &mut ec_state, lookups);
+
+        // Assert
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_GATEWAY,
+            "should answer the unreachable origin with a generated 502"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; charset=utf-8"),
+            "should generate the 502 as plain text"
+        );
+        assert_eq!(
+            fixture.sends(),
+            0,
+            "should send no vendor lookup behind a generated 502"
+        );
+    }
+
+    #[test]
+    fn after_response_lookups_run_behind_a_502_from_the_origin() {
+        // Arrange
+        let fixture = after_response_fixture_with_origin(
+            ScriptedReply::status(StatusCode::BAD_GATEWAY)
+                .header("content-type", "text/html")
+                .body("<html><head></head><body>Example outage</body></html>"),
+        );
+        let ec_id = format!("{}.ar0503", "6".repeat(64));
+        seed_live_row(&fixture.graph, &ec_id);
+
+        // Act
+        let (mut ec_state, _, lookups, response) = finalized_navigation_with_response(
+            &fixture,
+            "/article",
+            Some(&ec_id),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        run_after_response(&fixture, &mut ec_state, lookups);
+
+        // Assert
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_GATEWAY,
+            "should pass the origin's 502 through"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/html"),
+            "should keep the origin's HTML error document"
+        );
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should keep lookups behind an origin-sent 502"
+        );
     }
 
     #[test]
