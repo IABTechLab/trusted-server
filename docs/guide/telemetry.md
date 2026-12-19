@@ -22,7 +22,10 @@ Each request has a 2 s total timeout and a 1 s connect timeout, and bypasses
 the cache. When a synchronous auction launch failure exceeds the batch limit,
 Fastly queues the summary first and splits the rows that fit across up to four
 requests. Those requests share one 2 s budget and retain the 512-row limit for
-the auction. Rows that exceed the limits are logged as dropped.
+the auction. Rows that exceed the limits are logged as dropped. Provider rows
+are never sent without their summary: Fastly rejects the batch when the summary
+alone exceeds the body limit, and skips the auction's remaining requests when
+the summary's request fails.
 
 ## Privacy boundary
 
