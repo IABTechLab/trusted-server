@@ -793,6 +793,13 @@ fn held_follow_up_calls_no_provider_behind_a_generated_502() {
         "should answer the unreachable origin with a generated 502"
     );
     assert_eq!(
+        page.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/plain; charset=utf-8"),
+        "should generate the 502 as plain text"
+    );
+    assert_eq!(
         fixture.id5_lookups(),
         0,
         "should call no provider behind a generated 502"

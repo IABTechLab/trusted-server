@@ -4178,6 +4178,24 @@ mod tests {
         bool,
         Option<super::AfterResponseLookups>,
     ) {
+        let (ec_state, page_dispatched, lookups, _) =
+            finalized_navigation_with_response(fixture, path, ec_id, client_ip);
+        (ec_state, page_dispatched, lookups)
+    }
+
+    /// Like [`finalized_navigation_to`], and also returns the finalized
+    /// response.
+    fn finalized_navigation_with_response(
+        fixture: &AfterResponseFixture,
+        path: &str,
+        ec_id: Option<&str>,
+        client_ip: IpAddr,
+    ) -> (
+        super::EcFinalizeState,
+        bool,
+        Option<super::AfterResponseLookups>,
+        Response,
+    ) {
         let router = TrustedServerApp::routes_for_state(&fixture.state);
         let mut request = navigation_request(path);
         request.extensions_mut().insert(ClientInfo {
@@ -4205,7 +4223,7 @@ mod tests {
             &mut ec_state,
             &mut response,
         ));
-        (ec_state, page_dispatched, lookups)
+        (ec_state, page_dispatched, lookups, response)
     }
 
     #[test]
@@ -4932,12 +4950,29 @@ mod tests {
         seed_live_row(&fixture.graph, &ec_id);
 
         // Act
-        let (mut ec_state, lookups) =
-            finalized_navigation(&fixture, Some(&ec_id), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (mut ec_state, _, lookups, response) = finalized_navigation_with_response(
+            &fixture,
+            "/article",
+            Some(&ec_id),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
         assert!(lookups.is_some(), "should capture after-response work");
         run_after_response(&fixture, &mut ec_state, lookups);
 
         // Assert
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_GATEWAY,
+            "should answer the unreachable origin with a generated 502"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; charset=utf-8"),
+            "should generate the 502 as plain text"
+        );
         assert_eq!(
             fixture.sends(),
             0,
@@ -4957,11 +4992,28 @@ mod tests {
         seed_live_row(&fixture.graph, &ec_id);
 
         // Act
-        let (mut ec_state, lookups) =
-            finalized_navigation(&fixture, Some(&ec_id), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let (mut ec_state, _, lookups, response) = finalized_navigation_with_response(
+            &fixture,
+            "/article",
+            Some(&ec_id),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
         run_after_response(&fixture, &mut ec_state, lookups);
 
         // Assert
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_GATEWAY,
+            "should pass the origin's 502 through"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/html"),
+            "should keep the origin's HTML error document"
+        );
         assert_eq!(
             fixture.sends(),
             1,
