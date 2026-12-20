@@ -125,8 +125,8 @@ Each PR says "Part of #1903", and none uses a closing keyword. The last step of 
 - [ ] **Step 3: Add both pages to the sidebar.** In the `Operator` group of `docs/.vitepress/config.mts`, add `{ text: 'Versioning', link: '/guide/versioning' }` and `{ text: 'Releasing', link: '/guide/releasing' }` after the Release Verification entry.
 - [ ] **Step 4: Add the changelog entry.** Under `## [Unreleased]`, add a `### Changed` item. It says that `main` now carries the next development version, that `ts --version` and `window.tsjs.version` report the workspace version, and that the version policy is in `docs/guide/versioning.md`.
 - [ ] **Step 5: Run the docs format checks.**
-      Run: `cd docs && npm run format && npm run build`, then `docs/node_modules/.bin/prettier --config docs/.prettierrc --check CHANGELOG.md`
-      Expected: all exit 0.
+      Run, from the repository root: `(cd docs && npm run format && npm run build) && docs/node_modules/.bin/prettier --config docs/.prettierrc --check CHANGELOG.md`
+      Expected: exit 0.
 - [ ] **Step 6: Commit.**
       `git add docs CHANGELOG.md && git commit -m "Document the version policy and interim release steps"`
 - [ ] **Step 7: Run the domain lint on the committed lines.** It compares the merge base with `HEAD`, so it sees only committed lines.
@@ -134,8 +134,17 @@ Each PR says "Part of #1903", and none uses a closing keyword. The last step of 
       Expected: exit 0. Fix any finding in a follow-up commit.
 - [ ] **Step 8: Run the full CI gate list** in `CLAUDE.md`. This is the first `-dev` version through every gate.
       Expected: every gate passes.
-- [ ] **Step 9: Check the vendor fields on a test service.** Deploy the PR's build to a Fastly test service with ID5 and DataDome configured against their test endpoints. Load a page that triggers an ID5 fetch and a DataDome validation.
-      Expected: both succeed with `v=1.1.1-dev` and `ModuleVersion=1.1.1-dev`. If either vendor rejects the suffix, change only that field to send the `X.Y.Z` part of `CARGO_PKG_VERSION`, with a unit test, and record the vendor's answer in the PR.
+- [ ] **Step 9: Check the vendor fields on a test service.** Deploy the PR's build to a Fastly test service with ID5 and DataDome configured against their test endpoints. Load a page that triggers an ID5 fetch and a DataDome validation. DataDome fails open, so a page that loads proves nothing.
+      Expected:
+  - the service log has `[datadome] protection decision=allowed api_status=200`, not `decision=failed_open` and no 4xx `api_status`.
+  - the ID5 fetch gets an HTTP 200 reply that carries an ID, as the test service's backend request log shows.
+- [ ] **Step 10: If a vendor rejects the suffix,** send only the `X.Y.Z` part of `CARGO_PKG_VERSION` in that one field.
+  - The field is `MODULE_VERSION` in `crates/trusted-server-core/src/integrations/datadome/protection.rs` or `INTEGRATION_VERSION` in `crates/trusted-server-identity-providers/src/id5.rs`.
+  - Add a unit test that `1.1.1-dev` and `1.2.0-rc.1` give `1.1.1` and `1.2.0`.
+  - Record the vendor's answer in the PR.
+  - Commit with `git commit -am "Send only the release part of the version to <vendor>"`, then rerun step 8 and step 9.
+
+  Skip this step when step 9 passes.
 
 ### Task 4: Repository settings
 
@@ -155,15 +164,16 @@ An org admin does this task, and it produces no code. Steps 1 to 4 can happen an
 
   Verify: `gh api repos/IABTechLab/trusted-server/environments/release/deployment-branch-policies --jq '.branch_policies[].name'` prints only `main`.
 
-- [ ] **Step 4: Apply the unattributed-changes result.** Change nothing if EdgeZero's fork trial found that the App's PRs need one approval. If they need two, turn the setting off the same way as step 1, saving the ruleset first:
-      Run: `jq '{name, target, enforcement, conditions, bypass_actors, rules: [.rules[] | if .type == "pull_request" then .parameters.require_extra_approval_for_unattributed_changes = false else . end]}' main-ruleset-before.json | gh api -X PUT repos/IABTechLab/trusted-server/rulesets/4270201 --input -`
-      Then run: `gh api repos/IABTechLab/trusted-server/rulesets/4270201 --jq '.rules[] | select(.type == "pull_request") | .parameters.require_extra_approval_for_unattributed_changes'`
-      Expected: `false`. Before running it, refresh `main-ruleset-before.json` with a new GET so it already carries step 1's empty bypass list.
-- [ ] **Step 5: Add the two tag rulesets,** right before PR C merges. Both target `tag` and include `refs/tags/v*`:
-  - "Release tag creation" has rule `creation`, and its only bypass actor is `{"actor_type": "Integration", "actor_id": <App ID>, "bypass_mode": "always"}`.
-  - "Release tags are permanent" has rules `update` and `deletion`, and no bypass actors.
-
-  Verify: `gh api repos/IABTechLab/trusted-server/rulesets --jq '.[] | {name, target}'` lists both, with `target: "tag"`.
+- [ ] **Step 4: Apply the unattributed-changes result.** Change nothing if EdgeZero's fork trial found that the App's PRs need one approval. If they need two, turn the setting off from a fresh copy of the ruleset, so step 1's empty bypass list is kept:
+      Run: `gh api repos/IABTechLab/trusted-server/rulesets/4270201 > main-ruleset-step4.json`
+      Then run: `jq '{name, target, enforcement, conditions, bypass_actors, rules: [.rules[] | if .type == "pull_request" then .parameters.require_extra_approval_for_unattributed_changes = false else . end]}' main-ruleset-step4.json | gh api -X PUT repos/IABTechLab/trusted-server/rulesets/4270201 --input -`
+      Then run: `gh api repos/IABTechLab/trusted-server/rulesets/4270201 --jq '[.bypass_actors, (.rules[] | select(.type == "pull_request") | .parameters.require_extra_approval_for_unattributed_changes)]'`
+      Expected: `[[],false]`.
+- [ ] **Step 5: Add the two tag rulesets,** right before PR C merges.
+      Run: `printf '%s' '{"name":"Release tag creation","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["refs/tags/v*"],"exclude":[]}},"rules":[{"type":"creation"}],"bypass_actors":[{"actor_type":"Integration","actor_id":<App ID>,"bypass_mode":"always"}]}' | gh api -X POST repos/IABTechLab/trusted-server/rulesets --input -`
+      Then run: `printf '%s' '{"name":"Release tags are permanent","target":"tag","enforcement":"active","conditions":{"ref_name":{"include":["refs/tags/v*"],"exclude":[]}},"rules":[{"type":"update"},{"type":"deletion"}],"bypass_actors":[]}' | gh api -X POST repos/IABTechLab/trusted-server/rulesets --input -`
+      Verify: `gh api repos/IABTechLab/trusted-server/rulesets --jq '.[] | select(.target == "tag") | .id' | xargs -I{} gh api repos/IABTechLab/trusted-server/rulesets/{} --jq '{name, enforcement, include: .conditions.ref_name.include, rules: [.rules[].type], bypass: [.bypass_actors[] | .actor_type + ":" + (.actor_id | tostring)]}'`
+      Expected: both rulesets, `enforcement: "active"`, include `["refs/tags/v*"]`. Creation has `["creation"]` with one `Integration:<App ID>` bypass, and the other has `["update","deletion"]` with no bypass.
 
 ### Task 5: Move the EdgeZero pins to `vA.B.C`
 
@@ -175,14 +185,14 @@ This is PR B. It starts once EdgeZero has tagged `vA.B.C`, its first release thr
   - `Cargo.toml:63-70`, all eight `edgezero-*` dependencies.
   - `Cargo.toml:51`, `:75` and `:136`, the exact `bytes`, `fastly` and `worker` pins.
   - `Cargo.lock`.
-  - `docs/guide/edgezero.md:11`, where "all six EdgeZero crates" becomes "all eight".
+  - `docs/guide/edgezero.md:11-12`, where "all six EdgeZero crates" becomes "all eight", and the tag and SHA (`v1.0.0`, `cfcbfd2f…`, already stale against the `v1.0.1` pins) become `vA.B.C` and its commit.
   - any code the upgrade needs.
 
 - [ ] **Step 1: Change every `tag = "v1.0.1"` to `tag = "vA.B.C"`.** Set `bytes`, `fastly` and `worker` to the `=` requirements EdgeZero's `Cargo.toml` declares at `vA.B.C`, as the comment at `Cargo.toml:49-50` asks. Then run `cargo update --workspace`.
-- [ ] **Step 2: Fix the crate count** in `docs/guide/edgezero.md`, and fix whatever the upgrade breaks, following the `vA.B.C` changelog in EdgeZero.
-- [ ] **Step 3: Run the full CI gate list** in `CLAUDE.md`. Expected: every gate passes.
-- [ ] **Step 4: Commit.**
+- [ ] **Step 2: Fix `docs/guide/edgezero.md:11-12`,** and fix whatever the upgrade breaks, following the `vA.B.C` changelog in EdgeZero.
+- [ ] **Step 3: Commit.**
       `git commit -am "Move the EdgeZero pins to vA.B.C"`
+- [ ] **Step 4: Run the full CI gate list** in `CLAUDE.md`, after the commit, so the domain lint sees the changed lines. Expected: every gate passes.
 
 ### Task 6: Publisher tag pattern and changelog notes
 
@@ -210,8 +220,9 @@ This is PR B. It starts once EdgeZero has tagged `vA.B.C`, its first release thr
     - For `v9.9.9`, `releaseNotes` throws `/no \[9\.9\.9\] section/`.
   - In `release notes link to the guide at the tag and carry no commands`, pass the fixture as the third argument.
   - In `build checks refuse a tag the publisher would reject`, add `['v1.2.3-beta.1', 1]`, `['v1.2.3-rc.0', 1]` and `['v01.2.3', 1]`.
-  - In the publication test, every `publish()` call passes `changelog`: the fixture above for the success modes, so the expected body comes from `releaseNotes('example/project', tag, fixture)`.
-    - add `missing-changelog-section`, which passes a changelog with no section for the tag. It expects rejection matching `/no \[/`, with no release-list or create request.
+  - In the publication test, define `publicationChangelog = '## [Unreleased]\n\n- Unreleased entry\n\n## [1.0.0] - 2026-12-19\n\n- Released entry\n'`. It covers both tags the modes use: the candidate `v0.0.1-rc.1` reads `[Unreleased]`, and `stable`'s `v1.0.0` reads `[1.0.0]`.
+    - Every `publish()` call passes it as `changelog`, the failure modes included, so no mode fails on a missing changelog before reaching the failure it tests. The expected body comes from `releaseNotes('example/project', tag, publicationChangelog)`.
+    - add `missing-changelog-section`, the one mode that passes `changelog: '# Changelog\n'` instead. It expects rejection matching `/no \[/`, with no release-list or create request.
     - change the `v0.0.0-example` fixture tag to `v0.0.1-rc.1`.
   - In `build checks refuse a tag the publisher would reject`, also assert that the step's error text names `vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N`.
   - In the sparse-checkout assertion (lines 140-148), add `'CHANGELOG.md'` to the expected list.
@@ -223,7 +234,7 @@ This is PR B. It starts once EdgeZero has tagged `vA.B.C`, its first release thr
       Run: `node --test scripts/release/phase1.test.mjs && shellcheck scripts/release/phase1-build.sh`
       Expected: both exit 0.
 - [ ] **Step 5: Commit.**
-      `git add scripts/release .github/workflows/release.yml && git commit -m "Narrow release tags and start release notes with the changelog"`
+      `git add scripts/release .github/workflows/release.yml .github/workflows/release-build.yml && git commit -m "Narrow release tags and start release notes with the changelog"`
 
 ### Task 7: Release workflows and the tag check
 
@@ -323,12 +334,12 @@ The preview build repeats the release build's `build` job rather than calling it
   - rerun rather than pressing **Update branch**.
   - merge the bump PR first.
   - change the publication switch only between releases.
-  - previews come from `preview-build.yml`. A branch cut before PR C merges `main` before it can run it.
+  - pin integration branches by commit SHA, and get their binaries from `preview-build.yml`. A branch cut before PR C merges `main` before it can run it.
   - for recovery, link to EdgeZero's `release-actions.md` at `vA.B.C`.
 - [ ] **Step 4: Add an `[Unreleased]` entry** for the release workflows and the preview build.
 - [ ] **Step 5: Run the gates.**
-      Run: `node --test scripts/release/phase1.test.mjs`, which syntax-checks the guide's verification block with `bash -n`. Then run `cd docs && npm run format && npm run build`.
-      Expected: all exit 0.
+      Run, from the repository root: `node --test scripts/release/phase1.test.mjs && (cd docs && npm run format && npm run build)`. The Node suite syntax-checks the guide's verification block with `bash -n`.
+      Expected: exit 0.
 - [ ] **Step 6: Commit.**
       `git add docs CHANGELOG.md && git commit -m "Document releases through the release actions"`
 - [ ] **Step 7: Run the domain lint on the committed lines,** as in Task 3 step 7. Expected: exit 0.
@@ -350,4 +361,12 @@ This task runs on `IABTechLab/trusted-server` after PR C merges and Task 4 step 
   - `Start <X.Y.(Z+1)>-dev development` opens, and the approvals it needs are recorded.
 - [ ] **Step 3: Merge the bump PR,** then cut the release the same way without `prerelease`. If `main` changes a file under `.github/workflows/` while the release PR waits, dispatch `release-prepare.yml` again and record whether the App's push of the rebuilt branch succeeds.
 - [ ] **Step 4: Merge the release and its bump PR.** `gh release view vX.Y.Z` shows a release, not a prerelease, whose body starts with the `[X.Y.Z]` section.
-- [ ] **Step 5: Close the issue** with a comment that names the tag and its commit.
+- [ ] **Step 5: Run a preview build.** `preview-build.yml` is now on the default branch. Push a throwaway branch from `main`, then dispatch the workflow on it: `gh workflow run preview-build.yml --ref <branch>`.
+      Expected:
+  - `gh run view <run id> --json jobs` shows four successful build jobs.
+  - `gh api repos/IABTechLab/trusted-server/actions/runs/<run id>/artifacts --jq '[.artifacts[].name]'` lists exactly the four `preview-<asset>` names.
+  - `gh api "repos/IABTechLab/trusted-server/attestations/sha256:<digest of one artifact>"` finds no attestation.
+
+  Delete the branch afterwards.
+
+- [ ] **Step 6: Close the issue** with a comment that names the tag and its commit.
