@@ -1082,7 +1082,7 @@ Fastly and Axum implement this lookup through the shared record service when ide
 **Response fields:**
 
 - `ec_id`, `store`, and `generation` identify the raw KV lookup.
-- `entry` preserves the stored JSON shape, including unknown and legacy fields. Derived `created_iso` and `consent.updated_iso` fields are added only when absent.
+- `entry` preserves the stored JSON shape, including unknown and legacy fields, except where provider IDs could not be checked: an `ids` member that does not decode as a partner ID is left out, an `ids` that is not an object is removed, and a body that is not a JSON object is shown as `null`. Derived `created_iso` and `consent.updated_iso` fields are added only when absent.
 - `metadata` preserves the stored metadata JSON shape.
 - Provider refresh state is private: every `refresh.state` in `entry` is shown as `"[redacted]"`, while `refresh.from` stays visible.
 - `tombstone` reports whether consent has been withdrawn. It is absent when the entry body cannot be parsed as JSON or deserialized as the typed EC schema.
