@@ -257,6 +257,14 @@ The release follows the same way, without `prerelease`. If `main` changes a work
   - recover a tagging run. This part links to EdgeZero's `release-actions.md` rather than repeating it.
 - **`CHANGELOG.md`** gets an `[Unreleased]` entry in Phase A for the version policy and `window.tsjs.version`, and another in Phase C for the release workflows and the preview build.
 
+### Effects outside the release process
+
+- **Adapters.** Fastly, Cloudflare, Spin and Axum all embed the same `tsjs` bundle and build the same crates, so each one changes only in the version it reports. No request handling, routing or store access changes, and no adapter needs its own work.
+- **Configuration.** Nothing in `trusted-server.toml`, `edgezero.toml` or the `TRUSTED_SERVER__` variables changes. The only new settings are repository settings (Phase B) and the existing `RELEASE_PUBLICATION_ENABLED` variable, which gains a second reader.
+- **Consent and privacy.** The DataDome `ModuleVersion` and ID5 `v` fields carry the product version, which isn't personal data. Every request that carries them today carries `0.1.0`. Only the value changes, not when they are sent. Nothing else that reaches a browser or a vendor changes, apart from `window.tsjs.version`.
+- **Failure handling.** A tsjs build that can't read the workspace version fails the build rather than shipping a bundle without one. A tag that disagrees with `Cargo.toml` fails the release build before signing. A publication whose changelog has no section for the tag creates nothing.
+- **Existing deployments.** An operator who deploys from `v1.0.0` or `v1.1.0` sees no change. The first build that reports a new version is the first one built after Phase A. Deployments pinned by commit SHA keep working, and none was pinned to a tag on an integration branch, because Trusted Server deleted those tags on 2026-12-18.
+
 ## Gotchas
 
 - **Dependabot.** A Dependabot PR that changes `Cargo.toml` triggers `release-finish.yml` when it merges. On a `-dev` version the run stops without doing anything.
