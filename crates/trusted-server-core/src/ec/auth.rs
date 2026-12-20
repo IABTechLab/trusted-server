@@ -66,84 +66,73 @@ mod tests {
     }
 
     #[test]
-    fn parse_bearer_token_accepts_case_insensitive_scheme() {
-        assert_eq!(parse_bearer_token("Bearer tok"), Some("tok"));
-        assert_eq!(parse_bearer_token("bearer tok"), Some("tok"));
-        assert_eq!(parse_bearer_token("BEARER tok"), Some("tok"));
+    fn bearer_parser_accepts_only_a_token_after_the_scheme() {
+        for (header, expected) in [
+            ("Bearer tok", Some("tok")),
+            ("bearer tok", Some("tok")),
+            ("BEARER tok", Some("tok")),
+            ("Bearer", None),
+            ("Bearer ", None),
+            ("Basic abc", None),
+            ("Bearer a b", None),
+        ] {
+            assert_eq!(
+                parse_bearer_token(header),
+                expected,
+                "{header:?}: should parse a valid bearer token only"
+            );
+        }
     }
 
     #[test]
-    fn parse_bearer_token_rejects_invalid_shapes() {
-        assert_eq!(parse_bearer_token("Bearer"), None);
-        assert_eq!(parse_bearer_token("Bearer "), None);
-        assert_eq!(parse_bearer_token("Basic abc"), None);
-        assert_eq!(parse_bearer_token("Bearer a b"), None);
-    }
+    fn authenticates_only_a_configured_bearer_token() {
+        let allowed =
+            PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
+                .expect("should build authorized partner registry");
+        let mut disabled_partner = make_test_partner("ssp.example.com", VALID_API_TOKEN);
+        disabled_partner.api_token = None;
+        let disabled = PartnerRegistry::from_config(&[disabled_partner])
+            .expect("should build registry without token");
+        let empty = PartnerRegistry::empty();
+        let bearer = format!("Bearer {VALID_API_TOKEN}");
 
-    #[test]
-    fn authenticate_bearer_returns_none_for_missing_header() {
-        let registry = PartnerRegistry::empty();
-        let req = Request::builder()
-            .method("GET")
-            .uri("https://edge.example.com/_ts/api/v1/identify")
-            .body(EdgeBody::empty())
-            .expect("should build test request");
+        for (case, registry, header, expected) in [
+            (
+                "configured bearer",
+                &allowed,
+                Some(bearer.as_str()),
+                Some("ssp.example.com"),
+            ),
+            ("missing authorization", &empty, None, None),
+            (
+                "non-bearer authorization",
+                &empty,
+                Some("Basic dXNlcjpwYXNz"),
+                None,
+            ),
+            (
+                "partner without API access",
+                &disabled,
+                Some(bearer.as_str()),
+                None,
+            ),
+        ] {
+            let mut builder = Request::builder()
+                .method("GET")
+                .uri("https://edge.example.com/_ts/api/v1/identify");
+            if let Some(header) = header {
+                builder = builder.header("authorization", header);
+            }
+            let request = builder
+                .body(EdgeBody::empty())
+                .expect("should build test request");
 
-        let result = authenticate_bearer(&registry, &req);
-        assert!(result.is_none(), "should return None without auth header");
-    }
-
-    #[test]
-    fn authenticate_bearer_returns_none_for_malformed_header() {
-        let registry = PartnerRegistry::empty();
-        let req = Request::builder()
-            .method("GET")
-            .uri("https://edge.example.com/_ts/api/v1/identify")
-            .header("authorization", "Basic dXNlcjpwYXNz")
-            .body(EdgeBody::empty())
-            .expect("should build test request");
-
-        let result = authenticate_bearer(&registry, &req);
-        assert!(
-            result.is_none(),
-            "should return None for non-Bearer auth scheme"
-        );
-    }
-
-    #[test]
-    fn authenticate_bearer_returns_matching_partner_for_valid_token() {
-        let partners = vec![make_test_partner("ssp.example.com", VALID_API_TOKEN)];
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
-        let req = Request::builder()
-            .method("GET")
-            .uri("https://edge.example.com/_ts/api/v1/identify")
-            .header("authorization", format!("Bearer {VALID_API_TOKEN}"))
-            .body(EdgeBody::empty())
-            .expect("should build test request");
-
-        let result = authenticate_bearer(&registry, &req).expect("should authenticate partner");
-        assert_eq!(
-            result.source_domain, "ssp.example.com",
-            "should return the matching partner"
-        );
-    }
-
-    #[test]
-    fn authenticate_bearer_rejects_token_for_partner_without_api_access() {
-        let mut partner = make_test_partner("ssp.example.com", VALID_API_TOKEN);
-        partner.api_token = None;
-        let registry =
-            PartnerRegistry::from_config(&[partner]).expect("should build registry without token");
-        let req = Request::builder()
-            .method("GET")
-            .uri("https://edge.example.com/_ts/api/v1/identify")
-            .header("authorization", format!("Bearer {VALID_API_TOKEN}"))
-            .body(EdgeBody::empty())
-            .expect("should build test request");
-
-        assert!(
-            authenticate_bearer(&registry, &req).is_none(),
-            "should reject authentication when API access is not configured"
-        );
+            let partner = authenticate_bearer(registry, &request);
+            assert_eq!(
+                partner.map(|entry| entry.source_domain.as_str()),
+                expected,
+                "{case}: should authenticate only the matching partner"
+            );
+        }
     }
 }

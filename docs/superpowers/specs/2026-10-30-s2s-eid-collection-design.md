@@ -1365,15 +1365,22 @@ For each provider with a `Found` outcome and each source in its response:
   dispatch (its cookies' and the row's, at most 16); cookies holding only those
   UIDs repeat the opted-out identity, because a server refresh never rewrites
   them, so the provider stays skipped. An opt-out recorded without hashes knew
-  no UID, so any cookie ID is new. Generated and cookie IDs merge like
-  `Found`.
+  no UID, so any cookie ID is new. A server opt-out reported while one is
+  still recorded keeps its end time and hashes unless it knows a UID the
+  recorded one did not, as after a renewed cookie ID opted the visitor back in
+  or when a concurrent report knew other UIDs: that newer opt-out restarts the
+  30 days, adds its hashes to the recorded ones (newest first, at most 16) and
+  takes an end time that always changes, even within one second. Generated and
+  cookie IDs merge like `Found`.
 - An `OptedOut` outcome that removes a source also records the time in the
   row's `revocations` map (a later value if one from the same second is held).
-  Dispatch captures the row's `revocations`; a result for a provider whose
-  revocation differs at the write was superseded by a newer opt-out, from a
-  cookie or a server, and is discarded. An opt-out that removes nothing
-  records none, so it adds no write. Revocations older than a day are pruned
-  with a real change.
+  Dispatch captures the row's `revocations` and the end times in its
+  `opt_outs` map; a result for a provider whose revocation differs at the
+  write, or that holds a live recorded opt-out whose end time differs, was
+  superseded by a newer opt-out, from a cookie or a server, and is discarded.
+  An opt-back-in forgets only the recorded opt-out its dispatch saw. An opt-out
+  that removes nothing records none, so it adds no write. Revocations older
+  than a day are pruned with a real change.
 
 Browser ingest (§8.4) is applied in the same in-memory merge, before provider
 results, so the write order never lets browser data overwrite provider data.

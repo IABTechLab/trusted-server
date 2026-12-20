@@ -26,24 +26,25 @@ crates/
     lib/         # TS source, Vitest tests, esbuild pipeline
 ```
 
-Supporting files: `edgezero.toml`, `fastly.toml`,
+Supporting files: `edgezero.toml`,
+`crates/trusted-server-adapter-fastly/fastly.toml`,
 `trusted-server.example.toml`, `.env.dev`, `rust-toolchain.toml`,
 `CONTRIBUTING.md`. Operator-owned `trusted-server.toml` files are gitignored.
 
 ## Toolchain
 
-| Tool        | Version / Target                         |
-| ----------- | ---------------------------------------- |
-| Rust        | 1.98.1 (pinned in `rust-toolchain.toml`) |
-| WASM target | `wasm32-wasip1`                          |
-| Node        | 24.20.0 (from `.tool-versions`)          |
-| Fastly CLI  | 16.0.0 (from `.tool-versions`)           |
-| Viceroy     | 0.22.0 (from `.tool-versions`)           |
-| Wasmtime    | 48.0.1 (from `.tool-versions`)           |
-| Spin        | 4.1.0 (from `.tool-versions`)            |
-| Wrangler    | 4.83.0 (from `.tool-versions`)           |
-| AWS CLI     | 2.36.45 (from `.tool-versions`)          |
-| Terraform   | 1.16.2 (from `.tool-versions`)           |
+| Tool        | Version / Target                          |
+| ----------- | ----------------------------------------- |
+| Rust        | 1.100.1 (pinned in `rust-toolchain.toml`) |
+| WASM target | `wasm32-wasip1`                           |
+| Node        | 26.15.0 (from `.tool-versions`)           |
+| Fastly CLI  | 17.3.0 (from `.tool-versions`)            |
+| Viceroy     | 0.23.0 (from `.tool-versions`)            |
+| Wasmtime    | 51.0.1 (from `.tool-versions`)            |
+| Spin        | 4.3.1 (from `.tool-versions`)             |
+| Wrangler    | 4.172.1 (from `.tool-versions`)           |
+| AWS CLI     | 2.36.45 (from `.tool-versions`)           |
+| Terraform   | 1.16.2 (from `.tool-versions`)            |
 
 ---
 
@@ -59,7 +60,7 @@ cargo build-fastly && cargo build-axum && cargo build-cloudflare
 cargo build --package trusted-server-adapter-fastly --release --target wasm32-wasip1
 
 # Run locally with Fastly simulator
-fastly compute serve
+fastly compute serve -C crates/trusted-server-adapter-fastly
 
 # Deploy to Fastly (managed path; links logical stores to the version)
 EDGEZERO_MANIFEST="<release-root>/edgezero.toml" \
@@ -162,7 +163,7 @@ cd crates/trusted-server-js/lib && node build-all.mjs
 ### Install prerequisites
 
 ```bash
-cargo install viceroy --version 0.22.0 --locked --force
+cargo install viceroy --version 0.23.0 --locked --force
 ```
 
 ---
@@ -351,14 +352,14 @@ IntegrationRegistration::builder(ID)
 
 ## Configuration Files
 
-| File                          | Purpose                                                                                           |
-| ----------------------------- | ------------------------------------------------------------------------------------------------- |
-| `edgezero.toml`               | EdgeZero app/platform manifest and logical stores                                                 |
-| `fastly.toml`                 | Fastly service configuration and build settings                                                   |
-| `trusted-server.example.toml` | Source-controlled Trusted Server app-config template                                              |
-| `trusted-server.toml`         | Operator-owned app config; gitignored; `ts config push` publishes it as an EdgeZero blob envelope |
-| `rust-toolchain.toml`         | Pins Rust version to 1.98.1                                                                       |
-| `.env.dev`                    | Local development environment variables                                                           |
+| File                                               | Purpose                                                                                           |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `edgezero.toml`                                    | EdgeZero app/platform manifest and logical stores                                                 |
+| `crates/trusted-server-adapter-fastly/fastly.toml` | Fastly service configuration and build settings                                                   |
+| `trusted-server.example.toml`                      | Source-controlled Trusted Server app-config template                                              |
+| `trusted-server.toml`                              | Operator-owned app config; gitignored; `ts config push` publishes it as an EdgeZero blob envelope |
+| `rust-toolchain.toml`                              | Pins Rust version to 1.100.1                                                                      |
+| `.env.dev`                                         | Local development environment variables                                                           |
 
 ---
 
@@ -423,6 +424,7 @@ Every PR must pass:
 25. Native container and record image (`native-container.yml`, Docker): `docker build -t ts-rc-local:test .` and `node scripts/test-native-container.mjs ts-rc-local:test`, then the DynamoDB Local record image run, `node scripts/test-native-ec-image.mjs` (see the workflow for its arguments)
 26. Stock celld records (`stock-celld-records.yml`): the ignored `real_celld` Axum tests against EdgeZero's stock celld service; the workflow sets up the service and its sentinels
 27. Geo consent conformance: `node --test --test-timeout=60000 scripts/test-geo-consent.test.mjs && node scripts/test-geo-consent.mjs "$(command -v viceroy)"` (the real Fastly geo lookup under Viceroy), and the native identity and geo conformance rejection controls: `cargo test -p trusted-server-core --lib identity_conformance && cargo test -p trusted-server-core --lib geo_consent`
+28. CI concurrency policy guard: `node --test scripts/check-ci-concurrency.test.mjs && scripts/check-ci-concurrency.sh` (requires yq v4); every PR-triggered workflow must use `test.yml`'s first-attempt per-PR cancellation block, and every job that does not call a reusable workflow must set `timeout-minutes`
 
 CI also runs these HTML EOF checks. Run them locally only when changing EOF
 finalization, publisher or HTML-processor code:
