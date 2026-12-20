@@ -4,7 +4,7 @@
 
 At every Trusted Server release tag, the workspace version in `Cargo.toml` must equal the tag, and `main` must carry the next development version. Today the `v1.1.0` tag and `main` both say `0.1.0`. After this change, an operator who deploys `v1.2.0` sees `1.2.0` in three places: `ts --version`, `window.tsjs.version` on a publisher page, and the version fields Trusted Server sends to DataDome and ID5. A build of `main` after that release reports `1.2.1-dev`.
 
-Trusted Server gets there by adopting the release actions that EdgeZero designs in [IABTechLab/edgezero#585](https://github.com/IABTechLab/edgezero/pull/585), read at `581cf712`. This spec calls that document "the EdgeZero spec" and cites it by section and line.
+Trusted Server gets there by adopting the release actions that EdgeZero designs in [IABTechLab/edgezero#585](https://github.com/IABTechLab/edgezero/pull/585), read at `40713240`. This spec calls that document "the EdgeZero spec" and cites it by section and line.
 
 - **The EdgeZero spec owns how the actions behave:** the version rules, the release and candidate PRs, the tagging run, the App token and the tag rulesets.
 - **This spec owns what Trusted Server decides and changes to use them.** Where the two disagree, the Alignment section names the change one of them needs.
@@ -18,20 +18,24 @@ In scope:
   - add a release App and a `release` environment.
   - add two tag rulesets.
 - Two workflows, one calling `open-release-pr` and one calling `finish-release`, plus `verify-release-tag` in the release build.
+- A preview build that a maintainer starts by hand on any branch, replacing hand-made tags on integration branches.
 - Changes to the release scripts:
   - the tag pattern the publisher accepts.
   - the publisher's release notes.
   - the pin rule in `phase1.test.mjs`.
-- Documentation: a versioning page for operators, a release guide for maintainers, and a changelog entry.
+- Documentation:
+  - a versioning page for operators.
+  - a release guide for maintainers.
+  - the parts of the release verification guide that describe tags.
+  - a changelog entry.
 
 Out of scope:
 
 - How the actions work. That is the EdgeZero spec's.
-- Turning on signed-binary publication. This spec only decides who creates the GitHub release with publication off and with it on.
+- Turning on signed-binary publication. This spec only decides who creates the GitHub release with publication off and with it on. The publication preconditions in `docs/guide/release-verification.md` stay as they are, immutable releases included (see Decision 2).
 - These EdgeZero decisions, which apply to Trusted Server unchanged:
   - no maintenance branches (decision 3).
   - no tags on integration branches (decision 4).
-  - no immutable releases (decision 6).
   - no signed tags (decision 8).
 - Publishing to crates.io.
 - Moving, deleting or recreating `v1.0.0` and `v1.1.0`.
@@ -39,7 +43,7 @@ Out of scope:
 
 ## Decisions
 
-The owner settled decisions 1 to 4 on 2026-12-19, and each quotes the answer they picked. Decisions 5 to 9 are my calls. Each one says which EdgeZero decision by the same owner it follows.
+The owner settled decisions 1 to 4 on 2026-12-19, and each quotes the answer they picked. For decision 7, the owner asked for "what is recommended with least friction", and the choice is mine. Decisions 5, 6, 8 and 9 are my calls. Each one says which EdgeZero decision by the same owner it follows.
 
 1. **Remove the bypass actors from the `main` ruleset.** The owner chose "Remove them".
    - Today org admins, the repository admin role and one maintainer account can bypass every rule on `main`, each with `bypass_mode: always`.
@@ -52,10 +56,17 @@ The owner settled decisions 1 to 4 on 2026-12-19, and each quotes the answer the
    - The workflow passes `create-release: ${{ vars.RELEASE_PUBLICATION_ENABLED != 'true' }}`, so exactly one of the two creates each release.
    - A double creation can't produce two releases: the publisher refuses to run when a release or draft exists (`publish.mjs:210`). The failure mode is a failed publication.
    - The variable changes only while no release is in progress, meaning not between a release PR merging and its tag run finishing.
-   - This replaces the EdgeZero spec's "Trusted Server passes `false`" (lines 281 and 332). With publication off, that would leave nobody creating the release.
+   - Publication keeps its own preconditions:
+     - `release-verification.md` requires immutable releases to be on before the variable is set.
+     - the publisher fails a release that isn't immutable (`publish.mjs:291`).
+
+     So EdgeZero's decision 6, no immutable releases, doesn't carry over to Trusted Server. Immutable releases stay off until publication is turned on, and turning publication on turns them on. A release that `finish-release` creates while publication is off is not immutable.
+
+   - This replaces the EdgeZero spec's "Trusted Server passes `false`" (lines 290 and 341). With publication off, that would leave nobody creating the release.
+
 3. **`window.tsjs.version` comes from the Cargo version at build time.** The owner chose "Take it from Cargo at build".
    - Today `crates/trusted-server-js/lib/src/core/index.ts:19` hard-codes `'0.1.0'`, and line 31 exposes it as `api.version`.
-   - `set-workspace-version` writes only Cargo files. `open-release-pr` rebuilds its branch as one commit whenever `main` moves (EdgeZero spec lines 259-261), so a second commit on the release PR would be lost.
+   - `set-workspace-version` writes only Cargo files. `open-release-pr` rebuilds its branch as one commit whenever `main` moves (EdgeZero spec lines 268-270), so a second commit on the release PR would be lost.
    - Deriving the value at build time keeps the release PR to version lines and the changelog.
 4. **Semver covers four surfaces.** The owner selected all four. A breaking change to any of them means a major release:
    - **Operator configuration and CLI:** `trusted-server.toml`, the stores in `edgezero.toml`, the `TRUSTED_SERVER__` environment variables, and the `ts` CLI's commands and flags.
@@ -65,82 +76,85 @@ The owner settled decisions 1 to 4 on 2026-12-19, and each quotes the answer the
 
    The Rust crates are not covered. Every one has `publish = false`, and nothing outside the workspace depends on them. A new feature on any surface makes at least a minor release, and fixes alone make a patch.
 
-5. **Toolchain minimums and support follow EdgeZero.** My call, matching the owner's EdgeZero choices of 2026-12-18 (EdgeZero spec lines 363 and 367).
+5. **Toolchain minimums and support follow EdgeZero.** My call, matching the owner's EdgeZero choices of 2026-12-18 (EdgeZero spec lines 372 and 376).
    - Raising the minimum version of a tool an operator needs (Rust, Fastly CLI, Viceroy, Spin, Wrangler or Node) makes at least a minor release and gets a changelog entry.
    - Only the newest release gets fixes. A fix, a security fix included, ships in the next release from `main`.
    - No `SECURITY.md` or deprecation policy is added (see Follow-ups).
-6. **First aligned version: `1.1.1-dev`, set now.** My call. It applies EdgeZero decision 3's rule to `v1.1.0`, and the EdgeZero spec already names it (line 324).
+6. **First aligned version: `1.1.1-dev`, set now.** My call. It applies EdgeZero decision 3's rule to `v1.1.0`, and the EdgeZero spec already names it (line 333).
    - It lands in the first Trusted Server PR, before the actions exist, so `ts --version` and `window.tsjs.version` are right from then on.
    - `v1.0.0` and `v1.1.0` keep `0.1.0` in their manifests.
-7. **Candidates and integration branches follow EdgeZero.** My call, following EdgeZero decision 4.
-   - Candidates are `vX.Y.Z-rc.N`, released through PRs on `main`.
-   - Integration branches such as `rc/identity` get no tags. Unreleased work is pinned by commit SHA.
-   - A preview build is a manual run of `native-container.yml` or `integration-tests.yml` on the branch. Both already have `workflow_dispatch`.
-   - Once the tag rulesets are on, nobody can push hand-made tags.
+7. **Candidates follow EdgeZero, and integration branches get a preview build instead of tags.** The owner asked for the option with the least friction. Candidates are `vX.Y.Z-rc.N`, released through PRs on `main` (EdgeZero decision 4). Integration branches such as `rc/identity` get no tags.
+   - Until now, pushing a hand-made tag on an integration branch was how a maintainer got CI-built binaries. The tag build saves the Fastly wasm and the three `ts` binaries as workflow artifacts, on `v*` tags only (`release-build.yml:122-123`). Nothing in the repository read those tags.
+   - The replacement is a new workflow, `preview-build.yml`, that a maintainer starts by hand on any branch. It saves the same four builds as workflow artifacts, and it never signs, attests or publishes them. That keeps the old flow at one step, with no tags and no change to the tag rules.
+   - The other choices had more friction. Pinning by commit with no build makes testers build each target themselves. Allowing tags on branches would split from EdgeZero and need its own tag rule.
+   - Unreleased work is still pinned by commit SHA, and the tag rulesets stop anyone from pushing hand-made tags.
 8. **The App, environment and tag rulesets copy EdgeZero's.** My call.
    - Trusted Server gets its own App rather than sharing EdgeZero's. An App's private key can mint tokens for every installation of that App, so a shared App would let a leaked key in either repository write to both.
    - One maintainer may release alone. The owner decided this for EdgeZero on 2026-12-18 (EdgeZero spec line 49).
-   - Like EdgeZero's, the Trusted Server `main` ruleset has `require_extra_approval_for_unattributed_changes: true`. Trusted Server applies whatever EdgeZero's fork trial settles for that setting (thread [r4981846012](https://github.com/IABTechLab/edgezero/pull/585#discussion_r4981846012)).
+   - Like EdgeZero's, the Trusted Server `main` ruleset has `require_extra_approval_for_unattributed_changes: true`. The EdgeZero spec now settles it (lines 50-51): if its fork trial finds that the App's PRs need two approvals, the setting comes off the `main` ruleset. Trusted Server does the same to its own ruleset with the same result.
 9. **Pin the actions to the SHA of the EdgeZero tag the crates use.** My call.
    - Trusted Server pins its eight EdgeZero crates by tag: `tag = "v1.0.1"` at `Cargo.toml:63-70`.
-   - The actions get the full SHA of the same tag, with the tag in a comment. The EdgeZero spec recommends a SHA because the actions receive write tokens (line 340).
+   - The actions get the full SHA of the same tag, with the tag in a comment. The EdgeZero spec recommends a SHA because the actions receive write tokens (line 349).
    - A move to a new EdgeZero release changes both pins in one PR, so the actions and the crates always come from one EdgeZero version.
-   - The actions first appear in a tag at EdgeZero's first release through its process (EdgeZero spec line 396). Trusted Server's workflows wait for that tag rather than pinning an untagged merge commit.
+   - The actions first appear in a tag at EdgeZero's first release through its process (EdgeZero spec line 405). Trusted Server's workflows wait for that tag rather than pinning an untagged merge commit.
 
 ## Where things stand
 
 Read at Trusted Server `f6dbce7` and through the GitHub API on 2026-12-19:
 
-| Fact                                                                                                                                                                                                                                                                      | Evidence                                                                                                                                                                                                                                                                        |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The workspace version is `0.1.0` at `v1.1.0` and on `main`. All eleven members inherit it                                                                                                                                                                                 | `Cargo.toml:37`; `version = { workspace = true }` in each `crates/*/Cargo.toml`                                                                                                                                                                                                 |
-| The tags are `v1.0.0` (`9553e828`) and `v1.1.0` (`6f70620b`), both lightweight. A maintainer created both releases by hand, and neither has assets                                                                                                                        | `gh api repos/IABTechLab/trusted-server/git/matching-refs/tags/`; `gh release view <tag> --json author,assets`                                                                                                                                                                  |
-| Publication is off                                                                                                                                                                                                                                                        | `release.yml:21` runs the `release` job only when `vars.RELEASE_PUBLICATION_ENABLED == 'true'`; `gh api repos/IABTechLab/trusted-server/actions/variables` returns `total_count: 0`                                                                                             |
-| The `main` ruleset requires one approval, an extra approval for unattributed changes, resolved threads, squash merges, linear history, and strict required checks (`cargo test`, `cargo fmt`, `format-docs`, `format-typescript`). Three bypass actors may skip all of it | ruleset 4270201: `require_extra_approval_for_unattributed_changes: true`; `bypass_actors` lists `OrganizationAdmin`, `RepositoryRole` 5 and one `User`, each with `bypass_mode: always`                                                                                         |
-| Nothing protects tags. The only environment is `github-pages`                                                                                                                                                                                                             | `gh api repos/IABTechLab/trusted-server/rulesets` lists two rulesets, both `target: branch`; `gh api repos/IABTechLab/trusted-server/environments`                                                                                                                              |
-| The required checks run on every PR                                                                                                                                                                                                                                       | `test.yml` and `format.yml` declare `pull_request:` with no path filter                                                                                                                                                                                                         |
-| `release.yml` builds on pushes to `main` and on `v*` tags. The `checks` job of `release-build.yml` runs `phase1.test.mjs`, then refuses tags that aren't SemVer, annotated tags, and tags on commits outside every branch                                                 | `release.yml:6-7`; `release-build.yml:23`, `:25`, `:36` and `:50`                                                                                                                                                                                                               |
-| `isReleaseTag` accepts any SemVer prerelease, so a `v1.2.0-beta.1` tag passes today. `verify-release-tag` rejects it                                                                                                                                                      | `scripts/release/publish.mjs:19-25`                                                                                                                                                                                                                                             |
-| The publisher's notes come only from a verification template. Its sparse checkout lists exactly `.tool-versions`, `publish.mjs` and `release-notes.md`, and a test asserts that list                                                                                      | `publish.mjs:39`; `scripts/release/release-notes.md`; `phase1.test.mjs:140-148`                                                                                                                                                                                                 |
-| Every `uses:` line in `release-build.yml` and `release.yml` must match `actions/<name>@v<N>`                                                                                                                                                                              | `phase1.test.mjs:153-159`                                                                                                                                                                                                                                                       |
-| Four places read `CARGO_PKG_VERSION`: `ts --version`, which prints `package=<version> source=<git>`, DataDome's `ModuleVersion`, ID5's `v`, and one test                                                                                                                  | `crates/trusted-server-cli/src/run.rs:22-34`; `crates/trusted-server-core/src/integrations/datadome/protection.rs:28` and `:327`; `crates/trusted-server-identity-providers/src/id5.rs:96` and `:453`; `crates/trusted-server-cli/tests/release_build_facts.rs:98`              |
-| Some version strings live outside Cargo: the browser script's `VERSION`; `package.json`, which is private; the `[app] version` of two EdgeZero manifests; Spin's `[application] version`; and test fixtures                                                               | `crates/trusted-server-js/lib/src/core/index.ts:19` and `:31`; `crates/trusted-server-js/lib/package.json:3`; `crates/trusted-server-adapter-axum/axum.toml:3`; `crates/trusted-server-adapter-cloudflare/cloudflare.toml:10`; `crates/trusted-server-adapter-spin/spin.toml:5` |
-| The repository has two lockfiles. The codegen lockfile sits inside a member, so `set-workspace-version` skips it                                                                                                                                                          | `Cargo.lock`; `crates/trusted-server-openrtb-codegen/Cargo.lock`; EdgeZero spec line 239                                                                                                                                                                                        |
-| The changelog uses Keep a Changelog headings and ends with `[Unreleased]: https://github.com/IABTechLab/trusted-server/compare/v1.1.0...HEAD`, the form the actions require                                                                                               | `CHANGELOG.md`; EdgeZero spec line 198                                                                                                                                                                                                                                          |
-| Dependabot updates Cargo dependencies weekly, so bot PRs change `Cargo.toml` on `main`                                                                                                                                                                                    | `.github/dependabot.yml`                                                                                                                                                                                                                                                        |
-| The CI Node pin guard doesn't count `cargo metadata` as compiling Rust, and inlines only local composite actions                                                                                                                                                          | `scripts/check-ci-node-pin.mjs:10-13` and `:248`                                                                                                                                                                                                                                |
+| Fact                                                                                                                                                                                                                                                                                                                       | Evidence                                                                                                                                                                                                                                                                                                                                         |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The workspace version is `0.1.0` at `v1.1.0` and on `main`. All eleven members inherit it                                                                                                                                                                                                                                  | `Cargo.toml:37`; `version = { workspace = true }` in each `crates/*/Cargo.toml`                                                                                                                                                                                                                                                                  |
+| The tags are `v1.0.0` (`9553e828`) and `v1.1.0` (`6f70620b`), both lightweight. A maintainer created both releases by hand, and neither has assets                                                                                                                                                                         | `gh api repos/IABTechLab/trusted-server/git/matching-refs/tags/`; `gh release view <tag> --json author,assets`                                                                                                                                                                                                                                   |
+| Publication is off, and so are immutable releases. The publication preconditions require immutable releases before publication is turned on                                                                                                                                                                                | `release.yml:21` runs the `release` job only when `vars.RELEASE_PUBLICATION_ENABLED == 'true'`; `gh api repos/IABTechLab/trusted-server/actions/variables` returns `total_count: 0`; `gh api repos/IABTechLab/trusted-server/immutable-releases` returns `enabled: false`; `docs/guide/release-verification.md` lines 278-283; `publish.mjs:291` |
+| The `main` ruleset requires one approval, an extra approval for unattributed changes, resolved threads, squash merges, linear history, and strict required checks (`cargo test`, `cargo fmt`, `format-docs`, `format-typescript`). Three bypass actors may skip all of it                                                  | ruleset 4270201: `require_extra_approval_for_unattributed_changes: true`; `bypass_actors` lists `OrganizationAdmin`, `RepositoryRole` 5 and one `User`, each with `bypass_mode: always`                                                                                                                                                          |
+| Nothing protects tags. The only environment is `github-pages`. Merged branches are deleted                                                                                                                                                                                                                                 | `gh api repos/IABTechLab/trusted-server/rulesets` lists two rulesets, both `target: branch`; `gh api repos/IABTechLab/trusted-server/environments`; `delete_branch_on_merge: true`                                                                                                                                                               |
+| The required checks run on every PR                                                                                                                                                                                                                                                                                        | `test.yml` and `format.yml` declare `pull_request:` with no path filter                                                                                                                                                                                                                                                                          |
+| `release.yml` builds on pushes to `main` and on `v*` tags. The `checks` job of `release-build.yml` runs `phase1.test.mjs`, then refuses tags that aren't SemVer, annotated tags, and tags on commits outside every branch                                                                                                  | `release.yml:6-7`; `release-build.yml:23`, `:25`, `:36` and `:50`                                                                                                                                                                                                                                                                                |
+| The release build saves the four builds as workflow artifacts on `v*` tags only. Its test forbids `workflow_dispatch` in the release workflows                                                                                                                                                                             | `release-build.yml:122-123`; `phase1.test.mjs:132`                                                                                                                                                                                                                                                                                               |
+| `isReleaseTag` accepts any SemVer prerelease, so a `v1.2.0-beta.1` tag passes today. `verify-release-tag` rejects it                                                                                                                                                                                                       | `scripts/release/publish.mjs:19-25`                                                                                                                                                                                                                                                                                                              |
+| The publisher's notes come only from a verification template. Its sparse checkout lists exactly `.tool-versions`, `publish.mjs` and `release-notes.md`, and a test asserts that list                                                                                                                                       | `publish.mjs:39`; `scripts/release/release-notes.md`; `phase1.test.mjs:140-148`                                                                                                                                                                                                                                                                  |
+| Every `uses:` line in `release-build.yml` and `release.yml` must match `actions/<name>@v<N>`                                                                                                                                                                                                                               | `phase1.test.mjs:153-159`                                                                                                                                                                                                                                                                                                                        |
+| The release verification guide prescribes things the EdgeZero design replaces: one tag ruleset that a maintainers' team may bypass, tags pushed by hand, tags on rc branches as a maintainer decision, and `v0.0.0-rehearsal.N` rehearsal tags. It also says to tag only after the `main` push build of that commit passed | `docs/guide/release-verification.md` lines 69-70, 288-293, 379-382 and 386-412                                                                                                                                                                                                                                                                   |
+| Four places read `CARGO_PKG_VERSION`: `ts --version`, which prints `package=<version> source=<git>`, DataDome's `ModuleVersion`, ID5's `v`, and one test                                                                                                                                                                   | `crates/trusted-server-cli/src/run.rs:22-34`; `crates/trusted-server-core/src/integrations/datadome/protection.rs:28` and `:327`; `crates/trusted-server-identity-providers/src/id5.rs:96` and `:453`; `crates/trusted-server-cli/tests/release_build_facts.rs:98`                                                                               |
+| Some version strings live outside Cargo: the browser script's `VERSION`; `package.json`, which is private; the `[app] version` of two EdgeZero manifests; Spin's `[application] version`; and test fixtures                                                                                                                | `crates/trusted-server-js/lib/src/core/index.ts:19` and `:31`; `crates/trusted-server-js/lib/package.json:3`; `crates/trusted-server-adapter-axum/axum.toml:3`; `crates/trusted-server-adapter-cloudflare/cloudflare.toml:10`; `crates/trusted-server-adapter-spin/spin.toml:5`                                                                  |
+| The repository has two lockfiles. The codegen lockfile sits inside a member, so `set-workspace-version` skips it                                                                                                                                                                                                           | `Cargo.lock`; `crates/trusted-server-openrtb-codegen/Cargo.lock`; EdgeZero spec line 248                                                                                                                                                                                                                                                         |
+| The changelog uses Keep a Changelog headings and ends with `[Unreleased]: https://github.com/IABTechLab/trusted-server/compare/v1.1.0...HEAD`, the form the actions require                                                                                                                                                | `CHANGELOG.md`; EdgeZero spec line 207                                                                                                                                                                                                                                                                                                           |
+| Dependabot updates Cargo dependencies weekly, so bot PRs change `Cargo.toml` on `main`                                                                                                                                                                                                                                     | `.github/dependabot.yml`                                                                                                                                                                                                                                                                                                                         |
+| The CI Node pin guard doesn't count `cargo metadata` as compiling Rust, and inlines only local composite actions                                                                                                                                                                                                           | `scripts/check-ci-node-pin.mjs:10-13` and `:248`                                                                                                                                                                                                                                                                                                 |
+| The EdgeZero guide page says the workspace pins "all six EdgeZero crates". There are eight                                                                                                                                                                                                                                 | `docs/guide/edgezero.md:11`; `Cargo.toml:63-70`                                                                                                                                                                                                                                                                                                  |
 
 ## Alignment with the EdgeZero spec
 
-| What Trusted Server needs                                              | EdgeZero spec at `581cf712`                                                          | Status                                                                                                                                                                                                                                                                    |
+| What Trusted Server needs                                              | EdgeZero spec at `40713240`                                                          | Status                                                                                                                                                                                                                                                                    |
 | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A tag only after a PR, which bypass actors on the base branch can skip | caller requirements (lines 194-204); decision 4 (line 48)                            | **#585 change:** require a base branch whose rules have no bypass actors, or state what a bypass push gets. Trusted Server removes its own (decision 1)                                                                                                                   |
-| A release creator while publication is off                             | `finish-release` step 4 (line 281); adoption step 4 (line 326); workflows (line 332) | **#585 change:** Trusted Server passes the publication expression from decision 2, not `false`                                                                                                                                                                            |
-| Version strings outside Cargo                                          | caller requirements (lines 194-204)                                                  | **#585 change:** state that the actions write only the workspace version, the lockfiles and the changelog, and that a refresh replaces any extra commit on the release PR, so a caller derives other version strings at build time. Trusted Server does that (decision 3) |
-| The App's PRs may need two approvals                                   | decision 4 (line 49); open thread r4981846012                                        | **Open #585 thread.** Trusted Server's `main` ruleset has the same setting, and Trusted Server applies EdgeZero's outcome (decision 8)                                                                                                                                    |
-| Trusted Server's choices stated once                                   | scope (line 31); the Trusted Server section (lines 317-336); follow-up (line 415)    | **#585 change:** cite this spec for Trusted Server's choices (previews, release creation, pins and timing), and keep only what the actions require of a caller                                                                                                            |
-| Crate tag and action SHA pinned together                               | Versioning the actions (line 340); downstream pin follow-up (line 414)               | **#585 change (nit):** the pin follow-up moves both. The Trusted Server pin row cites lines 63-65, but the eight pins are at lines 63-70                                                                                                                                  |
-| `main` at `1.1.1-dev` before `release-finish.yml`                      | adoption step 2 (line 324)                                                           | Met: Phase A                                                                                                                                                                                                                                                              |
-| Its own App, `release` environment and tag rulesets                    | adoption step 3 (line 325)                                                           | Met: Phase B                                                                                                                                                                                                                                                              |
-| `verify-release-tag` in the `checks` job, guarded by the tag `if`      | line 334                                                                             | Met: Phase C                                                                                                                                                                                                                                                              |
-| The `phase1.test.mjs` pin rule relaxed                                 | line 335                                                                             | Met: Phase C defines the new rule                                                                                                                                                                                                                                         |
-| Candidate commits pass the branch-containment check                    | line 333, which says "Trusted Server's own trial confirms that"                      | Met by design. Phase D's first candidate is that trial                                                                                                                                                                                                                    |
+| A tag only after a PR, which bypass actors on the base branch can skip | caller requirements (lines 201-213); decision 4 (line 48)                            | **#585 change:** require a base branch whose rules have no bypass actors. Trusted Server removes its own (decision 1)                                                                                                                                                     |
+| A release creator while publication is off                             | `finish-release` step 4 (line 290); adoption step 4 (line 335); workflows (line 341) | **#585 change:** Trusted Server passes the publication expression from decision 2, not `false`                                                                                                                                                                            |
+| Version strings outside Cargo                                          | caller requirements (lines 201-213)                                                  | **#585 change:** state that the actions write only the workspace version, the lockfiles and the changelog, and that a refresh replaces any extra commit on the release PR, so a caller derives other version strings at build time. Trusted Server does that (decision 3) |
+| A release branch rebuilt over workflow changes                         | `open-release-pr` steps 6 and 8 (lines 268-270); the App's permissions (line 319)    | **#585 change, conditional:** the fork trial refreshes a release PR across a `main` commit that changes `.github/workflows/`. If GitHub refuses the App's push for lack of the `workflows` permission, the spec picks a fix                                               |
+| The App's PRs may need two approvals                                   | decision 4 (lines 49-51)                                                             | Settled at `40713240`: the setting comes off if the trial finds two. Trusted Server applies the same result (decision 8)                                                                                                                                                  |
+| Trusted Server's choices stated once                                   | scope (line 31); the Trusted Server section (lines 326-345); follow-up (line 424)    | **#585 change:** cite this spec for Trusted Server's choices (previews, release creation, pins and timing), and keep only what the actions require of a caller                                                                                                            |
+| Crate tag and action SHA pinned together                               | Versioning the actions (line 349); downstream pin follow-up (line 423)               | **#585 change (nit):** the pin follow-up moves both. The Trusted Server pin row (line 96) cites lines 63-65, but the eight pins are at lines 63-70                                                                                                                        |
+| `main` at `1.1.1-dev` before `release-finish.yml`                      | adoption step 2 (line 333)                                                           | Met: Phase A                                                                                                                                                                                                                                                              |
+| Its own App, `release` environment and tag rulesets                    | adoption step 3 (line 334)                                                           | Met: Phase B                                                                                                                                                                                                                                                              |
+| `verify-release-tag` in the `checks` job, guarded by the tag `if`      | line 343                                                                             | Met: Phase C                                                                                                                                                                                                                                                              |
+| The `phase1.test.mjs` pin rule relaxed                                 | line 344                                                                             | Met: Phase C defines the new rule                                                                                                                                                                                                                                         |
+| Candidate commits pass the branch-containment check                    | line 342, which says "Trusted Server's own trial confirms that"                      | Met by design. Phase D's first candidate is that trial                                                                                                                                                                                                                    |
 | `isReleaseTag` agrees with `verify-release-tag`                        | not covered                                                                          | Trusted Server only: Phase C                                                                                                                                                                                                                                              |
-| Changelog link definitions kept                                        | line 336                                                                             | Met                                                                                                                                                                                                                                                                       |
+| Changelog link definitions kept                                        | line 345                                                                             | Met                                                                                                                                                                                                                                                                       |
 
 ## Design
 
 ### Phase A: align `main` (the first Trusted Server PR, now)
 
-1. **The version.** Set `[workspace.package] version` to `1.1.1-dev`, then run `cargo metadata --format-version 1` at the root to refresh `Cargo.lock`. These are the two steps `set-workspace-version` runs. EdgeZero's trial on Trusted Server got one `Cargo.toml` line and 11 `Cargo.lock` lines (EdgeZero spec line 239). The codegen lockfile is left alone.
+1. **The version.** Set `[workspace.package] version` to `1.1.1-dev`, then run `cargo metadata --format-version 1` at the root to refresh `Cargo.lock`. These are the two steps `set-workspace-version` runs. EdgeZero's trial on Trusted Server got one `Cargo.toml` line and 11 `Cargo.lock` lines (EdgeZero spec line 248). The codegen lockfile is left alone.
 2. **The browser script version.** `index.ts` stops hard-coding `VERSION` and reads a constant set at build time. Requirements:
    - the root `[workspace.package] version` is the only source.
    - `build.rs`, a plain `npm run build` and vitest all get the same value.
    - a test fails when the built bundle's `api.version` differs from the Cargo version.
    - the bundle rebuilds when the version changes.
-   - a bundle from `TSJS_PREBUILT_DIR` is built from the same tree, so it carries the same version.
 
-   How the value reaches esbuild and vitest is left to the plan.
+   How the value reaches esbuild and vitest is left to the plan. A bundle from `TSJS_PREBUILT_DIR` is not checked: CI builds it from the same tree, so it carries the same version. That's my call.
 
 3. **Leave alone these version strings, which are not the product version:**
    - `crates/trusted-server-js/lib/package.json`, which is private.
@@ -155,8 +169,8 @@ DataDome and ID5 receive `1.1.1-dev` from builds of `main`, and `X.Y.Z-rc.N` fro
 
 Until the workflows land, a maintainer releases by hand under the same rules:
 
-1. Choose `patch`, `minor` or `major` from `[Unreleased]` against decision 4, and compute `V` from the newest tag (EdgeZero spec lines 170-175).
-2. Open a PR titled `Release vV`. It sets the version to `V`, refreshes `Cargo.lock`, moves the `[Unreleased]` entries under `## [V] - <date>`, and updates the link definitions the way the cut does (EdgeZero spec line 231). Squash-merge it.
+1. Choose `patch`, `minor` or `major` from `[Unreleased]` against decision 4, and compute `V` from the newest tag (EdgeZero spec lines 172-177).
+2. Open a PR titled `Release vV`. It sets the version to `V`, refreshes `Cargo.lock`, moves the `[Unreleased]` entries under `## [V] - <date>`, and updates the link definitions the way the cut does (EdgeZero spec line 240). Squash-merge it.
 3. Tag the squash commit, not whatever `main` points at by then: `gh release create vV --target <squash SHA> --notes-file <the section>`. GitHub creates a lightweight tag for it, as it did for `v1.0.0` and `v1.1.0`. Before announcing the release, check that `git show vV:Cargo.toml` says `V`.
 4. Open `Start V'-dev development`, where `V'` is `X.Y.(Z+1)`, and merge it before anything else.
 
@@ -165,10 +179,10 @@ A candidate follows the same steps with `-rc.N` in the version, no changelog cut
 ### Phase B: repository settings (an org admin)
 
 1. **Remove all three bypass actors from the `main` ruleset 4270201.** This can happen at any time.
-2. **Create the Trusted Server release App,** with repository permissions contents (write) and pull requests (write), installed on `IABTechLab/trusted-server` only.
+2. **Create the Trusted Server release App,** with repository permissions contents (write) and pull requests (write), installed on `IABTechLab/trusted-server` only. If EdgeZero's trial shows that rebuilding a release branch needs the `workflows` permission, follow the fix the EdgeZero spec picks for it.
 3. **Create the `release` environment,** whose deployment-branch policy admits only `main`. It holds the variable `RELEASE_APP_CLIENT_ID` and the secret `RELEASE_APP_PRIVATE_KEY`.
-4. **Settle the unattributed-changes setting** the same way EdgeZero does after its trial (decision 8).
-5. **Add the two tag rulesets,** as EdgeZero's Repository settings section defines them (lines 312-313):
+4. **Settle the unattributed-changes setting** with the result EdgeZero's trial finds (decision 8).
+5. **Add the two tag rulesets,** as EdgeZero's Repository settings section defines them (lines 321-322):
    - "Release tag creation": the App is the only bypass actor.
    - "Release tags are permanent": no bypass actors.
 
@@ -176,7 +190,7 @@ A candidate follows the same steps with `-rc.N` in the version, no changelog cut
 
 ### Phase C: workflows (the second Trusted Server PR)
 
-It comes after EdgeZero's first release through its process, called `vA.B.C` here. Before it, a separate PR moves the eight crate pins to `tag = "vA.B.C"`, because an EdgeZero upgrade can need code changes.
+It comes after EdgeZero's first release through its process, called `vA.B.C` here. Before it, a separate PR moves the eight crate pins to `tag = "vA.B.C"` and corrects the crate count in `docs/guide/edgezero.md:11`, because an EdgeZero upgrade can need code changes.
 
 - **`release-prepare.yml`.** It runs on `workflow_dispatch`, with a required `bump` input of type `choice` (`patch`, `minor`, `major`) and a `prerelease` boolean that defaults to `false`. It runs under `concurrency: { group: release-prepare, cancel-in-progress: false }`, and calls `IABTechLab/edgezero/.github/actions/open-release-pr@<full SHA of vA.B.C> # vA.B.C`.
 - **`release-finish.yml`.** It runs on pushes to `main` that change `Cargo.toml`, under `concurrency: { group: release-finish, cancel-in-progress: false }`. It calls `finish-release` at the same SHA, with `create-release: ${{ vars.RELEASE_PUBLICATION_ENABLED != 'true' }}`. The existing `release.yml` keeps its name and its job, so the finishing workflow uses the name the EdgeZero spec gives it.
@@ -189,16 +203,21 @@ It comes after EdgeZero's first release through its process, called `vA.B.C` her
 
   They need no Node, because `cargo metadata` runs no build scripts. `actions/*` references keep the repository's major-tag convention, and the EdgeZero actions are pinned by SHA (decision 9).
 
+- **`preview-build.yml`** (decision 7). It runs on `workflow_dispatch` from any branch, and builds the four assets the release build builds, with the same build script. It saves them as workflow artifacts named `preview-<asset>`. It has no signing job and no `attestations: write` or `id-token: write` permission, and needs no App token or environment. `ts --version` on a preview binary shows the branch's `-dev` version and its source commit. The plan decides whether it calls `release-build.yml`'s build job or repeats it. Either way, the release workflows keep their `workflow_dispatch` ban, and nothing new runs on tags.
 - **`release-build.yml`, `checks` job.** Its first tag step is `verify-release-tag` at the same SHA, with `if: ${{ startsWith(github.ref, 'refs/tags/v') }}`. The `checks` job also runs on `main` pushes, which is why it needs the `if`. The three existing tag checks stay.
 - **`scripts/release/publish.mjs`.**
   - `semverTag` narrows to a release or candidate tag: `^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-rc\.([1-9]\d*))?$`. A candidate is published as a prerelease, as today.
-  - The notes start with the changelog text for the tag, followed by the verification template. That text is the `## [X.Y.Z]` section for a release and the `[Unreleased]` section for a candidate, the same text `finish-release` uses (EdgeZero spec line 281).
+  - The notes start with the changelog text for the tag, followed by the verification template. That text is the `## [X.Y.Z]` section for a release and the `[Unreleased]` section for a candidate, the same text `finish-release` uses (EdgeZero spec line 290).
   - The publisher's sparse checkout adds `CHANGELOG.md`.
 - **`scripts/release/phase1.test.mjs`.**
   - The pin rule accepts `actions/<name>@v<N>`, or `IABTechLab/edgezero/.github/actions/<name>@<40 hex characters> # v<release version>`, and nothing else.
-  - It covers the two new workflows too.
+  - It covers the two new release workflows too.
   - The sparse-checkout assertion adds `CHANGELOG.md`.
-  - New cases cover the narrowed tag pattern and the notes.
+  - New cases cover the narrowed tag pattern and the notes. Fixtures with tags the new pattern rejects, such as `v0.0.0-example`, become candidate tags.
+- **`docs/guide/release-verification.md`.** The parts that describe tags change to match. The publication preconditions, immutable releases included, stay:
+  - the maintainer settings checklist names the two tag rulesets of Phase B instead of one ruleset that a maintainers' team may bypass.
+  - tags come only from `finish-release` on `main`. The text that leaves rc-branch tags to a maintainer's decision goes.
+  - a rehearsal in a separate repository uses a candidate tag on a commit whose manifest says that version, instead of `v0.0.0-rehearsal.N`, because `verify-release-tag` rejects any other tag.
 - **The release guide** gets its action-based section, and the interim section is removed.
 
 ### Phase D: the first release through the process
@@ -212,7 +231,7 @@ A maintainer reads `[Unreleased]`, chooses the size, and dispatches `release-pre
 - With publication off, `finish-release` creates a prerelease whose notes are the `[Unreleased]` section, and the publisher job is skipped.
 - `Start <X.Y.(Z+1)>-dev development` opens.
 
-The release follows the same way, without `prerelease`.
+The release follows the same way, without `prerelease`. If `main` changes a workflow file while that release PR waits, the rerun of `release-prepare.yml` also shows whether the App can rebuild the branch.
 
 ### Documentation
 
@@ -222,7 +241,11 @@ The release follows the same way, without `prerelease`.
   - what `X.Y.Z`, `X.Y.Z-rc.N` and `X.Y.Z-dev` mean, and their order.
   - how to deploy: from a release tag, from a candidate to try a release early, and from a commit SHA for unreleased work.
   - where to read the version: `ts --version`, `window.tsjs.version`, `CHANGELOG.md` and the GitHub releases.
-  - what vouches for a tag: the App-only creation ruleset, the permanent-tags ruleset, `verify-release-tag`, and the signed binaries described in `release-verification.md` once publication is on.
+  - what vouches for a tag:
+    - the App-only creation ruleset.
+    - the permanent-tags ruleset.
+    - `verify-release-tag`.
+    - once publication is on, the immutable release and the signed binaries described in `release-verification.md`.
   - that `v1.0.0` and `v1.1.0` say `0.1.0`, and that `v1.1.0` shipped breaking changes in a minor release.
 - **`docs/guide/releasing.md`, for maintainers.** Phase A adds it with the interim procedure, and Phase C replaces that with the action-based flow:
   - run `release-prepare.yml` with the size chosen from `[Unreleased]`, against the four surfaces.
@@ -230,23 +253,28 @@ The release follows the same way, without `prerelease`.
   - when `main` moves past a release PR, run the workflow again rather than pressing **Update branch**.
   - merge the `Start <N> development` PR first.
   - change the publication switch only between releases.
-  - pin integration branches by SHA, and build their previews by dispatch.
+  - pin integration branches by SHA, and get their binaries from `preview-build.yml`.
   - recover a tagging run. This part links to EdgeZero's `release-actions.md` rather than repeating it.
-- **`CHANGELOG.md`** gets an `[Unreleased]` entry in Phase A for the version policy and `window.tsjs.version`, and another in Phase C for the release workflows.
+- **`CHANGELOG.md`** gets an `[Unreleased]` entry in Phase A for the version policy and `window.tsjs.version`, and another in Phase C for the release workflows and the preview build.
 
 ## Gotchas
 
 - **Dependabot.** A Dependabot PR that changes `Cargo.toml` triggers `release-finish.yml` when it merges. On a `-dev` version the run stops without doing anything.
-- **The unbumped window.** Until `Start <N> development` merges, `main` says the released version (EdgeZero spec line 402). Merge the bump PR first.
+- **The unbumped window.** Until `Start <N> development` merges, `main` says the released version (EdgeZero spec line 411). Merge the bump PR first.
 - **No hand-made tags after Phase B.** The interim procedure ends when the creation ruleset goes on, so a release that is due then waits for Phase C, or an admin turns the ruleset off for it.
 - **No direct pushes to `main`.** With the bypass actors gone, the maintainer account can't push straight to `main` either. Release fixes go through PRs.
 - **Version fields sent to vendors.** DataDome and ID5 see `-dev` and `-rc.N` versions from builds that aren't releases.
 - **The browser bundle changes with every version change.** The `tsjs` bundle and its hash change on each release and bump PR, so browsers fetch it again.
 - **Required checks on release PRs.** The full CI suite runs on every App-opened PR. With strict status checks, a release PR goes stale whenever `main` moves; run `release-prepare.yml` again.
+- **Workflow files and the App.** A rebuilt release branch moves onto a `main` that may have changed `.github/workflows/`. If GitHub refuses that push from an App without the `workflows` permission, the EdgeZero spec's fix applies (see Alignment). Until it is settled, closing the release PR and deleting its branch before the rerun gives a fresh branch.
+- **Tagging no longer waits for the `main` build.** `release-verification.md` says to tag only after the `main` push build of that commit passed. `finish-release` tags as soon as the release PR merges, while that build is still running. With publication off nothing is signed, so it costs nothing. The publication follow-up has to settle it.
 
 ## Follow-ups
 
-- **Turn publication on.** That is its own decision. Decision 2 already covers how release creation switches over.
+- **Turn publication on.** That is its own decision. It covers:
+  - the preconditions in `release-verification.md`, immutable releases included.
+  - how release creation switches over (decision 2).
+  - whether signing may run on a tag whose `main` build hasn't finished.
 - **Automate pin updates.** Something opens one PR that moves the crate tag and the action SHA together.
 - **A security policy and a deprecation rule.** Neither was chosen for Trusted Server or for EdgeZero.
 - **A check for the public surfaces,** for example a diff of the configuration schema that refuses a `patch` or `minor` choice when it finds a breaking change.
@@ -265,4 +293,5 @@ The release follows the same way, without `prerelease`.
 - **Phase C.**
   - `node --test scripts/release/phase1.test.mjs` passes with the new cases.
   - The Node pin guard passes, and so do the domain lint on changed lines and the docs format check.
+  - A dispatched `preview-build.yml` run on a branch other than `main` saves four `preview-<asset>` artifacts and writes no attestation.
 - **Phase D.** The results listed under Phase D are recorded.
