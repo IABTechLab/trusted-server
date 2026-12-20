@@ -1714,7 +1714,7 @@ mod tests {
     };
     use crate::error::TrustedServerError;
     use crate::settings::EcPartner;
-    use crate::test_support::logging::LogCapture;
+    use crate::test_support::logging::{LogCapture, RecordCapture};
     use std::borrow::Cow;
     use std::cell::{Cell, RefCell};
     use std::num::NonZeroUsize;
@@ -3339,6 +3339,7 @@ mod tests {
         // Arrange
         let coordinator = query_hashed_email_coordinator();
         let transport = CannedTransport::with_status(ok_reply, status_reply);
+        let capture = RecordCapture::start();
 
         // Act
         let results = run_with_cookies(
@@ -3363,6 +3364,21 @@ mod tests {
                 LOOKUP_WITH_HEM.to_owned()
             ],
             "should append the unquoted cookie and the fixed value, form-encoded"
+        );
+        let records = capture.take();
+        assert!(
+            records
+                .iter()
+                .any(|record| record.message.contains("hashed email status")),
+            "should capture the status call's debug records: {records:?}"
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| !record.message.contains("s 1|abc")
+                    && !record.message.contains("s+1%7Cabc")
+                    && !record.message.contains(STATUS_URL)),
+            "should never log the status URL or the session cookie in its query: {records:?}"
         );
     }
 
@@ -3457,6 +3473,7 @@ mod tests {
         // Arrange
         let coordinator = plain_email_coordinator();
         let transport = CannedTransport::with_status(ok_reply, status_not_an_email);
+        let capture = LogCapture::start();
 
         // Act
         let results = run_with_cookies(
@@ -3474,6 +3491,21 @@ mod tests {
             only_status(&results),
             LookupStatus::Skipped(SkipReason::Input),
             "should skip the source when the value is not an email"
+        );
+        let warnings = capture.take_warnings();
+        let [warning] = warnings.as_slice() else {
+            panic!("should warn once, warned {} times", warnings.len());
+        };
+        assert!(
+            warning.message.contains("provider=example-provider")
+                && warning.message.contains("not an email"),
+            "should name the provider and the problem: {}",
+            warning.message
+        );
+        assert!(
+            !warning.message.contains("0123456789abcdef"),
+            "should not log the returned value: {}",
+            warning.message
         );
     }
 
@@ -3512,12 +3544,51 @@ mod tests {
         assert_eq!(warnings.len(), 1, "should warn once");
         let message = &warnings[0].message;
         assert!(
-            message.contains("it is not a string"),
-            "should name the problem: {message}"
+            message.contains("provider=example-provider") && message.contains("it is not a string"),
+            "should name the provider and the problem: {message}"
         );
         assert!(
             !message.contains("visitor@example.com"),
             "should not log the returned value: {message}"
+        );
+    }
+
+    fn status_hashed_email_object() -> Result<TransportResponse, Report<TransportError>> {
+        Ok(reply(http::StatusCode::OK, br#"{"hem":{"value":"h-1"}}"#))
+    }
+
+    #[tokio::test]
+    async fn a_non_string_hashed_email_is_absent_without_a_warning_when_not_hashing() {
+        // Arrange
+        let coordinator = hashed_email_coordinator(SourceInput::HashedEmail);
+        let transport = CannedTransport::with_status(ok_reply, status_hashed_email_object);
+        let capture = LogCapture::start();
+
+        // Act
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &live_row(),
+            &granting(),
+            &Limiter(false),
+            "session=s-1",
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            only_status(&results),
+            LookupStatus::Skipped(SkipReason::Input),
+            "should treat the non-string value as no hashed email"
+        );
+        let warnings = capture.take_warnings();
+        assert!(
+            warnings.is_empty(),
+            "should not warn without `hash`: {:?}",
+            warnings
+                .iter()
+                .map(|warning| warning.message.as_str())
+                .collect::<Vec<_>>()
         );
     }
 
