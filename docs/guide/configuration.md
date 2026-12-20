@@ -1148,11 +1148,14 @@ Pruning accompanies writes and does not add a separate cleanup write.
 Unparseable admin row bodies are omitted because their UID ownership cannot be
 checked; parse errors remain available.
 
-The `__Host-ts-eids-mirror` cookie a browser already holds records no owner, so
-after a provider is removed or renamed it can still hold that provider's UIDs
-until the reader's next page navigation that reads the identity row rebuilds
-the mirror without them. Other responses, such as `/auction`, leave it as it
-is unless consent, a vendor refusal or an opt-out expires it.
+The `__Host-ts-eids-mirror` cookie does not record UID owners. When the server
+rebuilds it on an eligible page navigation or EC consent POST, it checks each
+UID's recorded owner and that owner's vendor consent. When it cannot rebuild
+the mirror, it may leave the carried cookie unchanged. Removing or renaming a
+provider does not by itself expire that cookie. Neither does refusing consent
+to an alias owner's vendor if that vendor does not gate a source in the cookie.
+The existing consent, source and opt-out expiry checks still apply, and readers
+drop UIDs past their `exp`.
 
 A partner's generated pull-sync owner stays configured while the
 `[[ec.partners]]` entry keeps a `pull_sync_url`, even with
