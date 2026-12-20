@@ -190,7 +190,7 @@ A candidate follows the same steps with `-rc.N` in the version, no changelog cut
 
 ### Phase C: workflows (the second Trusted Server PR)
 
-It comes after EdgeZero's first release through its process, called `vA.B.C` here. Before it, a separate PR moves the eight crate pins to `tag = "vA.B.C"`, because an EdgeZero upgrade can need code changes. The same PR moves the exact `bytes`, `fastly` and `worker` pins to EdgeZero's `=` requirements at that tag, as the comment at `Cargo.toml:49-50` asks. It also corrects `docs/guide/edgezero.md:11-12`, which counts six crates and names `v1.0.0`, though the pins say `v1.0.1`.
+It comes after EdgeZero's first release through its process, called `vA.B.C` here. Before it, a separate PR moves the eight crate pins to `tag = "vA.B.C"`, because an EdgeZero upgrade can need code changes. The same PR moves the exact `bytes`, `fastly` and `worker` pins to EdgeZero's `=` requirements at that tag, as the comment at `Cargo.toml:49-50` asks. It also corrects `docs/guide/edgezero.md:11-15`, which counts six crates, names `v1.0.0` though the pins say `v1.0.1`, and calls the pinned tag the squash merge of EdgeZero's `rc/identity` branch.
 
 - **`release-prepare.yml`.** It runs on `workflow_dispatch`, with a required `bump` input of type `choice` (`patch`, `minor`, `major`) and a `prerelease` boolean that defaults to `false`. It runs under `concurrency: { group: release-prepare, cancel-in-progress: false }`, and calls `IABTechLab/edgezero/.github/actions/open-release-pr@<full SHA of vA.B.C> # vA.B.C`.
 - **`release-finish.yml`.** It runs on pushes to `main` that change `Cargo.toml`, under `concurrency: { group: release-finish, cancel-in-progress: false }`. It calls `finish-release` at the same SHA, with `create-release: ${{ vars.RELEASE_PUBLICATION_ENABLED != 'true' }}`. The existing `release.yml` keeps its name and its job, so the finishing workflow uses the name the EdgeZero spec gives it.
@@ -204,7 +204,7 @@ It comes after EdgeZero's first release through its process, called `vA.B.C` her
   They need no Node, because `cargo metadata` runs no build scripts. `actions/*` references keep the repository's major-tag convention, and the EdgeZero actions are pinned by SHA (decision 9).
 
 - **`preview-build.yml`** (decision 7). It runs on `workflow_dispatch` from any branch that contains it, and builds the four assets the release build builds, with the same build script. It saves them as workflow artifacts named `preview-<asset>`. It has no signing job and no `attestations: write` or `id-token: write` permission, and needs no App token or environment. `ts --version` on a preview binary shows the branch's `-dev` version and its source commit. It repeats the release build's `build` job without that job's `needs: checks`, rather than calling `release-build.yml`. So `release-build.yml` keeps its `workflow_dispatch` ban and nothing new runs on tags, and a test keeps the two matrices equal.
-- **`release-build.yml`, `checks` job.** Its first tag step is `verify-release-tag` at the same SHA, with `if: startsWith(github.ref, 'refs/tags/v')`, as the EdgeZero spec gives it (line 343). The `checks` job also runs on `main` pushes, which is why it needs the `if`. The three existing tag checks stay. The error message of `Refuse non-SemVer release tags` (`release-build.yml:32`) names the new pattern.
+- **`release-build.yml`, `checks` job.** Its first tag step is `verify-release-tag` at the same SHA, with `if: startsWith(github.ref, 'refs/tags/v')`, the EdgeZero spec's condition (line 343) without its `${{ }}` wrapper. The `checks` job also runs on `main` pushes, which is why it needs the `if`. The three existing tag checks stay. The error message of `Refuse non-SemVer release tags` (`release-build.yml:32`) names the new pattern.
 - **`scripts/release/publish.mjs`.**
   - `semverTag` narrows to a release or candidate tag: `^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-rc\.([1-9]\d*))?$`. A candidate is published as a prerelease, as today.
   - The notes start with the changelog text for the tag, followed by the verification template. That text is the `## [X.Y.Z]` section for a release and the `[Unreleased]` section for a candidate, the same text `finish-release` uses (EdgeZero spec line 290).
@@ -296,7 +296,7 @@ The release follows the same way, without `prerelease`. If `main` changes a work
   - The full CI gate list in `CLAUDE.md` passes.
   - `ts --version` prints `package=1.1.1-dev`.
   - The new tests show that the built `api.version` equals the Cargo version.
-  - A test service running the PR's build logs `[datadome] protection decision=allowed api_status=200`, and its ID5 fetch gets an HTTP 200 reply carrying an ID. A loaded page proves nothing, because DataDome fails open.
+  - A test service running the PR's build logs `[datadome] protection decision=allowed api_status=200`. On a second page load with the same Edge Cookie, it logs `Identity lookup: provider=id5 outcome=found kept=1`. ID5 lookups are skipped for a new EC, and a loaded page proves nothing because DataDome fails open.
 - **Phase B.** `gh api` reads show:
   - an empty `bypass_actors` on ruleset 4270201.
   - a `release` environment whose only branch policy is `main`.
@@ -334,7 +334,7 @@ The release follows the same way, without `prerelease`. If `main` changes a work
     - nothing showed that the vendors accept a version suffix.
     - the code quality rule was unrecorded.
 
-  All of these are fixed in the spec and plan: `publish()` takes an injected changelog, and Phase A adds a check on a test service with a fallback for vendor fields.
+  All of these are fixed in the spec and plan: `publish()` takes an injected changelog, and Phase A adds a check on a test service with a fallback for vendor fields. The nits are also fixed: the second `CARGO_PKG_VERSION` test, one `if` form, the scope of the `workflow_dispatch` ban, and the changelog write.
 
 - **Round 3 (Claude Code, Opus, fresh session).** Every round 2 fix and every line reference checked out against `f6dbce7`, `40713240` and the live settings.
   - **Blocking:** the publication test's changelog fixture lacked `[1.0.0]`, which the `stable` mode reads.
@@ -345,4 +345,11 @@ The release follows the same way, without `prerelease`. If `main` changes a work
     - the preview build's verification had no task.
     - `docs/guide/edgezero.md:12` names a stale tag.
 
-  All of these are fixed: the fixture covers both tags and every mode gets it, step 4 reads a fresh copy and checks both fields, the vendor check names DataDome's `decision=allowed api_status=200` log and ID5's 200 reply, and Plan Task 10 runs the preview build. The nits are also fixed: the `if` form's reason, complete tag-ruleset commands, gates after commits, and subshell `cd`. The nits are also fixed: the second `CARGO_PKG_VERSION` test, one `if` form, the scope of the `workflow_dispatch` ban, and the changelog write.
+  All of these are fixed: the fixture covers both tags and every mode gets it, step 4 reads a fresh copy and checks both fields, the vendor check names DataDome's `decision=allowed api_status=200` log and ID5's 200 reply, and Plan Task 10 runs the preview build. The nits are also fixed: the `if` form's reason, complete tag-ruleset commands, gates after commits, and subshell `cd`.
+
+- **Round 4 (Claude Code, Opus, fresh session).** Nothing blocking. Every round 3 fix checked out, and every step can be run as written.
+  - **Should-fix:**
+    - the ID5 evidence named a log that doesn't exist. It now names the identity coordinator's `outcome=found` and `outcome=http_error` lines, with a second page load, because ID5 is skipped for a new EC.
+    - `docs/guide/edgezero.md:13-15` also misdescribes the pinned tag, so the Phase C fix covers lines 11-15.
+    - the preview check hashed the artifact zip. It now hashes the downloaded wasm.
+  - **Nits:** the publisher builds its notes after the tag check, the `if` wrapper wording, the duplicated round 2 nit line, and the pin commit adding new files. All fixed.

@@ -134,10 +134,10 @@ Each PR says "Part of #1903", and none uses a closing keyword. The last step of 
       Expected: exit 0. Fix any finding in a follow-up commit.
 - [ ] **Step 8: Run the full CI gate list** in `CLAUDE.md`. This is the first `-dev` version through every gate.
       Expected: every gate passes.
-- [ ] **Step 9: Check the vendor fields on a test service.** Deploy the PR's build to a Fastly test service with ID5 and DataDome configured against their test endpoints. Load a page that triggers an ID5 fetch and a DataDome validation. DataDome fails open, so a page that loads proves nothing.
-      Expected:
-  - the service log has `[datadome] protection decision=allowed api_status=200`, not `decision=failed_open` and no 4xx `api_status`.
-  - the ID5 fetch gets an HTTP 200 reply that carries an ID, as the test service's backend request log shows.
+- [ ] **Step 9: Check the vendor fields on a test service.** Deploy the PR's build to a Fastly test service with ID5 and DataDome configured against their test endpoints. Load a page twice with the same Edge Cookie. The ID5 lookup runs after the response and is skipped for a new EC (`crates/trusted-server-core/src/ec/app/lookups.rs:387`), so only the second load calls ID5. DataDome fails open, so a page that loads proves nothing.
+      Expected, in the service log at info level:
+  - `[datadome] protection decision=allowed api_status=200` (`protection.rs:560`), not `decision=failed_open` and no 4xx `api_status`.
+  - `Identity lookup: provider=id5 outcome=found kept=1` after the second load (`crates/trusted-server-core/src/ec/coordinator/mod.rs:1629`), not `outcome=http_error status=4xx` (`:1622`).
 - [ ] **Step 10: If a vendor rejects the suffix,** send only the `X.Y.Z` part of `CARGO_PKG_VERSION` in that one field.
   - The field is `MODULE_VERSION` in `crates/trusted-server-core/src/integrations/datadome/protection.rs` or `INTEGRATION_VERSION` in `crates/trusted-server-identity-providers/src/id5.rs`.
   - Add a unit test that `1.1.1-dev` and `1.2.0-rc.1` give `1.1.1` and `1.2.0`.
@@ -185,13 +185,13 @@ This is PR B. It starts once EdgeZero has tagged `vA.B.C`, its first release thr
   - `Cargo.toml:63-70`, all eight `edgezero-*` dependencies.
   - `Cargo.toml:51`, `:75` and `:136`, the exact `bytes`, `fastly` and `worker` pins.
   - `Cargo.lock`.
-  - `docs/guide/edgezero.md:11-12`, where "all six EdgeZero crates" becomes "all eight", and the tag and SHA (`v1.0.0`, `cfcbfd2f…`, already stale against the `v1.0.1` pins) become `vA.B.C` and its commit.
+  - `docs/guide/edgezero.md:11-15`. "all six EdgeZero crates" becomes "all eight". The tag and SHA (`v1.0.0`, `cfcbfd2f…`, already stale against the `v1.0.1` pins) become `vA.B.C` and its commit. The sentence that calls the pinned tag the squash merge of EdgeZero's `rc/identity` branch (pull request 495) goes, or becomes a plain description of `vA.B.C`.
   - any code the upgrade needs.
 
 - [ ] **Step 1: Change every `tag = "v1.0.1"` to `tag = "vA.B.C"`.** Set `bytes`, `fastly` and `worker` to the `=` requirements EdgeZero's `Cargo.toml` declares at `vA.B.C`, as the comment at `Cargo.toml:49-50` asks. Then run `cargo update --workspace`.
-- [ ] **Step 2: Fix `docs/guide/edgezero.md:11-12`,** and fix whatever the upgrade breaks, following the `vA.B.C` changelog in EdgeZero.
-- [ ] **Step 3: Commit.**
-      `git commit -am "Move the EdgeZero pins to vA.B.C"`
+- [ ] **Step 2: Fix `docs/guide/edgezero.md:11-15`,** and fix whatever the upgrade breaks, following the `vA.B.C` changelog in EdgeZero.
+- [ ] **Step 3: Commit,** adding new files the upgrade created as well as changed ones.
+      `git add -A Cargo.toml Cargo.lock crates docs && git commit -m "Move the EdgeZero pins to vA.B.C"`
 - [ ] **Step 4: Run the full CI gate list** in `CLAUDE.md`, after the commit, so the domain lint sees the changed lines. Expected: every gate passes.
 
 ### Task 6: Publisher tag pattern and changelog notes
@@ -211,7 +211,7 @@ This is PR B. It starts once EdgeZero has tagged `vA.B.C`, its first release thr
   - `releaseNotes(repo: string, tag: string, changelog: string): string` returns `changelogSection(...)`, a blank line, then the filled template.
   - `publish()` gains a `changelog` option, the changelog text, next to its other injected dependencies (`publish.mjs:54-63`). Tests pass a fixture.
     - The entry point (`publish({ env: process.env })`) passes `changelog: fs.readFileSync(new URL('../../CHANGELOG.md', import.meta.url), 'utf8')`, the file in the publisher checkout.
-    - `publish()` computes the notes before it lists releases, so a missing section creates nothing.
+    - `publish()` computes the notes right after its tag check (`publish.mjs:70-72`) and before it lists releases. A malformed tag still fails on the tag, and a missing section creates nothing.
 
 - [ ] **Step 1: Write the failing tests** in `phase1.test.mjs`.
   - Add `release notes start with the tag's changelog section`. The fixture is `## [Unreleased]\n\n- Unreleased entry\n\n## [1.2.3] - 2026-12-19\n\n- Released entry\n\n## [1.2.2] - 2026-12-01\n\n- Old entry\n`.
@@ -220,7 +220,7 @@ This is PR B. It starts once EdgeZero has tagged `vA.B.C`, its first release thr
     - For `v9.9.9`, `releaseNotes` throws `/no \[9\.9\.9\] section/`.
   - In `release notes link to the guide at the tag and carry no commands`, pass the fixture as the third argument.
   - In `build checks refuse a tag the publisher would reject`, add `['v1.2.3-beta.1', 1]`, `['v1.2.3-rc.0', 1]` and `['v01.2.3', 1]`.
-  - In the publication test, define `publicationChangelog = '## [Unreleased]\n\n- Unreleased entry\n\n## [1.0.0] - 2026-12-19\n\n- Released entry\n'`. It covers both tags the modes use: the candidate `v0.0.1-rc.1` reads `[Unreleased]`, and `stable`'s `v1.0.0` reads `[1.0.0]`.
+  - In the publication test, define `publicationChangelog = '## [Unreleased]\n\n- Unreleased entry\n\n## [1.0.0] - 2026-12-19\n\n- Released entry\n'`. It covers both valid tags the modes use: the candidate `v0.0.1-rc.1` reads `[Unreleased]`, and `stable`'s `v1.0.0` reads `[1.0.0]`. The modes with malformed tags (`v1.0.0+build-1`, `v01.0.0`, `v1.0`) fail at the tag check before any notes are built.
     - Every `publish()` call passes it as `changelog`, the failure modes included, so no mode fails on a missing changelog before reaching the failure it tests. The expected body comes from `releaseNotes('example/project', tag, publicationChangelog)`.
     - add `missing-changelog-section`, the one mode that passes `changelog: '# Changelog\n'` instead. It expects rejection matching `/no \[/`, with no release-list or create request.
     - change the `v0.0.0-example` fixture tag to `v0.0.1-rc.1`.
@@ -365,7 +365,7 @@ This task runs on `IABTechLab/trusted-server` after PR C merges and Task 4 step 
       Expected:
   - `gh run view <run id> --json jobs` shows four successful build jobs.
   - `gh api repos/IABTechLab/trusted-server/actions/runs/<run id>/artifacts --jq '[.artifacts[].name]'` lists exactly the four `preview-<asset>` names.
-  - `gh api "repos/IABTechLab/trusted-server/attestations/sha256:<digest of one artifact>"` finds no attestation.
+  - `gh run download <run id> -n preview-trusted-server-fastly.wasm -D preview`, then `gh api "repos/IABTechLab/trusted-server/attestations/sha256:$(sha256sum preview/trusted-server-fastly.wasm | cut -d' ' -f1)"` finds no attestation. Use the digest of the downloaded wasm, not the artifact zip's `digest`, which nothing ever attests.
 
   Delete the branch afterwards.
 
