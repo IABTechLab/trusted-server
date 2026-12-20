@@ -1064,6 +1064,8 @@ pub fn reject_enabled_providers(ec: &Ec, adapter: &str) -> Result<(), Report<Tru
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Deserialize;
+    use serde_json::json;
 
     #[test]
     fn a_plain_email_is_trimmed_lowercased_and_hashed() {
@@ -1095,8 +1097,6 @@ mod tests {
             );
         }
     }
-    use serde::Deserialize;
-    use serde_json::json;
 
     #[test]
     fn hashed_email_path_reads_keys_quoted_keys_and_indexes() {
