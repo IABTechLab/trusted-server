@@ -18,7 +18,7 @@
 - **PR C:** Tasks 6 to 9, after PR B.
 - **The first release:** Task 10, after PR C.
 
-Each PR says "Part of #ISSUE", and none uses a closing keyword. The last step of Task 10 closes the issue.
+Each PR says "Part of #1903", and none uses a closing keyword. The last step of Task 10 closes #1903.
 
 ## Global Constraints
 
