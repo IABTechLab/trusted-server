@@ -1165,6 +1165,15 @@ expiry expires at its row's creation time plus that lifetime; reading the row
 again never extends it. A legacy pulled UID refiled between SharedID aliases
 uses the lifetime of the partner that pulled it.
 
+The first deploy of a build with this bound expires every such UID at once in
+rows created longer ago than their source's lifetime: in practice, pulled UIDs
+in rows more than a year old, or older than a shorter `uid_lifetime_days`. Each
+of those sources is due again on that EC's next eligible navigation, so
+returning readers bring a rise in pull-sync calls and provider lookups for them
+after the deploy. `rate_limit_per_hour` and `pull_sync_rate_limit` count per EC
+hash, and only Fastly enforces them, so they do not bound the total. Tell the
+affected partners before deploying.
+
 Identity providers run through the shared application on Fastly and Axum.
 `ts config validate`, `push` and `diff` build every enabled provider and reject
 one whose `kind` or `settings` is invalid. `ts config validate` is
