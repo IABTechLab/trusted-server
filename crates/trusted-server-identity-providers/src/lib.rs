@@ -1084,6 +1084,18 @@ mod tests {
                 provider.id
             );
         }
+        // Pin the stored spelling, so a shared change to how both sides build
+        // the owner ID cannot strand owners that rows already hold.
+        assert_eq!(
+            providers[0].id, "pull-sync:Partner.Example.COM",
+            "should keep the configured spelling in the generated owner ID"
+        );
+        let normalized =
+            SourceDomain::try_from("partner.example.com").expect("should parse source");
+        assert!(
+            serves_owned_uid(&registry, "pull-sync:Partner.Example.COM", &normalized),
+            "should serve a stored mixed-case owner under the normalized source"
+        );
         let other = SourceDomain::try_from("partner.example.com").expect("should parse source");
         assert!(
             !serves_owned_uid(
