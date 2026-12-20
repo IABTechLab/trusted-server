@@ -322,11 +322,14 @@ impl KvPartnerId {
     }
 
     /// Whether the primary UID matches the submitted value and is still live.
-    /// A provider record whose expiry cannot be checked is not a live match.
+    ///
+    /// Without a clock, a provider record holding the value counts as a
+    /// match. Replacing it would leave an ownerless single UID with no
+    /// expiry, which escapes the owner and lifetime policy.
     pub(crate) fn matches_live_uid(&self, value: &str, now: Option<UnixSeconds>) -> bool {
         self.uid == value
             && (self.eids.is_empty()
-                || now.is_some_and(|now| {
+                || now.is_none_or(|now| {
                     self.eids
                         .iter()
                         .flat_map(KvEid::uids)
@@ -2186,5 +2189,32 @@ mod tests {
             !uid.refresh_due(UnixSeconds::new(5000)),
             "should stop refreshing once the UID expires"
         );
+    }
+
+    #[test]
+    fn matching_provider_record_is_kept_without_a_clock() {
+        // Arrange
+        let record: KvPartnerId = serde_json::from_value(json!({
+            "uid": "matching-uid",
+            "eids": [{"uids": [{
+                "id": "matching-uid", "atype": 1, "owner": "example-provider", "exp": 2000
+            }]}]
+        }))
+        .expect("should decode provider record");
+
+        // Act
+        let without_clock = record.matches_live_uid("matching-uid", None);
+        let while_live = record.matches_live_uid("matching-uid", Some(UnixSeconds::new(1999)));
+        let once_expired = record.matches_live_uid("matching-uid", Some(UnixSeconds::new(2000)));
+        let other_value = record.matches_live_uid("other-uid", None);
+
+        // Assert
+        assert!(
+            without_clock,
+            "should keep the owned record when expiry cannot be checked"
+        );
+        assert!(while_live, "should match a live UID");
+        assert!(!once_expired, "should replace an expired matching UID");
+        assert!(!other_value, "should not match a different value");
     }
 }

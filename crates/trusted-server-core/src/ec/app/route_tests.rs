@@ -314,8 +314,11 @@ async fn ec_route_refused_client_with_existing_identity_never_calls_page_provide
             .expect("should inspect returning row")
             .expect("should retain existing identity")
             .0;
-        // A lookup that finds nothing records only its retry deadline.
-        stored.retry_after.clear();
+        // A lookup that finds nothing records only its retry deadline, and a
+        // refused client records none.
+        if allowed {
+            stored.retry_after.clear();
+        }
         assert_eq!(
             stored, row,
             "should preserve the seeded identity when the provider returns no data"

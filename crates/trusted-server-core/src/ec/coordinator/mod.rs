@@ -2258,6 +2258,8 @@ mod tests {
             "should call the provider again at expiry"
         );
         assert_eq!(client.requests().len(), 2, "should call again after expiry");
+        // Plan a second before the deadline, so pruning cannot drop it and
+        // only the success can clear it.
         let Some(RowChange::Update { entry, .. }) = plan_write(&WritePlanInput {
             ec_id: EC_ID,
             snapshot: &snapshot,
@@ -2265,7 +2267,7 @@ mod tests {
             browser_ingest: &[],
             lookups: &found,
             registry: &partners(),
-            now: UnixSeconds::new(1000 + seconds),
+            now: UnixSeconds::new(1000 + seconds - 1),
         }) else {
             panic!("should plan the successful update")
         };
@@ -5714,7 +5716,10 @@ mod tests {
                 1,
                 "should retry at the exact deadline"
             );
-            let Some(RowChange::Update { entry, .. }) = planned_change_at(&snapshot, &results, now)
+            // Plan a second before the deadline, so pruning cannot drop it
+            // and only the success can clear it.
+            let Some(RowChange::Update { entry, .. }) =
+                planned_change_at(&snapshot, &results, UnixSeconds::new(deadline - 1))
             else {
                 panic!("should save the successful lookup");
             };
