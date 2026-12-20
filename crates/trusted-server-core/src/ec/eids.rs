@@ -675,11 +675,17 @@ mod tests {
             let served = entry
                 .live_eids(&registry, &consent, UnixSeconds::new(1001))
                 .count();
+            let uid = &entry.ids["ids.example.com"].eids()[0].uids()[0];
+            let owner_allowed = registry.uid_allowed("ids.example.com", uid, &consent);
 
             // Assert
             assert_eq!(
                 served, 0,
                 "should retain all applicable vendor gates in either config order"
+            );
+            assert!(
+                !owner_allowed,
+                "should keep every instance's vendor gate on the owner in either config order"
             );
         }
     }
