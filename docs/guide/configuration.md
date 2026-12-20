@@ -1218,10 +1218,12 @@ recovery from transient failures; an hour reduces repeated anonymous misses,
 at the cost of delaying discovery of a newly available ID. These intervals
 apply to both page and after-response collection. The lookup outcome itself
 does not clear stored IDs. Retry memory never takes room from an ID under the
-row-size cap. IDs are sized without it, including by pull sync and batch sync,
-and it is kept only as far as it still fits beside them, so a full row may not
-retain backoff. A row already over the cap is never rewritten for retry memory
-alone, and a change the cap rejects never writes just to remove backoff.
+row-size cap. IDs are sized without it, including by pull sync and batch sync.
+Page-load and after-response writes keep it only as far as it still fits beside
+them, and a batch-sync write whose ID fits only without it drops all of it, so
+a full row may not retain backoff. A row already over the cap is never
+rewritten for retry memory alone, and a change the cap rejects never writes
+just to remove backoff.
 Recording a miss or failure writes the EC row, so an EC for which a provider
 finds no ID causes a row write about once an hour for that provider, or every
 five minutes while the vendor is failing. Existing expiry pruning still
@@ -1353,7 +1355,13 @@ eligible HTML document navigation or admitted EC POST. Navigation eligibility is
 own write must have succeeded (or had nothing to change), the row must be live,
 and the EC must not have been minted on this request. A row recovered from an
 orphaned cookie gets a newly minted EC, so its lookups wait for a later request.
-Redirect statuses 301, 302, 303, 307 and 308 do not authorize follow-up writes. Non-HTML responses other than cached-document `304` also lose the navigation permit; HTML error documents retain it. Results reach the row in a conditional follow-up
+Redirect statuses 301, 302, 303, 307 and 308 do not authorize follow-up writes. Non-HTML responses other than cached-document `304` also lose the navigation permit; HTML error documents retain it. The plain-text `5xx` that Trusted Server
+generates itself, such as the `502` returned when the publisher origin is
+unreachable, is not an HTML document, so no page rendered and no after-response
+lookup is sent to a provider behind it. Page-phase lookups run beside the
+origin fetch, so they are sent before Trusted Server learns that the origin is
+unreachable. An HTML `5xx` page that the origin sends is an HTML error
+document, so after-response lookups still run behind it. Results reach the row in a conditional follow-up
 write. Providers run on Fastly and Axum; Axum registers this work with EdgeZero's
 bounded, shutdown-drained after-response API.
 
