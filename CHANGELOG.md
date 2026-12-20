@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add `[ec.hashed_email.query]` and `[ec.hashed_email].hash` for publisher status endpoints that take the session token in the query string or return only the plain email (#1797). `query` appends parameters to the endpoint, each a fixed value or `{ cookie = "name" }` for the visitor's unquoted cookie value, form-encoded; without that cookie no call is made, and Trusted Server never logs the status call's URL. `hash = "sha256"` treats the value at each provider's `path` as a plain email and sends the lowercase hex SHA-256 of the trimmed, lowercased email; a value that is not an email is refused with a warning that names the provider, never the value. Leaving both unset keeps the current behavior. Upgrading: binaries that predate these keys reject a config that sets them, so deploy the binary first, then push the config. Rollback: remove the keys, push the config, then roll back. See [Provider kinds](docs/guide/configuration.md#provider-kinds).
+
 ### Changed
 
 - **Breaking (bidder-visible):** After upgrade, publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the Edge Cookie from OpenRTB `user.id` by default (#1790). Set `send_to_bidders = true` under `[ec]` to restore forwarding subject to the existing consent and EC record checks. Deploy supporting runtimes before publishing the opt-in. See [Sending the EC to bidders](docs/guide/configuration.md#sending-the-ec-to-bidders) for rollout and rollback.
