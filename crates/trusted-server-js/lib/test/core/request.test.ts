@@ -58,6 +58,7 @@ describe('request.requestAds', () => {
     const iframe = document.querySelector('#slot1 iframe') as HTMLIFrameElement | null;
     expect(iframe).toBeTruthy();
     expect(iframe!.srcdoc).toContain(creativeHtml);
+    expect(iframe!.srcdoc).not.toContain('tsjs-creative_load');
     const creative = new DOMParser().parseFromString(iframe!.srcdoc, 'text/html');
     expect(creative.body.textContent).toContain('Test Creative');
     expect(creative.querySelector('img')?.getAttribute('src')).toBe('/first-party/proxy?tsurl=...');
@@ -108,22 +109,18 @@ describe('request.requestAds', () => {
       return document.querySelector<HTMLIFrameElement>('#slot1 iframe')!;
     }
     const notices = () => fetch.mock.calls.map(([url]) => url).filter((url) => url !== '/auction');
-    // Execute the actual srcdoc bootstrap: jsdom doesn't load iframe.srcdoc.
+    // jsdom doesn't execute srcdoc. Chromium exercises the external reporter;
+    // here deliver its message from the actual frame, including after removal.
     function loadDocument(iframe: HTMLIFrameElement) {
       const source = iframe.contentWindow;
       const script = new DOMParser()
         .parseFromString(iframe.srcdoc, 'text/html')
         .querySelector('head script')!;
-      const child = Object.assign(new EventTarget(), {
-        parent: {
-          postMessage(data: string, target: string) {
-            expect(target).toBe(location.origin);
-            window.dispatchEvent(new MessageEvent('message', { source, data }));
-          },
-        },
-      });
-      new Function('window', script.textContent!)(child);
-      return () => child.dispatchEvent(new Event('load'));
+      expect(script.getAttribute('src')).toBe(
+        `${location.origin}/static/tsjs=tsjs-creative_load.min.js`
+      );
+      const data = script.getAttribute('data-report');
+      return () => window.dispatchEvent(new MessageEvent('message', { source, data }));
     }
     const stale = loadDocument(await requestFrame());
     const current = await requestFrame();

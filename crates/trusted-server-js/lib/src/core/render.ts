@@ -278,8 +278,15 @@ export function loadAdIframe(
 
 // Build a complete HTML document for a creative fragment, suitable for iframe.srcdoc.
 export function buildCreativeDocument(creativeHtml: string, reportLoad = false): string {
+  const origin = trustedCreativeOrigin();
+  // A srcdoc inherits the publisher's CSP. For bids with notices, use a
+  // parser-blocking first-party script to stamp the origin and observe load
+  // before any bidder markup runs. Other bids need no additional request.
+  const bootstrap =
+    reportLoad && origin
+      ? `<script src="${origin}/static/tsjs=tsjs-creative_load.min.js" data-report="${CREATIVE_LOADED}"></script>`
+      : `<script>Object.defineProperty(window, '__tsCreativeOrigin', { value: '${origin}' });</script>`;
   return IFRAME_TEMPLATE.replace('%NORMALIZE_CSS%', () => NORMALIZE_CSS)
-    .replace('%LOAD_MESSAGE%', () => (reportLoad ? CREATIVE_LOADED : ''))
-    .replace('%TRUSTED_ORIGIN%', () => trustedCreativeOrigin())
+    .replace('%BOOTSTRAP%', () => bootstrap)
     .replace('%CREATIVE_HTML%', () => creativeHtml);
 }

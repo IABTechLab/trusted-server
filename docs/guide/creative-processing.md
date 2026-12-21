@@ -1110,6 +1110,13 @@ Content-Security-Policy:
   frame-src 'self' /first-party/proxy;
 ```
 
+For direct `requestAds` banners with notices, `script-src 'self'` permits the
+first-party load reporter at `/static/tsjs=tsjs-creative_load.min.js`.
+The parent page sends the notices. With the policy above, `connect-src`
+falls back to `default-src 'self'`, so cross-origin win and billing URLs
+are blocked. If you use those notices, include their intended origins along
+with `'self'` in the page's `connect-src`.
+
 ### Injection Prevention
 
 **Automatic Protection**:

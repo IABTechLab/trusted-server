@@ -644,15 +644,23 @@ processing is disabled. APS tracking stays with its renderer.
 For these banners, TSJS waits for render success before reporting a win and
 uses that same signal for billing unless the publisher defers it:
 
-- Direct `requestAds`: the sandboxed creative document reports its own load
-  while still attached to its slot. The parent iframe's load event alone
-  can also fire on failure. If the embedded script cannot run, TSJS sends
-  neither notice.
+- Direct `requestAds`: a first-party external script reports the sandboxed
+  document's load while its frame is still in the slot. This works under
+  `script-src 'self'` even when creative rewriting is off. If the reporter
+  cannot load, TSJS sends neither notice: a parent iframe load alone can also
+  fire on failure. The publisher's [CSP](/guide/creative-processing#content-security-policy)
+  must also permit the notice destinations.
 - Prebid: the Trusted Server adapter receives `onAdRenderSucceeded`, not just
   `bidWon`, which can occur even on render failure. With
   [deferred billing](https://docs.prebid.org/dev-docs/bidder-adaptor.html#registering-on-bid-billable),
   Prebid holds the creative until `pbjs.triggerBilling()`. The trigger alone
   sends neither notice; rendering must still succeed.
+- **Publisher-defined Prebid renderers** must call `bid.tsjsRenderComplete?.()`
+  on the bid passed to their `render` function after successfully inserting the
+  banner, never on failure. Prebid reports success when it invokes a custom
+  renderer, without waiting for asynchronous work. TSJS requires both signals
+  in either order. Returning a promise or omitting the callback does not
+  confirm rendering.
 
 TSJS queues each supplied HTTP(S) notice once per rendered bid. Repeated
 callbacks do not resend it, and a refresh can reuse the same slot and URLs.

@@ -1051,6 +1051,7 @@ pub fn sanitize_creative_html(markup: &str) -> String {
 }
 
 /// Prepare a winning `/auction` banner with its exact clearing CPM.
+#[must_use]
 pub(crate) fn process_priced_auction_creative(
     settings: &Settings,
     raw: &str,
