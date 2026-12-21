@@ -95,6 +95,9 @@ proxy_secret = "publisher_proxy_secret"
 # max_age_days = 365
 # Same-value renewal on each eligible visit (DEC-13), off by default.
 # sliding_refresh = false
+# Send an eligible EC to bidders as OpenRTB user.id, off by default.
+# Consent and EC record checks still apply when enabled.
+# send_to_bidders = false
 # Secret Store key for the secret used to derive EC identifiers.
 passphrase = "ec_passphrase"
 # Max partners pulled per navigation (0 = no limit).
@@ -151,6 +154,11 @@ store = "trusted_server_kv"
 # a sharedid source or a pull-sync partner uses 365 days and any other source
 # follows its provider, up to 30 days.
 # uid_lifetime_days = 365
+# The partner's IAB Global Vendor List ID. Wherever TCF applies, a reader who
+# refuses this vendor withholds the partner: no pull sync, no EC from identify,
+# no batch-sync writes and none of its UIDs in user.eids or the mirror.
+# `ts config validate` warns about a partner that sets none.
+# tcf_vendor_id = 1234
 # Only for inbound identify or batch-sync API access:
 # api_token = "partner_api_token"
 # Required when pull sync is enabled:

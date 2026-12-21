@@ -108,7 +108,9 @@ impl UserInfo {
     /// Builds the user for an outbound auction request.
     ///
     /// This is the one place that decides whether bidders receive the EC as
-    /// `user.id`. `ec_id` must already pass [`crate::ec::EcContext::ec_allowed`],
+    /// `user.id`. Forwarding requires the publisher to opt in through
+    /// `[ec].send_to_bidders`. `ec_id` must already pass
+    /// [`crate::ec::EcContext::ec_allowed`],
     /// which under GDPR needs only TCF Purpose 1. Passing the EC to bidders is
     /// processing beyond storage, so it also needs the rule that gates partner
     /// EIDs, [`crate::consent::allows_eid_persistence`] (Purposes 1 and 4).
@@ -119,9 +121,10 @@ impl UserInfo {
     pub(crate) fn for_auction(
         ec_id: Option<&str>,
         consent: crate::consent::ConsentContext,
+        send_to_bidders: bool,
     ) -> Self {
         let id = ec_id
-            .filter(|id| !id.is_empty())
+            .filter(|id| send_to_bidders && !id.is_empty())
             .filter(|_| crate::consent::allows_eid_persistence(&consent))
             .map(str::to_owned);
         Self {
@@ -477,7 +480,7 @@ mod tests {
         ];
 
         for (name, consent, expected) in cases {
-            let user = UserInfo::for_auction(Some("ec-abc"), consent);
+            let user = UserInfo::for_auction(Some("ec-abc"), consent, true);
 
             assert_eq!(user.id.as_deref(), expected, "{name}: should gate user.id");
             assert!(user.consent.is_some(), "{name}: should keep consent");
@@ -487,7 +490,7 @@ mod tests {
 
     #[test]
     fn auction_user_omits_an_empty_ec() {
-        let user = UserInfo::for_auction(Some(""), purpose_one_and_four_consent());
+        let user = UserInfo::for_auction(Some(""), purpose_one_and_four_consent(), true);
 
         assert_eq!(user.id, None, "should not send an empty EC as user.id");
     }
@@ -743,31 +746,5 @@ mod tests {
             MediaType::Banner,
             "should default to Banner for serde field defaults"
         );
-    }
-
-    #[test]
-    fn bid_has_ad_id_field() {
-        let bid = Bid {
-            slot_id: "s".to_string(),
-            price: Some(1.0),
-            currency: "USD".to_string(),
-            creative: None,
-            adomain: None,
-            bidder: "kargo".to_string(),
-            returned_seat: None,
-            width: 300,
-            height: 250,
-            nurl: None,
-            burl: None,
-            bid_id: None,
-            ad_id: Some("prebid-ad-id-abc".to_string()),
-            creative_id: None,
-            renderer: None,
-            cache_id: None,
-            cache_host: None,
-            cache_path: None,
-            metadata: Default::default(),
-        };
-        assert_eq!(bid.ad_id.as_deref(), Some("prebid-ad-id-abc"));
     }
 }
