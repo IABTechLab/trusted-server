@@ -3522,8 +3522,8 @@ policy later carries `Set-Cookie`, cookie privacy finalization replaces it with
 A reader whose `Sec-GPC: 1` was honored is the exception, prefetches included.
 Their HTML carries that reader's decision, so it is served
 `Cache-Control: private, no-store` without origin validators or CDN-specific
-cache headers. Their document requests reach the origin without validators or
-range. See
+cache headers. Their `GET` document requests reach the origin without
+validators. See
 [Showing that GPC was honored](/guide/gdpr-compliance#showing-that-gpc-was-honored).
 
 ```toml

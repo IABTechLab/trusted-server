@@ -172,16 +172,21 @@ Inline documents set the value at the start of `<head>`. A document served
 from a shared template receives it just before `</body>`, so read it after
 `DOMContentLoaded`. A document carrying the value is served
 `Cache-Control: private, no-store`, so a shared cache cannot replay one
-reader's decision to another. A document request from a reader whose signal
-was honored is sent to the origin without its `If-None-Match`,
-`If-Modified-Since` and `Range` headers. The origin then returns a full
-document that carries the value, rather than a `304` that would make the
-browser reuse a copy stored before the signal was honored.
+reader's decision to another. A `GET` document request from a reader whose
+signal was honored is sent to the origin without its `If-None-Match` and
+`If-Modified-Since` headers. The origin then returns a full document that
+carries the value, rather than a `304` that would make the browser reuse a copy
+stored before the signal was honored. The request keeps any `Range` header,
+and other methods keep their preconditions. A non-HTML document, such as a PDF
+opened in a tab, cannot be told apart before the origin answers, so its
+revalidation also returns the full file rather than a `304`.
 
 Responses Trusted Server does not rewrite carry no value. These include
-non-HTML responses, `HEAD`, `204`/`205`, a `304` or range response to a request
-that is not a document request, unsupported content encodings and HTML without
-a `<head>` element. Non-HTML responses keep the origin's caching policy, so an
+non-HTML responses, `HEAD`, `204`/`205`, range responses, a `304` to a request
+that is not a `GET` document request, unsupported content encodings and an
+inline document without a `<head>` element. A document served from a shared
+template needs no `<head>`: it receives the value before `</body>`, or at the
+end of the document when there is no `</body>`. Non-HTML responses keep the origin's caching policy, so an
 image's `304` stays cacheable for a reader whose signal was honored.
 
 The value is an inline script without a nonce, like Trusted Server's other

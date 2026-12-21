@@ -2880,10 +2880,15 @@ fn is_html_document_request(req: &Request<EdgeBody>) -> bool {
 
 /// Removes request headers that can produce a bodyless or partial origin response.
 fn strip_conditional_and_range_headers(req: &mut Request<EdgeBody>) {
-    req.headers_mut().remove(header::IF_NONE_MATCH);
-    req.headers_mut().remove(header::IF_MODIFIED_SINCE);
+    strip_cache_validators(req);
     req.headers_mut().remove(header::RANGE);
     req.headers_mut().remove(header::IF_RANGE);
+}
+
+/// Removes the request validators that can produce a bodyless `304` origin response.
+fn strip_cache_validators(req: &mut Request<EdgeBody>) {
+    req.headers_mut().remove(header::IF_NONE_MATCH);
+    req.headers_mut().remove(header::IF_MODIFIED_SINCE);
 }
 
 /// Returns `true` when a buffered publisher response should carry a body and a
@@ -4843,7 +4848,11 @@ pub async fn handle_publisher_request(
     // An honored reader's document carries the decision only when the transform runs.
     // A 304 would reuse a copy the browser stored before the signal was honored, and
     // the copies it stores afterwards are `no-store`, so the full fetch costs little.
-    let gpc_honored_requires_full_body = gpc_honored && is_html_document_request(&req);
+    // Only a `GET` revalidates a stored copy; a write keeps its preconditions. The
+    // range stays too: a 206 is never rewritten, so dropping it would only turn a
+    // partial download, such as a PDF opened in a tab, into a full one.
+    let gpc_honored_requires_full_body =
+        gpc_honored && req.method() == Method::GET && is_html_document_request(&req);
     // The reader's own request semantics, read before any stripping. A reader who asked
     // for a range or a conditional response must not be handed a full document
     // synthesized from a template shared with other readers, whatever the origin is then
@@ -4861,7 +4870,6 @@ pub async fn handle_publisher_request(
     if should_run_ad_stack
         || datadome_suppression_requires_full_body
         || diagnostics_requires_full_body
-        || gpc_honored_requires_full_body
         || (async_html_finish_present
             && req.method() == Method::GET
             && is_html_document_request(&req))
@@ -4870,6 +4878,8 @@ pub async fn handle_publisher_request(
         // receive a cached 304 or partial 206. Non-document subresources contain
         // no executable injected tag, so retain their validators and ranges.
         strip_conditional_and_range_headers(&mut req);
+    } else if gpc_honored_requires_full_body {
+        strip_cache_validators(&mut req);
     }
 
     // Computed *after* the strip above, deliberately. These conditions ask whether the
@@ -12835,7 +12845,7 @@ mod tests {
                         .header("sec-fetch-dest", "document")
                         .header("sec-fetch-mode", "navigate")
                         .header(header::IF_NONE_MATCH, "\"page-v1\"")
-                        .header(header::RANGE, "bytes=0-99")
+                        .header(header::IF_MODIFIED_SINCE, "Tue, 01 Dec 2026 00:00:00 GMT")
                         .body(EdgeBody::empty())
                         .expect("should build a conditional navigation");
                     let (_, html) = run_gpc_reader(
@@ -12850,7 +12860,7 @@ mod tests {
                     let origin_request = origin_requests
                         .first()
                         .expect("should ask the origin for the document");
-                    for name in [header::IF_NONE_MATCH, header::RANGE] {
+                    for name in [header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE] {
                         assert_eq!(
                             origin_request.headers.contains_key(&name),
                             !gpc,
@@ -12863,6 +12873,113 @@ mod tests {
                         usize::from(gpc),
                         "should deliver the decision in the full document ({mode}, gpc={gpc}): \
                          {html}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_document_write_keeps_its_precondition() {
+            for mode in ["inline", "esi"] {
+                let settings = Arc::new(settings_with_mode(mode));
+                for gpc in [false, true] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    stub.queue_origin(
+                        412,
+                        Vec::new(),
+                        vec![("content-type", "text/html; charset=utf-8")],
+                    );
+                    // A form-style write is a document navigation too. Its
+                    // `If-None-Match: *` asks the origin to refuse an overwrite.
+                    let request = HttpRequest::builder()
+                        .method(Method::POST)
+                        .uri("https://ts.example.com/about")
+                        .header(header::HOST, "ts.example.com")
+                        .header("sec-fetch-dest", "document")
+                        .header("sec-fetch-mode", "navigate")
+                        .header(header::IF_NONE_MATCH, "*")
+                        .body(EdgeBody::from(b"field=example".to_vec()))
+                        .expect("should build a conditional document write");
+                    let (response, _) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        request,
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                        Finalizer::Buffered,
+                    )
+                    .await;
+                    let origin_requests = stub.origin_requests();
+                    let origin_request = origin_requests
+                        .first()
+                        .expect("should send the write to the origin");
+                    assert_eq!(
+                        origin_request
+                            .headers
+                            .get(header::IF_NONE_MATCH)
+                            .and_then(|value| value.to_str().ok()),
+                        Some("*"),
+                        "should keep the write's precondition ({mode}, gpc={gpc})"
+                    );
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::PRECONDITION_FAILED,
+                        "should relay the origin's precondition failure ({mode}, gpc={gpc})"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_range_navigation_keeps_its_range() {
+            for mode in ["inline", "esi"] {
+                let settings = Arc::new(settings_with_mode(mode));
+                for gpc in [false, true] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    stub.queue_origin(
+                        206,
+                        b"%PDF-example".to_vec(),
+                        vec![
+                            ("content-type", "application/pdf"),
+                            ("content-range", "bytes 0-11/4096"),
+                            ("etag", "\"report-v1\""),
+                        ],
+                    );
+                    // A PDF opened in a tab is a document navigation, and its
+                    // content type is unknown until the origin answers.
+                    let request = HttpRequest::builder()
+                        .method(Method::GET)
+                        .uri("https://ts.example.com/report.pdf")
+                        .header(header::HOST, "ts.example.com")
+                        .header("sec-fetch-dest", "document")
+                        .header("sec-fetch-mode", "navigate")
+                        .header(header::RANGE, "bytes=0-11")
+                        .header(header::IF_RANGE, "\"report-v1\"")
+                        .body(EdgeBody::empty())
+                        .expect("should build a range navigation");
+                    let (response, _) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        request,
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                        Finalizer::Buffered,
+                    )
+                    .await;
+                    let origin_requests = stub.origin_requests();
+                    let origin_request = origin_requests
+                        .first()
+                        .expect("should ask the origin for the range");
+                    for name in [header::RANGE, header::IF_RANGE] {
+                        assert!(
+                            origin_request.headers.contains_key(&name),
+                            "should forward {name} to the origin ({mode}, gpc={gpc})"
+                        );
+                    }
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::PARTIAL_CONTENT,
+                        "should relay the origin's partial response ({mode}, gpc={gpc})"
                     );
                 }
             }

@@ -85,7 +85,7 @@ follows:
 | Shared template, cache miss (store, then assemble)        | Per-reader seam before `</body>`                  |
 | Shared template, cache hit (both finalizers)              | Per-reader seam before `</body>`                  |
 | Shared-authorized miss bypassed after the transform       | Per-reader seam payload that replaces the marker  |
-| Conditional or range document request                     | Validators and range dropped; full document       |
+| Conditional `GET` document request                        | Validators dropped; full document                 |
 | Range-associated bypass, non-HTML, pass-through responses | Not rewritten; no value                           |
 | HTML `HEAD` response                                      | No document; the privacy stamp also applies       |
 | Non-HTML response, such as an image's `304`               | No value; the origin's caching policy is kept     |
@@ -119,11 +119,18 @@ request the reader makes, but only HTML can carry the value, so the reader's
 other responses, such as an image's `304`, keep the origin's policy and
 validators.
 
-A document request from an honored reader is sent to the origin without its
-validators and range, as the ad stack's requests are. The browser may hold a
+A `GET` document request from an honored reader is sent to the origin without
+its validators. The browser may hold a
 public copy it stored before the signal was honored, and a `304` would make it
 reuse that copy, which has no value. Honored documents are `no-store`, so the
-browser stores no later copy, and the full fetch costs little.
+browser stores no later copy, and the full fetch costs little. Unlike the ad
+stack, this keeps `Range` and `If-Range`: a range response is never rewritten,
+so dropping them would only turn a partial download into a full one. Other
+methods keep their preconditions, so a conditional write still fails with
+`412`. A non-HTML document navigation, such as a PDF, is indistinguishable
+before the origin answers, so its revalidation also returns the full file.
+Recovering its `304` would need a second origin request after the first
+response revealed the content type.
 
 Residual: a downstream shared cache in front of Trusted Server could still
 serve a cached, non-honored public document to a GPC reader, which would then
@@ -150,10 +157,12 @@ edge's decision described above. It does not change bidstream signals.
   - inline documents expose it in `<head>`;
   - a GPC-honored inline document with the ad stack off is `private, no-store`,
     and the same request without GPC keeps the origin policy;
-  - a conditional range navigation from an honored reader, without the ad
-    stack, reaches the origin without `If-None-Match` and `Range` under
+  - a conditional navigation from an honored reader, without the ad stack,
+    reaches the origin without `If-None-Match` and `If-Modified-Since` under
     `inline` and `esi`, and its document carries the value; without GPC both
     headers are kept;
+  - an honored reader's range navigation keeps `Range` and `If-Range`, and a
+    conditional `POST` document write keeps `If-None-Match`;
   - an honored reader's image revalidation forwards its validator and keeps
     the origin's `Cache-Control` and ETag.
 - The async EOF driver keeps the value.
@@ -191,3 +200,10 @@ edge's decision described above. It does not change bidstream signals.
   still received a `304`, so the browser showed a copy without the value. The
   stamp now applies to HTML responses only, and an honored reader's document
   request drops its validators and range.
+
+- Round 4: the pull request review asked to keep a write's preconditions and a
+  non-HTML navigation's range, and to scope the missing-`<head>` limit to
+  inline documents. The validator strip now applies to `GET` only and keeps
+  `Range` and `If-Range`. The guide now scopes the missing-`<head>` limit to
+  inline documents. A non-HTML document's revalidation still returns the full
+  file.
