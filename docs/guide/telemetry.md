@@ -90,6 +90,18 @@ holding the datasource's APPEND token. See
 [tracked Tinybird project](https://github.com/IABTechLab/trusted-server/blob/main/tinybird/README.md).
 Neither path enables access telemetry.
 
+## Check Fastly logging volume
+
+Fastly documents a [standard monthly average of two log statements per request per service](https://www.fastly.com/resources/datasheets/fastly-high-volume-logging).
+This is not a two-row limit on an individual auction. Estimate the service's
+total monthly log statements, including existing logging, divided by its
+monthly requests. Count one write per auction row per selected endpoint:
+one summary, one provider call and three bids add five writes to one endpoint
+or ten to two. Direct Tinybird delivery does not use these log writes.
+
+Confirm the service's allowance with Fastly before rollout. Ask about High
+Volume Logging if the projected average exceeds the standard allowance.
+
 ## Qualify BigQuery delivery on staging
 
 1. Use an isolated physical staging Config Store under the normal logical ID.
