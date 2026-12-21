@@ -803,6 +803,8 @@ pub struct ApiRequest {
     pub identity_provider: bool,
     /// Whether an `OpenRTB` bidder at [`BIDDER_ENDPOINT`] receives auctions.
     pub bidder: bool,
+    /// Whether this request opts into sending the EC to bidders.
+    pub send_ec_to_bidders: bool,
     /// Whether trusted device signals classify the client as a known non-browser.
     pub known_non_browser: bool,
 }
@@ -830,6 +832,7 @@ impl ApiRequest {
             sharedid_storage_type: "cookie",
             identity_provider: false,
             bidder: false,
+            send_ec_to_bidders: false,
             known_non_browser: false,
         }
     }
@@ -945,6 +948,9 @@ pub fn id5_partner_fixture(mirror_enabled: bool) -> serde_json::Value {
 /// Panics if the static provider, bidder or Prebid fixtures cannot deserialize.
 pub fn configure_api_request(settings: &mut crate::settings::Settings, request: &ApiRequest) {
     settings.auction.enabled = request.auction_enabled;
+    if request.send_ec_to_bidders {
+        settings.ec.send_to_bidders = true;
+    }
     if request.sharedid_storage_type != "cookie" {
         settings
             .integrations
@@ -2332,11 +2338,6 @@ fn eid_sources(eids: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The `user.eids` sources of the one bid request the capture bidder received.
-fn bid_sources(observed: &ApiObservation) -> Vec<String> {
-    eid_sources(&bid_request(observed)["user"]["eids"])
-}
-
 /// The sources in both `user.eids` and `user.ext.eids` of the one bid request
 /// the capture bidder received, so an absence check covers either field.
 fn all_bid_sources(observed: &ApiObservation) -> Vec<String> {
@@ -2354,7 +2355,69 @@ fn auction(cookie: String) -> ApiRequest {
     auction
 }
 
-/// Verifies the `SharedID` and provider gates of #1581 through a real adapter.
+fn verify_bidder_ec_opt_in(
+    adapter: &mut impl Adapter,
+    store: &RecordingStore,
+    granted: &str,
+    identity: &str,
+    sharedid: &str,
+) {
+    const BROWSER_SOURCE: &str = "browser.example.com";
+    let browser_eid = serde_json::json!({
+        "source": BROWSER_SOURCE,
+        "uids": [{"id": "example-browser-uid", "atype": 1}]
+    });
+    let cookie_eids = base64::engine::general_purpose::STANDARD
+        .encode(serde_json::json!([&browser_eid]).to_string());
+    let mut request = auction(format!(
+        "{granted}; ts-ec={identity}; ts-eids={cookie_eids}"
+    ));
+
+    for send_ec in [false, true] {
+        request.send_ec_to_bidders = send_ec;
+        let body = bid_request(&adapter.exchange(&request));
+        let user = body.get("user").expect("should send the EIDs' user object");
+        if send_ec {
+            assert_eq!(
+                user["id"].as_str(),
+                Some(identity),
+                "should send the issued EC as user.id when opted in"
+            );
+        } else {
+            assert!(
+                user.get("id").is_none(),
+                "should omit the user.id key by default"
+            );
+        }
+        assert_eq!(
+            body.to_string().matches(identity).count(),
+            usize::from(send_ec),
+            "should send the issued EC only in user.id when opted in"
+        );
+        let eids = user["eids"].as_array().expect("should send EIDs");
+        assert!(
+            eids.iter().any(|eid| {
+                eid["source"] == "pubcid.org" && eid["uids"][0]["id"].as_str() == Some(sharedid)
+            }),
+            "should send the stored SharedID with send_to_bidders={send_ec}"
+        );
+        assert!(
+            eids.contains(&browser_eid),
+            "should send the EID from the browser cookie with send_to_bidders={send_ec}"
+        );
+    }
+
+    let (row, _) =
+        block_on(KvIdentityGraph::new(store.clone()).get(&normalize_ec_id_for_kv(identity)))
+            .expect("should inspect the identity after both auctions")
+            .expect("should retain the identity row");
+    assert!(
+        !row.ids.contains_key(BROWSER_SOURCE),
+        "should leave the browser-only EID out of the identity row"
+    );
+}
+
+/// Verifies EC bidder opt-in and the `SharedID` and provider gates of #1581 through a real adapter.
 ///
 /// SID-1: the configured `_pubcid` cookie is read and `sharedId` is not.
 /// SID-2 and SID-6: an opt-out, or Purpose 4 denied with Purpose 1 granted,
@@ -2416,13 +2479,7 @@ pub fn verify_identity_gates(adapter: &mut impl Adapter, store: &RecordingStore)
     }
 
     // SID-6 and SID-2 on the bidstream, against a control that sends it.
-    let sent = adapter.exchange(&auction(format!("{granted}; ts-ec={identity}")));
-    assert!(
-        bid_sources(&sent)
-            .iter()
-            .any(|source| source == "pubcid.org"),
-        "should send the stored SharedID with full consent, proving the capture"
-    );
+    verify_bidder_ec_opt_in(adapter, store, &granted, &identity, &sharedid);
     for (cookie, case) in [
         (
             format!("{purpose_one_only}; ts-ec={identity}; _pubcid={FOREIGN_SHAREDID}"),

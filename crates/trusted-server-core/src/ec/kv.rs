@@ -11,12 +11,13 @@
 //! per-operation error handling policy in the spec §7.5.
 
 use std::fmt;
-use std::num::NonZeroU8;
+use std::num::{NonZeroU8, NonZeroU16};
 use std::sync::Arc;
 use std::time::Duration;
 
 use error_stack::{Report, ResultExt};
 
+use crate::consent_config::ConsentConfig;
 use crate::error::TrustedServerError;
 
 use super::coordinator::results::LookupResults;
@@ -77,6 +78,9 @@ pub enum UpsertResult {
     NotFound,
     /// The entry's `consent.ok` is `false` (withdrawal tombstone).
     ConsentWithdrawn,
+    /// The consent stored with the entry withholds TCF vendor consent from a
+    /// vendor that gates the partner, so nothing was written.
+    VendorConsentDenied,
     /// The partner ID already had the requested UID, so no write was needed.
     Unchanged,
     /// The row with this partner ID would exceed [`MAX_ENTRY_BYTES`], so
@@ -657,6 +661,7 @@ impl KvIdentityGraph {
             lookups: &LookupResults::default(),
             registry,
             now: UnixSeconds::new(now),
+            consent_refresh: None,
         }) else {
             return Ok(None);
         };
@@ -895,6 +900,14 @@ impl KvIdentityGraph {
     /// Returns [`UpsertResult::Unchanged`] when the existing UID already
     /// matches the incoming UID, skipping the write.
     ///
+    /// Returns [`UpsertResult::VendorConsentDenied`] without writing when the
+    /// consent stored with the entry withholds TCF vendor consent from any of
+    /// `gating_tcf_vendor_ids`, or carries a TC string older than
+    /// `consent_config` allows. A server-to-server write carries no reader
+    /// consent of its own, so the consent stored with the row decides: the
+    /// strings of the request that created it, replaced by page-load writes
+    /// when the reader's strings change.
+    ///
     /// # Errors
     ///
     /// Returns [`TrustedServerError::KvStore`] on store I/O or CAS
@@ -904,6 +917,8 @@ impl KvIdentityGraph {
         ec_id: &str,
         partner_id: &str,
         uid: &str,
+        gating_tcf_vendor_ids: &[NonZeroU16],
+        consent_config: &ConsentConfig,
     ) -> Result<UpsertResult, Report<TrustedServerError>> {
         for attempt in 0..MAX_CAS_RETRIES {
             let (mut entry, generation) = match self.get(ec_id).await? {
@@ -913,6 +928,16 @@ impl KvIdentityGraph {
 
             if !entry.consent.ok {
                 return Ok(UpsertResult::ConsentWithdrawn);
+            }
+
+            if crate::consent::stored_consent_denies_any_vendor(
+                entry.consent.tcf.as_deref(),
+                entry.consent.gpp.as_deref(),
+                entry.consent.gpp_sid.as_deref(),
+                gating_tcf_vendor_ids,
+                consent_config,
+            ) {
+                return Ok(UpsertResult::VendorConsentDenied);
             }
 
             if entry
@@ -2402,7 +2427,7 @@ mod tests {
             }
 
             let result = graph
-                .upsert_partner_id_if_exists(&ec_id, source, uid)
+                .upsert_partner_id_if_exists(&ec_id, source, uid, &[], &ConsentConfig::default())
                 .await
                 .expect("should report outcome");
 
@@ -2422,7 +2447,13 @@ mod tests {
                     "{case}: should persist requested UID"
                 );
                 let again = graph
-                    .upsert_partner_id_if_exists(&ec_id, source, uid)
+                    .upsert_partner_id_if_exists(
+                        &ec_id,
+                        source,
+                        uid,
+                        &[],
+                        &ConsentConfig::default(),
+                    )
                     .await
                     .expect("should detect identical UID");
                 assert_eq!(
@@ -2437,6 +2468,112 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn upsert_partner_id_if_exists_refuses_a_vendor_the_stored_consent_refuses() {
+        // Arrange: two live rows, created with TCF Purposes 1 and 4, that
+        // differ only in vendor 7's consent bit.
+        let kv = KvIdentityGraph::in_memory("test_store");
+        let vendor = NonZeroU16::new(7).expect("should be nonzero");
+        let refused_id = format!("{}.ABC123", "a".repeat(64));
+        let granted_id = format!("{}.ABC123", "b".repeat(64));
+        for (ec_id, vendors) in [(&refused_id, vec![3]), (&granted_id, vec![3, 7])] {
+            let mut entry = live_entry();
+            entry.consent.tcf = Some(crate::test_support::tests::encode_tc_string(
+                &[1, 4],
+                &vendors,
+            ));
+            kv.create(ec_id, &entry).await.expect("should create row");
+        }
+
+        // Act
+        let refused = kv
+            .upsert_partner_id_if_exists(
+                &refused_id,
+                "ssp_x",
+                "uid-1",
+                &[vendor],
+                &ConsentConfig::default(),
+            )
+            .await
+            .expect("should read the refusing row");
+        let granted = kv
+            .upsert_partner_id_if_exists(
+                &granted_id,
+                "ssp_x",
+                "uid-1",
+                &[vendor],
+                &ConsentConfig::default(),
+            )
+            .await
+            .expect("should write the granting row");
+
+        // Assert
+        assert_eq!(
+            refused,
+            UpsertResult::VendorConsentDenied,
+            "should refuse a write the stored vendor consent withholds"
+        );
+        assert_eq!(
+            granted,
+            UpsertResult::Written,
+            "should write with vendor consent"
+        );
+        let (stored, _) = kv
+            .get(&refused_id)
+            .await
+            .expect("should read refusing row")
+            .expect("should keep refusing row");
+        assert!(
+            !stored.ids.contains_key("ssp_x"),
+            "should leave the refusing row unchanged"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn upsert_partner_id_if_exists_reads_the_stored_gpp_sections() {
+        // Arrange: two rows store the same GPP string, whose EU TCF section
+        // refuses vendor 7, next to a US section. Only one row's CMP declared
+        // the EU TCF section applicable.
+        let kv = KvIdentityGraph::in_memory("test_store");
+        let vendor = NonZeroU16::new(7).expect("should be nonzero");
+        let refused_section = crate::test_support::tests::encode_tc_string(&[1, 4], &[3]);
+        let gpp = crate::consent::gpp::tests::gpp_with_sections(&[
+            (2, refused_section.as_str()),
+            (7, "BVQqAAAAAgA.QA"),
+        ]);
+        let us_only_id = format!("{}.ABC123", "c".repeat(64));
+        let eu_tcf_id = format!("{}.ABC123", "d".repeat(64));
+        for (ec_id, sections) in [(&us_only_id, vec![7]), (&eu_tcf_id, vec![2])] {
+            let mut entry = live_entry();
+            entry.consent.gpp = Some(gpp.clone());
+            entry.consent.gpp_sid = Some(sections);
+            kv.create(ec_id, &entry).await.expect("should create row");
+        }
+
+        // Act
+        let mut results = Vec::new();
+        for ec_id in [&us_only_id, &eu_tcf_id] {
+            results.push(
+                kv.upsert_partner_id_if_exists(
+                    ec_id,
+                    "ssp_x",
+                    "uid-1",
+                    &[vendor],
+                    &ConsentConfig::default(),
+                )
+                .await
+                .expect("should read the row"),
+            );
+        }
+
+        // Assert
+        assert_eq!(
+            results,
+            [UpsertResult::Written, UpsertResult::VendorConsentDenied],
+            "should apply the EU TCF section only where the stored sections declare it"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2928,7 +3065,13 @@ mod tests {
             let store = ConflictInjectingEcKv::new(MAX_CAS_RETRIES + 1);
             store.seed(&ec_id, &live_entry()).await;
             KvIdentityGraph::new(store)
-                .upsert_partner_id_if_exists(&ec_id, "partner", "uid")
+                .upsert_partner_id_if_exists(
+                    &ec_id,
+                    "partner",
+                    "uid",
+                    &[],
+                    &ConsentConfig::default(),
+                )
                 .await
                 .expect_err("should exhaust CAS retries")
         };
@@ -3005,9 +3148,15 @@ mod tests {
             "should tombstone an issued identity despite a lagging lookup"
         );
         assert_eq!(
-            kv.upsert_partner_id_if_exists(&ec_id, "partner", "uid")
-                .await
-                .expect("should check batch-sync eligibility"),
+            kv.upsert_partner_id_if_exists(
+                &ec_id,
+                "partner",
+                "uid",
+                &[],
+                &ConsentConfig::default()
+            )
+            .await
+            .expect("should check batch-sync eligibility"),
             UpsertResult::ConsentWithdrawn,
             "should not revive the withdrawn identity through batch sync"
         );

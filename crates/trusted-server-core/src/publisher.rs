@@ -680,6 +680,7 @@ impl PublisherBodyProcessor {
                 suppress_datadome_client_side_tag: params.suppress_datadome_client_side_tag,
                 gpt_diagnostics: params.gpt_diagnostics.clone(),
                 trace_bootstrap: params.trace_bootstrap.clone(),
+                gpc_honored: params.gpc_honored,
                 shared_template_authorized: params.template_cache_key.is_some(),
                 csp_nonce_observed: params.csp_nonce_observed.clone(),
                 deferred_inline_marker: inline_seam_token
@@ -1261,6 +1262,8 @@ struct HtmlStreamProcessorParams<'a> {
     suppress_datadome_client_side_tag: bool,
     gpt_diagnostics: Option<crate::integrations::gpt_diagnostics::GptDiagnosticsRequestDecision>,
     trace_bootstrap: Option<String>,
+    /// Whether this reader's GPC signal was honored. Request-only, like `trace_bootstrap`.
+    gpc_honored: bool,
     /// Whether a shared template was authorized for this response.
     ///
     /// Carried rather than re-derived so both seams see the same answer. See
@@ -1480,6 +1483,11 @@ fn create_html_stream_processor_with_document_state(
             AssemblyMode::Inline => params.trace_bootstrap,
             AssemblyMode::Esi => None,
         })
+        // A shared template receives the decision through its per-reader seam instead.
+        .with_gpc_honored(match assembly_mode {
+            AssemblyMode::Inline => params.gpc_honored,
+            AssemblyMode::Esi => false,
+        })
         .with_body_close(body_close)
         .with_csp_nonce_observer(csp_nonce_observed)
         .with_datadome_client_tag_suppression(params.suppress_datadome_client_side_tag);
@@ -1681,6 +1689,11 @@ pub struct OwnedProcessResponseParams {
         Option<crate::integrations::gpt_diagnostics::GptDiagnosticsRequestDecision>,
     /// Request-only trace bootstrap, excluded from shared templates and ESI.
     pub(crate) trace_bootstrap: Option<String>,
+    /// Whether this reader's `Sec-GPC: 1` was honored as a sale/sharing opt-out.
+    ///
+    /// Delivered at the head of an inline document and through the per-reader seam of a
+    /// shared template, never inside the stored template.
+    pub(crate) gpc_honored: bool,
     /// Set by the transform when the document carries a response-bound CSP nonce.
     ///
     /// `None` wherever no transform runs. Recorded by the HTML parser rather than
@@ -2149,12 +2162,20 @@ fn response_carries_a_seam_marker(was_authorized: bool, settings: &Settings) -> 
 /// Shared by the miss path and by **both** hit finalizers. They previously each spelled
 /// the decision out, and the two hit paths spelled it `unwrap_or("[]")` — so the gate
 /// held on a cache miss and was ignored on every cache hit.
+///
+/// The GPC-honored script is independent of the ad stack: a reader whose opt-out was
+/// honored may well be one the ad stack skipped, and a shared template never carries
+/// the value itself.
 fn seam_script_for(params: &OwnedProcessResponseParams) -> String {
-    params
+    let mut seam = params
         .seam_ad_slots
         .as_deref()
         .map(|slots| params.ad_bids_state.build_seam_script(slots))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if params.gpc_honored {
+        seam.push_str(crate::html_processor::GPC_HONORED_SCRIPT);
+    }
+    seam
 }
 
 /// Builds the injection state a cached template needs on the way out.
@@ -2193,6 +2214,7 @@ fn build_template_assembly_params(
         price_granularity,
         gpt_diagnostics: None,
         trace_bootstrap: None,
+        gpc_honored: false,
         suppress_datadome_client_side_tag: false,
     }
 }
@@ -2858,10 +2880,15 @@ fn is_html_document_request(req: &Request<EdgeBody>) -> bool {
 
 /// Removes request headers that can produce a bodyless or partial origin response.
 fn strip_conditional_and_range_headers(req: &mut Request<EdgeBody>) {
-    req.headers_mut().remove(header::IF_NONE_MATCH);
-    req.headers_mut().remove(header::IF_MODIFIED_SINCE);
+    strip_cache_validators(req);
     req.headers_mut().remove(header::RANGE);
     req.headers_mut().remove(header::IF_RANGE);
+}
+
+/// Removes the request validators that can produce a bodyless `304` origin response.
+fn strip_cache_validators(req: &mut Request<EdgeBody>) {
+    req.headers_mut().remove(header::IF_NONE_MATCH);
+    req.headers_mut().remove(header::IF_MODIFIED_SINCE);
 }
 
 /// Returns `true` when a buffered publisher response should carry a body and a
@@ -3182,6 +3209,7 @@ pub async fn stream_publisher_body_async<W: Write>(
         suppress_datadome_client_side_tag: params.suppress_datadome_client_side_tag,
         gpt_diagnostics: params.gpt_diagnostics.clone(),
         trace_bootstrap: params.trace_bootstrap.clone(),
+        gpc_honored: params.gpc_honored,
         shared_template_authorized: params.template_cache_key.is_some(),
         csp_nonce_observed: params.csp_nonce_observed.clone(),
         deferred_inline_marker: inline_seam_token
@@ -4627,6 +4655,8 @@ pub async fn handle_publisher_request(
     );
 
     let consent_context = ec_context.consent().clone();
+    // Request-scoped: exposed to this reader only, never stored in a shared template.
+    let gpc_honored = crate::consent::gpc_honored(&consent_context, &settings.consent);
     // The active EC ID drives the internal snapshot preload and finalization —
     // including consent-withdrawal tombstoning — so it must NOT be filtered by
     // consent. The auction/EID identity is the consent-filtered view: under an
@@ -4815,6 +4845,14 @@ pub async fn handle_publisher_request(
         suppress_datadome_client_side_tag && is_html_document_request(&req);
     let diagnostics_requires_full_body =
         gpt_diagnostics.requires_private_no_store() && is_html_document_request(&req);
+    // An honored reader's document carries the decision only when the transform runs.
+    // A 304 would reuse a copy the browser stored before the signal was honored, and
+    // the copies it stores afterwards are `no-store`, so the full fetch costs little.
+    // Only a `GET` revalidates a stored copy; a write keeps its preconditions. The
+    // range stays too: a 206 is never rewritten, so dropping it would only turn a
+    // partial download, such as a PDF opened in a tab, into a full one.
+    let gpc_honored_requires_full_body =
+        gpc_honored && req.method() == Method::GET && is_html_document_request(&req);
     // The reader's own request semantics, read before any stripping. A reader who asked
     // for a range or a conditional response must not be handed a full document
     // synthesized from a template shared with other readers, whatever the origin is then
@@ -4840,6 +4878,8 @@ pub async fn handle_publisher_request(
         // receive a cached 304 or partial 206. Non-document subresources contain
         // no executable injected tag, so retain their validators and ranges.
         strip_conditional_and_range_headers(&mut req);
+    } else if gpc_honored_requires_full_body {
+        strip_cache_validators(&mut req);
     }
 
     // Computed *after* the strip above, deliberately. These conditions ask whether the
@@ -5056,6 +5096,7 @@ pub async fn handle_publisher_request(
                     request_path: &request_path,
                 },
                 bidder_ec,
+                settings.ec.send_to_bidders,
                 &consent_context,
                 &request_info,
                 &settings.publisher.domain,
@@ -5115,6 +5156,7 @@ pub async fn handle_publisher_request(
                 build_auction_request(
                     &slots_ctx,
                     bidder_ec,
+                    settings.ec.send_to_bidders,
                     &consent_context,
                     &request_info,
                     &settings.publisher.domain,
@@ -5320,6 +5362,7 @@ pub async fn handle_publisher_request(
                         ad_bids_state.clone(),
                     );
                     params.seam_ad_slots = seam_ad_slots.clone();
+                    params.gpc_honored = gpc_honored;
                     params.dispatched_auction = dispatched_auction.take();
                     params.auction_observation = auction_observation.take();
                     params.auction_request = auction_request_for_telemetry.clone();
@@ -5575,7 +5618,12 @@ pub async fn handle_publisher_request(
     if !range_associated_html_bypass
         && (is_html_content_type(&origin_content_type) || is_not_modified)
     {
-        if should_run_ad_stack || assembled_response_must_be_private {
+        // A GPC-honored HTML document carries a reader-specific value; a shared cache
+        // must not serve it to a reader whose signal was not honored. The decision holds
+        // for every request this reader makes, so an image's or script's 304 carries no
+        // value and keeps the origin's caching policy and validators.
+        let gpc_honored_html = gpc_honored && is_html_content_type(&origin_content_type);
+        if should_run_ad_stack || assembled_response_must_be_private || gpc_honored_html {
             enforce_synthesized_html_cache_privacy(&mut response);
         } else if is_server_side_ad_eligible_navigation(
             is_get,
@@ -5772,6 +5820,7 @@ pub async fn handle_publisher_request(
                     price_granularity,
                     gpt_diagnostics: Some(gpt_diagnostics),
                     trace_bootstrap,
+                    gpc_honored,
                 }),
             }
         }
@@ -5866,10 +5915,11 @@ fn apply_auction_eids_and_device(
 /// Build an [`AuctionRequest`] from matched creative opportunity slots.
 ///
 /// The request ID is always random. `ec_id` becomes `user.id` only when
-/// `consent_context` also allows it; see [`UserInfo::for_auction`].
+/// forwarding is enabled and `consent_context` allows it. See [`UserInfo::for_auction`].
 pub(crate) fn build_auction_request(
     slots_ctx: &MatchedSlotsContext<'_>,
     ec_id: Option<&str>,
+    send_to_bidders: bool,
     consent_context: &crate::consent::ConsentContext,
     request_info: &crate::http_util::RequestInfo,
     publisher_domain: &str,
@@ -5914,12 +5964,12 @@ pub(crate) fn build_auction_request(
         }),
         context: std::collections::HashMap::new(),
     };
-    set_auction_ec_identity(&mut request, ec_id, consent_context);
+    set_auction_ec_identity(&mut request, ec_id, consent_context, send_to_bidders);
     request
 }
 
 /// Sets the auction's `user.id` to `ec_id` through [`UserInfo::for_auction`],
-/// which passes the EC only when `consent` also allows it.
+/// which requires both publisher opt-in and consent.
 ///
 /// The request ID stays random: bidders receive it even when they may not
 /// receive `user.id`, so it is never derived from the EC.
@@ -5927,8 +5977,9 @@ fn set_auction_ec_identity(
     request: &mut AuctionRequest,
     ec_id: Option<&str>,
     consent: &crate::consent::ConsentContext,
+    send_to_bidders: bool,
 ) {
-    request.user.id = UserInfo::for_auction(ec_id, consent.clone()).id;
+    request.user.id = UserInfo::for_auction(ec_id, consent.clone(), send_to_bidders).id;
 }
 
 /// Mint the browser-visible auction correlation token for GPT diagnostics.
@@ -7495,7 +7546,8 @@ pub async fn handle_page_bids(
                     matched_slots: &matched_slots,
                     request_path: &path_param,
                 },
-                ec_id.as_deref(),
+                None,
+                settings.ec.send_to_bidders,
                 &consent_context,
                 &request_info,
                 &settings.publisher.domain,
@@ -7557,12 +7609,18 @@ pub async fn handle_page_bids(
             let mut auction_request = match trace_request.take() {
                 // The trace request was built before the row was read.
                 Some(mut request) => {
-                    set_auction_ec_identity(&mut request, bidder_ec, &consent_context);
+                    set_auction_ec_identity(
+                        &mut request,
+                        bidder_ec,
+                        &consent_context,
+                        settings.ec.send_to_bidders,
+                    );
                     request
                 }
                 None => build_auction_request(
                     &slots_ctx,
                     bidder_ec,
+                    settings.ec.send_to_bidders,
                     &consent_context,
                     &request_info,
                     &settings.publisher.domain,
@@ -9606,6 +9664,7 @@ mod tests {
             price_granularity: Default::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
@@ -10736,6 +10795,7 @@ mod tests {
                     None,
                     fixed_clock(),
                 )),
+                gpc_honored: false,
                 shared_template_authorized: true,
                 csp_nonce_observed: None,
                 deferred_inline_marker: None,
@@ -10890,6 +10950,7 @@ mod tests {
                 max_buffered_body_bytes: 16 * 1024 * 1024,
                 gpt_diagnostics,
                 trace_bootstrap: None,
+                gpc_honored: false,
                 body_close,
                 suppress_datadome_client_side_tag: false,
             };
@@ -11498,6 +11559,7 @@ mod tests {
 
         use super::*;
         use crate::auction::test_support::{assert_no_user_eids, user_eids};
+        use crate::consent::jurisdiction::Jurisdiction;
         use crate::platform::ClientInfo;
         use crate::test_support::tests::crate_test_settings_str;
         use std::collections::HashMap;
@@ -12334,13 +12396,33 @@ mod tests {
             orchestrator: AuctionOrchestrator,
             finalizer: Finalizer,
         ) -> Response<EdgeBody> {
-            let orchestrator = Arc::new(orchestrator);
-            let registry =
-                IntegrationRegistry::new(settings).expect("should create integration registry");
             let consent = crate::consent::ConsentContext {
                 jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
                 ..Default::default()
             };
+            run_with_consent(
+                settings,
+                services,
+                request,
+                consent,
+                orchestrator,
+                finalizer,
+            )
+            .await
+        }
+
+        /// [`run_with_orchestrator`], for a reader with the given consent context.
+        async fn run_with_consent(
+            settings: &Arc<Settings>,
+            services: &RuntimeServices,
+            request: Request<EdgeBody>,
+            consent: crate::consent::ConsentContext,
+            orchestrator: AuctionOrchestrator,
+            finalizer: Finalizer,
+        ) -> Response<EdgeBody> {
+            let orchestrator = Arc::new(orchestrator);
+            let registry =
+                IntegrationRegistry::new(settings).expect("should create integration registry");
             let mut ec_context = EcContext::new_for_test(None, consent);
             let (publisher_response, owner) = handle_publisher_request(
                 settings,
@@ -12375,6 +12457,532 @@ mod tests {
             owner
                 .attach(response)
                 .expect("should attach the owner once, as the adapters do")
+        }
+
+        /// A reader with the given jurisdiction and `Sec-GPC` state.
+        fn gpc_reader(jurisdiction: Jurisdiction, gpc: bool) -> crate::consent::ConsentContext {
+            crate::consent::ConsentContext {
+                jurisdiction,
+                gpc,
+                ..Default::default()
+            }
+        }
+
+        /// Runs one reader through both phases and returns the headers with the body text.
+        async fn run_gpc_reader(
+            settings: &Arc<Settings>,
+            services: &RuntimeServices,
+            request: Request<EdgeBody>,
+            consent: crate::consent::ConsentContext,
+            finalizer: Finalizer,
+        ) -> (Response<EdgeBody>, String) {
+            let response = run_with_consent(
+                settings,
+                services,
+                request,
+                consent,
+                crate::auction::build_orchestrator(settings)
+                    .expect("should build the auction orchestrator"),
+                finalizer,
+            )
+            .await;
+            let (parts, body) = response.into_parts();
+            let html = String::from_utf8(body_of(Response::from_parts(parts.clone(), body)).await)
+                .expect("should emit example UTF-8 HTML");
+            (Response::from_parts(parts, EdgeBody::empty()), html)
+        }
+
+        /// The response's `Cache-Control` value, or empty when absent.
+        fn cache_control(response: &Response<EdgeBody>) -> String {
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        }
+
+        #[tokio::test]
+        async fn a_shared_template_exposes_gpc_honored_only_to_honored_readers() {
+            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+                let stub = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let settings = Arc::new(settings_with_mode("esi"));
+                let services = services(&stub, Arc::clone(&cache));
+                let california = || Jurisdiction::UsState("CA".to_owned());
+                queue_shareable_html(&stub);
+
+                let (miss, miss_html) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    navigation_request(),
+                    gpc_reader(california(), true),
+                    finalizer,
+                )
+                .await;
+                assert_eq!(
+                    miss.headers()
+                        .get(HEADER_X_TS_TEMPLATE_CACHE)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("miss-stored"),
+                    "should build the shared template on the first request"
+                );
+                assert_eq!(
+                    miss_html
+                        .matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                        .count(),
+                    1,
+                    "should expose the decision to the honored reader that built the template: \
+                     {miss_html}"
+                );
+                {
+                    let entries = cache.entries.lock().expect("should lock entries");
+                    let stored = entries.values().next().expect("should store a template");
+                    let template =
+                        core::str::from_utf8(&stored.body).expect("should store UTF-8 template");
+                    assert!(
+                        !template.contains("gpcHonored"),
+                        "should keep the reader-specific decision out of the shared template: \
+                         {template}"
+                    );
+                }
+
+                for (request, consent, expected, case) in [
+                    (
+                        navigation_request(),
+                        gpc_reader(california(), false),
+                        0,
+                        "a listed-state reader without GPC",
+                    ),
+                    (
+                        navigation_request(),
+                        gpc_reader(Jurisdiction::NonRegulated, true),
+                        0,
+                        "a GPC reader outside a regulated state",
+                    ),
+                    (
+                        navigation_request(),
+                        gpc_reader(california(), true),
+                        1,
+                        "a listed-state GPC reader",
+                    ),
+                    (
+                        prefetch_navigation_request(),
+                        gpc_reader(california(), true),
+                        1,
+                        "a listed-state GPC reader the ad stack skipped",
+                    ),
+                ] {
+                    let (hit, html) =
+                        run_gpc_reader(&settings, &services, request, consent, finalizer).await;
+                    assert_eq!(
+                        hit.headers()
+                            .get(HEADER_X_TS_TEMPLATE_CACHE)
+                            .and_then(|value| value.to_str().ok()),
+                        Some("hit"),
+                        "should serve {case} from the shared template"
+                    );
+                    assert_eq!(
+                        html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                            .count(),
+                        expected,
+                        "should expose the decision {expected} time(s) to {case}: {html}"
+                    );
+                    assert!(
+                        html.find("</body>").is_some_and(|body_end| {
+                            html.find("gpcHonored").is_none_or(|at| at < body_end)
+                        }),
+                        "should splice the decision before the structural body end for {case}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn an_inline_document_exposes_gpc_honored_in_the_head() {
+            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+                let settings = Arc::new(settings_with_mode("inline"));
+                for (consent, expected, case) in [
+                    (
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), true),
+                        1,
+                        "a listed-state GPC reader",
+                    ),
+                    (
+                        gpc_reader(Jurisdiction::UsState("US".to_owned()), true),
+                        1,
+                        "a GPC reader whose US state is unresolved",
+                    ),
+                    (
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), false),
+                        0,
+                        "a listed-state reader without GPC",
+                    ),
+                    (
+                        gpc_reader(Jurisdiction::Unknown, true),
+                        0,
+                        "a GPC reader without geolocation",
+                    ),
+                ] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    queue_shareable_html(&stub);
+                    let (_, html) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        navigation_request(),
+                        consent,
+                        finalizer,
+                    )
+                    .await;
+                    assert_eq!(
+                        html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                            .count(),
+                        expected,
+                        "should expose the decision {expected} time(s) to {case}: {html}"
+                    );
+                    if expected == 1 {
+                        let head_end = html.find("</head>").expect("should keep the head");
+                        assert!(
+                            html.find("gpcHonored").is_some_and(|at| at < head_end),
+                            "should expose the decision in the head for {case}: {html}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_transformed_template_bypass_delivers_gpc_honored_through_the_seam() {
+            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+                let stub = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let settings = Arc::new(settings_with_mode("esi"));
+                let services = services(&stub, Arc::clone(&cache));
+                // Publisher-authored ESI is detected only after the transform, so the
+                // shared reservation is revoked and this reader receives its own seam.
+                stub.queue_origin(
+                    200,
+                    b"<html><head></head><body><!--ESI publisher--></body></html>".to_vec(),
+                    vec![
+                        ("content-type", "text/html; charset=utf-8"),
+                        ("cache-control", "public, max-age=300"),
+                    ],
+                );
+                let (response, html) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    navigation_request(),
+                    gpc_reader(Jurisdiction::UsState("CA".to_owned()), true),
+                    finalizer,
+                )
+                .await;
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(HEADER_X_TS_TEMPLATE_CACHE)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("bypass-response"),
+                    "should bypass the shared template after the transform"
+                );
+                assert_eq!(
+                    html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                        .count(),
+                    1,
+                    "should deliver the decision once through the bypassed seam: {html}"
+                );
+                assert!(
+                    cache
+                        .entries
+                        .lock()
+                        .expect("should lock entries")
+                        .is_empty(),
+                    "should store nothing for a bypassed response"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn gpc_is_not_exposed_when_the_operator_disables_the_gpc_opt_out() {
+            let mut settings = settings_with_mode("inline");
+            settings.consent.us_privacy_defaults.gpc_implies_optout = false;
+            let settings = Arc::new(settings);
+            let stub = PublisherUpstream::new();
+            let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+            queue_shareable_html(&stub);
+            let (_, html) = run_gpc_reader(
+                &settings,
+                &services,
+                navigation_request(),
+                gpc_reader(Jurisdiction::UsState("CA".to_owned()), true),
+                Finalizer::Buffered,
+            )
+            .await;
+            assert!(
+                !html.contains("gpcHonored"),
+                "should not claim a sale opt-out the operator disabled: {html}"
+            );
+            assert!(
+                html.contains("window.tsjs"),
+                "should still rewrite the document, so absence is meaningful: {html}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_document_is_private_even_when_the_ad_stack_is_off() {
+            let settings = Arc::new(settings_with_mode("inline"));
+            for (gpc, expect_private, finalizer) in [
+                (true, true, Finalizer::Buffered),
+                (false, false, Finalizer::Buffered),
+                (true, true, Finalizer::Streaming),
+                (false, false, Finalizer::Streaming),
+            ] {
+                let stub = PublisherUpstream::new();
+                let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                queue_shareable_html(&stub);
+                let (response, html) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    prefetch_navigation_request(),
+                    gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                    finalizer,
+                )
+                .await;
+                assert_eq!(
+                    html.contains("gpcHonored"),
+                    gpc,
+                    "should expose the decision only with GPC: {html}"
+                );
+                let cache_control = cache_control(&response);
+                assert_eq!(
+                    cache_control.contains("private") && cache_control.contains("no-store"),
+                    expect_private,
+                    "should make the document private exactly when it carries the decision \
+                     (gpc={gpc}): {cache_control}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_readers_asset_revalidation_keeps_the_origin_cache_policy() {
+            let settings = Arc::new(settings_with_mode("inline"));
+            for gpc in [false, true] {
+                let stub = PublisherUpstream::new();
+                let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                stub.queue_origin(
+                    304,
+                    Vec::new(),
+                    vec![
+                        ("cache-control", "public, max-age=600"),
+                        ("etag", "\"logo-v1\""),
+                    ],
+                );
+                let request = HttpRequest::builder()
+                    .method(Method::GET)
+                    .uri("https://ts.example.com/images/logo.png")
+                    .header(header::HOST, "ts.example.com")
+                    .header("sec-fetch-dest", "image")
+                    .header(header::IF_NONE_MATCH, "\"logo-v1\"")
+                    .body(EdgeBody::empty())
+                    .expect("should build an image revalidation");
+                let (response, _) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    request,
+                    gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                    Finalizer::Buffered,
+                )
+                .await;
+                assert!(
+                    stub.origin_requests()
+                        .first()
+                        .is_some_and(|request| request.headers.contains_key(header::IF_NONE_MATCH)),
+                    "should forward the asset's validator to the origin (gpc={gpc})"
+                );
+                assert_eq!(
+                    response.status(),
+                    StatusCode::NOT_MODIFIED,
+                    "should pass the origin's 304 through (gpc={gpc})"
+                );
+                assert_eq!(
+                    cache_control(&response),
+                    "public, max-age=600",
+                    "should keep the asset's caching policy (gpc={gpc})"
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::ETAG)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("\"logo-v1\""),
+                    "should keep the asset's validator (gpc={gpc})"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_conditional_navigation_gets_a_full_document() {
+            for mode in ["inline", "esi"] {
+                let settings = Arc::new(settings_with_mode(mode));
+                for gpc in [false, true] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    stub.queue_origin(
+                        200,
+                        b"<html><head></head><body>origin</body></html>".to_vec(),
+                        vec![
+                            ("content-type", "text/html; charset=utf-8"),
+                            ("cache-control", "public, max-age=0"),
+                            ("etag", "\"page-v1\""),
+                        ],
+                    );
+                    // `/about` matches no slot, so the ad stack does not strip the
+                    // reader's validators and range on its own.
+                    let request = HttpRequest::builder()
+                        .method(Method::GET)
+                        .uri("https://ts.example.com/about")
+                        .header(header::HOST, "ts.example.com")
+                        .header("sec-fetch-dest", "document")
+                        .header("sec-fetch-mode", "navigate")
+                        .header(header::IF_NONE_MATCH, "\"page-v1\"")
+                        .header(header::IF_MODIFIED_SINCE, "Tue, 01 Dec 2026 00:00:00 GMT")
+                        .body(EdgeBody::empty())
+                        .expect("should build a conditional navigation");
+                    let (_, html) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        request,
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                        Finalizer::Buffered,
+                    )
+                    .await;
+                    let origin_requests = stub.origin_requests();
+                    let origin_request = origin_requests
+                        .first()
+                        .expect("should ask the origin for the document");
+                    for name in [header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE] {
+                        assert_eq!(
+                            origin_request.headers.contains_key(&name),
+                            !gpc,
+                            "should drop {name} only for an honored reader ({mode}, gpc={gpc})"
+                        );
+                    }
+                    assert_eq!(
+                        html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                            .count(),
+                        usize::from(gpc),
+                        "should deliver the decision in the full document ({mode}, gpc={gpc}): \
+                         {html}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_document_write_keeps_its_precondition() {
+            for mode in ["inline", "esi"] {
+                let settings = Arc::new(settings_with_mode(mode));
+                for gpc in [false, true] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    stub.queue_origin(
+                        412,
+                        Vec::new(),
+                        vec![("content-type", "text/html; charset=utf-8")],
+                    );
+                    // A form-style write is a document navigation too. Its
+                    // `If-None-Match: *` asks the origin to refuse an overwrite.
+                    let request = HttpRequest::builder()
+                        .method(Method::POST)
+                        .uri("https://ts.example.com/about")
+                        .header(header::HOST, "ts.example.com")
+                        .header("sec-fetch-dest", "document")
+                        .header("sec-fetch-mode", "navigate")
+                        .header(header::IF_NONE_MATCH, "*")
+                        .body(EdgeBody::from(b"field=example".to_vec()))
+                        .expect("should build a conditional document write");
+                    let (response, _) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        request,
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                        Finalizer::Buffered,
+                    )
+                    .await;
+                    let origin_requests = stub.origin_requests();
+                    let origin_request = origin_requests
+                        .first()
+                        .expect("should send the write to the origin");
+                    assert_eq!(
+                        origin_request
+                            .headers
+                            .get(header::IF_NONE_MATCH)
+                            .and_then(|value| value.to_str().ok()),
+                        Some("*"),
+                        "should keep the write's precondition ({mode}, gpc={gpc})"
+                    );
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::PRECONDITION_FAILED,
+                        "should relay the origin's precondition failure ({mode}, gpc={gpc})"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_range_navigation_keeps_its_range() {
+            for mode in ["inline", "esi"] {
+                let settings = Arc::new(settings_with_mode(mode));
+                for gpc in [false, true] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    stub.queue_origin(
+                        206,
+                        b"%PDF-example".to_vec(),
+                        vec![
+                            ("content-type", "application/pdf"),
+                            ("content-range", "bytes 0-11/4096"),
+                            ("etag", "\"report-v1\""),
+                        ],
+                    );
+                    // A PDF opened in a tab is a document navigation, and its
+                    // content type is unknown until the origin answers.
+                    let request = HttpRequest::builder()
+                        .method(Method::GET)
+                        .uri("https://ts.example.com/report.pdf")
+                        .header(header::HOST, "ts.example.com")
+                        .header("sec-fetch-dest", "document")
+                        .header("sec-fetch-mode", "navigate")
+                        .header(header::RANGE, "bytes=0-11")
+                        .header(header::IF_RANGE, "\"report-v1\"")
+                        .body(EdgeBody::empty())
+                        .expect("should build a range navigation");
+                    let (response, _) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        request,
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                        Finalizer::Buffered,
+                    )
+                    .await;
+                    let origin_requests = stub.origin_requests();
+                    let origin_request = origin_requests
+                        .first()
+                        .expect("should ask the origin for the range");
+                    for name in [header::RANGE, header::IF_RANGE] {
+                        assert!(
+                            origin_request.headers.contains_key(&name),
+                            "should forward {name} to the origin ({mode}, gpc={gpc})"
+                        );
+                    }
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::PARTIAL_CONTENT,
+                        "should relay the origin's partial response ({mode}, gpc={gpc})"
+                    );
+                }
+            }
         }
 
         async fn finalize_test_publisher_response(
@@ -15638,6 +16246,7 @@ mod tests {
         #[tokio::test]
         async fn publisher_auction_withholds_an_ec_minted_on_this_request() {
             let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
+            Arc::make_mut(&mut settings).ec.send_to_bidders = true;
             Arc::make_mut(&mut settings).auction.providers =
                 crate::auction_config_types::AuctionConfig::legacy_provider_map(&[
                     SCHEDULING_PROVIDER,
@@ -15721,6 +16330,7 @@ mod tests {
             for with_ec_store in [true, false] {
                 // Arrange
                 let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
+                Arc::make_mut(&mut settings).ec.send_to_bidders = true;
                 Arc::make_mut(&mut settings).auction.providers =
                     crate::auction_config_types::AuctionConfig::legacy_provider_map(&[
                         SCHEDULING_PROVIDER,
@@ -15821,6 +16431,7 @@ mod tests {
         async fn template_cookie_publisher_warm_variant_finalizes_ec_withdrawal() {
             for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
                 let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
+                Arc::make_mut(&mut settings).ec.send_to_bidders = true;
                 Arc::make_mut(&mut settings).auction.providers =
                     crate::auction_config_types::AuctionConfig::legacy_provider_map(&[
                         SCHEDULING_PROVIDER,
@@ -22238,6 +22849,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let orchestrator = crate::auction::build_orchestrator(&settings)
@@ -22453,6 +23065,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
@@ -22591,6 +23204,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let body = EdgeBody::stream(futures::stream::iter(vec![
@@ -22669,6 +23283,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         // The `</body>` that triggers bid injection lives in the SECOND gzip
@@ -22750,6 +23365,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let body = EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from_static(
@@ -22824,6 +23440,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let publisher_response = PublisherResponse::Stream {
@@ -23322,6 +23939,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         let mut params = html_stream_params("", None);
         params.content_type = "text/html".to_owned();
         params.trace_bootstrap = Some("<script>window.__example_trace=1</script>".to_owned());
+        params.gpc_honored = true;
         let body = EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from_static(
             b"<html><head><title>Example</title></head><body>publisher</body></html>",
         )]));
@@ -23349,6 +23967,12 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         assert!(
             html.contains("window.__example_trace=1"),
             "should keep the trace bootstrap on the async EOF path"
+        );
+        assert_eq!(
+            html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                .count(),
+            1,
+            "should keep the GPC-honored decision on the async EOF path"
         );
     }
 
@@ -24163,6 +24787,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             suppress_datadome_client_side_tag: false,
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             shared_template_authorized: false,
             csp_nonce_observed: None,
             deferred_inline_marker: None,
@@ -24838,6 +25463,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
@@ -25465,6 +26091,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 price_granularity: PriceGranularity::default(),
                 gpt_diagnostics: None,
                 trace_bootstrap: None,
+                gpc_honored: false,
                 suppress_datadome_client_side_tag: false,
             }
         };
@@ -25627,6 +26254,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let publisher_response = PublisherResponse::Stream {
@@ -25709,6 +26337,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut output = Vec::new();
@@ -25775,6 +26404,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
 
@@ -25861,6 +26491,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut output = Vec::new();
@@ -25933,6 +26564,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
 
@@ -26241,6 +26873,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             let mut auction_request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "publisher.example.com",
@@ -27283,6 +27916,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             let request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "publisher.example.com",
@@ -27317,6 +27951,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             let request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "www.example.com",
@@ -27363,6 +27998,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             let request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "www.example.com",
@@ -27404,6 +28040,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             build_auction_request(
                 &slots_ctx,
                 Some("ec-abc"),
+                true,
                 consent,
                 &request_info,
                 "publisher.example.com",
@@ -28046,6 +28683,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         #[tokio::test]
         async fn page_bids_response_includes_auction_id_only_for_winning_bids() {
             let mut settings = settings_with_co();
+            settings.ec.send_to_bidders = true;
             settings.auction.providers =
                 crate::auction::AuctionConfig::legacy_provider_map(&[AUCTION_ID_TEST_PROVIDER]);
             settings
@@ -28734,11 +29372,12 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     mod navigation_publisher_domain_tests {
         use super::*;
 
-        use crate::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
+        use std::collections::HashMap;
+        use std::sync::Mutex;
 
+        use crate::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
         use crate::creative_opportunities::{CreativeOpportunityFormat, CreativeOpportunitySlot};
         use crate::test_support::tests::crate_test_settings_str;
-        use std::sync::Mutex;
 
         /// Trusted-server edge host the browser addresses on the SSAT proxy
         /// path — deliberately different from the configured publisher domain.
@@ -28755,11 +29394,15 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         /// The `OpenRTB` request the capturing provider's bidder received.
         fn sent_auction(bidder: &ScriptedHttpClient) -> serde_json::Value {
             let requests = bidder.requests();
-            let request = requests
+            let mut captures = requests
                 .iter()
-                .find(|request| request.uri == CAPTURING_ENDPOINT)
-                .expect("should dispatch an auction request");
-            serde_json::from_slice(&request.body).expect("should send a JSON bid request")
+                .filter(|request| request.uri == CAPTURING_ENDPOINT);
+            let capture = captures.next().expect("should dispatch an auction request");
+            assert!(
+                captures.next().is_none(),
+                "should dispatch only one auction request"
+            );
+            serde_json::from_slice(&capture.body).expect("should send a JSON bid request")
         }
 
         #[derive(Default)]
@@ -29016,6 +29659,10 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             if with_row {
                 let mut live = crate::ec::kv_types::KvEntry::tombstone(1000);
                 live.consent.ok = true;
+                live.ids.insert(
+                    "stored.example.com".to_owned(),
+                    crate::ec::kv_types::KvPartnerId::single("stored-uid"),
+                );
                 graph
                     .create(ec_id, &live)
                     .await
@@ -29235,144 +29882,318 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             }
         }
 
-        /// Runs `/_ts/page-bids` for a cookie EC and returns the bid request.
-        async fn page_bids_bid_request(ec_id: &str, with_row: bool) -> serde_json::Value {
-            let settings = settings_with_capturing_provider();
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the auction orchestrator");
-            let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
-            let (services, bidder) = services_with(&PublisherUpstream::new(), telemetry_sink);
-            let graph = graph_for(ec_id, with_row).await;
-            let mut ec_context = cookie_ec_context(ec_id);
-            let mut req = HttpRequest::builder()
-                .method(Method::GET)
-                .uri(format!(
-                    "https://{EDGE_HOST}/_ts/page-bids?path=/2024/01/my-article/"
-                ))
-                .header(header::HOST, EDGE_HOST)
-                .body(EdgeBody::empty())
-                .expect("should build test request");
-            req.headers_mut().insert(
-                header::HeaderName::from_static("sec-fetch-site"),
-                HeaderValue::from_static("same-origin"),
+        fn bidder_identity_settings(profile: &str, send_to_bidders: Option<bool>) -> Arc<Settings> {
+            let mut base = crate_test_settings_str();
+            if let Some(send_to_bidders) = send_to_bidders {
+                base = base.replace(
+                    "[ec]",
+                    &format!("[ec]\nsend_to_bidders = {send_to_bidders}"),
+                );
+            }
+            let (routing, profile_config, bidders) = match profile {
+                "prebid-server" => (
+                    "explicit",
+                    "{}",
+                    format!("[auction.bidders.exampleBidder]\nprovider = \"{CAPTURING_PROVIDER}\""),
+                ),
+                "aps" => (
+                    "all_eligible",
+                    r#"{ account_id = "example-account" }"#,
+                    String::new(),
+                ),
+                _ => ("all_eligible", "{}", String::new()),
+            };
+            let config = format!(
+                r#"
+                {base}
+
+                [[ec.partners]]
+                name = "Stored identity"
+                source_domain = "stored.example.com"
+                openrtb_atype = 1
+                bidstream_enabled = true
+
+                [auction]
+                enabled = true
+
+                [auction.providers.{CAPTURING_PROVIDER}]
+                protocol = "openrtb-2.6"
+                profile = "{profile}"
+                endpoint = "{CAPTURING_ENDPOINT}"
+                routing = "{routing}"
+                profile_config = {profile_config}
+
+                {bidders}
+
+                [creative_opportunities]
+                gam_network_id = "12345"
+
+                [integrations.gpt_diagnostics]
+                enabled = true
+                trace_page_enabled = true
+                "#,
             );
-
-            let _ = handle_page_bids(
-                &settings,
-                &services,
-                Some(&graph),
-                AuctionDispatch {
-                    integration_registry: &IntegrationRegistry::empty_for_tests(),
-                    orchestrator: &orchestrator,
-                    slots: &article_slot(),
-                    registry: None,
-                },
-                &mut ec_context,
-                req,
-            )
-            .await
-            .expect("should return ok response");
-
-            sent_auction(&bidder)
+            Arc::new(Settings::from_toml(&config).expect("should parse bidder identity settings"))
         }
 
-        /// Runs a publisher navigation for a cookie EC and returns the bid request.
-        async fn navigation_bid_request(ec_id: &str, with_row: bool) -> serde_json::Value {
-            let settings = settings_with_capturing_provider();
-            let orchestrator = crate::auction::build_orchestrator(&settings)
+        const ARTICLE_PATH: &str = "/2024/01/my-article/";
+        const PAGE_BIDS_ARTICLE_PATH: &str = "/_ts/page-bids?path=/2024/01/my-article/";
+
+        /// Captures the bid request on a navigation or page-bids with a browser EID.
+        async fn identity_bid_request(
+            settings: &Arc<Settings>,
+            path: &str,
+            graph: Option<&KvIdentityGraph>,
+            ec_context: &mut EcContext,
+            trace: bool,
+        ) -> serde_json::Value {
+            let orchestrator = crate::auction::build_orchestrator(settings)
                 .expect("should build the auction orchestrator");
-            let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
             let stub = PublisherUpstream::new();
-            stub.queue_origin(
-                200,
-                b"<html><head></head><body>ok</body></html>".to_vec(),
-                Vec::new(),
-            );
-            let (services, bidder) = services_with(&stub, telemetry_sink);
-            let graph = graph_for(ec_id, with_row).await;
-            let mut ec_context = cookie_ec_context(ec_id);
-            let req = HttpRequest::builder()
+            let (services, bidder) =
+                services_with(&stub, Arc::new(RecordingTelemetrySink::default()));
+            let partners = PartnerRegistry::from_ec(&settings.ec)
+                .expect("should build the auction partner registry");
+            let integrations = IntegrationRegistry::empty_for_tests();
+            let mut slots = article_slot();
+            slots[0].providers.prebid = Some(crate::creative_opportunities::PrebidSlotParams {
+                bidders: HashMap::from([(
+                    "exampleBidder".to_owned(),
+                    serde_json::json!({"placement": "example-placement"}),
+                )]),
+            });
+            let auction = AuctionDispatch {
+                integration_registry: &integrations,
+                orchestrator: &orchestrator,
+                slots: &slots,
+                registry: Some(&partners),
+            };
+            let browser_eids = serde_json::json!([
+                {"source": "browser.example.com", "uids": [{"id": "browser-uid", "atype": 1}]}
+            ]);
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode(browser_eids.to_string());
+            let ec_id = ec_context.ec_value().expect("should have a cookie EC");
+            let mut cookie = format!("ts-ec={ec_id}; ts-eids={encoded}");
+            if trace {
+                cookie.push_str("; __Host-ts-console=1");
+            }
+            let mut request = HttpRequest::builder()
                 .method(Method::GET)
-                .uri(format!("https://{EDGE_HOST}/2024/01/my-article/"))
+                .uri(format!("https://{EDGE_HOST}{path}"))
                 .header(header::HOST, EDGE_HOST)
-                .header("sec-fetch-dest", "document")
+                .header(header::COOKIE, cookie)
+                .header("sec-fetch-site", "same-origin")
                 .body(EdgeBody::empty())
-                .expect("should build test request");
-
-            let (_, _owner) = handle_publisher_request(
-                &settings,
-                &services,
-                Some(&graph),
-                &mut ec_context,
-                AuctionDispatch {
-                    integration_registry: &IntegrationRegistry::empty_for_tests(),
-                    orchestrator: &orchestrator,
-                    slots: &article_slot(),
-                    registry: None,
-                },
-                req,
-                PublisherOriginOptions {
-                    edge_header: EdgeCacheHeader::SMaxageFallback,
-                    input_cap: None,
-                    response_decoding: ResponseDecoding::Original,
-                },
-            )
-            .await
-            .expect("should proxy publisher request");
-
+                .expect("should build an auction request");
+            if trace {
+                let hook = crate::trace::TracePreDispatchHook::new(
+                    Arc::clone(settings),
+                    Arc::new(|_| panic!("should not load trace setup metadata")),
+                );
+                request = crate::test_support::tests::run_pre_dispatch_hook(hook, request)
+                    .await
+                    .expect("should freeze the trace gate");
+                assert!(
+                    request
+                        .extensions()
+                        .get::<TraceCaptureGate>()
+                        .is_some_and(TraceCaptureGate::base_active),
+                    "should activate the trace gate before dispatch"
+                );
+            }
+            if path == PAGE_BIDS_ARTICLE_PATH {
+                let response =
+                    handle_page_bids(settings, &services, graph, auction, ec_context, request)
+                        .await
+                        .expect("should complete page-bids");
+                assert_eq!(
+                    response.extensions().get::<TraceAuctionCarry>().is_some(),
+                    trace,
+                    "should retain the pre-dispatch trace on the traced SPA route"
+                );
+            } else {
+                stub.queue_origin(
+                    200,
+                    b"<html><head></head><body>ok</body></html>".to_vec(),
+                    Vec::new(),
+                );
+                request
+                    .headers_mut()
+                    .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+                if trace {
+                    let decision = crate::integrations::gpt_diagnostics::prepare_request(
+                        settings,
+                        &mut request,
+                    )
+                    .expect("should prepare document diagnostics");
+                    assert!(
+                        request
+                            .extensions()
+                            .get::<TraceCaptureGate>()
+                            .is_some_and(|gate| gate.document_eligible(&decision)),
+                        "should make the navigation document trace-eligible before dispatch"
+                    );
+                }
+                let (_, _owner) = handle_publisher_request(
+                    settings,
+                    &services,
+                    graph,
+                    ec_context,
+                    auction,
+                    request,
+                    PublisherOriginOptions {
+                        edge_header: EdgeCacheHeader::SMaxageFallback,
+                        input_cap: None,
+                        response_decoding: ResponseDecoding::Original,
+                    },
+                )
+                .await
+                .expect("should proxy publisher request");
+            }
             sent_auction(&bidder)
         }
 
-        fn assert_no_ec_identity(request: &serde_json::Value, ec_id: &str, path: &str) {
+        fn assert_no_ec_identity(request: &serde_json::Value, ec_id: &str, case: &str) {
             assert!(
-                request["user"]["id"].is_null(),
-                "{path} should not send a cookie EC with no row as user.id: {request}"
+                request["user"].get("id").is_none(),
+                "{case} should omit the user.id key: {request}"
             );
             assert!(
                 !request.to_string().contains(ec_id),
-                "{path} should not send the EC anywhere in the bid request, request.id included"
+                "{case} should omit the EC from the bid request"
             );
         }
 
-        fn assert_ec_identity(request: &serde_json::Value, ec_id: &str, path: &str) {
+        fn assert_ec_identity(request: &serde_json::Value, ec_id: &str, case: &str) {
             assert_eq!(
                 request["user"]["id"].as_str(),
                 Some(ec_id),
-                "{path} should send an EC with a consented row as user.id"
+                "{case} should send the exact EC as user.id"
             );
-            let request_id = request["id"].as_str().unwrap_or_default();
+            let request_id = request["id"].as_str().expect("should send a request ID");
             assert!(
                 request_id.starts_with("ts-req-") && !request_id.contains(ec_id),
-                "{path} should never derive request.id from the EC, got {request_id}"
+                "{case} should use a random request ID, got {request_id}"
+            );
+            assert_eq!(
+                request.to_string().matches(ec_id).count(),
+                1,
+                "{case} should send the EC only as user.id"
             );
         }
 
         #[tokio::test]
-        async fn page_bids_sends_user_id_only_for_a_cookie_ec_with_a_row() {
-            // Arrange
-            let ec_id = format!("{}.pbrow1", "a".repeat(64));
+        async fn navigation_bidder_ec_is_opt_in_across_openrtb_profiles() {
+            let ec_id = format!("{}.navrw1", "a".repeat(64));
+            let graph = graph_for(&ec_id, true).await;
+            for path in [ARTICLE_PATH, PAGE_BIDS_ARTICLE_PATH] {
+                for profile in ["prebid-server", "aps", "standard"] {
+                    for enabled in [None, Some(false), Some(true)] {
+                        let case = format!("{path}, {profile}, send_to_bidders = {enabled:?}");
+                        let settings = bidder_identity_settings(profile, enabled);
+                        let mut context = EcContext::new_for_test(
+                            Some(ec_id.clone()),
+                            crate::test_support::tests::purpose_one_and_four_consent(),
+                        );
 
-            // Act
-            let without_row = page_bids_bid_request(&ec_id, false).await;
-            let with_row = page_bids_bid_request(&ec_id, true).await;
+                        let sent = identity_bid_request(
+                            &settings,
+                            path,
+                            Some(&graph),
+                            &mut context,
+                            false,
+                        )
+                        .await;
 
-            // Assert
-            assert_no_ec_identity(&without_row, &ec_id, "page-bids");
-            assert_ec_identity(&with_row, &ec_id, "page-bids");
+                        if enabled == Some(true) {
+                            assert_ec_identity(&sent, &ec_id, &case);
+                        } else {
+                            assert_no_ec_identity(&sent, &ec_id, &case);
+                            let eids = serde_json::json!([
+                                {"source": "stored.example.com", "uids": [{"id": "stored-uid", "atype": 1}]},
+                                {"source": "browser.example.com", "uids": [{"id": "browser-uid", "atype": 1}]}
+                            ]);
+                            assert_eq!(
+                                sent["user"]["eids"], eids,
+                                "{case} should still send the stored and browser EIDs"
+                            );
+                            if profile == "aps" {
+                                assert_eq!(
+                                    sent["user"]["ext"]["eids"], eids,
+                                    "{case} should preserve the APS EID extension"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         #[tokio::test]
-        async fn initial_navigation_sends_user_id_only_for_a_cookie_ec_with_a_row() {
-            // Arrange
-            let ec_id = format!("{}.navrw1", "a".repeat(64));
+        async fn navigation_bidder_ec_opt_in_keeps_row_and_consent_checks() {
+            let ec_id = format!("{}.navctl", "a".repeat(64));
+            let empty = graph_for(&ec_id, false).await;
+            let live = graph_for(&ec_id, true).await;
+            let withdrawn = graph_for(&ec_id, false).await;
+            withdrawn
+                .create(&ec_id, &crate::ec::kv_types::KvEntry::tombstone(1000))
+                .await
+                .expect("should seed the prior withdrawal");
+            let settings = bidder_identity_settings("standard", Some(true));
+            for path in [ARTICLE_PATH, PAGE_BIDS_ARTICLE_PATH] {
+                for (graph, granted, expected, control) in [
+                    (Some(&empty), true, false, "missing row"),
+                    (Some(&withdrawn), true, false, "withdrawal tombstone"),
+                    (Some(&live), false, false, "Purpose 4 refused"),
+                    (None, true, true, "no store"),
+                ] {
+                    let consent = if granted {
+                        crate::test_support::tests::purpose_one_and_four_consent()
+                    } else {
+                        crate::test_support::tests::purpose_one_only_consent()
+                    };
+                    let mut context = EcContext::new_for_test(Some(ec_id.clone()), consent);
+                    let case = format!("{path}, {control}");
 
-            // Act
-            let without_row = navigation_bid_request(&ec_id, false).await;
-            let with_row = navigation_bid_request(&ec_id, true).await;
+                    let sent =
+                        identity_bid_request(&settings, path, graph, &mut context, false).await;
 
-            // Assert
-            assert_no_ec_identity(&without_row, &ec_id, "navigation");
-            assert_ec_identity(&with_row, &ec_id, "navigation");
+                    if expected {
+                        assert_ec_identity(&sent, &ec_id, &case);
+                    } else {
+                        assert_no_ec_identity(&sent, &ec_id, &case);
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn traced_requests_apply_bidder_ec_opt_in_after_reading_row() {
+            let ec_id = format!("{}.pbtrc1", "a".repeat(64));
+            let live = graph_for(&ec_id, true).await;
+            let empty = graph_for(&ec_id, false).await;
+            for path in [ARTICLE_PATH, PAGE_BIDS_ARTICLE_PATH] {
+                for (enabled, graph, expected, control) in [
+                    (false, &live, false, "opted out"),
+                    (true, &live, true, "opted in"),
+                    (true, &empty, false, "without a row"),
+                ] {
+                    let settings = bidder_identity_settings("standard", Some(enabled));
+                    let mut context = cookie_ec_context(&ec_id);
+                    let case = format!("traced {path}, {control}");
+
+                    let sent =
+                        identity_bid_request(&settings, path, Some(graph), &mut context, true)
+                            .await;
+
+                    if expected {
+                        assert_ec_identity(&sent, &ec_id, &case);
+                    } else {
+                        assert_no_ec_identity(&sent, &ec_id, &case);
+                    }
+                }
+            }
         }
 
         #[tokio::test]
