@@ -192,14 +192,60 @@ impl KvIdentityGraph {
         &self,
         entry: &KvEntry,
     ) -> Result<(String, String), Report<TrustedServerError>> {
-        Self::serialize_entry(&self.entry_for_write(entry), self.store_name())
+        Self::require_fit(
+            self.serialize_configured_entry_unless_full(entry)?,
+            self.store_name(),
+        )
     }
 
     fn serialize_configured_entry_unless_full(
         &self,
         entry: &KvEntry,
     ) -> Result<SerializedEntry, Report<TrustedServerError>> {
-        Self::serialize_entry_unless_full(&self.entry_for_write(entry), self.store_name())
+        let mut entry = self.entry_for_write(entry);
+        if entry.has_derived_expiries() {
+            return Self::serialize_storing_bounds(entry.to_mut(), self.store_name());
+        }
+        Self::serialize_entry_unless_full(&entry, self.store_name())
+    }
+
+    /// Serializes a row the provider policy has applied to, storing the
+    /// lifetime bounds it derived as `exp` when the whole row still fits with
+    /// them.
+    ///
+    /// Otherwise the bounds stay derived and out of the body, which then
+    /// keeps those UIDs' stored form, and the next read derives the same
+    /// bounds again. Leaves `entry` in the form it serialized.
+    fn serialize_storing_bounds(
+        entry: &mut KvEntry,
+        store_name: &str,
+    ) -> Result<SerializedEntry, Report<TrustedServerError>> {
+        if entry.has_derived_expiries() {
+            let mut stored = entry.clone();
+            stored.store_derived_expiries();
+            let serialized = Self::serialize_entry_unless_full(&stored, store_name)?;
+            if matches!(serialized, SerializedEntry::Fits { .. }) {
+                *entry = stored;
+                return Ok(serialized);
+            }
+        }
+        Self::serialize_entry_unless_full(entry, store_name)
+    }
+
+    /// Turns a body over [`MAX_ENTRY_BYTES`] into an error.
+    fn require_fit(
+        serialized: SerializedEntry,
+        store_name: &str,
+    ) -> Result<(String, String), Report<TrustedServerError>> {
+        match serialized {
+            SerializedEntry::Fits { body, meta } => Ok((body, meta)),
+            SerializedEntry::TooLarge(bytes) => Err(Report::new(TrustedServerError::KvStore {
+                store_name: store_name.to_owned(),
+                message: format!(
+                    "Refusing to write KV entry of {bytes} bytes (limit {MAX_ENTRY_BYTES})"
+                ),
+            })),
+        }
     }
 
     /// Creates an identity graph over a store that other graphs share.
@@ -227,23 +273,22 @@ impl KvIdentityGraph {
         })
     }
 
-    /// Serializes an entry body and metadata for insertion.
+    /// Serializes an entry body and metadata for insertion, as stored with
+    /// no provider policy.
     ///
     /// A body over [`MAX_ENTRY_BYTES`] is an error; callers that report a
-    /// full row separately use [`Self::serialize_entry_unless_full`].
+    /// full row separately use [`Self::serialize_entry_unless_full`]. Graph
+    /// writes go through [`Self::serialize_storing_bounds`] instead, so only
+    /// tests seed rows with this.
+    #[cfg(test)]
     fn serialize_entry(
         entry: &KvEntry,
         store_name: &str,
     ) -> Result<(String, String), Report<TrustedServerError>> {
-        match Self::serialize_entry_unless_full(entry, store_name)? {
-            SerializedEntry::Fits { body, meta } => Ok((body, meta)),
-            SerializedEntry::TooLarge(bytes) => Err(Report::new(TrustedServerError::KvStore {
-                store_name: store_name.to_owned(),
-                message: format!(
-                    "Refusing to write KV entry of {bytes} bytes (limit {MAX_ENTRY_BYTES})"
-                ),
-            })),
-        }
+        Self::require_fit(
+            Self::serialize_entry_unless_full(entry, store_name)?,
+            store_name,
+        )
     }
 
     /// Serializes an entry like [`Self::serialize_entry`], for test stores
@@ -735,7 +780,8 @@ impl KvIdentityGraph {
     }
 
     /// Applies the provider policy, writes the sanitized row with `mode`,
-    /// and returns that same row. Maps a failed precondition to
+    /// and returns that same row. Stores the policy's derived lifetime
+    /// bounds when the row has room for them. Maps a failed precondition to
     /// [`KvWriteError::AlreadyExists`] for a create and
     /// [`KvWriteError::Conflict`] otherwise.
     async fn write_row(
@@ -746,8 +792,9 @@ impl KvIdentityGraph {
         mode: EcKvWriteMode,
     ) -> Result<KvEntry, Report<KvWriteError>> {
         self.apply_provider_policy(&mut entry);
-        let (body, metadata) =
-            Self::serialize_entry(&entry, self.store_name()).change_context(KvWriteError::Store)?;
+        let (body, metadata) = Self::serialize_storing_bounds(&mut entry, self.store_name())
+            .and_then(|serialized| Self::require_fit(serialized, self.store_name()))
+            .change_context(KvWriteError::Store)?;
         let outcome = self
             .write_entry(ec_id, &body, &metadata, ttl, mode)
             .await
@@ -4578,5 +4625,110 @@ mod tests {
                 "should persist the bound of {label} source with the next write"
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lifetime_bound_without_room_stays_derived_and_costs_no_partner_id() {
+        const DAY: u64 = 24 * 60 * 60;
+        // Arrange: a legacy row so full that a batch ID fits only without the
+        // legacy UID's lifetime bound.
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+        let created = current_timestamp() - DAY;
+        let partner: crate::settings::EcPartner = serde_json::from_value(serde_json::json!({
+            "name": "ids", "source_domain": "ids.example.com", "bidstream_enabled": true
+        }))
+        .expect("should build partner");
+        let registry = Arc::new(
+            PartnerRegistry::from_config(&[partner])
+                .expect("should build registry")
+                .with_stored_owner("example-provider", &["ids.example.com"], None),
+        );
+        let mut with_id = legacy_owned_row(created);
+        with_id.ids.insert(
+            "batch.example.com".to_owned(),
+            crate::ec::kv_types::KvPartnerId::single("b-1"),
+        );
+        let mut filler = 0;
+        loop {
+            let mut candidate = with_id.clone();
+            candidate.ids.insert(
+                format!("filler{filler:03}.example.com"),
+                crate::ec::kv_types::KvPartnerId::single("f".repeat(100)),
+            );
+            if serialized_len(&candidate) > MAX_ENTRY_BYTES - 300 {
+                break;
+            }
+            with_id = candidate;
+            filler += 1;
+        }
+        let with_id = (1..=500)
+            .rev()
+            .find_map(|len| {
+                let mut candidate = with_id.clone();
+                candidate.ids.insert(
+                    "pad.example.com".to_owned(),
+                    crate::ec::kv_types::KvPartnerId::single("p".repeat(len)),
+                );
+                (serialized_len(&candidate) <= MAX_ENTRY_BYTES - 2).then_some(candidate)
+            })
+            .expect("should pad the row to just under the cap");
+        let mut stored_bound = with_id.clone();
+        stored_bound.apply_provider_policy(&registry);
+        stored_bound.store_derived_expiries();
+        assert!(
+            serialized_len(&stored_bound) > MAX_ENTRY_BYTES,
+            "should not fit once the bound is stored"
+        );
+        let mut seed = with_id.clone();
+        seed.ids.remove("batch.example.com");
+        let raw_graph = KvIdentityGraph::in_memory("legacy-bound-room");
+        raw_graph
+            .create(&ec_id, &seed)
+            .await
+            .expect("should seed the legacy row");
+        let graph = raw_graph.clone().with_registry(registry);
+        let bound = Expiry::At(UnixSeconds::new(created + 30 * DAY));
+
+        // Act
+        let first = graph
+            .upsert_partner_id_if_exists(&ec_id, "batch.example.com", "b-1")
+            .await
+            .expect("should handle the first batch ID");
+        let second = graph
+            .upsert_partner_id_if_exists(&ec_id, "batch.example.com", "b-2")
+            .await
+            .expect("should handle the replacement batch ID");
+        let (read, _) = graph
+            .get(&ec_id)
+            .await
+            .expect("should read")
+            .expect("should hold the row");
+        let (persisted, _) = raw_graph
+            .get(&ec_id)
+            .await
+            .expect("should read the stored row")
+            .expect("should hold the stored row");
+
+        // Assert
+        assert_eq!(
+            (first, second),
+            (UpsertResult::Written, UpsertResult::Written),
+            "should write both batch IDs without room for the bound"
+        );
+        assert_eq!(
+            persisted.ids.len(),
+            with_id.ids.len(),
+            "should keep every stored record"
+        );
+        assert_eq!(
+            legacy_uid_expiry(&persisted),
+            Expiry::Never,
+            "should leave the bound out of a row without room for it"
+        );
+        assert_eq!(
+            legacy_uid_expiry(&read),
+            bound,
+            "should derive the same bound again on every read"
+        );
     }
 }

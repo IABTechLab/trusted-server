@@ -1353,7 +1353,9 @@ unaffected.
 > build stored without `exp` expires at the row's `created` plus the same
 > lifetime; `created` never moves, so reading the row again never extends it.
 > A legacy pulled UID refiled between SharedID aliases uses the lifetime of
-> its recorded pulling partner.
+> its recorded pulling partner. The bound is derived, not stored, until a
+> write's row has room for it as `exp`, so it never displaces a stored ID
+> under the row-size cap (§12.3).
 
 A stored UID's recorded owner must remain configured for its source, and that
 owner's vendor consent must allow egress, in addition to the source's aggregate
