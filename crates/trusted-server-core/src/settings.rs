@@ -574,6 +574,14 @@ pub struct EcPartner {
     /// Outbound bearer token for pull sync requests.
     #[serde(default)]
     pub ts_pull_token: Option<Redacted<String>>,
+    /// The partner's TCF vendor ID, when it has one.
+    ///
+    /// While TCF applies and the reader withholds consent from this vendor,
+    /// the partner is withheld: pull sync skips it, identify answers it
+    /// without the EC, batch sync refuses its writes as `ineligible`, and its
+    /// source's UIDs are left out of the bidstream and the mirror.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcf_vendor_id: Option<NonZeroU16>,
 }
 
 impl EcPartner {
@@ -596,6 +604,7 @@ impl EcPartner {
             pull_sync_rate_limit: Self::default_pull_sync_rate_limit(),
             ts_pull_token: None,
             uid_lifetime_days: None,
+            tcf_vendor_id: None,
         }
     }
 
@@ -5061,6 +5070,34 @@ where
     }
 }
 
+/// Deserializes one entry of a list field, naming the entry and the field
+/// that failed.
+///
+/// [`vec_from_seq_or_map`] re-parses each buffered entry on its own, which
+/// drops the path serde would otherwise report, so a bad value inside
+/// `[[ec.partners]]` would name only the list. The error now reads, for
+/// example, ``entry 2 (`Example SSP`): tcf_vendor_id: invalid value: ...``,
+/// using the entry's `name` or `id` when it has one.
+fn deserialize_list_entry<T: DeserializeOwned>(
+    index: usize,
+    entry: JsonValue,
+) -> Result<T, String> {
+    let label = ["name", "id"]
+        .iter()
+        .find_map(|key| entry.get(*key).and_then(JsonValue::as_str))
+        .map(|label| format!(" (`{label}`)"))
+        .unwrap_or_default();
+    serde_path_to_error::deserialize(entry).map_err(|error| {
+        let path = error.path().to_string();
+        let field = if path == "." {
+            String::new()
+        } else {
+            format!("{path}: ")
+        };
+        format!("entry {index}{label}: {field}{}", error.into_inner())
+    })
+}
+
 pub(crate) fn vec_from_seq_or_map<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -5070,7 +5107,10 @@ where
     match v {
         JsonValue::Array(arr) => arr
             .into_iter()
-            .map(|item| serde_json::from_value(item).map_err(serde::de::Error::custom))
+            .enumerate()
+            .map(|(index, item)| {
+                deserialize_list_entry(index, item).map_err(serde::de::Error::custom)
+            })
             .collect(),
         JsonValue::Object(map) => {
             let mut items: Vec<(usize, T)> = Vec::with_capacity(map.len());
@@ -5078,7 +5118,8 @@ where
                 let idx = k.parse::<usize>().map_err(|_| {
                     serde::de::Error::custom(format!("Invalid index '{}' in map for Vec field", k))
                 })?;
-                let parsed: T = serde_json::from_value(val).map_err(serde::de::Error::custom)?;
+                let parsed: T =
+                    deserialize_list_entry(idx, val).map_err(serde::de::Error::custom)?;
                 items.push((idx, parsed));
             }
             items.sort_by_key(|(idx, _)| *idx);
@@ -5798,6 +5839,75 @@ mod tests {
     }
 
     #[test]
+    fn partner_tcf_vendor_id_round_trips_and_is_omitted_when_unset() {
+        let base = "name = \"ids\"\nsource_domain = \"ids.example.com\"";
+        let unset: EcPartner = toml::from_str(base).expect("should parse a partner without it");
+        assert!(unset.tcf_vendor_id.is_none(), "should default to no vendor");
+        assert!(
+            serde_json::to_value(&unset)
+                .expect("should serialize partner")
+                .get("tcf_vendor_id")
+                .is_none(),
+            "should omit an unset vendor so older readers accept the config"
+        );
+
+        let set: EcPartner = toml::from_str(&format!("{base}\ntcf_vendor_id = 755"))
+            .expect("should accept a vendor ID");
+        assert_eq!(
+            set.tcf_vendor_id.map(NonZeroU16::get),
+            Some(755),
+            "should keep the configured vendor"
+        );
+        assert_eq!(
+            serde_json::to_value(&set).expect("should serialize partner")["tcf_vendor_id"],
+            json!(755),
+            "should serialize the configured vendor"
+        );
+    }
+
+    #[test]
+    fn partner_tcf_vendor_id_rejects_values_outside_one_to_65535() {
+        let base = "name = \"ids\"\nsource_domain = \"ids.example.com\"";
+        for invalid in ["0", "65536", "-1", "\"7\""] {
+            let error = toml::from_str::<EcPartner>(&format!("{base}\ntcf_vendor_id = {invalid}"))
+                .expect_err("should reject an invalid vendor ID");
+            assert!(
+                error.to_string().contains("tcf_vendor_id"),
+                "should identify the vendor field for {invalid}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_entry_errors_name_the_entry_and_field() {
+        // Arrange: the second partner carries an invalid vendor ID, and a
+        // provider without a `name` carries one too.
+        let partners = "[[ec.partners]]\nname = \"Example SSP\"\nsource_domain = \"ssp.example.com\"\n\
+            [[ec.partners]]\nname = \"Example DSP\"\nsource_domain = \"dsp.example.com\"\ntcf_vendor_id = 0";
+        let providers = "[[ec.identity_providers]]\nid = \"example-ids\"\nkind = \"example\"\ntcf_vendor_id = 70000";
+
+        // Act
+        let partner_error =
+            Settings::from_toml(&format!("{}\n{partners}\n", crate_test_settings_str()))
+                .expect_err("should reject a zero partner vendor");
+        let provider_error =
+            Settings::from_toml(&format!("{}\n{providers}\n", crate_test_settings_str()))
+                .expect_err("should reject an out-of-range provider vendor");
+
+        // Assert
+        let partner_message = format!("{partner_error:?}");
+        assert!(
+            partner_message.contains("entry 1 (`Example DSP`): tcf_vendor_id: invalid value"),
+            "should name the partner entry and field: {partner_message}"
+        );
+        let provider_message = format!("{provider_error:?}");
+        assert!(
+            provider_message.contains("entry 0 (`example-ids`): tcf_vendor_id: invalid value"),
+            "should name the provider entry by id and the field: {provider_message}"
+        );
+    }
+
+    #[test]
     fn enabled_mirror_serializes_and_round_trips() {
         let partner: EcPartner = serde_json::from_value(json!({
             "name": "ids",
@@ -6246,6 +6356,7 @@ mod tests {
             pull_sync_ttl_sec: EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: Some(Redacted::new(CANARY_EC_PARTNER_TS_PULL_TOKEN.to_string())),
+            tcf_vendor_id: None,
         }];
 
         settings.trusted_client_ip = Some(TrustedClientIpConfig {
@@ -8303,6 +8414,7 @@ source_domain = "partner.example.com"
             pull_sync_ttl_sec: EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: Some(Redacted::new(ts_pull_token.to_owned())),
+            tcf_vendor_id: None,
         }
     }
 
