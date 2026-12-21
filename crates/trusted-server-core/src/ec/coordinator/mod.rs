@@ -136,6 +136,9 @@ pub struct PendingLookups<Pending> {
     /// The end times of the row's remembered opt-outs at dispatch, so a
     /// result a newer remembered opt-out superseded is discarded at the write.
     opt_outs: BTreeMap<ProviderId, u64>,
+    /// The row's revival marker at dispatch, so a result dispatched before a
+    /// withdrawal the row was since revived from is discarded.
+    revival: Option<u64>,
     /// Hashes of the UIDs known for each provider sent a request.
     known_uids: Vec<Tagged<Vec<String>>>,
 }
@@ -154,6 +157,7 @@ impl<Pending> Default for PendingLookups<Pending> {
             from_cookies: Vec::new(),
             revocations: BTreeMap::new(),
             opt_outs: BTreeMap::new(),
+            revival: None,
             known_uids: Vec::new(),
         }
     }
@@ -1014,6 +1018,7 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
         pending.opt_outs = entry
             .map(|entry| entry.opt_outs.clone())
             .unwrap_or_default();
+        pending.revival = entry.and_then(|entry| entry.consent.revival);
         let consented = ec_consent_granted(lookup.consent)
             && allows_eid_persistence(lookup.consent)
             && entry.is_some_and(|entry| entry.consent.ok);
@@ -1393,6 +1398,7 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
             from_cookies,
             revocations,
             opt_outs,
+            revival,
             known_uids,
         } = pending;
         let responses = match in_flight {
@@ -1447,7 +1453,8 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
             .collect();
         let mut results = LookupResults::new(&ec_id, lookups)
             .dispatched_with(revocations)
-            .dispatched_with_opt_outs(opt_outs);
+            .dispatched_with_opt_outs(opt_outs)
+            .dispatched_for_revival(revival);
         results.set_known_uids(known_uids);
         results
     }
@@ -5060,6 +5067,37 @@ mod tests {
             Some(1000 + 60),
             "should hand the dispatch's remembered opt-outs to the write"
         );
+    }
+
+    #[tokio::test]
+    async fn results_carry_the_revival_the_dispatch_saw() {
+        // Arrange
+        let coordinator = coordinator("");
+        let transport = CannedTransport::new(ok_reply);
+        let mut entry = KvEntry::tombstone(1000);
+        entry.consent.ok = true;
+        entry.consent.revival = Some(7);
+
+        // Act
+        let results = run(
+            &coordinator,
+            &transport,
+            &seeded_snapshot(&entry).await,
+            &granting(),
+        )
+        .await;
+
+        // Assert
+        assert!(
+            results.dispatched_against(Some(7)),
+            "should accept the row the dispatch read"
+        );
+        for revival in [Some(8), None] {
+            assert!(
+                !results.dispatched_against(revival),
+                "should reject a row revived since dispatch ({revival:?})"
+            );
+        }
     }
 
     #[tokio::test]
