@@ -33,6 +33,9 @@ async function captureClosedShadowRoots(page: Page): Promise<void> {
             value(this: Element, init: ShadowRootInit): ShadowRoot {
                 const root = attachShadow.call(this, init);
                 roots.set(this, root);
+                if (this.id === "trusted-server-gpt-diagnostics") {
+                    (window as any).__gptDiagnosticsTestRoot = root;
+                }
                 return root;
             },
         });
@@ -209,25 +212,46 @@ test.describe("GPT runtime diagnostics", () => {
         await separateContext.close();
     });
 
+    test("badge evidence lets pointer clicks reach the creative underneath", async ({
+        page,
+    }) => {
+        await captureClosedShadowRoots(page);
+        await page.goto(runtimeUrl("/gpt-diagnostics?ts_console=1"));
+        await waitForApi(page);
+        const id = "gpt-diagnostics-slot-primary";
+        await emit(page, "slotRequested", id);
+        const slot = page.locator(`#${id}`);
+        // At the viewport edge the evidence is clamped over the creative.
+        await slot.evaluate((element) => {
+            element.scrollIntoView({ block: "start" });
+            element.addEventListener("click", () => element.setAttribute("data-clicked", "yes"));
+        });
+        const point = await page.waitForFunction((id) => {
+            const root = (window as any).__gptDiagnosticsTestRoot as ShadowRoot;
+            const evidence = root?.querySelector(".tsgd-badge-evidence")?.getBoundingClientRect();
+            const creative = document.getElementById(id)!.getBoundingClientRect();
+            if (!evidence) return null;
+            const left = Math.max(evidence.left, creative.left);
+            const top = Math.max(evidence.top, creative.top);
+            const right = Math.min(evidence.right, creative.right);
+            const bottom = Math.min(evidence.bottom, creative.bottom);
+            if (right <= left || bottom <= top) return null;
+            return { x: (left + right) / 2, y: (top + bottom) / 2 };
+        }, id);
+        const { x, y } = await point.jsonValue();
+        expect(await slot.evaluate((element, { x, y }) =>
+            element.contains(document.elementFromPoint(x, y)), { x, y },
+        )).toBe(true);
+        await page.mouse.click(x, y);
+        await expect(slot).toHaveAttribute("data-clicked", "yes");
+    });
+
     test("captures lifecycle truth, conservative overlap, binding changes, remount, and export", async ({
         page,
     }, testInfo) => {
         const pageErrors: string[] = [];
         const diagnosticNetworkRequests: string[] = [];
         await captureClosedShadowRoots(page);
-        await page.addInitScript(() => {
-            const originalAttachShadow = Element.prototype.attachShadow;
-            Element.prototype.attachShadow = function (init: ShadowRootInit) {
-                const root = originalAttachShadow.call(this, init);
-                if (
-                    (this as HTMLElement).id ===
-                    "trusted-server-gpt-diagnostics"
-                ) {
-                    (window as any).__gptDiagnosticsTestRoot = root;
-                }
-                return root;
-            };
-        });
         page.on("pageerror", (error) => pageErrors.push(error.message));
         page.on("request", (request) => {
             if (
