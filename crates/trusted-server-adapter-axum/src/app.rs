@@ -1027,7 +1027,6 @@ mod trace_dispatch_tests {
         CapturedTarget, HeaderFidelity, InboundOrigin, OriginSource, RequestIngress,
         TargetUnavailable,
     };
-    use futures::executor::block_on;
     use trusted_server_core::forwarder::{
         FORWARDER_AUTH_HEADER, ForwarderPreparation, prepare_trusted_forwarder,
     };
@@ -1037,38 +1036,40 @@ mod trace_dispatch_tests {
     use trusted_server_core::trace::TraceTerminalResponse;
 
     #[test]
-    fn mtls_auction_provider_fails_startup() {
-        let mut settings = trace_settings(false);
-        let (id, provider) = trusted_server_core::test_support::fixtures::mtls_auction_provider();
-        settings.auction.providers.insert(id, provider);
+    fn unsupported_providers_fail_startup() {
+        for (case, use_mtls, diagnostic) in [
+            (
+                "mTLS auction provider",
+                true,
+                &[
+                    "example-mtls",
+                    "Axum adapter cannot present client certificates",
+                ][..],
+            ),
+            ("identity provider", false, &["example-kind"]),
+        ] {
+            let mut settings = trace_settings(false);
+            if use_mtls {
+                let (id, provider) =
+                    trusted_server_core::test_support::fixtures::mtls_auction_provider();
+                settings.auction.providers.insert(id, provider);
+            } else {
+                settings.ec.identity_providers =
+                    vec![trusted_server_core::test_support::fixtures::enabled_identity_provider()];
+            }
 
-        let Err(error) = build_state_with_settings(settings) else {
-            panic!("should refuse to start with an mtls auction provider");
-        };
+            let Err(error) = build_state_with_settings(settings) else {
+                panic!("{case}: should reject unsupported provider at startup");
+            };
 
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("example-mtls")
-                && message.contains("Axum adapter cannot present client certificates"),
-            "should name the provider and the adapter: {message}"
-        );
-    }
-
-    #[test]
-    fn unknown_identity_provider_fails_startup() {
-        let mut settings = trace_settings(false);
-        settings.ec.identity_providers =
-            vec![trusted_server_core::test_support::fixtures::enabled_identity_provider()];
-
-        let Err(error) = build_state_with_settings(settings) else {
-            panic!("should refuse to start with an unknown identity provider");
-        };
-
-        let message = format!("{error:?}");
-        assert!(
-            message.contains("example-kind"),
-            "should name the unknown provider kind: {message}"
-        );
+            let message = format!("{error:?}");
+            for expected in diagnostic {
+                assert!(
+                    message.contains(expected),
+                    "{case}: should report {expected}: {message}"
+                );
+            }
+        }
     }
 
     fn trace_settings(enabled: bool) -> Settings {
@@ -1294,8 +1295,10 @@ mod trace_dispatch_tests {
                 .uri(format!("https://publisher.example.com{path}"))
                 .body(edgezero_core::body::Body::empty())
                 .expect("should build trace request");
-            let response =
-                block_on(router.oneshot(request)).expect("should return local trace policy");
+            let response = router
+                .oneshot(request)
+                .await
+                .expect("should return local trace policy");
             assert_eq!(response.status(), status, "should bypass ordinary dispatch");
             assert!(
                 response
@@ -1320,15 +1323,15 @@ mod trace_dispatch_tests {
                 );
             }
         }
-        let response = block_on(
-            self::router(false).oneshot(
+        let response = self::router(false)
+            .oneshot(
                 edgezero_core::http::request_builder()
                     .uri("/_ts/trace/state")
                     .body(edgezero_core::body::Body::empty())
                     .expect("should build disabled request"),
-            ),
-        )
-        .expect("should reserve disabled namespace");
+            )
+            .await
+            .expect("should reserve disabled namespace");
         assert_eq!(
             response.status(),
             StatusCode::NOT_FOUND,
@@ -1443,8 +1446,10 @@ mod trace_dispatch_tests {
                         ),
                     },
                 );
-                let response =
-                    block_on(router.oneshot(request)).expect("should render trace setup");
+                let response = router
+                    .oneshot(request)
+                    .await
+                    .expect("should render trace setup");
                 assert_eq!(
                     response.status(),
                     StatusCode::OK,
@@ -1472,65 +1477,63 @@ mod trace_dispatch_tests {
 mod startup_contract_tests {
     use super::*;
 
-    #[test]
-    fn startup_failure_matrix_preserves_liveness_without_disclosure() {
-        futures::executor::block_on(async {
-            let router = startup_error_router();
-            for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
-                for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
-                    let response = router
-                        .clone()
-                        .oneshot(
-                            edgezero_core::http::request_builder()
-                                .method(method)
-                                .uri(path)
-                                .body(edgezero_core::body::Body::empty())
-                                .expect("should construct startup request"),
-                        )
-                        .await
-                        .expect("should serve startup response");
-                    let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
-                    assert_eq!(
-                        response.status().as_u16(),
-                        if live { 200 } else { 503 },
-                        "should classify {method} {path}"
-                    );
-                    assert_eq!(
-                        response.headers()["cache-control"],
-                        "no-store",
-                        "should prevent startup caching"
-                    );
-                    assert_eq!(
-                        response.headers()["content-type"],
-                        if live {
-                            "text/plain"
-                        } else {
-                            "text/plain; charset=utf-8"
-                        },
-                        "should preserve startup content type"
-                    );
-                    for name in ["set-cookie", "www-authenticate", "retry-after"] {
-                        assert!(!response.headers().contains_key(name), "should omit {name}");
-                    }
-                    let body = response
-                        .into_body()
-                        .into_bytes()
-                        .expect("should read startup body");
-                    let expected: &[u8] = if method == "HEAD" {
-                        b""
-                    } else if live {
-                        b"ok"
+    #[tokio::test]
+    async fn startup_failure_matrix_preserves_liveness_without_disclosure() {
+        let router = startup_error_router();
+        for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
+            for path in ["/", "/nested/path", "/health?probe=1", "/ready?probe=1"] {
+                let response = router
+                    .clone()
+                    .oneshot(
+                        edgezero_core::http::request_builder()
+                            .method(method)
+                            .uri(path)
+                            .body(edgezero_core::body::Body::empty())
+                            .expect("should construct startup request"),
+                    )
+                    .await
+                    .expect("should serve startup response");
+                let live = matches!(method, "GET" | "HEAD") && path.starts_with("/health?");
+                assert_eq!(
+                    response.status().as_u16(),
+                    if live { 200 } else { 503 },
+                    "should classify {method} {path}"
+                );
+                assert_eq!(
+                    response.headers()["cache-control"],
+                    "no-store",
+                    "should prevent startup caching"
+                );
+                assert_eq!(
+                    response.headers()["content-type"],
+                    if live {
+                        "text/plain"
                     } else {
-                        b"Service Unavailable\n"
-                    };
-                    assert_eq!(
-                        body.as_ref(),
-                        expected,
-                        "should emit exact safe body for {method} {path}"
-                    );
+                        "text/plain; charset=utf-8"
+                    },
+                    "should preserve startup content type"
+                );
+                for name in ["set-cookie", "www-authenticate", "retry-after"] {
+                    assert!(!response.headers().contains_key(name), "should omit {name}");
                 }
+                let body = response
+                    .into_body()
+                    .into_bytes()
+                    .expect("should read startup body");
+                let expected: &[u8] = if method == "HEAD" {
+                    b""
+                } else if live {
+                    b"ok"
+                } else {
+                    b"Service Unavailable\n"
+                };
+                assert_eq!(
+                    body.as_ref(),
+                    expected,
+                    "should emit exact safe body for {method} {path}"
+                );
             }
-        });
+        }
     }
 }
 
@@ -1539,7 +1542,6 @@ mod country_only_us_tests {
     use super::*;
     use async_trait::async_trait;
     use edgezero_core::http::request_builder;
-    use futures::executor::block_on;
     use std::net::IpAddr;
     use trusted_server_core::consent::jurisdiction::Jurisdiction;
     use trusted_server_core::platform::{
@@ -1587,8 +1589,8 @@ mod country_only_us_tests {
         }
     }
 
-    #[test]
-    fn country_only_us_ec_requires_consent() {
+    #[tokio::test]
+    async fn country_only_us_ec_requires_consent() {
         let settings = Settings::from_toml(
             r#"
                 [[handlers]]
@@ -1640,7 +1642,8 @@ mod country_only_us_tests {
                 allowed,
                 "should require a US consent signal for cookie {cookie:?}"
             );
-            block_on(ec.generate_if_needed(&settings, None))
+            ec.generate_if_needed(&settings, None)
+                .await
                 .expect("should evaluate EC generation");
             assert_eq!(
                 ec.ec_value().is_some(),

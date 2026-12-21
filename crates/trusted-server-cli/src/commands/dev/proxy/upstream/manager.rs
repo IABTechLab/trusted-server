@@ -676,7 +676,6 @@ async fn sleep_until_optional(deadline: Option<Instant>) {
 
 #[cfg(test)]
 mod tests {
-    use std::net::IpAddr;
     use std::sync::Barrier;
 
     use super::*;
@@ -1095,10 +1094,5 @@ mod tests {
             blocked.await.expect("join"),
             Ok(Acquired::Open(_))
         ));
-    }
-
-    #[test]
-    fn origin_key_fixture_accepts_ip_policy() {
-        let _ = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
     }
 }
