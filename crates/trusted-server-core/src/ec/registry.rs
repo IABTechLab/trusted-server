@@ -21,7 +21,9 @@ use crate::settings::{Ec, EcPartner, UidLifetimeDays};
 use super::eid_types::{ProviderId, UnixSeconds};
 use super::kv_types::KvEntry;
 use super::partner::{hash_api_key, normalize_partner_source_domain};
-use super::sharedid::{LEGACY_SHAREDID_SOURCE, SHAREDID_SOURCE, is_sharedid_source};
+use super::sharedid::{
+    LEGACY_SHAREDID_SOURCE, SHAREDID_SOURCE, canonical_source, is_sharedid_source,
+};
 
 /// Provider kind under which pull-sync partners run as identity providers.
 pub const PULL_SYNC_KIND: &str = "pull-sync";
@@ -144,6 +146,18 @@ impl PartnerConfig {
     pub fn excluded_for(&self, consent: &ConsentContext) -> bool {
         self.excluded_where_gdpr_applies && matches!(consent.jurisdiction, Jurisdiction::Gdpr)
     }
+
+    /// Whether consent keeps a browser-supplied UID of this source out of
+    /// storage and out of bidder requests: the vendor consent of a gating
+    /// owner is denied, or a provider excludes the source under GDPR.
+    ///
+    /// Page views and `/auction` bodies both apply this before they store a
+    /// browser-supplied UID, so the same ID under the same consent is stored,
+    /// or refused, on either path.
+    #[must_use]
+    pub fn withheld_by_consent(&self, consent: &ConsentContext) -> bool {
+        self.owner_vendor_consent_denied(consent) || self.excluded_for(consent)
+    }
 }
 
 /// In-memory partner registry with O(1) lookups by source domain and API key hash.
@@ -160,6 +174,22 @@ pub struct PartnerRegistry {
 }
 
 impl PartnerRegistry {
+    /// Whether consent keeps a browser-supplied UID for `source` out of
+    /// storage, see [`PartnerConfig::withheld_by_consent`]. Either `SharedID`
+    /// source also follows the gate of the source it is sent as.
+    pub(crate) fn source_withheld_by_consent(
+        &self,
+        source: &str,
+        consent: &ConsentContext,
+    ) -> bool {
+        [source, canonical_source(source)]
+            .into_iter()
+            .any(|source| {
+                self.get(source)
+                    .is_some_and(|partner| partner.withheld_by_consent(consent))
+            })
+    }
+
     /// Checks all enabled owners of the emitted source, including `SharedID` aliases.
     pub(crate) fn source_owner_opted_out(
         &self,
@@ -374,9 +404,9 @@ impl PartnerRegistry {
     }
 
     /// Gates every known kind's default sources behind that vendor's TCF
-    /// consent, whether or not the kind is configured, so IDs browser ingest
-    /// or batch sync wrote for them reach bidders on GDPR traffic only with
-    /// the vendor's consent.
+    /// consent, whether or not the kind is configured, so browser ingest
+    /// stores IDs for them, and bidders receive IDs batch sync wrote, on GDPR
+    /// traffic only with the vendor's consent.
     fn keep_default_vendor_gates(&mut self) {
         for defaults in KIND_DEFAULTS {
             for source in defaults.sources {
@@ -418,8 +448,9 @@ impl PartnerRegistry {
                 );
             }
         }
-        // A disabled provider's stored UIDs stay behind its vendor consent,
-        // though its sources go back to browser ingest.
+        // A disabled provider's sources go back to browser ingest, which still
+        // needs that vendor's consent to store, and its stored UIDs stay behind
+        // the same consent.
         for provider in ec.identity_providers.iter().filter(|p| !p.enabled) {
             for source in &provider.sources {
                 registry.keep_vendor_gate(source, provider.tcf_vendor_id);
@@ -507,8 +538,8 @@ impl PartnerRegistry {
     }
 
     /// Adds a disabled provider's TCF vendor ID to the gate for `source`, even
-    /// when an enabled provider now owns it, so egress still checks that
-    /// vendor's consent for the UIDs the disabled provider stored.
+    /// when an enabled provider now owns it, so storage and egress still check
+    /// that vendor's consent.
     fn keep_vendor_gate(&mut self, source: &str, tcf_vendor_id: Option<NonZeroU16>) {
         let Ok(normalized) = normalize_partner_source_domain(source) else {
             return;
@@ -790,6 +821,39 @@ fn validate_pull_sync_fields(
 mod tests {
     use super::*;
     use crate::redacted::Redacted;
+
+    #[test]
+    fn source_withheld_by_consent_follows_the_vendor_gate_and_the_sharedid_alias() {
+        let partners: Vec<EcPartner> = ["ids.example.com", SHAREDID_SOURCE]
+            .iter()
+            .map(|source| {
+                serde_json::from_value(serde_json::json!({
+                    "name": source, "source_domain": source, "bidstream_enabled": true
+                }))
+                .expect("should build partner")
+            })
+            .collect();
+        let mut registry = PartnerRegistry::from_config(&partners).expect("should build registry");
+        registry.keep_vendor_gate("ids.example.com", NonZeroU16::new(42));
+        registry.keep_vendor_gate(SHAREDID_SOURCE, NonZeroU16::new(42));
+        let denied = crate::test_support::tests::consent_granting_vendors(vec![1]);
+        let granted = crate::test_support::tests::consent_granting_vendors(vec![42]);
+
+        for source in ["ids.example.com", SHAREDID_SOURCE, LEGACY_SHAREDID_SOURCE] {
+            assert!(
+                registry.source_withheld_by_consent(source, &denied),
+                "{source}: should withhold without the vendor's consent"
+            );
+            assert!(
+                !registry.source_withheld_by_consent(source, &granted),
+                "{source}: should store with the vendor's consent"
+            );
+        }
+        assert!(
+            !registry.source_withheld_by_consent("unregistered.example.com", &denied),
+            "should not withhold a source no partner registers"
+        );
+    }
 
     fn valid_api_token(label: &str) -> String {
         format!("{label}-api-token-32-bytes-minimum")

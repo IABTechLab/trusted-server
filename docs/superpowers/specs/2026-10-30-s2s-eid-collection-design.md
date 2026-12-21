@@ -1403,6 +1403,18 @@ The planner prunes expired UIDs first, so a source holding only expired UIDs
 can be filled by the same write. New rule: a provider-owned source is skipped
 entirely.
 
+Browser ingest also stores nothing for a source that consent withholds: the
+`tcf_vendor_id` of a provider for the source (enabled or disabled) has no
+vendor consent, the source is a known kind's default source (gated whether or
+not that kind is configured) and that vendor has no consent, or a provider
+excludes the source under GDPR. The same rule
+applies to explicit EIDs in an `/auction` request body, so a new ID under one
+consent is stored, or refused, the same way on a page view and on `/auction`.
+IDs a row already holds are not removed by this rule: egress gating withholds
+them until they expire. Opt-outs are enforced separately on each path.
+The `ts-eids` cookie value itself is not touched: only the write to the row is
+withheld.
+
 ### 8.5 Batch sync
 
 Batch sync keeps its own write path. A record for a source claimed by an
@@ -1414,9 +1426,9 @@ the same batch are processed as today.
 A disabled provider makes no outbound requests and is not considered for
 eligibility, and its sources stop being provider-owned. UIDs it wrote earlier
 keep serving until `exp`, or until replaced or removed; once pruned, browser
-ingest may fill the source again. Its `tcf_vendor_id` still gates egress of
-every ID for its sources, stored or sent by the browser, so disabling a
-provider never releases its UIDs without that vendor's consent. Removing the
+ingest may fill the source again. Its `tcf_vendor_id` still gates storage
+of browser-supplied IDs for its sources (§8.4) and egress of every ID for them,
+so disabling a provider never releases its UIDs without that vendor's consent. Removing the
 provider's entry does drop that gate (#1548). Other providers are unaffected.
 
 ### 8.7 Hashed-email intake
