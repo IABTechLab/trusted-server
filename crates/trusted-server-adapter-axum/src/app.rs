@@ -84,6 +84,7 @@ fn build_state_with_services(
         .ec
         .resolve_storage(trusted_server_core::ec::storage::EcRuntime::Native)?;
     settings.proxy.prepare_runtime()?;
+    settings.warn_unsupported_auction_events("axum");
     let plan = Arc::new(compile_auction_plan(&settings)?);
     trusted_server_core::auction::plan::reject_auction_mtls(&plan, "Axum")?;
     let orchestrator = build_orchestrator_with_plan(Arc::clone(&plan), &settings)?;
@@ -1261,6 +1262,22 @@ mod trace_dispatch_tests {
         assert_eq!(info.host, "upstream.example.com");
         assert_eq!(info.scheme, "http");
         assert!(!request.headers().contains_key(FORWARDER_AUTH_HEADER));
+    }
+
+    #[test]
+    fn unsupported_event_delivery_does_not_block_startup() {
+        let mut settings = trace_settings(false);
+        settings.events = serde_json::from_value(serde_json::json!({
+            "destinations": {"warehouse": {"fastly": {"endpoint": "auction_events"}}}
+        }))
+        .expect("should parse event binding");
+        settings
+            .telemetry
+            .auction
+            .destinations
+            .push("warehouse".into());
+        TrustedServerApp::routes_with_settings(settings)
+            .expect("should serve without a platform event writer");
     }
 
     fn router(enabled: bool) -> RouterService {

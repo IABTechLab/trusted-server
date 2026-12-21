@@ -225,6 +225,7 @@ prevent startup and cause the service to return its startup-error response.
 | `[creative_opportunities]` | Server-side page ad opportunities and templates                         |
 | `[debug]`                  | Explicit non-production diagnostics                                     |
 | `[ec]`                     | Edge Cookie identity, persistence, and partner sync                     |
+| `[events.destinations.*]`  | Bindings from logical event destination names to platform endpoints     |
 | `[[handlers]]`             | Ordered HTTP Basic-auth rules                                           |
 | `[image_optimizer]`        | Reusable Fastly Image Optimizer profiles                                |
 | `[integrations.*]`         | Typed partner and browser integration settings                          |
@@ -233,6 +234,7 @@ prevent startup and cause the service to return its startup-error response.
 | `[request_signing]`        | Outbound Ed25519 request signing and management-store IDs               |
 | `[response_headers]`       | Headers added to Trusted Server responses                               |
 | `[rewrite]`                | First-party URL rewrite exclusions                                      |
+| `[telemetry.auction]`      | Ordered selection of platform destinations for auction events           |
 | `[tester_cookie]`          | Optional tester-cookie endpoints                                        |
 | `[tinybird]`               | Direct Tinybird auction telemetry                                       |
 | `[trusted_forwarder]`      | Authenticated browser-facing host and scheme forwarding                 |
@@ -2491,10 +2493,68 @@ when_missing = "smart"
 
 See [Asset Routes](/guide/asset-routes) for request flow, S3 auth details, and Image Optimizer behavior.
 
+## Fastly auction event destinations
+
+Use `[events.destinations.<name>.fastly]` to bind a logical name to an
+existing Fastly Compute log endpoint. Select the bindings in
+`[telemetry.auction].destinations` to send auction events to them:
+
+```toml
+[events.destinations.warehouse.fastly]
+endpoint = "ts_auction_events"
+
+[events.destinations.archive.fastly]
+endpoint = "ts_auction_archive"
+
+[telemetry.auction]
+destinations = ["warehouse", "archive"]
+```
+
+`endpoint` is the exact, case-sensitive name in the Fastly service version.
+The destination list is ordered. It may not repeat a logical name or select
+multiple bindings to the same physical endpoint. Unselected, structurally
+valid bindings can remain configured without provisioning their endpoints.
+Omit the list or set `destinations = []` to disable platform delivery. This
+does not change direct Tinybird delivery, and platform-only delivery needs no
+Tinybird token. Adapters without a platform event writer warn at startup and
+skip platform delivery; they do not fall back to application logs.
+
+Bindings and selections are published together in app config, not compiled
+into the manifest. Reusable Fastly sandboxes keep the settings they loaded.
+Allow for store propagation and old sandboxes draining when changing destinations. To use an environment override for an endpoint, declare
+its `endpoint` leaf in the base TOML before running `ts config push`. Edit the
+base TOML to change the destination array. With environment overlays enabled,
+avoid names containing `__` or differing only by case: they cannot be mapped
+unambiguously, even if no override is set.
+
+For Fastly publication with a nonempty list, target the active production or
+currently staged version and the physical Config Store linked under the
+expected logical ID. `--staging` does not select a separate Config Store;
+explicitly set the physical staging store name. The publication check covers
+the selected endpoints on the target version and other live versions on the
+service that consume that store. Known cross-service sharing is rejected;
+scoped credentials can limit what sharing is visible. Managed deploy checks
+the reconciled draft, and rollback checks the actual target's linked config.
+Missing endpoints and unavailable required checks block publication. Removing
+the last active platform destination does not require an endpoint check.
+
+Managed Fastly deploy and rollback need read access to the linked config
+document even when no endpoints are selected. A missing or unreadable document
+blocks publication. Publish a base config before your first managed deploy.
+
+Before publishing either new section, upgrade all consumers of the store or
+isolate them. Endpoint checks cannot tell whether another binary understands
+the document. Before rolling back to a binary that predates these settings, restore a
+compatible blob that omits the new `events` and `telemetry` sections, and
+allow it to propagate. An empty destination list alone is not sufficient if
+new binding keys remain. See [Auction Telemetry](/guide/telemetry) for endpoint
+setup and staging qualification.
+
 ## Tinybird Configuration
 
 `[tinybird]` sends auction events directly to the Tinybird Events API. The
-emitter is active only when `enabled = true`; access-log emission is not wired.
+emitter is active only when `enabled = true`, regardless of the Fastly
+auction destination list. Access-log emission is not wired.
 
 ### `[tinybird]`
 

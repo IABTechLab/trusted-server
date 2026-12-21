@@ -92,9 +92,11 @@ pub(crate) enum AdapterSupport {
 /// refuse to start with an enabled identity provider or with an `mtls`
 /// auction provider.
 pub(crate) fn adapter_support(adapter: &str) -> AdapterSupport {
+    // Match EdgeZero's case-insensitive adapter lookup. A mixed-case Fastly
+    // target must not bypass the Fastly publication checks.
     match adapter {
-        "fastly" => AdapterSupport::ProvidersAndMtls,
-        "axum" => AdapterSupport::ProvidersOnly,
+        name if name.eq_ignore_ascii_case("fastly") => AdapterSupport::ProvidersAndMtls,
+        name if name.eq_ignore_ascii_case("axum") => AdapterSupport::ProvidersOnly,
         _ => AdapterSupport::Neither,
     }
 }
@@ -300,6 +302,7 @@ mod tests {
 
         for (adapter, expected) in [
             ("fastly", AdapterSupport::ProvidersAndMtls),
+            ("Fastly", AdapterSupport::ProvidersAndMtls),
             ("axum", AdapterSupport::ProvidersOnly),
             ("cloudflare", AdapterSupport::Neither),
             ("spin", AdapterSupport::Neither),

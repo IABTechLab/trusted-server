@@ -1056,7 +1056,8 @@ mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
 
-    use serde_json::json;
+    use chrono::NaiveDateTime;
+    use serde_json::{Value, json};
 
     use crate::auction::orchestrator::{
         provider_launch_failed_response, provider_skipped_response,
@@ -1799,6 +1800,212 @@ mod tests {
             !body.contains("ts-ec-derived-id") && !body.contains("ec-value-that-must-not-leak"),
             "should not serialize internal auction request IDs or EC values"
         );
+    }
+
+    #[test]
+    fn auction_rows_match_tinybird_and_bigquery_schemas() {
+        let tinybird =
+            include_str!("../../../../tinybird/datasources/auction_events_raw.datasource");
+        let fixture = include_str!("../../../../tinybird/fixtures/auction_events_raw.ndjson");
+        let bigquery = include_str!("../../../../bigquery/auction_events_raw.sql");
+        let (_, tinybird) = tinybird
+            .split_once("SCHEMA >\n")
+            .expect("should have a schema");
+        let (tinybird, _) = tinybird.split_once("\n\n").expect("should end the schema");
+        let (_, bigquery) = bigquery
+            .split_once(" (\n")
+            .expect("should open the table schema");
+        let (bigquery, _) = bigquery
+            .split_once("\n)")
+            .expect("should close the table schema");
+        let mut tinybird = field_definitions(tinybird);
+        let mut bigquery = field_definitions(bigquery);
+
+        // Tinybird derives this from event_ts. BigQuery partitions by DATE(event_ts)
+        // without declaring a separate column. Neither expects event_date in JSON.
+        assert_eq!(
+            tinybird.remove("event_date"),
+            Some("Date DEFAULT toDate(event_ts)"),
+            "should derive Tinybird's event_date from the wire timestamp"
+        );
+        let mut wire_fields = HashMap::new();
+        for (name, definition) in tinybird {
+            let definition = unwrap_type(definition, "LowCardinality(").unwrap_or(definition);
+            let nullable_type = unwrap_type(definition, "Nullable(");
+            let nullable = nullable_type.is_some();
+            let data_type = nullable_type.unwrap_or(definition);
+            let bigquery_type = match data_type {
+                "String" | "UUID" => "STRING",
+                "DateTime64(3)" => "TIMESTAMP",
+                "UInt8" | "UInt16" | "UInt32" => "INT64",
+                "Float64" => "FLOAT64",
+                other => panic!("should account for Tinybird type {other} on {name}"),
+            };
+            let bigquery_definition = if nullable {
+                bigquery_type.to_owned()
+            } else {
+                format!("{bigquery_type} NOT NULL")
+            };
+            assert_eq!(
+                bigquery.remove(name),
+                Some(bigquery_definition.as_str()),
+                "should match type and nullability for BigQuery column {name}"
+            );
+            wire_fields.insert(name, (data_type, nullable));
+        }
+        assert!(
+            bigquery.is_empty(),
+            "should not declare extra BigQuery wire columns: {bigquery:?}"
+        );
+
+        let completed = build_schema_fixture();
+        let mut observation = test_observation();
+        observation.region = None;
+        observation.user_agent = None;
+        observation.is_mobile = 2;
+        observation.is_known_browser = 2;
+        let skipped = build_auction_events(
+            observation,
+            AuctionTerminalOutcome::Skipped {
+                reason: "consent_denied",
+                elapsed_ms: 0,
+            },
+        )
+        .to_ndjson(4096)
+        .expect("should serialize skipped auction");
+        let summary: Value =
+            serde_json::from_str(&skipped).expect("should have a single skipped summary");
+        assert_eq!(summary["is_mobile"], 2);
+        assert_eq!(summary["is_known_browser"], 2);
+        let mut observed_nulls = HashSet::new();
+        let mut observed_values = HashSet::new();
+        for (source, rows) in [
+            ("producer completed", completed.as_str()),
+            ("producer skipped", skipped.as_str()),
+            ("Tinybird fixture", fixture),
+        ] {
+            assert!(!rows.is_empty(), "should have rows from {source}");
+            for (index, line) in rows.lines().enumerate() {
+                let value: Value = serde_json::from_str(line).expect("should parse telemetry row");
+                let row = value.as_object().expect("should serialize a JSON object");
+                assert_eq!(
+                    row.len(),
+                    wire_fields.len(),
+                    "should have only wire columns in {source} line {}",
+                    index + 1
+                );
+                for (&name, &(data_type, nullable)) in &wire_fields {
+                    let field = row.get(name).unwrap_or_else(|| {
+                        panic!("should have field {name} in {source} line {}", index + 1)
+                    });
+                    let compatible = if field.is_null() {
+                        if source != "Tinybird fixture" {
+                            observed_nulls.insert(name);
+                        }
+                        nullable
+                    } else {
+                        if source != "Tinybird fixture" {
+                            observed_values.insert(name);
+                        }
+                        matches_wire_type(name, data_type, field)
+                    };
+                    assert!(
+                        compatible,
+                        "should have compatible type or null for {name} in {source} line {}: {field}",
+                        index + 1
+                    );
+                }
+            }
+        }
+        for (name, (_, nullable)) in wire_fields {
+            assert!(
+                observed_values.contains(name),
+                "should exercise a populated producer field for {name}"
+            );
+            assert_eq!(
+                observed_nulls.contains(name),
+                nullable,
+                "should exercise producer nulls for nullable fields only: {name}"
+            );
+        }
+    }
+
+    fn field_definitions(block: &str) -> HashMap<&str, &str> {
+        let mut fields = HashMap::new();
+        for line in block.lines() {
+            let (name, definition) = line
+                .trim()
+                .trim_end_matches(',')
+                .split_once(' ')
+                .expect("should declare one named field per line");
+            assert!(
+                fields.insert(name.trim_matches('`'), definition).is_none(),
+                "should declare {name} only once"
+            );
+        }
+        fields
+    }
+
+    fn unwrap_type<'a>(definition: &'a str, prefix: &str) -> Option<&'a str> {
+        definition.strip_prefix(prefix)?.strip_suffix(')')
+    }
+
+    fn matches_wire_type(name: &str, data_type: &str, field: &Value) -> bool {
+        match data_type {
+            "String" => field.is_string(),
+            "UUID" => field.as_str().is_some_and(|text| {
+                Uuid::parse_str(text).is_ok_and(|uuid| uuid.to_string() == text)
+            }),
+            "DateTime64(3)" => field.as_str().is_some_and(|text| {
+                let format = "%Y-%m-%d %H:%M:%S%.3f";
+                NaiveDateTime::parse_from_str(text, format)
+                    .is_ok_and(|time| time.format(format).to_string() == text)
+            }),
+            "UInt8" => {
+                let max = match name {
+                    "is_mobile" | "is_known_browser" => 2,
+                    "gdpr_applies" | "consent_present" | "is_win" | "origin_cache_shareable" => 1,
+                    _ => u64::from(u8::MAX),
+                };
+                field.as_u64().is_some_and(|value| value <= max)
+            }
+            "UInt16" => field
+                .as_u64()
+                .is_some_and(|value| u16::try_from(value).is_ok()),
+            "UInt32" => field
+                .as_u64()
+                .is_some_and(|value| u32::try_from(value).is_ok()),
+            "Float64" => field.is_number(),
+            _ => false,
+        }
+    }
+
+    fn build_schema_fixture() -> String {
+        let request = test_request("ts-ec-derived-id");
+        let winning = bid("slot-1", "example-seat", Some("ad-1"), Some(1.25));
+        let result = OrchestrationResult {
+            provider_responses: vec![AuctionResponse::success(
+                "prebid",
+                vec![winning.clone()],
+                42,
+            )],
+            mediator_response: None,
+            winning_bids: HashMap::from([("slot-1".to_owned(), winning)]),
+            total_time_ms: 99,
+            metadata: HashMap::new(),
+        };
+        let mut observation = test_observation();
+        observation.set_origin_cache_shareable(false);
+        build_auction_events(
+            observation,
+            AuctionTerminalOutcome::Completed {
+                request: &request,
+                result: &result,
+                delivered_winner_slots: None,
+            },
+        )
+        .to_ndjson(4096)
+        .expect("should serialize completed auction")
     }
 
     #[test]

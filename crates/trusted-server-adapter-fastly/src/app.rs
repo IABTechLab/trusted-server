@@ -166,7 +166,7 @@ use crate::platform::{
     FastlyPlatformConfigStore, FastlyPlatformSecretStore, RequestGeo, UnavailableKvStore,
 };
 use crate::sandbox::RetainedApp;
-use crate::tinybird::{QueueingTelemetrySink, TelemetryQueue};
+use crate::telemetry::{QueueingTelemetrySink, TelemetryQueue};
 
 // ---------------------------------------------------------------------------
 // AppState
@@ -230,6 +230,7 @@ pub(crate) fn build_state_from_settings(
     mut settings: Settings,
 ) -> Result<Arc<AppState>, Report<TrustedServerError>> {
     settings.proxy.prepare_runtime()?;
+    settings.validate_fastly_events()?;
     let plan = Arc::new(compile_auction_plan(&settings)?);
     validate_fastly_backend_bound(&plan)?;
     // Each request's synthesized set leaves these entries out at debug, so
@@ -336,15 +337,15 @@ pub(crate) fn open_identity_record_store(
 /// clock is the context's monotonic clock. Geo answers from the request's
 /// [`RequestGeo`], the lookup the entry point ran once.
 ///
-/// With Tinybird enabled, the auction telemetry sink queues NDJSON on the
-/// request's [`TelemetryQueue`], which the entry point inserts and sends after
-/// delivery. Otherwise the sink is the no-op default.
+/// With Tinybird or a platform destination enabled, the auction sink collects
+/// JSON records on the request's [`TelemetryQueue`]. The entry point drains it
+/// after delivery. Otherwise the sink is the no-op default.
 ///
 /// # Errors
 ///
 /// Returns an internal [`EdgeError`] when the request carries no outbound
 /// client, no [`RequestGeo`], no [`ClientInfo`], or no telemetry queue while
-/// Tinybird is enabled.
+/// auction telemetry is enabled.
 fn build_per_request_services(
     state: &AppState,
     ctx: &RequestContext,
@@ -364,7 +365,7 @@ fn build_per_request_services(
         .ok_or_else(|| EdgeError::internal(std::io::Error::other("request has no client info")))?;
 
     let mut services = RuntimeServices::builder();
-    if state.settings.tinybird.enabled {
+    if state.settings.tinybird.enabled || !state.settings.auction_event_destinations().is_empty() {
         let queue = ctx
             .extensions()
             .get::<TelemetryQueue>()
@@ -372,10 +373,7 @@ fn build_per_request_services(
             .ok_or_else(|| {
                 EdgeError::internal(std::io::Error::other("request has no telemetry queue"))
             })?;
-        services = services.auction_telemetry_sink(Arc::new(QueueingTelemetrySink::new(
-            &state.settings.tinybird,
-            queue,
-        )));
+        services = services.auction_telemetry_sink(Arc::new(QueueingTelemetrySink::new(queue)));
     }
 
     Ok(services
@@ -1614,8 +1612,9 @@ mod tests {
     };
     use trusted_server_core::test_support::{insert_outbound_client, nextjs_auction};
 
+    use crate::events::tests::select_destinations;
     use crate::platform::RequestGeo;
-    use crate::tinybird::TelemetryQueue;
+    use crate::telemetry::TelemetryQueue;
 
     #[test]
     fn hooks_store_metadata_matches_edgezero_manifest() {
@@ -2002,15 +2001,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn per_request_services_queue_telemetry_only_when_tinybird_is_enabled() {
-        for (case, enabled) in [("Tinybird disabled", false), ("Tinybird enabled", true)] {
+    async fn per_request_services_collect_once_when_either_delivery_path_is_enabled() {
+        for (tinybird, destinations) in [
+            (false, [].as_slice()),
+            (true, [].as_slice()),
+            (false, ["warehouse"].as_slice()),
+            (true, ["warehouse", "archive"].as_slice()),
+        ] {
+            let enabled = tinybird || !destinations.is_empty();
+            let case = format!("Tinybird={tinybird}, platform={destinations:?}");
             let mut settings = test_settings();
             let mut request = empty_request(Method::GET, "/article");
             let queue = TelemetryQueue::default();
             request.extensions_mut().insert(queue.clone());
-            if enabled {
+            if tinybird {
                 settings.tinybird = crate::tinybird::tests::enabled_config();
             }
+            select_destinations(&mut settings, destinations);
             let state = build_state_from_settings(settings).expect("should build test state");
             let client = ScriptedHttpClient::forbidding();
             let context = context_with_client(request, client.http_client());

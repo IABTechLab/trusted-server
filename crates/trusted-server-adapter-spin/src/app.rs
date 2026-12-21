@@ -139,6 +139,7 @@ fn build_state_with_services(
         .ec
         .resolve_storage(trusted_server_core::ec::storage::EcRuntime::Spin)?;
     settings.proxy.prepare_runtime()?;
+    settings.warn_unsupported_auction_events("spin");
     let plan = Arc::new(compile_auction_plan(&settings)?);
     trusted_server_core::auction::plan::reject_auction_mtls(&plan, "Spin")?;
     let orchestrator = build_orchestrator_with_plan(Arc::clone(&plan), &settings)?;

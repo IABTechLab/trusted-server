@@ -1,219 +1,197 @@
-//! Tinybird direct-ingest telemetry for the Fastly adapter.
-//!
-//! During a request, [`QueueingTelemetrySink`] serializes each auction
-//! telemetry batch to NDJSON and queues the body on the request's
-//! [`TelemetryQueue`]. After the response is delivered,
-//! [`send_queued_batches`] sends each queued body as one Events API request.
-//! `EdgeZero` cancels an outbound request whose pending handle is dropped, so a
-//! request cannot be left to finish on its own while the response streams.
+//! Fastly's direct Tinybird Events API delivery, after application commitment.
 
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use edgezero_core::error::EdgeError;
 use edgezero_core::http::{Method, header};
 use edgezero_core::outbound::{HttpClient, OutboundCachePolicy, ResponseDecoding};
 use edgezero_core::time::MonotonicClock;
-use error_stack::Report;
-use trusted_server_core::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
-use trusted_server_core::error::TrustedServerError;
-use trusted_server_core::outbound::{
-    DEFAULT_BUFFERED_RESPONSE_BYTES, OutboundRequestSource, buffered, outbound_error,
-    outbound_request,
-};
-use trusted_server_core::platform::RuntimeServices;
+use trusted_server_core::outbound::{DEFAULT_BUFFERED_RESPONSE_BYTES, buffered, outbound_request};
 use trusted_server_core::settings::TinybirdSettings;
+
+use crate::telemetry::QueuedAuction;
 
 const TINYBIRD_EVENTS_PATH: &str = "/v0/events";
 const TINYBIRD_NDJSON_CONTENT_TYPE: &str = "application/x-ndjson";
-/// Total timeout for one Events API request.
+/// Total timeout for one Events API request or for one split auction.
 const TINYBIRD_TIMEOUT: Duration = Duration::from_secs(2);
 const TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH: usize = 512;
 // Limit extra Fastly backend requests when a launch failure exceeds the body cap.
 const TINYBIRD_MAX_LAUNCH_FAILURE_BODIES: usize = 4;
 
-/// NDJSON bodies one request queued for sending after its response is delivered.
-///
-/// The Fastly entry point creates one per request and `prepare` inserts a
-/// clone into the request extensions, where the per-request services find it.
-/// Clones share one queue: [`QueueingTelemetrySink`] pushes onto it during
-/// the request, and [`send_queued_batches`] takes the bodies after delivery.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct TelemetryQueue(Arc<Mutex<Vec<Vec<String>>>>);
-
-impl TelemetryQueue {
-    fn push(&self, bodies: Vec<String>) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(bodies);
-    }
-
-    /// Takes the queued bodies grouped by auction, leaving the queue empty.
-    pub(crate) fn take(&self) -> Vec<Vec<String>> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
-    }
+#[derive(Debug, PartialEq, Eq)]
+enum PackingError {
+    RowLimit,
+    BodyLimit,
 }
 
-/// Auction telemetry sink that queues each batch as NDJSON instead of sending it.
-pub(crate) struct QueueingTelemetrySink {
+struct PackedAuction {
+    bodies: Vec<String>,
+    excluded_rows: usize,
+}
+
+fn framed_bytes(record: &str) -> usize {
+    record.len() + 1
+}
+
+fn append_line(body: &mut String, record: &str) {
+    body.push_str(record);
+    body.push('\n');
+}
+
+fn pack_auction(
+    auction: &QueuedAuction,
     max_body_bytes: usize,
-    queue: TelemetryQueue,
+) -> Result<PackedAuction, PackingError> {
+    if !auction.synchronous_launch_failure {
+        if auction.row_count() > TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH {
+            return Err(PackingError::RowLimit);
+        }
+        let bytes = auction.records().map(framed_bytes).sum();
+        if bytes > max_body_bytes {
+            return Err(PackingError::BodyLimit);
+        }
+        let mut body = String::with_capacity(bytes);
+        for record in auction.records() {
+            append_line(&mut body, record);
+        }
+        return Ok(PackedAuction {
+            bodies: vec![body],
+            excluded_rows: 0,
+        });
+    }
+
+    // Only a marked launch failure may split, and details must never go
+    // without the summary. Consider only the first 512 rows of the auction.
+    if framed_bytes(&auction.summary) > max_body_bytes {
+        return Err(PackingError::BodyLimit);
+    }
+    let mut bodies = Vec::new();
+    let mut body = String::new();
+    append_line(&mut body, &auction.summary);
+    let mut packed_rows = 1;
+    for detail in auction
+        .details
+        .iter()
+        .take(TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH - 1)
+    {
+        let bytes = framed_bytes(detail);
+        if bytes > max_body_bytes {
+            continue;
+        }
+        if bytes > max_body_bytes - body.len() {
+            bodies.push(std::mem::take(&mut body));
+            if bodies.len() == TINYBIRD_MAX_LAUNCH_FAILURE_BODIES {
+                break;
+            }
+        }
+        append_line(&mut body, detail);
+        packed_rows += 1;
+    }
+    if !body.is_empty() {
+        bodies.push(body);
+    }
+    Ok(PackedAuction {
+        bodies,
+        excluded_rows: auction.row_count() - packed_rows,
+    })
 }
 
-impl QueueingTelemetrySink {
-    /// Creates a sink that queues on `queue`, bounded by `config`'s body limit.
-    pub(crate) fn new(config: &TinybirdSettings, queue: TelemetryQueue) -> Self {
-        Self {
-            max_body_bytes: config.max_body_bytes,
-            queue,
-        }
-    }
+#[derive(Default)]
+struct SendOutcomes {
+    excluded_rows: usize,
+    row_limit: usize,
+    body_limit: usize,
+    missing_token: usize,
+    attempted: usize,
+    accepted: usize,
+    unbuilt: usize,
+    http_rejected: usize,
+    transport_failed: usize,
+    timed_out: usize,
+    skipped_summary: usize,
+    skipped_deadline: usize,
+}
 
-    fn validate_batch(batch: &AuctionEventBatch) -> Result<(), Report<TrustedServerError>> {
-        if batch.row_count() > TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH {
-            return Err(Report::new(TrustedServerError::Proxy {
-                message: format!(
-                    "auction telemetry batch has {} rows, exceeding {} row limit",
-                    batch.row_count(),
-                    TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH
-                ),
-            }));
-        }
-        Ok(())
-    }
-
-    /// Packs a synchronous launch failure within the body, row and request
-    /// limits, encoding each row once.
-    ///
-    /// The summary leads the first body, followed by as many provider rows as
-    /// fit; the rest are logged as dropped. A batch that fits produces the one
-    /// body [`AuctionEventBatch::to_ndjson`] would.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when a row cannot be serialized, or when the summary
-    /// row alone exceeds the body limit, so provider rows are never queued
-    /// without their summary.
-    fn pack_launch_failure(
-        &self,
-        batch: &AuctionEventBatch,
-    ) -> Result<Vec<String>, Report<TrustedServerError>> {
-        let Some((summary, provider_rows)) = batch.rows().split_first() else {
-            return Ok(Vec::new());
-        };
-        let mut body = summary.to_ndjson_line()?;
-        if body.len() > self.max_body_bytes {
-            // Provider rows without their summary would count failures for an
-            // auction the overview never records.
-            return Err(Report::new(TrustedServerError::Proxy {
-                message: format!(
-                    "auction telemetry summary row exceeds {} byte limit",
-                    self.max_body_bytes
-                ),
-            }));
-        }
-        let mut bodies = Vec::new();
-        let mut queued_rows = 1;
-        for row in provider_rows
-            .iter()
-            .take(TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH - 1)
+impl SendOutcomes {
+    fn log_failures(&self, log_context: &dyn fmt::Display) {
+        if self.excluded_rows == 0
+            && self.unbuilt == 0
+            && self.attempted == self.accepted
+            && self.skipped_summary == 0
+            && self.skipped_deadline == 0
         {
-            let line = row.to_ndjson_line()?;
-            if line.len() > self.max_body_bytes {
-                continue;
-            }
-            if line.len() > self.max_body_bytes - body.len() {
-                bodies.push(std::mem::take(&mut body));
-                if bodies.len() == TINYBIRD_MAX_LAUNCH_FAILURE_BODIES {
-                    break;
-                }
-            }
-            body.push_str(&line);
-            queued_rows += 1;
+            return;
         }
-        if !body.is_empty() {
-            bodies.push(body);
-        }
-        if queued_rows < batch.row_count() {
-            log::warn!(
-                "dropping {} launch-failure telemetry rows that exceed Tinybird limits",
-                batch.row_count() - queued_rows
-            );
-        }
-        Ok(bodies)
+        // API responses describe HTTP requests, not per-row ingestion.
+        // Never log outbound errors, which can carry URL or provider text.
+        log::warn!(
+            "Tinybird auction telemetry incomplete: excluded_rows={} auctions_row_limit={} \
+             auctions_body_limit={} auctions_no_token={} requests_attempted={} \
+             requests_accepted={} requests_unbuilt={} requests_http_rejected={} \
+             requests_transport_failed={} requests_timed_out={} requests_skipped_summary={} \
+             requests_skipped_deadline={}{log_context}",
+            self.excluded_rows,
+            self.row_limit,
+            self.body_limit,
+            self.missing_token,
+            self.attempted,
+            self.accepted,
+            self.unbuilt,
+            self.http_rejected,
+            self.transport_failed,
+            self.timed_out,
+            self.skipped_summary,
+            self.skipped_deadline,
+        );
     }
 }
 
-#[async_trait::async_trait(?Send)]
-impl AuctionTelemetrySink for QueueingTelemetrySink {
-    async fn emit_auction_events(
-        &self,
-        _services: &RuntimeServices,
-        batch: AuctionEventBatch,
-    ) -> Result<(), Report<TrustedServerError>> {
-        if batch.is_empty() {
-            return Ok(());
-        }
-
-        let bodies = if batch.is_synchronous_launch_failure() {
-            self.pack_launch_failure(&batch)?
-        } else {
-            Self::validate_batch(&batch)?;
-            vec![batch.to_ndjson(self.max_body_bytes)?]
-        };
-        if !bodies.is_empty() {
-            log::info!(
-                "queueing auction telemetry for Tinybird rows={} bodies={} bytes={}",
-                batch.row_count(),
-                bodies.len(),
-                bodies.iter().map(String::len).sum::<usize>()
-            );
-            self.queue.push(bodies);
-        }
-        Ok(())
-    }
-}
-
-/// Sends every body queued on `queue` to `config`'s Events API, one request each.
+/// Packs and sends each auction to the configured Tinybird Events API.
 ///
-/// Best effort: a failed request is logged, followed by `log_context`, and the
-/// rest are attempted within their auction group's time budget. A group has
-/// one 2 s budget even when split across requests. When the first request of a
-/// split group, which carries the summary, is not delivered, the rest of that
-/// group is dropped. Every request bypasses cache.
-pub(crate) async fn send_queued_batches(
+/// Best effort: each split auction shares one 2 s budget, and its details
+/// are skipped if the summary request was not accepted. Other auctions are
+/// independent. Every send bypasses cache. Failures are reported once.
+pub(crate) async fn send_auctions(
     client: &HttpClient,
     config: &TinybirdSettings,
-    queue: &TelemetryQueue,
+    auctions: &[QueuedAuction],
     log_context: &dyn fmt::Display,
     clock: &MonotonicClock,
 ) {
-    let groups = queue.take();
-    if groups.is_empty() {
+    if !config.enabled || auctions.is_empty() {
         return;
     }
+    let mut outcomes = SendOutcomes::default();
     let Some(token) = config.auction_token_secret.as_ref() else {
-        log::error!(
-            "dropping {} queued auction telemetry batch(es): no Tinybird auction token is resolved{log_context}",
-            groups.len()
-        );
+        outcomes.missing_token = auctions.len();
+        outcomes.excluded_rows = auctions.iter().map(QueuedAuction::row_count).sum();
+        outcomes.log_failures(log_context);
         return;
     };
     let uri = tinybird_events_uri(&config.api_host, &config.auction_dataset);
 
-    for bodies in groups {
-        let split = bodies.len() > 1;
-        let deadline = split.then(|| clock.deadline_after(TINYBIRD_TIMEOUT));
-        for (index, body) in bodies.into_iter().enumerate() {
+    for auction in auctions {
+        let packed = match pack_auction(auction, config.max_body_bytes) {
+            Ok(packed) => packed,
+            Err(error) => {
+                outcomes.excluded_rows += auction.row_count();
+                match error {
+                    PackingError::RowLimit => outcomes.row_limit += 1,
+                    PackingError::BodyLimit => outcomes.body_limit += 1,
+                }
+                continue;
+            }
+        };
+        outcomes.excluded_rows += packed.excluded_rows;
+        let count = packed.bodies.len();
+        let deadline = (count > 1).then(|| clock.deadline_after(TINYBIRD_TIMEOUT));
+        for (index, body) in packed.bodies.into_iter().enumerate() {
             if deadline.is_some_and(|deadline| deadline.is_expired_at(clock.now())) {
-                log::warn!(
-                    "dropping remaining launch-failure telemetry after the Tinybird timeout{log_context}"
-                );
+                outcomes.skipped_deadline += count - index;
                 break;
             }
-            let bytes = body.len();
             let request = outbound_request(Method::POST, &uri)
                 .and_then(|request| {
                     request.header(header::AUTHORIZATION, format!("Bearer {}", token.expose()))
@@ -221,79 +199,51 @@ pub(crate) async fn send_queued_batches(
                 .and_then(|request| {
                     request.header(header::CONTENT_TYPE, TINYBIRD_NDJSON_CONTENT_TYPE)
                 });
-            let request = match request {
-                Ok(request) => buffered(
-                    request.body(body),
-                    TINYBIRD_TIMEOUT,
-                    DEFAULT_BUFFERED_RESPONSE_BYTES,
-                    ResponseDecoding::Original,
-                )
-                .cache_policy(OutboundCachePolicy::Bypass),
-                Err(error) => {
-                    log_send_failure(
-                        error,
-                        "the Events API request could not be built".to_owned(),
-                        log_context,
-                    );
-                    continue;
+            let accepted = match request {
+                Ok(request) => {
+                    let request = buffered(
+                        request.body(body),
+                        TINYBIRD_TIMEOUT,
+                        DEFAULT_BUFFERED_RESPONSE_BYTES,
+                        ResponseDecoding::Original,
+                    )
+                    .cache_policy(OutboundCachePolicy::Bypass);
+                    let request = match deadline {
+                        Some(deadline) => request.deadline(deadline),
+                        None => request,
+                    };
+                    outcomes.attempted += 1;
+                    match client.send(request).await {
+                        Ok(response) if response.status().is_success() => {
+                            outcomes.accepted += 1;
+                            true
+                        }
+                        Ok(_) => {
+                            outcomes.http_rejected += 1;
+                            false
+                        }
+                        Err(EdgeError::GatewayTimeout { .. }) => {
+                            outcomes.timed_out += 1;
+                            false
+                        }
+                        Err(_) => {
+                            outcomes.transport_failed += 1;
+                            false
+                        }
+                    }
                 }
-            };
-
-            let request = match deadline {
-                Some(deadline) => request.deadline(deadline),
-                None => request,
-            };
-            log::info!(
-                "sending auction telemetry to Tinybird dataset={} bytes={bytes} host={}",
-                config.auction_dataset,
-                config.api_host
-            );
-            let delivered = match client.send(request).await {
-                Ok(response) if response.status().is_success() => true,
-                Ok(response) => {
-                    log::warn!(
-                        "Tinybird Events API answered {} for dataset {}{log_context}",
-                        response.status(),
-                        config.auction_dataset
-                    );
-                    false
-                }
-                Err(error) => {
-                    log_send_failure(
-                        error,
-                        format!(
-                            "the Events API request for dataset {} failed",
-                            config.auction_dataset
-                        ),
-                        log_context,
-                    );
+                Err(_) => {
+                    outcomes.unbuilt += 1;
                     false
                 }
             };
-            // Provider rows without their summary would count failures for an
-            // auction the overview never records.
-            if split && index == 0 && !delivered {
-                log::warn!(
-                    "dropping remaining launch-failure telemetry because its summary was not delivered{log_context}"
-                );
+            if index == 0 && !accepted {
+                outcomes.skipped_summary += count - 1;
                 break;
             }
         }
     }
-}
-
-/// Logs one failed Tinybird send at warn, as one line followed by `log_context`.
-///
-/// The line is the [`outbound_error`] report with the `failed` step. The
-/// report carries the failure's budget source and provider detail, never the
-/// error's message, which can hold provider text or a URL.
-fn log_send_failure(error: EdgeError, failed: String, log_context: &dyn fmt::Display) {
-    let report = outbound_error(
-        error,
-        TrustedServerError::Proxy { message: failed },
-        OutboundRequestSource::Internal,
-    );
-    log::warn!("Tinybird telemetry send failed: {report:?}{log_context}");
+    outcomes.log_failures(log_context);
 }
 
 fn tinybird_events_uri(api_host: &str, dataset: &str) -> String {
@@ -305,10 +255,12 @@ fn tinybird_events_uri(api_host: &str, dataset: &str) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::Arc;
+
     use edgezero_core::http::StatusCode;
     use edgezero_core::outbound::ResponseMode;
-    use trusted_server_core::auction::telemetry::AuctionEventRow;
-    use trusted_server_core::platform::ClientInfo;
+    use trusted_server_core::auction::telemetry::{AuctionEventBatch, AuctionEventRow};
+    use trusted_server_core::platform::{ClientInfo, RuntimeServices};
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::test_support::logging::LogCapture;
     use trusted_server_core::test_support::scripted_client::{
@@ -395,14 +347,6 @@ pub(crate) mod tests {
             .build()
     }
 
-    fn queue_of(bodies: &[&str]) -> TelemetryQueue {
-        let queue = TelemetryQueue::default();
-        for body in bodies {
-            queue.push(vec![(*body).to_owned()]);
-        }
-        queue
-    }
-
     /// Asserts `request` is one Events API POST of `body` with today's headers.
     pub(crate) fn assert_events_request(
         request: &trusted_server_core::test_support::scripted_client::RecordedRequest,
@@ -451,66 +395,24 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn sink_queues_only_nonempty_batches_within_the_row_limit() {
-        for (case, count, expected_queued) in [
-            ("one row", 1, 1),
-            ("empty", 0, 0),
-            ("over limit", TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH + 1, 0),
-        ] {
-            let client = ScriptedHttpClient::forbidding();
-            let queue = TelemetryQueue::default();
-            let sink = QueueingTelemetrySink::new(&enabled_config(), queue.clone());
-
-            let result = sink
-                .emit_auction_events(
-                    &test_services(&client),
-                    AuctionEventBatch::new(vec![test_row(); count]),
-                )
-                .await;
-
-            assert_eq!(
-                result.is_err(),
-                count > TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH,
-                "{case}: should reject only the oversized batch: {result:?}"
-            );
-            client.assert_no_requests();
-            let groups = queue.take();
-            assert_eq!(
-                groups.len(),
-                expected_queued,
-                "{case}: should queue only valid nonempty batches"
-            );
-            if let [group] = groups.as_slice() {
-                let [body] = group.as_slice() else {
-                    panic!("{case}: should queue one body per auction");
-                };
-                assert!(
-                    body.ends_with('\n'),
-                    "{case}: should keep the NDJSON newline"
-                );
-                assert!(
-                    body.contains(TEST_USER_AGENT),
-                    "{case}: should preserve the complete user agent"
-                );
-            }
-        }
+    fn encode(batch: &AuctionEventBatch) -> QueuedAuction {
+        QueuedAuction::from_batch(batch)
+            .expect("should encode test auction")
+            .expect("should include a summary")
     }
 
-    /// Encoded length of `row`, newline included.
+    /// Encoded length of a row, newline included.
     fn line_len(row: &AuctionEventRow) -> usize {
         row.to_ndjson_line().expect("should encode the row").len()
     }
 
-    /// Encoded `rows`, one line each.
     fn lines(rows: &[AuctionEventRow]) -> Vec<String> {
         rows.iter()
             .map(|row| row.to_ndjson_line().expect("should encode the row"))
             .collect()
     }
 
-    /// A user agent that grows the longest row of the launch failure for
-    /// `providers` to exactly `max_body_bytes`.
+    /// Grows the longest row of a launch failure to exactly `max_body_bytes`.
     fn filling_user_agent(max_body_bytes: usize, providers: &[&str]) -> String {
         let longest = launch_failure_batch("", providers)
             .rows()
@@ -521,142 +423,151 @@ pub(crate) mod tests {
         "x".repeat(max_body_bytes - longest)
     }
 
-    #[tokio::test]
-    async fn sink_splits_launch_failures_at_the_minimum_body_limit() {
-        let client = ScriptedHttpClient::forbidding();
-        let queue = TelemetryQueue::default();
-        let mut config = enabled_config();
-        config.max_body_bytes = 1024;
-        let sink = QueueingTelemetrySink::new(&config, queue.clone());
-        let user_agent = filling_user_agent(config.max_body_bytes, &["first", "second"]);
-        let batch = launch_failure_batch(&user_agent, &["first", "second"]);
-        let expected = lines(batch.rows());
+    #[test]
+    fn packing_preserves_the_row_limit_for_ordinary_and_marked_auctions() {
+        for count in [511, 512, 513] {
+            let batch = launch_failure_batch(TEST_USER_AGENT, &vec!["provider"; count - 1]);
+            let budget = enabled_config().max_body_bytes;
+            let marked =
+                pack_auction(&encode(&batch), budget).expect("should keep the launch failure");
+            let expected: String = lines(&batch.rows()[..count.min(512)]).concat();
+            assert_eq!(
+                marked.bodies.as_slice(),
+                std::slice::from_ref(&expected),
+                "should keep at most the first 512 rows"
+            );
+            assert_eq!(
+                marked.excluded_rows,
+                count.saturating_sub(512),
+                "should count excluded rows"
+            );
 
-        sink.emit_auction_events(&test_services(&client), batch)
-            .await
-            .expect("should queue the summary and provider rows in separate bounded bodies");
+            // Identical rows, but only the explicit marker permits partial delivery.
+            let ordinary = AuctionEventBatch::new(batch.rows().to_vec());
+            let packed = pack_auction(&encode(&ordinary), budget);
+            if count > 512 {
+                assert_eq!(
+                    packed.err(),
+                    Some(PackingError::RowLimit),
+                    "should reject the whole auction"
+                );
+            } else {
+                assert_eq!(
+                    packed.expect("should fit an ordinary auction").bodies,
+                    [expected],
+                    "should keep all rows"
+                );
+            }
+        }
+    }
 
-        let groups = queue.take();
-        let [bodies] = groups.as_slice() else {
-            panic!("should queue one auction group");
-        };
+    #[test]
+    fn packing_counts_the_newline_at_the_exact_body_boundary() {
+        let batch = launch_failure_batch(TEST_USER_AGENT, &["first", "second"]);
+        let expected = batch
+            .to_ndjson(usize::MAX)
+            .expect("should produce the existing wire bytes");
+        let ordinary = encode(&AuctionEventBatch::new(batch.rows().to_vec()));
+        let marked = encode(&batch);
+        let bound = expected.len();
+        for auction in [&ordinary, &marked] {
+            assert_eq!(
+                pack_auction(auction, bound)
+                    .expect("should fit the exact byte bound")
+                    .bodies
+                    .as_slice(),
+                std::slice::from_ref(&expected),
+                "should produce the same body as to_ndjson",
+            );
+        }
         assert_eq!(
-            *bodies, expected,
-            "should queue one row per body at 1 KiB, summary first"
+            pack_auction(&ordinary, bound - 1).err(),
+            Some(PackingError::BodyLimit),
+            "should reject an ordinary auction one byte over the bound",
         );
+        let split = pack_auction(&marked, bound - 1).expect("should split a marked batch");
+        assert_eq!(split.bodies.len(), 2, "should split before the bound");
+        assert_eq!(
+            split.bodies.concat(),
+            expected,
+            "should keep the complete records in order"
+        );
+        assert_eq!(split.excluded_rows, 0, "should retain every row here");
+    }
 
-        let oversized = "x".repeat(config.max_body_bytes);
+    #[test]
+    fn packing_caps_launch_failure_requests_and_skips_individually_oversized_details() {
+        let bound = 1024;
+        let user_agent = filling_user_agent(bound, &["first", "second"]);
+        let oversized = "x".repeat(bound);
         let mut providers = vec!["first", oversized.as_str(), "second"];
         providers.extend(["third"; 5]);
         let batch = launch_failure_batch(&user_agent, &providers);
         let fitting = batch
             .rows()
             .iter()
-            .filter(|row| line_len(row) <= config.max_body_bytes)
+            .filter(|row| line_len(row) <= bound)
             .take(TINYBIRD_MAX_LAUNCH_FAILURE_BODIES)
             .cloned()
             .collect::<Vec<_>>();
-        sink.emit_auction_events(&test_services(&client), batch)
-            .await
-            .expect("should queue fitting rows despite an oversized one");
 
-        let groups = queue.take();
-        let [capped] = groups.as_slice() else {
-            panic!("should queue one capped group");
-        };
+        let packed = pack_auction(&encode(&batch), bound)
+            .expect("should pack fitting rows despite an oversized detail");
+
         assert_eq!(
-            *capped,
+            packed.bodies,
             lines(&fitting),
-            "should skip the oversized row and bound the backend requests"
+            "should skip the oversized row and cap requests"
         );
-    }
-
-    #[tokio::test]
-    async fn sink_queues_a_fitting_launch_failure_as_one_unsplit_body() {
-        let client = ScriptedHttpClient::forbidding();
-        let queue = TelemetryQueue::default();
-        let config = enabled_config();
-        let sink = QueueingTelemetrySink::new(&config, queue.clone());
-        let batch = launch_failure_batch(TEST_USER_AGENT, &["first", "second"]);
-        let expected = batch
-            .to_ndjson(config.max_body_bytes)
-            .expect("should fit the default body limit");
-
-        sink.emit_auction_events(&test_services(&client), batch)
-            .await
-            .expect("should queue the launch failure");
-
         assert_eq!(
-            queue.take(),
-            [vec![expected]],
-            "should queue the one body to_ndjson produces"
+            packed.excluded_rows,
+            batch.row_count() - fitting.len(),
+            "should count exclusions"
         );
     }
 
-    #[tokio::test]
-    async fn sink_rejects_a_launch_failure_whose_summary_exceeds_the_body_limit() {
-        let client = ScriptedHttpClient::forbidding();
-        let queue = TelemetryQueue::default();
-        let mut config = enabled_config();
-        config.max_body_bytes = 1024;
-        let sink = QueueingTelemetrySink::new(&config, queue.clone());
+    #[test]
+    fn packing_rejects_a_launch_failure_whose_summary_exceeds_the_body_limit() {
+        let bound = 1024;
         // Pad the shared user agent until the bidder row exactly fits. The
         // summary row is longer, so it alone exceeds the limit.
         let bidder_len = line_len(&launch_failure_batch("", &["a"]).rows()[1]);
-        let batch = launch_failure_batch(&"x".repeat(config.max_body_bytes - bidder_len), &["a"]);
+        let batch = launch_failure_batch(&"x".repeat(bound - bidder_len), &["a"]);
         let [summary, bidder] = batch.rows() else {
             panic!("should build a summary and one bidder row");
         };
         assert!(
-            line_len(summary) > config.max_body_bytes,
+            line_len(summary) > bound,
             "the summary row should exceed the body limit"
         );
         assert_eq!(
             line_len(bidder),
-            config.max_body_bytes,
+            bound,
             "the bidder row should fit the body limit"
         );
 
-        let error = sink
-            .emit_auction_events(&test_services(&client), batch)
-            .await
-            .expect_err("should reject the batch like any other oversized batch");
-
-        assert!(
-            format!("{error:?}").contains("exceeds 1024 byte limit"),
-            "should report the body limit: {error:?}"
-        );
-        assert!(
-            queue.take().is_empty(),
-            "should not queue the bidder row without its summary"
+        assert_eq!(
+            pack_auction(&encode(&batch), bound).err(),
+            Some(PackingError::BodyLimit),
+            "should never pack the bidder without its summary"
         );
     }
 
-    #[tokio::test]
-    async fn sink_splits_only_batches_core_marks_as_launch_failures() {
-        let client = ScriptedHttpClient::forbidding();
-        let queue = TelemetryQueue::default();
+    fn one_row() -> QueuedAuction {
+        encode(&AuctionEventBatch::new(vec![test_row()]))
+    }
+
+    fn split_auction() -> (TinybirdSettings, QueuedAuction, Vec<String>) {
         let mut config = enabled_config();
         config.max_body_bytes = 1024;
-        let sink = QueueingTelemetrySink::new(&config, queue.clone());
-        // The same rows in the same order, without core's mark.
-        let marked = launch_failure_batch(TEST_USER_AGENT, &["first", "second"]);
-        assert!(
-            marked.to_ndjson(config.max_body_bytes).is_err(),
-            "the rows together should exceed the body limit"
-        );
-        let look_alike = AuctionEventBatch::new(marked.rows().to_vec());
-
-        let result = sink
-            .emit_auction_events(&test_services(&client), look_alike)
-            .await;
-
-        assert!(result.is_err(), "should reject an unmarked oversized batch");
-        assert!(queue.take().is_empty(), "should queue nothing");
+        let providers = ["first", "second"];
+        let agent = filling_user_agent(config.max_body_bytes, &providers);
+        let batch = launch_failure_batch(&agent, &providers);
+        (config, encode(&batch), lines(batch.rows()))
     }
 
     #[test]
-    fn queued_batches_post_once_each_with_the_token_timeout_and_bypass() {
+    fn auctions_post_once_each_with_the_token_timeout_and_bypass() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         for _ in 0..2 {
@@ -666,23 +577,22 @@ pub(crate) mod tests {
                 ScriptedReply::status(StatusCode::ACCEPTED),
             );
         }
-        let queue = queue_of(&["{\"row\":1}\n", "{\"row\":2}\n"]);
 
-        clock.drive(send_queued_batches(
+        clock.drive(send_auctions(
             &client.http_client(),
             &enabled_config(),
-            &queue,
+            &[one_row(), one_row()],
             &"",
             &clock.monotonic_clock(),
         ));
 
         let requests = client.requests();
         let [first, second] = requests.as_slice() else {
-            panic!("should send one request per queued body, got {requests:?}");
+            panic!("should send one request per auction, got {requests:?}");
         };
-        assert_events_request(first, "{\"row\":1}\n");
-        assert_events_request(second, "{\"row\":2}\n");
-        assert!(queue.take().is_empty(), "should drain the queue");
+        let expected = test_row().to_ndjson_line().expect("should encode the row");
+        assert_events_request(first, &expected);
+        assert_events_request(second, &expected);
     }
 
     #[test]
@@ -698,17 +608,13 @@ pub(crate) mod tests {
                 ScriptedReply::status(StatusCode::ACCEPTED).after(delay),
             );
         }
-        let queue = TelemetryQueue::default();
-        queue.push(vec![
-            "summary".to_owned(),
-            "first".to_owned(),
-            "second".to_owned(),
-        ]);
+        let (config, auction, expected) = split_auction();
+        let capture = LogCapture::start();
 
-        clock.drive(send_queued_batches(
+        clock.drive(send_auctions(
             &client.http_client(),
-            &enabled_config(),
-            &queue,
+            &config,
+            &[auction],
             &"",
             &monotonic_clock,
         ));
@@ -719,12 +625,12 @@ pub(crate) mod tests {
         };
         assert_eq!(
             summary.body.as_ref(),
-            b"summary",
+            expected[0].as_bytes(),
             "should send the summary first"
         );
         assert_eq!(
             first_provider.body.as_ref(),
-            b"first",
+            expected[1].as_bytes(),
             "should attempt a provider with remaining budget"
         );
         assert_eq!(
@@ -742,64 +648,40 @@ pub(crate) mod tests {
             Duration::from_millis(500),
             "should give the provider only the remaining budget"
         );
-    }
-
-    #[test]
-    fn a_failed_batch_does_not_stop_the_next_one() {
-        let clock = TestClock::new();
-        let client = ScriptedHttpClient::new(&clock);
-        client
-            .respond_to(
-                Method::POST,
-                EVENTS_URI,
-                ScriptedReply::error(edgezero_core::error::EdgeError::bad_gateway(
-                    "scripted Tinybird failure",
-                )),
-            )
-            .respond_to(
-                Method::POST,
-                EVENTS_URI,
-                ScriptedReply::status(StatusCode::ACCEPTED),
+        let warnings = capture.take_all();
+        let [warning] = warnings.as_slice() else {
+            panic!(
+                "should emit one warning for the timeout and skipped request, got {}",
+                warnings.len()
             );
-        let queue = queue_of(&["{\"row\":1}\n", "{\"row\":2}\n"]);
-
-        clock.drive(send_queued_batches(
-            &client.http_client(),
-            &enabled_config(),
-            &queue,
-            &"",
-            &clock.monotonic_clock(),
-        ));
-
-        assert_eq!(
-            client.requests().len(),
-            2,
-            "should still send the second body after the first fails"
+        };
+        assert!(
+            warning.message.contains(
+                "requests_timed_out=1 requests_skipped_summary=0 requests_skipped_deadline=1"
+            ),
+            "should distinguish timeout from expiry before a send: {}",
+            warning.message
         );
     }
 
     #[test]
-    fn a_split_group_continues_only_after_its_summary_is_delivered() {
+    fn a_split_group_continues_only_after_its_summary_is_accepted() {
         let accepted = || ScriptedReply::status(StatusCode::ACCEPTED);
         let failed = || ScriptedReply::error(EdgeError::bad_gateway("scripted Tinybird failure"));
-        for (case, replies, expected) in [
+        for (case, replies, keep_details) in [
             (
                 "summary answered 503",
                 vec![
                     ScriptedReply::status(StatusCode::SERVICE_UNAVAILABLE),
                     accepted(),
                 ],
-                vec!["summary", "next auction"],
+                false,
             ),
+            ("summary transport error", vec![failed(), accepted()], false),
             (
-                "summary transport error",
-                vec![failed(), accepted()],
-                vec!["summary", "next auction"],
-            ),
-            (
-                "provider failure after the summary",
+                "detail failure after the summary",
                 vec![accepted(), failed(), accepted(), accepted()],
-                vec!["summary", "first", "second", "next auction"],
+                true,
             ),
         ] {
             let clock = TestClock::new();
@@ -807,18 +689,20 @@ pub(crate) mod tests {
             for reply in replies {
                 client.respond_to(Method::POST, EVENTS_URI, reply);
             }
-            let queue = TelemetryQueue::default();
-            queue.push(vec![
-                "summary".to_owned(),
-                "first".to_owned(),
-                "second".to_owned(),
-            ]);
-            queue.push(vec!["next auction".to_owned()]);
+            let (config, auction, mut expected) = split_auction();
+            if !keep_details {
+                expected.truncate(1);
+            }
+            expected.push(
+                test_row()
+                    .to_ndjson_line()
+                    .expect("should encode the ordinary summary"),
+            );
 
-            clock.drive(send_queued_batches(
+            clock.drive(send_auctions(
                 &client.http_client(),
-                &enabled_config(),
-                &queue,
+                &config,
+                &[auction, one_row()],
                 &"",
                 &clock.monotonic_clock(),
             ));
@@ -830,91 +714,121 @@ pub(crate) mod tests {
                 .collect();
             assert_eq!(
                 sent, expected,
-                "{case}: should send provider bodies only after their summary is delivered"
+                "{case}: should send the next auction regardless of earlier failures"
             );
         }
     }
 
     #[test]
-    fn send_and_build_failures_log_one_line_each() {
+    fn failures_log_once_per_request_without_provider_text() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
-        client.respond_to(
-            Method::POST,
-            EVENTS_URI,
-            ScriptedReply::error(EdgeError::bad_gateway("tinybird provider text")),
-        );
+        client
+            .respond_to(
+                Method::POST,
+                EVENTS_URI,
+                ScriptedReply::error(EdgeError::bad_gateway("secret Tinybird provider text")),
+            )
+            .respond_to(
+                Method::POST,
+                EVENTS_URI,
+                ScriptedReply::status(StatusCode::SERVICE_UNAVAILABLE),
+            );
         let mut unbuildable = enabled_config();
-        unbuildable.api_host = "api tinybird.example.com".to_owned();
+        unbuildable.api_host = "secret api tinybird.example.com".to_owned();
         let capture = LogCapture::start();
 
-        clock.drive(send_queued_batches(
-            &client.http_client(),
-            &enabled_config(),
-            &queue_of(&["{\"row\":1}\n"]),
-            &" [request=example]",
-            &clock.monotonic_clock(),
-        ));
-        clock.drive(send_queued_batches(
-            &client.http_client(),
-            &unbuildable,
-            &queue_of(&["{\"row\":2}\n"]),
-            &" [request=example]",
-            &clock.monotonic_clock(),
-        ));
+        for config in [enabled_config(), unbuildable] {
+            clock.drive(send_auctions(
+                &client.http_client(),
+                &config,
+                &[one_row(), one_row()],
+                &" [request=example]",
+                &clock.monotonic_clock(),
+            ));
+        }
 
         let warnings = capture.take_all();
-        let messages: Vec<&str> = warnings
-            .iter()
-            .map(|warning| warning.message.as_str())
-            .collect();
-        assert_eq!(
-            messages.len(),
-            2,
-            "should log one line each for the send failure and the build failure, got {messages:?}"
+        let [send, build] = warnings.as_slice() else {
+            panic!("should log one warning per request, got {}", warnings.len());
+        };
+        assert!(
+            send.message.contains("requests_attempted=2 requests_accepted=0 requests_unbuilt=0 requests_http_rejected=1 requests_transport_failed=1"),
+            "should report HTTP versus transport failure counts: {}", send.message
         );
-        for step in [
-            "the Events API request for dataset auction_events_raw failed",
-            "the Events API request could not be built",
-        ] {
+        assert!(
+            build
+                .message
+                .contains("requests_attempted=0 requests_accepted=0 requests_unbuilt=2"),
+            "should not count unbuilt requests as transport attempts: {}",
+            build.message
+        );
+        for warning in warnings {
+            assert_eq!(warning.level, log::Level::Warn, "should warn on failure");
             assert!(
-                warnings.iter().any(|warning| {
-                    warning.level == log::Level::Warn
-                        && warning
-                            .message
-                            .starts_with("Tinybird telemetry send failed:")
-                        && warning.message.contains(step)
-                        && warning.message.ends_with(" [request=example]")
-                }),
-                "should log the report for `{step}` with the log context"
+                warning.message.ends_with(" [request=example]"),
+                "should include safe request context"
+            );
+            assert!(
+                !warning.message.contains("secret"),
+                "should redact error details"
             );
         }
-        assert!(
-            warnings
-                .iter()
-                .all(|warning| !warning.message.contains("tinybird provider text")),
-            "should keep the provider text out of the logs"
-        );
         assert_eq!(
             client.requests().len(),
-            1,
-            "should send only the request that could be built"
+            2,
+            "should only send requests that could be built"
         );
     }
 
-    #[tokio::test]
-    async fn an_empty_queue_sends_nothing() {
+    #[test]
+    fn disabled_delivery_and_empty_input_neither_send_nor_report_a_missing_token() {
+        let clock = TestClock::new();
         let client = ScriptedHttpClient::forbidding();
+        let disabled = TinybirdSettings::default();
+        let mut token_missing = enabled_config();
+        token_missing.auction_token_secret = None;
+        let capture = LogCapture::start();
+        for (config, auctions) in [(&disabled, vec![one_row()]), (&token_missing, Vec::new())] {
+            clock.drive(send_auctions(
+                &client.http_client(),
+                config,
+                &auctions,
+                &"",
+                &clock.monotonic_clock(),
+            ));
+        }
+        client.assert_no_requests();
+        assert!(
+            capture.take_all().is_empty(),
+            "should not diagnose disabled or empty delivery"
+        );
+    }
 
-        send_queued_batches(
+    #[test]
+    fn missing_token_excludes_queued_records_and_does_not_attempt_to_send() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::forbidding();
+        let mut settings = enabled_config();
+        settings.auction_token_secret = None;
+        let capture = LogCapture::start();
+
+        clock.drive(send_auctions(
             &client.http_client(),
-            &enabled_config(),
-            &TelemetryQueue::default(),
-            &"",
-            &MonotonicClock::default(),
-        )
-        .await;
+            &settings,
+            &[one_row(), one_row()],
+            &" [request=example]",
+            &clock.monotonic_clock(),
+        ));
 
         client.assert_no_requests();
+        let warnings = capture.take_warnings();
+        let [warning] = warnings.as_slice() else {
+            panic!("should report missing token once, got {}", warnings.len());
+        };
+        assert!(
+            warning.message.contains("excluded_rows=2 auctions_row_limit=0 auctions_body_limit=0 auctions_no_token=2 requests_attempted=0"),
+            "should distinguish missing credentials from a transport failure: {}", warning.message,
+        );
     }
 }
