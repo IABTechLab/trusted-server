@@ -365,7 +365,8 @@ fn build_per_request_services(
         .ok_or_else(|| EdgeError::internal(std::io::Error::other("request has no client info")))?;
 
     let mut services = RuntimeServices::builder();
-    if state.settings.tinybird.enabled || !state.settings.auction_event_destinations().is_empty() {
+    let platform_enabled = !state.settings.auction_event_destinations().is_empty();
+    if state.settings.tinybird.enabled || platform_enabled {
         let queue = ctx
             .extensions()
             .get::<TelemetryQueue>()
@@ -373,7 +374,12 @@ fn build_per_request_services(
             .ok_or_else(|| {
                 EdgeError::internal(std::io::Error::other("request has no telemetry queue"))
             })?;
-        services = services.auction_telemetry_sink(Arc::new(QueueingTelemetrySink::new(queue)));
+        let sink = if platform_enabled {
+            QueueingTelemetrySink::new(queue)
+        } else {
+            QueueingTelemetrySink::tinybird_only(queue)
+        };
+        services = services.auction_telemetry_sink(Arc::new(sink));
     }
 
     Ok(services
@@ -2039,9 +2045,54 @@ mod tests {
             );
             client.assert_no_requests();
             assert_eq!(
-                queue.take().len(),
+                queue.take().auctions.len(),
                 usize::from(enabled),
                 "{case}: should queue only through the enabled sink"
+            );
+
+            let marked = trusted_server_core::test_support::telemetry::launch_failure_batch(
+                "ExampleBrowser",
+                &["provider"; 512],
+            );
+            let ordinary = AuctionEventBatch::new(marked.rows().to_vec());
+            for batch in [ordinary, marked] {
+                sink.emit_auction_events(&services, batch)
+                    .await
+                    .expect("should collect or account for the oversized batch");
+            }
+            let queued = queue.take();
+            let excluded = usize::from(tinybird && destinations.is_empty());
+            assert_eq!(
+                queued.over_limit_auctions, excluded,
+                "{case}: only Tinybird alone can omit the ordinary batch"
+            );
+            assert_eq!(
+                queued.over_limit_rows,
+                excluded * 513,
+                "{case}: count every excluded row"
+            );
+            let markers: Vec<_> = queued
+                .auctions
+                .iter()
+                .map(|auction| {
+                    assert_eq!(
+                        auction.row_count(),
+                        513,
+                        "{case}: do not truncate retained auctions"
+                    );
+                    auction.synchronous_launch_failure
+                })
+                .collect();
+            let expected = if !enabled {
+                vec![]
+            } else if destinations.is_empty() {
+                vec![true]
+            } else {
+                vec![false, true]
+            };
+            assert_eq!(
+                markers, expected,
+                "{case}: keep marked failures eligible for splitting"
             );
         }
     }

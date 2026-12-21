@@ -10,7 +10,7 @@ use edgezero_core::time::MonotonicClock;
 use trusted_server_core::outbound::{DEFAULT_BUFFERED_RESPONSE_BYTES, buffered, outbound_request};
 use trusted_server_core::settings::TinybirdSettings;
 
-use crate::telemetry::QueuedAuction;
+use crate::telemetry::{PendingTelemetry, QueuedAuction};
 
 const TINYBIRD_EVENTS_PATH: &str = "/v0/events";
 const TINYBIRD_NDJSON_CONTENT_TYPE: &str = "application/x-ndjson";
@@ -40,14 +40,19 @@ fn append_line(body: &mut String, record: &str) {
     body.push('\n');
 }
 
+/// Only ordinary batches can be rejected from their row count alone.
+pub(crate) fn rejects_row_count(rows: usize, synchronous_launch_failure: bool) -> bool {
+    !synchronous_launch_failure && rows > TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH
+}
+
 fn pack_auction(
     auction: &QueuedAuction,
     max_body_bytes: usize,
 ) -> Result<PackedAuction, PackingError> {
+    if rejects_row_count(auction.row_count(), auction.synchronous_launch_failure) {
+        return Err(PackingError::RowLimit);
+    }
     if !auction.synchronous_launch_failure {
-        if auction.row_count() > TINYBIRD_MAX_ROWS_PER_AUCTION_BATCH {
-            return Err(PackingError::RowLimit);
-        }
         let bytes = auction.records().map(framed_bytes).sum();
         if bytes > max_body_bytes {
             return Err(PackingError::BodyLimit);
@@ -156,23 +161,31 @@ impl SendOutcomes {
 pub(crate) async fn send_auctions(
     client: &HttpClient,
     config: &TinybirdSettings,
-    auctions: &[QueuedAuction],
+    pending: &PendingTelemetry,
     log_context: &dyn fmt::Display,
     clock: &MonotonicClock,
 ) {
-    if !config.enabled || auctions.is_empty() {
+    if !config.enabled || pending.is_empty() {
         return;
     }
-    let mut outcomes = SendOutcomes::default();
+    let mut outcomes = SendOutcomes {
+        excluded_rows: pending.over_limit_rows,
+        ..SendOutcomes::default()
+    };
     let Some(token) = config.auction_token_secret.as_ref() else {
-        outcomes.missing_token = auctions.len();
-        outcomes.excluded_rows = auctions.iter().map(QueuedAuction::row_count).sum();
+        outcomes.missing_token = pending.auctions.len() + pending.over_limit_auctions;
+        outcomes.excluded_rows += pending
+            .auctions
+            .iter()
+            .map(QueuedAuction::row_count)
+            .sum::<usize>();
         outcomes.log_failures(log_context);
         return;
     };
+    outcomes.row_limit = pending.over_limit_auctions;
     let uri = tinybird_events_uri(&config.api_host, &config.auction_dataset);
 
-    for auction in auctions {
+    for auction in &pending.auctions {
         let packed = match pack_auction(auction, config.max_body_bytes) {
             Ok(packed) => packed,
             Err(error) => {
@@ -553,6 +566,13 @@ pub(crate) mod tests {
         );
     }
 
+    fn pending(auctions: impl Into<Vec<QueuedAuction>>) -> PendingTelemetry {
+        PendingTelemetry {
+            auctions: auctions.into(),
+            ..PendingTelemetry::default()
+        }
+    }
+
     fn one_row() -> QueuedAuction {
         encode(&AuctionEventBatch::new(vec![test_row()]))
     }
@@ -581,7 +601,7 @@ pub(crate) mod tests {
         clock.drive(send_auctions(
             &client.http_client(),
             &enabled_config(),
-            &[one_row(), one_row()],
+            &pending([one_row(), one_row()]),
             &"",
             &clock.monotonic_clock(),
         ));
@@ -614,7 +634,7 @@ pub(crate) mod tests {
         clock.drive(send_auctions(
             &client.http_client(),
             &config,
-            &[auction],
+            &pending([auction]),
             &"",
             &monotonic_clock,
         ));
@@ -702,7 +722,7 @@ pub(crate) mod tests {
             clock.drive(send_auctions(
                 &client.http_client(),
                 &config,
-                &[auction, one_row()],
+                &pending([auction, one_row()]),
                 &"",
                 &clock.monotonic_clock(),
             ));
@@ -742,7 +762,7 @@ pub(crate) mod tests {
             clock.drive(send_auctions(
                 &client.http_client(),
                 &config,
-                &[one_row(), one_row()],
+                &pending([one_row(), one_row()]),
                 &" [request=example]",
                 &clock.monotonic_clock(),
             ));
@@ -793,7 +813,7 @@ pub(crate) mod tests {
             clock.drive(send_auctions(
                 &client.http_client(),
                 config,
-                &auctions,
+                &pending(auctions),
                 &"",
                 &clock.monotonic_clock(),
             ));
@@ -816,7 +836,11 @@ pub(crate) mod tests {
         clock.drive(send_auctions(
             &client.http_client(),
             &settings,
-            &[one_row(), one_row()],
+            &PendingTelemetry {
+                auctions: vec![one_row(), one_row()],
+                over_limit_auctions: 1,
+                over_limit_rows: 513,
+            },
             &" [request=example]",
             &clock.monotonic_clock(),
         ));
@@ -827,7 +851,7 @@ pub(crate) mod tests {
             panic!("should report missing token once, got {}", warnings.len());
         };
         assert!(
-            warning.message.contains("excluded_rows=2 auctions_row_limit=0 auctions_body_limit=0 auctions_no_token=2 requests_attempted=0"),
+            warning.message.contains("excluded_rows=515 auctions_row_limit=0 auctions_body_limit=0 auctions_no_token=3 requests_attempted=0"),
             "should distinguish missing credentials from a transport failure: {}", warning.message,
         );
     }

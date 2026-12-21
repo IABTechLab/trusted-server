@@ -795,6 +795,9 @@ fn push_bid_rows(
     result: &OrchestrationResult,
     delivered_winner_slots: Option<&HashSet<String>>,
 ) {
+    // Every provider bid produces a row. Avoid doubling the row allocation
+    // just to accommodate the last bid of a large auction.
+    rows.reserve_exact(result.total_bids());
     let mut matched_wins = HashSet::new();
     // Local ranking clones the selected bid, so its winner has an exact provider
     // match. Mediation may rewrite the ID or price; only those slots fall back to

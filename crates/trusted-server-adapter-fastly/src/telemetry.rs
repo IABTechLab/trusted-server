@@ -1,6 +1,6 @@
 //! Request-local collection of canonical auction event records.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use error_stack::Report;
 use trusted_server_core::auction::telemetry::{
@@ -58,31 +58,56 @@ fn encode_record(row: &AuctionEventRow) -> Result<String, Report<TrustedServerEr
     Ok(line)
 }
 
+/// Records and exclusions drain together, only after response commitment.
+#[derive(Default)]
+pub(crate) struct PendingTelemetry {
+    pub(crate) auctions: Vec<QueuedAuction>,
+    pub(crate) over_limit_auctions: usize,
+    pub(crate) over_limit_rows: usize,
+}
+
+impl PendingTelemetry {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.auctions.is_empty() && self.over_limit_auctions == 0
+    }
+}
+
 /// Shared only within one request: the sink collects, post-delivery drains.
 #[derive(Clone, Default)]
-pub(crate) struct TelemetryQueue(Arc<Mutex<Vec<QueuedAuction>>>);
+pub(crate) struct TelemetryQueue(Arc<Mutex<PendingTelemetry>>);
 
 impl TelemetryQueue {
-    fn push(&self, auction: QueuedAuction) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(auction);
+    fn pending(&self) -> MutexGuard<'_, PendingTelemetry> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Takes the queued auctions and leaves the request queue empty.
-    pub(crate) fn take(&self) -> Vec<QueuedAuction> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    pub(crate) fn take(&self) -> PendingTelemetry {
+        std::mem::take(&mut *self.pending())
     }
 }
 
 /// Auction telemetry sink that collects records without choosing a destination.
-pub(crate) struct QueueingTelemetrySink(TelemetryQueue);
+pub(crate) struct QueueingTelemetrySink {
+    queue: TelemetryQueue,
+    tinybird_only: bool,
+}
 
 impl QueueingTelemetrySink {
     /// Creates a sink that appends to this request's shared queue.
     pub(crate) fn new(queue: TelemetryQueue) -> Self {
-        Self(queue)
+        Self {
+            queue,
+            tinybird_only: false,
+        }
+    }
+
+    /// No platform writer needs records Tinybird must reject as a whole.
+    pub(crate) fn tinybird_only(queue: TelemetryQueue) -> Self {
+        Self {
+            queue,
+            tinybird_only: true,
+        }
     }
 }
 
@@ -93,8 +118,17 @@ impl AuctionTelemetrySink for QueueingTelemetrySink {
         _services: &RuntimeServices,
         batch: AuctionEventBatch,
     ) -> Result<(), Report<TrustedServerError>> {
-        if let Some(auction) = QueuedAuction::from_batch(&batch)? {
-            self.0.push(auction);
+        if self.tinybird_only
+            && crate::tinybird::rejects_row_count(
+                batch.row_count(),
+                batch.is_synchronous_launch_failure(),
+            )
+        {
+            let mut pending = self.queue.pending();
+            pending.over_limit_auctions += 1;
+            pending.over_limit_rows += batch.row_count();
+        } else if let Some(auction) = QueuedAuction::from_batch(&batch)? {
+            self.queue.pending().auctions.push(auction);
         }
         Ok(())
     }
@@ -131,7 +165,7 @@ mod tests {
         }
         client.assert_no_requests();
 
-        let auctions = queue.take();
+        let auctions = queue.take().auctions;
         let [marked, ordinary] = auctions.as_slice() else {
             panic!("should keep the two nonempty auctions in order");
         };

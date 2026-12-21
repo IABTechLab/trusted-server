@@ -78,10 +78,10 @@ pub(super) async fn post_delivery_work(
     create_registry: impl FnOnce() -> Result<EventRegistry, EventError>,
     log_context: &dyn fmt::Display,
 ) {
-    let auctions = queue.take();
+    let pending = queue.take();
     submit_auctions(
         settings.auction_event_destinations(),
-        &auctions,
+        &pending.auctions,
         create_registry,
         log_context,
     )
@@ -89,12 +89,12 @@ pub(super) async fn post_delivery_work(
     send_auctions(
         client,
         &settings.tinybird,
-        &auctions,
+        &pending,
         log_context,
         &MonotonicClock::default(),
     )
     .await;
-    drop(auctions);
+    drop(pending);
     if let Some(state) = state {
         let FinalizeState {
             identity,
@@ -253,7 +253,11 @@ mod tests {
         );
 
         client.assert_no_requests();
-        assert_eq!(queue.take().len(), 1, "should leave the telemetry unsent");
+        assert_eq!(
+            queue.take().auctions.len(),
+            1,
+            "should leave the telemetry unsent"
+        );
     }
 
     #[test]
@@ -343,6 +347,65 @@ mod tests {
         assert!(
             capture.take_all().is_empty(),
             "should not diagnose disabled Tinybird"
+        );
+    }
+
+    #[test]
+    fn tinybird_only_row_rejections_are_reported_once_at_drain_with_other_auctions() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        client.respond_to(
+            Method::POST,
+            EVENTS_URI,
+            ScriptedReply::status(StatusCode::ACCEPTED),
+        );
+        let settings = settings_with_tinybird();
+        let queue = TelemetryQueue::default();
+        let sink = QueueingTelemetrySink::tinybird_only(queue.clone());
+        let capture = LogCapture::start();
+        let services = test_services(&client);
+        for count in [513, 1, 514] {
+            let batch = AuctionEventBatch::new(vec![test_row(); count]);
+            futures::executor::block_on(sink.emit_auction_events(&services, batch))
+                .expect("should account for each batch without a collection error");
+        }
+        assert!(
+            capture.take_warnings().is_empty(),
+            "should wait until delivery"
+        );
+        for _ in 0..2 {
+            clock.drive(post_delivery_work(
+                None,
+                &queue,
+                &settings,
+                &client.http_client(),
+                || panic!("should not resolve writers for Tinybird alone"),
+                &"",
+            ));
+        }
+        let requests = client.requests();
+        let [request] = requests.as_slice() else {
+            panic!("should only send the fitting auction once");
+        };
+        assert_events_request(
+            request,
+            &test_row()
+                .to_ndjson_line()
+                .expect("should encode the summary"),
+        );
+        let warnings = capture.take_warnings();
+        let [warning] = warnings.as_slice() else {
+            panic!("should aggregate both exclusions and drain once");
+        };
+        assert!(
+            warning
+                .message
+                .contains("excluded_rows=1027 auctions_row_limit=2")
+                && warning
+                    .message
+                    .contains("requests_attempted=1 requests_accepted=1"),
+            "should count exclusions and sends separately: {}",
+            warning.message
         );
     }
 

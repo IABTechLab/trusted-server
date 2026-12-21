@@ -57,6 +57,15 @@ test('a silent sink is not proof that Tinybird rejected an oversized batch', () 
   assert.throws(() => check(''), /row_limit/)
   assert.throws(() => check('tslog :: auctions_body_limit=1'), /row_limit/)
   assert.equal(check('tslog :: auctions_row_limit=1').tinybird.rows, 0)
+  const legacy = 'tslog :: exceeding 512 row limit'
+  assert.throws(() => check(legacy), /row_limit/)
+  for (const log of [legacy, 'tslog :: auctions_row_limit=1']) {
+    const base = { name: 'base-tinybird', tinybird: true }
+    assert.equal(
+      verifyRecords({ rows: 513 }, base, 1, log, [], 'test').tinybird.rows,
+      0
+    )
+  }
 })
 
 test('a 502 must be the marked launch failure with separate summary and detail requests', () => {

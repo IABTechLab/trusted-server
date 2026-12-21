@@ -10,7 +10,12 @@ and operate their own destinations.
 Trusted Server builds a summary row and, where applicable, provider-call and
 bid rows for each terminal auction observation. A bidder skipped because none
 of its slots were eligible does not get a provider-call row. When a destination
-is enabled, Fastly serializes each row once and queues it for the request.
+is enabled, Fastly serializes each deliverable row once and queues it for
+the request. When Tinybird is the only destination, an ordinary auction over
+512 rows cannot be delivered. Fastly skips serialization for that batch and
+queues only its exclusion counts for reporting after commitment. This shortcut
+never applies to marked synchronous launch failures or to auctions with a
+selected platform destination.
 
 Delivery runs after a routed application response body commits. A stream that
 fails after commitment still qualifies, as does a committed application response
@@ -161,9 +166,11 @@ rollout.
 ## Local benchmark design
 
 Run from the repository root on Linux. The script builds committed `HEAD`
-and the supplied pre-change revision as release Fastly WASM, then runs both
+and the supplied baseline revision as release Fastly WASM, then runs both
 against the same synthetic `POST /auction` fixtures. Uncommitted Rust edits
-are not benchmarked. Use the pinned toolchains, including Node, npm, Rust
+are not benchmarked. Use a baseline with direct Tinybird support; it may
+also have platform writers, which stay disabled for the baseline controls.
+Use the pinned toolchains, including Node, npm, Rust
 with `wasm32-wasip1`, and the [repaired Viceroy 0.23.0](https://github.com/IABTechLab/edgezero/tree/1e0802362d0c4291a5dea71078524f480335ceb2/patches/viceroy).
 The build may fetch dependencies. The run needs OpenSSL, `ip`, Linux
 user/network namespaces (`unshare`) and access to the child process's

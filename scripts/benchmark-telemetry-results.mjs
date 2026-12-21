@@ -13,19 +13,20 @@ export function verifyRecords(work, mode, n, log, captures, userAgent) {
       log.includes('All eligible planned provider requests failed to launch')
     )
   if (mode.tinybird && rejected) {
-    const reason =
-      mode.name === 'base-tinybird'
-        ? work.rows > 512
-          ? 'exceeding 512 row limit'
-          : 'exceeds 1048576 byte limit'
-        : work.rows > 512
-          ? 'auctions_row_limit=1'
-          : 'auctions_body_limit=1'
+    // A baseline may predate the shared queue or be an earlier build of it.
+    const [reason, legacy] =
+      work.rows > 512
+        ? ['auctions_row_limit=1', 'exceeding 512 row limit']
+        : ['auctions_body_limit=1', 'exceeds 1048576 byte limit']
     assert.equal(
       log
         .split('\n')
-        .filter((line) => line.startsWith('tslog :: ') && line.includes(reason))
-        .length,
+        .filter(
+          (line) =>
+            line.startsWith('tslog :: ') &&
+            (line.includes(reason) ||
+              (mode.name === 'base-tinybird' && line.includes(legacy)))
+        ).length,
       n,
       reason
     )
