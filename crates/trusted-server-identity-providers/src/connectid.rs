@@ -201,74 +201,69 @@ mod tests {
         Some((uid.id.to_string(), uid.expiry))
     }
 
-    fn expires_at(read: Option<(String, ProviderExpiry)>) -> u64 {
-        match read.expect("should read the ID").1 {
-            ProviderExpiry::At(at) => at.get(),
-            _ => panic!("should expire at a time"),
+    #[test]
+    fn reads_connectid_with_bounded_cookie_expiry() {
+        let synced = 1_800_000_000_u64;
+        let capped = ProviderExpiry::At(UnixSeconds::new(synced + MAX_TTL.as_secs()));
+        for (case, cookie, expected_id, expiry) in [
+            (
+                "fields beside connectId",
+                json!({
+                    "connectId": "cid-example-1",
+                    "he": "example-hashed-email", "puid": "example-puid",
+                    "lastSynced": synced * 1000, "lastUsed": 4_700_000_100_000_u64, "ttl": 86_400_000
+                }),
+                "cid-example-1",
+                ProviderExpiry::At(UnixSeconds::new(1_800_086_400)),
+            ),
+            (
+                "TTL exceeds cap",
+                json!({"connectId": "cid", "lastSynced": synced * 1000, "ttl": 1e15}),
+                "cid",
+                capped,
+            ),
+            (
+                "TTL omitted",
+                json!({"connectId": "cid", "lastSynced": synced * 1000}),
+                "cid",
+                capped,
+            ),
+            (
+                "TTL zero",
+                json!({"connectId": "cid", "lastSynced": synced * 1000, "ttl": 0}),
+                "cid",
+                capped,
+            ),
+            (
+                "lowercase ID key",
+                json!({"connectid": "cid", "lastSynced": synced * 1000}),
+                "cid",
+                capped,
+            ),
+            (
+                "unsynced",
+                json!({"connectId": "cid"}),
+                "cid",
+                ProviderExpiry::After(MAX_TTL),
+            ),
+        ] {
+            let (id, actual) = read(&cookie).unwrap_or_else(|| panic!("{case}: should read ID"));
+            assert_eq!(id, expected_id, "{case}: should keep only the ConnectID");
+            match (actual, expiry) {
+                (ProviderExpiry::At(actual), ProviderExpiry::At(expected)) => {
+                    assert_eq!(
+                        actual, expected,
+                        "{case}: should use the correct expiry time"
+                    );
+                }
+                (ProviderExpiry::After(actual), ProviderExpiry::After(expected)) => {
+                    assert_eq!(actual, expected, "{case}: should use the correct lifetime");
+                }
+                (actual, expected) => {
+                    panic!("{case}: should expire as {expected:?}, got {actual:?}")
+                }
+            }
         }
-    }
-
-    #[test]
-    fn reads_the_id_until_last_sync_plus_ttl() {
-        let cookie = json!({
-            "connectId": "cid-example-1",
-            "he": "example-hashed-email",
-            "puid": "example-puid",
-            "lastSynced": 1_800_000_000_000_u64,
-            "lastUsed": 4_700_000_100_000_u64,
-            "ttl": 86_400_000,
-        });
-
-        let read = read(&cookie);
-
-        assert_eq!(
-            read.as_ref().map(|(id, _)| id.as_str()),
-            Some("cid-example-1"),
-            "should store only connectId"
-        );
-        assert_eq!(
-            expires_at(read),
-            1_800_086_400,
-            "should expire at lastSynced + ttl"
-        );
-    }
-
-    #[test]
-    fn caps_the_ttl_and_defaults_a_missing_or_zero_one() {
-        // A far-future sync keeps the cookie live whatever today's date is.
-        let synced_secs = 1_800_000_000_u64;
-        let long = json!({ "connectId": "cid", "lastSynced": synced_secs * 1000, "ttl": 1e15 });
-        let missing = json!({ "connectId": "cid", "lastSynced": synced_secs * 1000 });
-        let zero = json!({ "connectId": "cid", "lastSynced": synced_secs * 1000, "ttl": 0 });
-
-        assert_eq!(
-            expires_at(read(&long)),
-            synced_secs + MAX_TTL.as_secs(),
-            "should cap at 14 days"
-        );
-        for cookie in [missing, zero] {
-            assert_eq!(
-                expires_at(read(&cookie)),
-                synced_secs + MAX_TTL.as_secs(),
-                "should use Prebid's 14 days for {cookie}"
-            );
-        }
-    }
-
-    #[test]
-    fn reads_a_lowercase_key_and_a_missing_last_sync_as_fresh() {
-        let lowercase = json!({ "connectid": "cid", "lastSynced": 1_800_000_000_000_u64 });
-        let unsynced = json!({ "connectId": "cid" });
-
-        assert_eq!(
-            read(&lowercase).map(|(id, _)| id).as_deref(),
-            Some("cid"),
-            "should accept the lowercase key"
-        );
-        assert!(
-            matches!(read(&unsynced), Some((_, ProviderExpiry::After(ttl))) if ttl == MAX_TTL),
-            "should store an unsynced ID for 14 days"
-        );
     }
 
     #[test]

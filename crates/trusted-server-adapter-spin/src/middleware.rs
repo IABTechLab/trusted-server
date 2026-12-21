@@ -80,14 +80,13 @@ impl Middleware for FinalizeResponseMiddleware {
                 ctx.method(),
                 ctx.uri(),
             );
-        let geo_available = false;
 
         let mut response = match next.run(ctx).await {
             Ok(response) => response,
             Err(error) => handler_error_response(error)?,
         };
         creative_error_privacy.apply(&mut response);
-        apply_finalize_headers(&self.settings, geo_available, &mut response);
+        apply_finalize_headers(&self.settings, &mut response);
         Ok(response)
     }
 }
@@ -168,20 +167,15 @@ impl Middleware for NormalizeMiddleware {
 
 /// Applies standard Trusted Server response headers to the given response.
 ///
-/// `geo_available` controls `X-Geo-Info-Available`. Spin passes `false`
-/// because it has no geo headers. Operator-configured
-/// `settings.response_headers` are applied last (with the shared cookie
-/// cache-privacy hardening) and can override any managed header.
-pub(crate) fn apply_finalize_headers(
-    settings: &Settings,
-    geo_available: bool,
-    response: &mut Response,
-) {
+/// Spin reports `X-Geo-Info-Available: false` because it has no geo headers.
+/// Operator-configured `settings.response_headers` are applied last (with the
+/// shared cookie cache-privacy hardening) and can override any managed header.
+pub(crate) fn apply_finalize_headers(settings: &Settings, response: &mut Response) {
     // This adapter supplies no geo detail, so none from the origin may remain.
     remove_geo_detail_headers(response.headers_mut());
     response.headers_mut().insert(
         HEADER_X_GEO_INFO_AVAILABLE,
-        HeaderValue::from_static(if geo_available { "true" } else { "false" }),
+        HeaderValue::from_static("false"),
     );
 
     trusted_server_core::version_header::apply_git_version_header(response);
@@ -213,7 +207,6 @@ mod tests {
     use edgezero_core::http::{Method, StatusCode, request_builder, response_builder};
     use edgezero_core::middleware::Next;
     use edgezero_core::params::PathParams;
-    use futures::executor::block_on;
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::settings::TrustedClientIpConfig;
     use trusted_server_core::test_support::logging::LogCapture;
@@ -270,7 +263,7 @@ mod tests {
         let mut response = empty_response();
         let capture = LogCapture::start();
 
-        apply_finalize_headers(&settings, false, &mut response);
+        apply_finalize_headers(&settings, &mut response);
 
         let skipped = capture
             .take_warnings()
@@ -288,33 +281,17 @@ mod tests {
     }
 
     #[test]
-    fn strips_origin_geo_detail_headers() {
-        let settings = settings_with_response_headers(vec![]);
-        for geo_available in [false, true] {
-            let mut response = empty_response();
-            response
-                .headers_mut()
-                .insert("x-geo-country", HeaderValue::from_static("FR"));
-            response
-                .headers_mut()
-                .insert("x-geo-city", HeaderValue::from_static("Example City"));
-
-            apply_finalize_headers(&settings, geo_available, &mut response);
-
-            assert!(
-                response.headers().get("x-geo-country").is_none()
-                    && response.headers().get("x-geo-city").is_none(),
-                "should not keep the origin's location, which this adapter never supplies"
-            );
-        }
-    }
-
-    #[test]
-    fn sets_geo_available_false_when_spin_has_no_geo() {
+    fn finalizes_headers_without_spin_geo() {
         let settings = settings_with_response_headers(vec![]);
         let mut response = empty_response();
+        response
+            .headers_mut()
+            .insert("x-geo-country", HeaderValue::from_static("FR"));
+        response
+            .headers_mut()
+            .insert("x-geo-city", HeaderValue::from_static("Example City"));
 
-        apply_finalize_headers(&settings, false, &mut response);
+        apply_finalize_headers(&settings, &mut response);
 
         assert_eq!(
             response
@@ -324,32 +301,33 @@ mod tests {
             Some("false"),
             "should set X-Geo-Info-Available: false when geo is unavailable"
         );
-    }
-
-    #[test]
-    fn sets_geo_available_true_when_requested_by_helper() {
-        let settings = settings_with_response_headers(vec![]);
-        let mut response = empty_response();
-
-        apply_finalize_headers(&settings, true, &mut response);
-
+        assert!(
+            response.headers().get("x-geo-country").is_none()
+                && response.headers().get("x-geo-city").is_none(),
+            "should not keep the origin's location, which this adapter never supplies"
+        );
         assert_eq!(
             response
                 .headers()
-                .get("x-geo-info-available")
+                .get("x-ts-version")
                 .and_then(|v| v.to_str().ok()),
-            Some("true"),
-            "should set X-Geo-Info-Available: true when requested"
+            Some(
+                trusted_server_core::constants::TS_GIT_VERSION
+                    .expect("should compile a git version into the test build")
+            ),
+            "should report the compiled-in git version as x-ts-version"
         );
     }
 
     #[test]
     fn operator_response_headers_override_geo_header() {
-        let settings =
-            settings_with_response_headers(vec![("X-Geo-Info-Available", "operator-override")]);
+        let settings = settings_with_response_headers(vec![
+            ("X-Geo-Info-Available", "operator-override"),
+            ("X-Custom-Header", "custom-value"),
+        ]);
         let mut response = empty_response();
 
-        apply_finalize_headers(&settings, false, &mut response);
+        apply_finalize_headers(&settings, &mut response);
 
         assert_eq!(
             response
@@ -359,15 +337,6 @@ mod tests {
             Some("operator-override"),
             "should override the managed geo header with the operator-configured value"
         );
-    }
-
-    #[test]
-    fn applies_custom_operator_headers() {
-        let settings = settings_with_response_headers(vec![("X-Custom-Header", "custom-value")]);
-        let mut response = empty_response();
-
-        apply_finalize_headers(&settings, false, &mut response);
-
         assert_eq!(
             response
                 .headers()
@@ -378,8 +347,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sanitize_middleware_strips_configured_trust_headers_before_routing() {
+    #[tokio::test]
+    async fn sanitize_middleware_strips_configured_trust_headers_before_routing() {
         let mut settings = settings_with_response_headers(vec![]);
         settings.trusted_client_ip = Some(TrustedClientIpConfig {
             ip_header: "x-reader-ip".to_owned(),
@@ -400,7 +369,9 @@ mod tests {
             }
         });
 
-        block_on(middleware.handle(empty_ctx(), Next::new(&[], &*handler)))
+        middleware
+            .handle(empty_ctx(), Next::new(&[], &*handler))
+            .await
             .expect("should run middleware");
 
         assert_eq!(
@@ -410,8 +381,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn auth_handle_logs_a_configuration_error_once() {
+    #[tokio::test]
+    async fn auth_handle_logs_a_configuration_error_once() {
         let mut settings = settings_with_response_headers(vec![]);
         settings.handlers.clear();
         let middleware = AuthMiddleware::new(Arc::new(settings));
@@ -427,7 +398,9 @@ mod tests {
         let ctx = RequestContext::new(request, PathParams::new(HashMap::new()));
         let capture = LogCapture::start();
 
-        let response = block_on(middleware.handle(ctx, Next::new(&[], &*handler)))
+        let response = middleware
+            .handle(ctx, Next::new(&[], &*handler))
+            .await
             .expect("should answer the configuration error");
 
         assert_eq!(
@@ -447,8 +420,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn finalize_handle_adds_version_header_to_a_handler_error() {
+    #[tokio::test]
+    async fn finalize_handle_adds_version_header_to_a_handler_error() {
         let version = trusted_server_core::constants::TS_GIT_VERSION
             .expect("should compile a git version into the test build");
         let middleware =
@@ -460,7 +433,9 @@ mod tests {
         });
         let capture = LogCapture::start();
 
-        let response = block_on(middleware.handle(empty_ctx(), Next::new(&[], &*handler)))
+        let response = middleware
+            .handle(empty_ctx(), Next::new(&[], &*handler))
+            .await
             .expect("should render the handler error as a response");
 
         assert_eq!(
@@ -484,27 +459,6 @@ mod tests {
                     && !record.message.contains("example handler failure")
             ),
             "should log the handler error once, without its message"
-        );
-    }
-
-    #[test]
-    fn emits_git_version_header() {
-        let mut response = empty_response();
-        apply_finalize_headers(
-            &settings_with_response_headers(vec![]),
-            false,
-            &mut response,
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get("x-ts-version")
-                .and_then(|v| v.to_str().ok()),
-            Some(
-                trusted_server_core::constants::TS_GIT_VERSION
-                    .expect("should compile a git version into the test build")
-            ),
-            "should report the compiled-in git version as x-ts-version"
         );
     }
 }
