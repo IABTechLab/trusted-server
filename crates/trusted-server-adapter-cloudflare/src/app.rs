@@ -1127,6 +1127,42 @@ mod trace_dispatch_tests {
     }
 
     #[test]
+    fn ordinary_routes_receive_request_timing_without_exposing_headers() {
+        let state = build_state_with_settings(trace_settings(false)).expect("should build state");
+        let router = router_builder(&state)
+            .get("/timing-probe", |ctx: RequestContext| async move {
+                assert!(
+                    trusted_server_core::request_timing::RequestTimings::from_extensions(
+                        ctx.extensions()
+                    )
+                    .is_some(),
+                    "production middleware should install the request collector"
+                );
+                Ok::<Response, EdgeError>(
+                    edgezero_core::http::response_builder()
+                        .status(StatusCode::NO_CONTENT)
+                        .body(edgezero_core::body::Body::empty())
+                        .expect("should build probe response"),
+                )
+            })
+            .build();
+        let request = edgezero_core::http::request_builder()
+            .uri("https://publisher.example.com/timing-probe")
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build probe request");
+        let response = block_on(router.oneshot(request)).expect("should dispatch probe");
+        assert_eq!(
+            response.status(),
+            StatusCode::NO_CONTENT,
+            "should reach probe"
+        );
+        assert!(
+            !response.headers().contains_key("server-timing"),
+            "should not publish timing"
+        );
+    }
+
+    #[test]
     fn trace_dispatch_reserves_all_methods_before_ordinary_lifecycle() {
         let router = router(true);
         for (method, path, status) in [
