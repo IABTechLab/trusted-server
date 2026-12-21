@@ -160,39 +160,55 @@ rollout.
 
 ## Local benchmark design
 
-Compare the candidate to the same pre-change revision with the pinned Fastly
-simulator, release builds, and synthetic auction data. Use disposable local
-configs, a deterministic bidder/origin fixture, and local named log capture.
-Point `tinybird.api_host` at a local HTTPS fixture with a locally trusted
-certificate, a synthetic append-token secret, and a fixed response. Capture
-its request bodies. Verify that each enabled sink receives the expected
-records before timing it;
-otherwise a missing sink or a rejected fixture measures the wrong path. Do not
-send traffic to a real destination for this benchmark.
+Run from the repository root on Linux. The script builds committed `HEAD`
+and the supplied pre-change revision as release Fastly WASM, then runs both
+against the same synthetic `POST /auction` fixtures. Uncommitted Rust edits
+are not benchmarked. Use the pinned toolchains, including Node, npm, Rust
+with `wasm32-wasip1`, and the [repaired Viceroy 0.23.0](https://github.com/IABTechLab/edgezero/tree/1e0802362d0c4291a5dea71078524f480335ceb2/patches/viceroy).
+The build may fetch dependencies. The run needs OpenSSL, `ip`, Linux
+user/network namespaces (`unshare`) and access to the child process's
+`/proc` memory counters. No credentials or running server are needed.
 
-Run each mode with the same request sequence, concurrency, response size,
-warmup, and sample count. Include a typical auction and large auctions at 511,
-512, and 513 rows, including a payload over the Tinybird byte limit. Include a
-marked synchronous launch failure as a separate workload. Keep the bidder
-fixture unchanged between modes for each workload.
+```sh
+VICEROY_BIN=/absolute/path/to/viceroy ./scripts/benchmark.sh --telemetry ee27150e7 \
+  --warmup 5 --samples 50 --rounds 4 --concurrency 1
+```
 
-| Candidate mode                                       | Baseline comparisons                                                                 |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| Neither destination                                  | Old implementation with Tinybird disabled                                            |
-| Tinybird only                                        | Old implementation with Tinybird enabled, including its early-rejected large batches |
-| One Fastly endpoint                                  | Old implementation with telemetry disabled and candidate with neither                |
-| Tinybird and one Fastly endpoint                     | Old implementation with Tinybird enabled and candidate Tinybird-only                 |
-| Multiple Fastly endpoints, with and without Tinybird | Corresponding single-endpoint candidate and the same old-revision controls           |
+Use `--warmup 1 --samples 2 --rounds 1` for a smoke test. Increase rounds
+rather than batch size for more observations: the harness retains a batch
+of log records in memory to verify it. Each round starts a fresh simulator
+per cell and reverses mode order relative to the previous round. Builds and
+the compilation cache stay under `target/telemetry-bench/`. The temporary
+manifest, certificate and synthetic token are isolated from the checkout.
+The load generator, bidder, HTTPS Tinybird fixture on port 443 and simulator
+share a loopback-only network namespace. No real destination receives data.
 
-Record client time to first byte and time to response EOF separately from
-request execution time through completion of the post-delivery callback. Use
-client timing (such as `curl -w`) for the former and the simulator's per-request
-completion trace or guest profile for the latter; response EOF alone does not
-measure telemetry work. Collect p50/p95/p99 and the simulator process's peak
-RSS for each cell (for example, use `/usr/bin/time -v` on a fresh simulator
-process per cell and record an idle-process control). Record input and delivered
-row/byte counts per destination, including the cases the old implementation
-skipped before serialization. Retain the fixture seed, revisions, versions,
-load parameters, and raw measurements. Compare paired runs on the same host;
-local results are relative measurements, not Fastly production latency or
-memory limits.
+Compare both revisions with telemetry off and with Tinybird only. The
+candidate also runs one and two named log endpoints, each with and without
+Tinybird. Each successful auction has one provider, one slot and one winner.
+The five-row case has three bids; 511, 512 and 513 rows have 509, 510 and
+511 bids. A separate 512-row case pads the User-Agent to exceed 1 MiB of
+NDJSON. The last case deliberately fails provider request construction:
+expect HTTP 502, no bidder call and a marked launch failure whose two rows
+require separate 1 KiB-limited Tinybird requests.
+
+The harness verifies the warmup before timing. It checks measured batches
+again, including winner, row counts, auction IDs, per-auction order, matching
+bytes across enabled sinks, and explicit rejection diagnostics for the two
+Tinybird overflow cases. A missing receipt alone is not a successful rejection.
+
+Read `benchmark-results/auction-*/summary.md` for pooled p50/p95/p99 and
+`results.json` for revisions, binary hashes, parameters, per-round counts,
+bytes and raw measurements. Platform bytes exclude framing; `tinybirdBytes`
+includes LF delimiters. Client TTFB is observed at response headers and EOF
+at the end of the body. Guest time runs from Viceroy’s handling trace through
+request completion, including post-delivery work. Clients start the next
+request at EOF, so callbacks can overlap even with one client. Guest/s counts
+completions over the full batch including the final drain. Do not subtract
+percentiles to estimate callback duration.
+
+Heap is the simulator’s reported WASM allocation. RSS covers the whole
+simulator process; the harness records idle and warm controls and resets
+the peak counter after warmup. Local log capture, loopback TLS and simulator
+overhead affect these comparisons. They do not establish hosted latency,
+CPU or memory limits, or downstream ingestion.
