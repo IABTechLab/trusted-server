@@ -772,6 +772,29 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
             .collect()
     }
 
+    /// Whether every source the provider claims belongs to a partner whose
+    /// own `tcf_vendor_id` the effective TCF consent refuses.
+    ///
+    /// A provider claiming only its own company's source is then the
+    /// refused vendor, so its lookup, which discloses the EC, is skipped. A
+    /// provider that also resolves other partners' sources still runs: its
+    /// own `tcf_vendor_id` governs the lookup, and egress withholds the
+    /// refused partners' UIDs.
+    fn every_source_partner_vendor_denied(
+        &self,
+        registered: &Registered<P>,
+        consent: &ConsentContext,
+    ) -> bool {
+        let sources = &registered.policy.sources;
+        !sources.is_empty()
+            && sources.iter().all(|source| {
+                self.partners
+                    .get(source.as_str())
+                    .and_then(|partner| partner.tcf_vendor_id)
+                    .is_some_and(|vendor| tcf_vendor_consent_denied(consent, vendor))
+            })
+    }
+
     /// Whether the provider's hourly limit is reached. Limiter errors fail
     /// closed, as pull sync always has: an unknown count skips the lookup.
     ///
@@ -973,11 +996,11 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                 pending.early.push(skip(SkipReason::SnapshotUnavailable));
                 continue;
             }
-            // TODO(#1684): Populate this policy with legacy pull-sync partners' TCF vendor IDs.
             let vendor_denied = registered
                 .policy
                 .tcf_vendor_id
-                .is_some_and(|vendor| tcf_vendor_consent_denied(lookup.consent, vendor));
+                .is_some_and(|vendor| tcf_vendor_consent_denied(lookup.consent, vendor))
+                || self.every_source_partner_vendor_denied(registered, lookup.consent);
             if !has_row && (minted.is_none() || registered.provider.sends_ec_id()) {
                 pending.early.push(skip(SkipReason::NoRow));
                 continue;
@@ -2186,6 +2209,7 @@ mod tests {
             lookups: &results,
             registry: &partners(),
             now,
+            consent_refresh: None,
         })
         .expect("should persist retry-after even without any IDs");
         let permit = NavigationPermit::for_test()
@@ -2239,6 +2263,7 @@ mod tests {
                 lookups: &skipped,
                 registry: &partners(),
                 now: UnixSeconds::new(1000 + seconds - 1),
+                consent_refresh: None,
             })
             .is_none(),
             "should not renew retry-after from a cached skip"
@@ -2268,6 +2293,7 @@ mod tests {
             lookups: &found,
             registry: &partners(),
             now: UnixSeconds::new(1000 + seconds - 1),
+            consent_refresh: None,
         }) else {
             panic!("should plan the successful update")
         };
@@ -3341,6 +3367,102 @@ mod tests {
                 "{case}: should send only when allowed"
             );
         }
+    }
+
+    /// A registry whose partners for `sources` carry the given vendor IDs.
+    fn partners_with_vendors(sources: &[(&str, Option<u16>)]) -> Arc<PartnerRegistry> {
+        let partners: Vec<EcPartner> = sources
+            .iter()
+            .map(|(source, vendor)| {
+                serde_json::from_value(serde_json::json!({
+                    "name": source, "source_domain": source, "bidstream_enabled": true,
+                    "tcf_vendor_id": vendor,
+                }))
+                .expect("should build partner")
+            })
+            .collect();
+        Arc::new(PartnerRegistry::from_config(&partners).expect("should build registry"))
+    }
+
+    #[tokio::test]
+    async fn a_refused_partner_vendor_skips_its_only_source_provider() {
+        // Arrange: the provider sets no vendor; the partner for its only
+        // source does.
+        let coordinator = ProviderCoordinator::new(
+            vec![RegisteredProvider::new(
+                provider_config(""),
+                echo_provider(SourceInput::Anonymous),
+            )],
+            partners_with_vendors(&[("ids.example.com", Some(9999))]),
+            Duration::from_millis(200),
+        )
+        .expect("should build coordinator");
+        let refused = CannedTransport::new(ok_reply);
+        let granted = CannedTransport::new(ok_reply);
+
+        // Act
+        let refused_results = run(&coordinator, &refused, &live_row(), &tcf_consent(vec![1])).await;
+        let granted_results = run(
+            &coordinator,
+            &granted,
+            &live_row(),
+            &tcf_consent(vec![9999]),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            only_status(&refused_results),
+            LookupStatus::Skipped(SkipReason::Consent),
+            "should skip while the partner's vendor is refused"
+        );
+        assert!(refused.sent.borrow().is_empty(), "should send nothing");
+        assert!(
+            matches!(only_status(&granted_results), LookupStatus::Found { .. }),
+            "should look up once the partner's vendor has consent"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_still_runs_while_one_of_its_partner_vendors_is_refused() {
+        // Arrange: only the first of the provider's two sources has a
+        // partner vendor, and the reader refuses it.
+        let mut provider = cookie_provider(SourceInput::Anonymous, None);
+        provider.0.sources = Box::new([
+            SourceCapability {
+                source: SourceDomain::try_from("ids.example.com").expect("should parse"),
+                input: SourceInput::Anonymous,
+            },
+            SourceCapability {
+                source: SourceDomain::try_from(SECOND_SOURCE).expect("should parse"),
+                input: SourceInput::Anonymous,
+            },
+        ]);
+        let config: IdentityProviderConfig = toml::from_str(&format!(
+            "id = \"example-provider\"\nkind = \"echo\"\nendpoint = \"https://ids.example.com/lookup\"\nallowed_domains = [\"ids.example.com\"]\nsources = [\"ids.example.com\", \"{SECOND_SOURCE}\"]\n"
+        ))
+        .expect("should parse config");
+        let coordinator = ProviderCoordinator::new(
+            vec![RegisteredProvider::new(config, TwoSourceProvider(provider))],
+            partners_with_vendors(&[("ids.example.com", Some(9999)), (SECOND_SOURCE, None)]),
+            Duration::from_millis(200),
+        )
+        .expect("should build coordinator");
+        let transport = CannedTransport::new(ok_reply);
+
+        // Act
+        let results = run(&coordinator, &transport, &live_row(), &tcf_consent(vec![1])).await;
+
+        // Assert
+        assert_ne!(
+            only_status(&results),
+            LookupStatus::Skipped(SkipReason::Consent),
+            "should not skip a provider whose other source has no refused vendor"
+        );
+        assert!(
+            !transport.sent.borrow().is_empty(),
+            "should still send the lookup"
+        );
     }
 
     /// An echo provider whose IDs are not offered where GDPR applies.
@@ -5516,6 +5638,7 @@ mod tests {
             lookups: results,
             registry: &registry,
             now,
+            consent_refresh: None,
         })
     }
 

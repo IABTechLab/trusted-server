@@ -109,8 +109,9 @@ pub fn build_mirror(
     let policy = StoredUidPolicy::new(partners, consent, now);
     let mut mirror = MirrorBuilder::default();
     // A partner opts in with `mirror_enabled`, and a UID never reaches the
-    // page while a TCF vendor gating its source (that of any configured
-    // provider claiming it, enabled or disabled) is denied consent, or while
+    // page while a TCF vendor gating its source (its partner's own
+    // `tcf_vendor_id`, or that of any configured provider claiming it,
+    // enabled or disabled) is denied consent, or while
     // a provider excludes its source where GDPR applies, as it never reaches
     // the bidstream (`KvEntry::live_eids`). Nor while any enabled owner of
     // the source has an active opt-out in the row, even when another owner
@@ -666,6 +667,45 @@ mod tests {
             .expect("should build partner")
             .mirror_enabled,
             "default partner: should disable mirroring"
+        );
+    }
+
+    #[test]
+    fn withholds_uids_whose_partner_vendor_lacks_consent() {
+        let entry = row(vec![uid("live", Expiry::Never)]);
+        let partner = serde_json::from_value(json!({
+            "name": "ids", "source_domain": "ids.example.com",
+            "bidstream_enabled": true, "mirror_enabled": true, "tcf_vendor_id": 9999
+        }))
+        .expect("should build partner");
+        let mut registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
+        assert!(
+            registry.mark_provider_owned("ids.example.com", ProviderId::new("p"), None),
+            "should mark the source as owned by the UID's writer"
+        );
+        let now = UnixSeconds::new(1000);
+
+        let denied = build_mirror(
+            Some(&entry),
+            &context(consent_granting_vendors(vec![1])),
+            &registry,
+            now,
+        );
+        let granted = build_mirror(
+            Some(&entry),
+            &context(consent_granting_vendors(vec![9999])),
+            &registry,
+            now,
+        );
+
+        assert_eq!(
+            denied,
+            MirrorCookie::Expire,
+            "should not mirror a UID whose partner's vendor consent is denied"
+        );
+        assert!(
+            matches!(granted, MirrorCookie::Set(_)),
+            "should mirror the UID once the partner's vendor has consent"
         );
     }
 

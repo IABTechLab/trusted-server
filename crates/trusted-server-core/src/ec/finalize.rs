@@ -37,7 +37,7 @@ use super::sharedid::{
     SharedIdRequest, SharedIdWriteBackTime, apply_sharedid_write_back, created_sharedid_update,
     drop_opted_out_sharedid_updates, expire_sharedid_on_denied_consent, is_sharedid_source,
 };
-use super::write_plan::{WritePlanInput, plan_write};
+use super::write_plan::{ConsentRefresh, WritePlanInput, plan_write};
 use super::{EcKvSnapshot, checked_current_timestamp, log_id};
 
 // The EID mirror keeps its independent one-year lifetime.
@@ -540,7 +540,8 @@ struct PageLoadCommit<'a> {
 }
 
 impl PageLoadCommit<'_> {
-    /// Plans the row change for `ec_id` against `snapshot`.
+    /// Plans the row change for `ec_id` against `snapshot`, refreshing the
+    /// row's stored consent strings from the request.
     fn plan(
         &self,
         ec_context: &EcContext,
@@ -548,6 +549,28 @@ impl PageLoadCommit<'_> {
         snapshot: &EcKvSnapshot,
         new_entry: Option<&KvEntry>,
     ) -> Option<RowChange> {
+        self.plan_with_refresh(ec_context, ec_id, snapshot, new_entry, true)
+    }
+
+    /// Plans the row change, refreshing the stored consent only when
+    /// `refresh` is set.
+    fn plan_with_refresh(
+        &self,
+        ec_context: &EcContext,
+        ec_id: &str,
+        snapshot: &EcKvSnapshot,
+        new_entry: Option<&KvEntry>,
+        refresh: bool,
+    ) -> Option<RowChange> {
+        let consent_refresh = refresh
+            .then(|| {
+                ConsentRefresh::from_request(
+                    ec_context.consent().raw_tc_string.as_deref(),
+                    ec_context.consent().raw_gpp_string.as_deref(),
+                    ec_context.consent().applicable_sections.as_deref(),
+                )
+            })
+            .flatten();
         plan_write(&WritePlanInput {
             ec_id,
             snapshot,
@@ -556,6 +579,7 @@ impl PageLoadCommit<'_> {
             lookups: ec_context.lookup_results(),
             registry: self.registry,
             now: self.now,
+            consent_refresh,
         })
     }
 }
@@ -713,7 +737,19 @@ async fn update_returning(
                 log_id(commit.ec_id),
                 report.current_context()
             );
-            false
+            // A write that only refreshes the stored consent is best effort:
+            // its failure counts as nothing to write, so the EC renewal and
+            // the follow-up write are not lost to it. The snapshot is the
+            // one this write was planned against.
+            commit
+                .plan_with_refresh(
+                    ec_context,
+                    commit.ec_id,
+                    ec_context.kv_snapshot(),
+                    None,
+                    false,
+                )
+                .is_none()
         }
     }
 }
@@ -1107,6 +1143,7 @@ mod tests {
             pull_sync_ttl_sec: EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: None,
+            tcf_vendor_id: None,
         }
     }
 
@@ -1516,6 +1553,102 @@ mod tests {
         assert!(
             !stored.ids.contains_key("id5-sync.com"),
             "denied Purpose 4 EID must not be persisted even on the recovered row"
+        );
+    }
+
+    /// A returning navigation whose request carries the TC string `new-tc`,
+    /// against a live row that stored `old-tc`, with `ingest` as its client
+    /// EIDs. Returns the row afterwards and the KV reads finalize made.
+    async fn finalize_with_new_consent(ingest: Vec<Eid>) -> (KvEntry, usize) {
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("rfrsh1");
+        let mut consent = consent_granting_vendors(Vec::new());
+        consent.raw_tc_string = Some("new-tc".to_owned());
+        consent.raw_gpp_string = Some("new-gpp".to_owned());
+        consent.applicable_sections = Some(vec![7]);
+        let mut ec_context = EcContext::new_for_test(Some(ec_id.clone()), consent);
+        ec_context.set_eid_sync_source(EidSyncSource::Navigation);
+        ec_context.set_client_eids(ingest);
+        ec_context.set_navigation_permit(NavigationPermit::for_test());
+        let registry = PartnerRegistry::from_config(&[make_partner("ids.example.com")])
+            .expect("should build registry");
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let graph = KvIdentityGraph::counting("refresh", std::sync::Arc::clone(&reads));
+        let mut row = KvEntry::minimal("other.example.com", "other-uid", 1);
+        row.consent.tcf = Some("old-tc".to_owned());
+        graph.create(&ec_id, &row).await.expect("should seed row");
+        reads.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut response = empty_response();
+
+        ec_finalize_response(
+            &settings,
+            &mut ec_context,
+            Some(&graph),
+            &registry,
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &SharedIdRequest::default(),
+                now: NOW,
+            },
+            &mut response,
+        )
+        .await;
+
+        let finalize_reads = reads.load(std::sync::atomic::Ordering::SeqCst);
+        let (stored, _) = graph
+            .get(&ec_id)
+            .await
+            .expect("should read row")
+            .expect("should keep row");
+        (stored, finalize_reads)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_refreshes_stored_consent_on_a_navigation_that_writes() {
+        let ingest = vec![Eid::new(
+            "ids.example.com".to_owned(),
+            vec![Uid {
+                id: "browser-uid".to_owned(),
+                atype: Some(3),
+                ext: None,
+            }],
+        )];
+
+        let (stored, reads) = finalize_with_new_consent(ingest).await;
+
+        assert!(
+            reads > 0,
+            "should count the read a writing navigation makes"
+        );
+
+        assert!(
+            stored.ids.contains_key("ids.example.com"),
+            "should write the navigation's ingest"
+        );
+        assert_eq!(
+            stored.consent.tcf.as_deref(),
+            Some("new-tc"),
+            "should store the request's current TC string with the write"
+        );
+        assert_eq!(
+            stored.consent.gpp_sid.as_deref(),
+            Some(&[7][..]),
+            "should store the request's applicable GPP sections with the write"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_adds_no_kv_read_to_refresh_consent_alone() {
+        let (stored, reads) = finalize_with_new_consent(Vec::new()).await;
+
+        assert_eq!(
+            reads, 0,
+            "should not read the row for a navigation with nothing else to write"
+        );
+        assert_eq!(
+            stored.consent.tcf.as_deref(),
+            Some("old-tc"),
+            "should leave the stored TC string until a navigation writes"
         );
     }
 
@@ -5823,6 +5956,80 @@ mod tests {
                 "{case}: should issue a permit only after a successful phase on a live row"
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_keeps_after_response_lookups_when_only_a_consent_refresh_fails() {
+        // Arrange: the row stored an older TC string, the request carries a
+        // new one and nothing else to write, and every write fails.
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("after4");
+        let mut row = crate::ec::kv_types::KvEntry::minimal("p.example", "uid", 1);
+        row.consent.tcf = Some("old-tc".to_owned());
+        let graph = KvIdentityGraph::write_failing_with(&ec_id, &row).await;
+        let mut ec_context =
+            returning_user_context(&ec_id, graph.load_snapshot(&ec_id).await, true);
+        ec_context.consent_mut().raw_tc_string = Some("new-tc".to_owned());
+        let mut response = empty_response();
+
+        // Act
+        ec_finalize_response(
+            &settings,
+            &mut ec_context,
+            Some(&graph),
+            &PartnerRegistry::empty(),
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &SharedIdRequest::default(),
+                now: NOW,
+            },
+            &mut response,
+        )
+        .await;
+
+        // Assert
+        assert!(
+            ec_context.take_after_response_permit().is_some(),
+            "should treat a failed consent-only refresh as nothing to write"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_withholds_after_response_lookups_when_a_refresh_with_a_real_change_fails() {
+        // Arrange: as above, but the navigation also ingests a browser UID,
+        // so the failed write carried a real change.
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("after5");
+        let mut row = crate::ec::kv_types::KvEntry::minimal("p.example", "uid", 1);
+        row.consent.tcf = Some("old-tc".to_owned());
+        let graph = KvIdentityGraph::write_failing_with(&ec_id, &row).await;
+        let mut ec_context =
+            returning_user_context(&ec_id, graph.load_snapshot(&ec_id).await, true);
+        ec_context.consent_mut().raw_tc_string = Some("new-tc".to_owned());
+        ec_context.set_eid_sync_source(EidSyncSource::Navigation);
+        let cookie = eids_cookie("partner.example.com", "u-1");
+        let mut response = empty_response();
+
+        // Act
+        ec_finalize_response(
+            &settings,
+            &mut ec_context,
+            Some(&graph),
+            &registry_for("partner.example.com"),
+            &FinalizeRequest {
+                eids_cookie: Some(&cookie),
+                sharedid: &SharedIdRequest::default(),
+                now: NOW,
+            },
+            &mut response,
+        )
+        .await;
+
+        // Assert
+        assert!(
+            ec_context.take_after_response_permit().is_none(),
+            "should still count a failed write with a real change as a failure"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
