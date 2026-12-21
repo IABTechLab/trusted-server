@@ -567,6 +567,7 @@ impl PageLoadCommit<'_> {
                 ConsentRefresh::from_request(
                     ec_context.consent().raw_tc_string.as_deref(),
                     ec_context.consent().raw_gpp_string.as_deref(),
+                    ec_context.consent().applicable_sections.as_deref(),
                 )
             })
             .flatten();
@@ -1562,6 +1563,8 @@ mod tests {
         let ec_id = sample_ec_id("rfrsh1");
         let mut consent = consent_granting_vendors(Vec::new());
         consent.raw_tc_string = Some("new-tc".to_owned());
+        consent.raw_gpp_string = Some("new-gpp".to_owned());
+        consent.applicable_sections = Some(vec![7]);
         let mut ec_context = EcContext::new_for_test(Some(ec_id.clone()), consent);
         ec_context.set_eid_sync_source(EidSyncSource::Navigation);
         ec_context.set_client_eids(ingest);
@@ -1625,6 +1628,11 @@ mod tests {
             stored.consent.tcf.as_deref(),
             Some("new-tc"),
             "should store the request's current TC string with the write"
+        );
+        assert_eq!(
+            stored.consent.gpp_sid.as_deref(),
+            Some(&[7][..]),
+            "should store the request's applicable GPP sections with the write"
         );
     }
 

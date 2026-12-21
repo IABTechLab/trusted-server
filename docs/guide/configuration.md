@@ -985,23 +985,27 @@ withheld: pull sync skips it, `/_ts/api/v1/identify` answers it `403` without
 the EC, batch sync rejects its mappings as `ineligible`, and its source's UIDs
 are left out of auction `user.eids`, `x-ts-eids` and the
 `__Host-ts-eids-mirror` cookie. Batch sync carries no reader consent, so it
-checks the TCF or GPP string stored with the EC row: set when the row is
-created and replaced by the reader's current strings whenever a later page
-load writes the row. A navigation with nothing else to write does not read the
+checks the TCF or GPP string stored with the EC row, and the applicable GPP
+sections (`__gpp_sid`) stored with a GPP string, which decide as on a request
+whether its EU TCF section applies: set when the row is created and replaced
+by the reader's current values whenever a later page load writes the row. A navigation with nothing else to write does not read the
 row just to refresh them, so they can lag a reader's latest choice until the
 next write, and a legacy row still over the size cap keeps its strings until a
-write trims it; while `[consent].check_expiration` is on, a stored TC string older
-than `[consent].max_consent_age_days` counts as refused. When the row stored
-both a TC string and a GPP string with an EU TCF section, a refusal in either
-one counts. Without `tcf_vendor_id`, a partner's vendor gate in batch sync,
+write trims it; while `[consent].check_expiration` is on, a stored TCF source
+older than `[consent].max_consent_age_days` is ignored, and a row whose every
+stored TCF source is that old counts as refused. When the row stored both a TC
+string and a GPP string with an EU TCF section, a refusal in either fresh one
+counts. Without `tcf_vendor_id`, a partner's vendor gate in batch sync,
 identify and egress is only the vendor of any identity provider that claims
 its source, enabled or disabled, or of a known provider kind whose default
 sources include it (for example vendor 91 for `criteo.com`); identify and
 egress also require the EID-persistence purposes. Pull sync checks only the
 partner's own `tcf_vendor_id`, so without it no vendor gates the pull. `ts config validate`, `push` and `diff` warn about each partner that sets none, unless such a provider
-vendor already gates its source and it does not run pull sync, its source is
-withheld wherever GDPR applies, or it is a SharedID source (`pubcid.org` or
-`sharedid.org`), which has no vendor. An older Trusted Server rejects a config that
+vendor already gates its source and it does not run pull sync, or it is a
+SharedID source (`pubcid.org` or `sharedid.org`), which has no vendor. A
+source withheld wherever GDPR applies is still listed: only its stored UIDs
+are withheld, while identify and pull sync still give the partner the EC and
+batch sync still accepts its mappings. An older Trusted Server rejects a config that
 sets the field, so deploy the release that reads it before pushing such a
 config.
 

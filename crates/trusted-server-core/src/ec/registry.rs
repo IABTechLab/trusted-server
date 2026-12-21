@@ -572,13 +572,14 @@ impl PartnerRegistry {
     ///
     /// A partner whose source a provider's vendor already gates is left out,
     /// unless it runs pull sync: pull sync checks only the partner's own
-    /// vendor. So is a source withheld wherever GDPR applies, and a
-    /// `SharedID` source: the publisher's own first-party ID has no vendor
-    /// to consent to.
+    /// vendor. So is a `SharedID` source: the publisher's own first-party ID
+    /// has no vendor to consent to. A source withheld wherever GDPR applies
+    /// still counts: that withholds only its stored UIDs from egress, while
+    /// identify and pull sync still give the partner the EC and batch sync
+    /// still accepts its mappings.
     pub fn partners_without_tcf_vendor(&self) -> impl Iterator<Item = &PartnerConfig> {
         self.in_config_order().filter(|partner| {
             partner.tcf_vendor_id.is_none()
-                && !partner.excluded_where_gdpr_applies
                 && !is_sharedid_source(&partner.source_domain)
                 && (partner.owner_tcf_vendor_ids.is_empty() || partner.runs_pull_sync)
         })
@@ -841,8 +842,9 @@ mod tests {
     fn partners_without_tcf_vendor_skip_gated_sources_unless_they_pull() {
         // Arrange: `vendor` sets its own ID; `owned` is gated by a provider's
         // vendor; `pull` is gated too but pulls; `bare` has no gate at all;
-        // `first_party` is withheld wherever GDPR applies; the two `SharedID`
-        // sources have no vendor to set.
+        // `first_party` has its UIDs withheld wherever GDPR applies, but its
+        // partner still receives the EC; the two `SharedID` sources have no
+        // vendor to set.
         let mut vendor = make_partner("vendor.example.com", &valid_api_token("vendor-partner"));
         vendor.tcf_vendor_id = NonZeroU16::new(7);
         let owned = make_partner("owned.example.com", &valid_api_token("owned-partner"));
@@ -881,7 +883,7 @@ mod tests {
         // Assert
         assert_eq!(
             flagged,
-            vec!["pull.example.com", "bare.example.com"],
+            vec!["pull.example.com", "bare.example.com", "first.example.com"],
             "should flag only partners that a vendor refusal does not fully withhold"
         );
     }

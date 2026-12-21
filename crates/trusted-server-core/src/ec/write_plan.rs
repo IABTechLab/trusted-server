@@ -53,14 +53,27 @@ pub struct ConsentRefresh<'a> {
     pub tcf: Option<&'a str>,
     /// Raw GPP string, if the request carries one.
     pub gpp: Option<&'a str>,
+    /// The CMP's applicable GPP sections (`__gpp_sid`), kept only with `gpp`.
+    pub gpp_sid: Option<&'a [i32]>,
 }
 
 impl<'a> ConsentRefresh<'a> {
     /// The refresh for a request's consent strings, or `None` when it carries
-    /// neither.
+    /// neither TC nor GPP string.
+    ///
+    /// `gpp_sid` is the request's applicable GPP section list; it is stored
+    /// only alongside a GPP string, which it qualifies.
     #[must_use]
-    pub fn from_request(tcf: Option<&'a str>, gpp: Option<&'a str>) -> Option<Self> {
-        (tcf.is_some() || gpp.is_some()).then_some(Self { tcf, gpp })
+    pub fn from_request(
+        tcf: Option<&'a str>,
+        gpp: Option<&'a str>,
+        gpp_sid: Option<&'a [i32]>,
+    ) -> Option<Self> {
+        (tcf.is_some() || gpp.is_some()).then_some(Self {
+            tcf,
+            gpp,
+            gpp_sid: gpp.and(gpp_sid),
+        })
     }
 }
 
@@ -136,22 +149,31 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
 
 /// Stores the request's consent strings when they differ from the row's.
 ///
-/// Both strings are replaced, so a reader who moved from a TC string to GPP
-/// does not keep the stale one, which batch sync would read first. The row
+/// Both strings, and the GPP section list, are replaced, so a reader who
+/// moved from a TC string to GPP does not keep the stale one, which batch
+/// sync would read first. The row
 /// keeps its strings when the new ones would push it past
 /// [`MAX_ENTRY_BYTES`]. `consent.updated` is left alone: it records when
 /// the row's `ok` state last changed, which withdrawal handling relies on.
 ///
 /// Returns whether the strings changed.
 fn refresh_consent(entry: &mut KvEntry, refresh: ConsentRefresh<'_>) -> bool {
-    if entry.consent.tcf.as_deref() == refresh.tcf && entry.consent.gpp.as_deref() == refresh.gpp {
+    if entry.consent.tcf.as_deref() == refresh.tcf
+        && entry.consent.gpp.as_deref() == refresh.gpp
+        && entry.consent.gpp_sid.as_deref() == refresh.gpp_sid
+    {
         return false;
     }
-    let previous = (entry.consent.tcf.take(), entry.consent.gpp.take());
+    let previous = (
+        entry.consent.tcf.take(),
+        entry.consent.gpp.take(),
+        entry.consent.gpp_sid.take(),
+    );
     entry.consent.tcf = refresh.tcf.map(ToOwned::to_owned);
     entry.consent.gpp = refresh.gpp.map(ToOwned::to_owned);
+    entry.consent.gpp_sid = refresh.gpp_sid.map(<[i32]>::to_vec);
     if serialized_len(entry) > MAX_ENTRY_BYTES {
-        (entry.consent.tcf, entry.consent.gpp) = previous;
+        (entry.consent.tcf, entry.consent.gpp, entry.consent.gpp_sid) = previous;
         log::info!("EC write planner: keeping stored consent, the refreshed row would not fit");
         return false;
     }
@@ -761,7 +783,7 @@ mod tests {
         let entry = updated_entry(plan_with_refresh(
             &snapshot,
             &registry,
-            ConsentRefresh::from_request(Some("new-tc"), None),
+            ConsentRefresh::from_request(Some("new-tc"), None, None),
         ));
 
         // Assert
@@ -784,13 +806,45 @@ mod tests {
         let entry = updated_entry(plan_with_refresh(
             &snapshot,
             &registry,
-            ConsentRefresh::from_request(None, Some("new-gpp")),
+            ConsentRefresh::from_request(None, Some("new-gpp"), None),
         ));
 
         assert_eq!(
             (entry.consent.tcf.as_deref(), entry.consent.gpp.as_deref()),
             (None, Some("new-gpp")),
             "should store the request's pair so batch sync does not read the stale TC string"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_changed_gpp_section_list_refreshes_the_stored_consent() {
+        // Arrange: same GPP string, but the CMP now declares only section 7.
+        let registry = registry(&[]);
+        let snapshot = present(&entry_with_consent(None, Some("same-gpp"))).await;
+
+        // Act
+        let entry = updated_entry(plan_with_refresh(
+            &snapshot,
+            &registry,
+            ConsentRefresh::from_request(None, Some("same-gpp"), Some(&[7])),
+        ));
+
+        // Assert
+        assert_eq!(
+            entry.consent.gpp_sid.as_deref(),
+            Some(&[7][..]),
+            "should store the CMP's applicable sections with the GPP string"
+        );
+    }
+
+    #[test]
+    fn a_gpp_section_list_is_kept_only_with_a_gpp_string() {
+        let refresh = ConsentRefresh::from_request(Some("tc"), None, Some(&[2]))
+            .expect("should build a refresh from a TC string");
+
+        assert_eq!(
+            refresh.gpp_sid, None,
+            "should not store a section list without the GPP string it qualifies"
         );
     }
 
@@ -803,13 +857,13 @@ mod tests {
             plan_with_refresh(
                 &snapshot,
                 &registry,
-                ConsentRefresh::from_request(Some("same-tc"), Some("same-gpp")),
+                ConsentRefresh::from_request(Some("same-tc"), Some("same-gpp"), None),
             )
             .is_none(),
             "should not write when the strings already match"
         );
         assert!(
-            ConsentRefresh::from_request(None, None).is_none(),
+            ConsentRefresh::from_request(None, None, None).is_none(),
             "should build no refresh from a request without consent strings"
         );
         assert!(
@@ -843,7 +897,7 @@ mod tests {
         let change = plan_with_refresh(
             &snapshot,
             &registry,
-            ConsentRefresh::from_request(Some("new-tc"), None),
+            ConsentRefresh::from_request(Some("new-tc"), None, None),
         );
 
         // Assert
@@ -862,7 +916,7 @@ mod tests {
             plan_with_refresh(
                 &snapshot,
                 &registry,
-                ConsentRefresh::from_request(Some("new-tc"), None),
+                ConsentRefresh::from_request(Some("new-tc"), None, None),
             )
             .is_none(),
             "should never revive a withdrawn row"
@@ -885,7 +939,7 @@ mod tests {
         let change = plan_with_refresh(
             &snapshot,
             &registry,
-            ConsentRefresh::from_request(None, Some(&huge)),
+            ConsentRefresh::from_request(None, Some(&huge), None),
         );
 
         // Assert
@@ -898,7 +952,7 @@ mod tests {
         let ingest = [PartnerIdUpdate::new("ids.example.com", "i-1")];
         let lookups = LookupResults::default();
         let entry = updated_entry(plan_write(&WritePlanInput {
-            consent_refresh: ConsentRefresh::from_request(None, Some(&huge)),
+            consent_refresh: ConsentRefresh::from_request(None, Some(&huge), None),
             ..input(&snapshot, None, &ingest, &lookups, &registry)
         }));
         assert_eq!(

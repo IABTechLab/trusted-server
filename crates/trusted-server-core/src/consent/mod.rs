@@ -384,22 +384,23 @@ pub(crate) fn tcf_vendor_consent_denied(ctx: &ConsentContext, vendor_id: NonZero
 ///
 /// Decodes `tcf` and `gpp` with the request decoder, applies the configured
 /// TCF age limit, and applies [`tcf_vendor_consent_denied`] to each vendor.
+/// `gpp_sid` is the CMP's applicable section list (`__gpp_sid`) stored with
+/// `gpp`; it decides, as on a request, whether the GPP EU TCF section governs.
+/// A row stored without it falls back to the GPP string's own sections.
 /// A vendor is also denied when either decoded TCF source, the standalone TC
-/// string or the GPP EU TCF section, withholds it. A request settles a
-/// disagreement between the two by Purposes 1 and 4
-/// ([`apply_tcf_conflict_resolution`]), which batch sync does not check, so
-/// a refusal in either source counts.
-/// It is close to, not identical with, a request's evaluation: the row keeps
-/// no `__gpp_sid`, so a stored GPP string's own sections decide whether its
-/// EU TCF section governs.
+/// string or the GPP EU TCF section, withholds it while it is within the age
+/// limit. A request settles a disagreement between the two by Purposes 1
+/// and 4 ([`apply_tcf_conflict_resolution`]), which batch sync does not
+/// check, so a refusal in either fresh source counts.
 /// A row that stored neither string is not governed by TCF and denies no
-/// vendor; a stored TC string that no longer decodes, or is older than
-/// `max_consent_age_days`, still marks the row as TCF governed, so every
-/// vendor is denied.
+/// vendor; a stored TC string that no longer decodes, or a row whose every
+/// TCF source is older than `max_consent_age_days`, still marks the row as
+/// TCF governed, so every vendor is denied.
 #[must_use]
 pub(crate) fn stored_consent_denies_any_vendor(
     tcf: Option<&str>,
     gpp: Option<&str>,
+    gpp_sid: Option<&[i32]>,
     vendor_ids: &[NonZeroU16],
     config: &ConsentConfig,
 ) -> bool {
@@ -409,15 +410,27 @@ pub(crate) fn stored_consent_denies_any_vendor(
     let mut context = build_context_from_signals(&RawConsentSignals {
         raw_tc_string: tcf.map(ToOwned::to_owned),
         raw_gpp_string: gpp.map(ToOwned::to_owned),
+        raw_gpp_sid: gpp_sid.map(|ids| {
+            ids.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        }),
         ..RawConsentSignals::default()
     });
     apply_expiration_check(&mut context, config);
+    // The expiry check leaves an expired source in place when the other one
+    // is fresh, as a request then never reads it; the veto below reads both.
+    let fresh = |source: &&types::TcfConsent| {
+        !(config.check_expiration && is_consent_expired(source, config.max_consent_age_days))
+    };
     let gpp_tcf = context.gpp.as_ref().and_then(|gpp| gpp.eu_tcf.as_ref());
     vendor_ids.iter().any(|vendor| {
         tcf_vendor_consent_denied(&context, *vendor)
             || [context.tcf.as_ref(), gpp_tcf]
                 .into_iter()
                 .flatten()
+                .filter(fresh)
                 .any(|source| !source.has_vendor_consent(vendor.get()))
     })
 }
@@ -2327,6 +2340,7 @@ mod tests {
             stored_consent_denies_any_vendor(
                 Some(&refused),
                 None,
+                None,
                 &[vendor],
                 &ConsentConfig::default()
             ),
@@ -2335,6 +2349,7 @@ mod tests {
         assert!(
             !stored_consent_denies_any_vendor(
                 Some(&granted),
+                None,
                 None,
                 &[vendor],
                 &ConsentConfig::default()
@@ -2349,11 +2364,23 @@ mod tests {
         let refused = encode_tc_string(&[1, 4], &[3]);
 
         assert!(
-            !stored_consent_denies_any_vendor(None, None, &[vendor], &ConsentConfig::default()),
+            !stored_consent_denies_any_vendor(
+                None,
+                None,
+                None,
+                &[vendor],
+                &ConsentConfig::default()
+            ),
             "should not gate a row that TCF never governed"
         );
         assert!(
-            !stored_consent_denies_any_vendor(Some(&refused), None, &[], &ConsentConfig::default()),
+            !stored_consent_denies_any_vendor(
+                Some(&refused),
+                None,
+                None,
+                &[],
+                &ConsentConfig::default()
+            ),
             "should not gate a partner without vendors"
         );
     }
@@ -2379,13 +2406,14 @@ mod tests {
             stored_consent_denies_any_vendor(
                 Some(&stale),
                 None,
+                None,
                 &[vendor],
                 &ConsentConfig::default()
             ),
             "should deny a vendor whose stored grant has expired"
         );
         assert!(
-            !stored_consent_denies_any_vendor(Some(&stale), None, &[vendor], &unchecked),
+            !stored_consent_denies_any_vendor(Some(&stale), None, None, &[vendor], &unchecked),
             "should keep the grant when expiration checks are off"
         );
     }
@@ -2402,6 +2430,7 @@ mod tests {
             !stored_consent_denies_any_vendor(
                 None,
                 Some("not-a-gpp-string"),
+                None,
                 &[vendor],
                 &ConsentConfig::default()
             ),
@@ -2416,6 +2445,7 @@ mod tests {
         assert!(
             stored_consent_denies_any_vendor(
                 Some("!!!not-a-tc-string!!!"),
+                None,
                 None,
                 &[vendor],
                 &ConsentConfig::default()
@@ -2436,6 +2466,7 @@ mod tests {
             stored_consent_denies_any_vendor(
                 None,
                 Some(&refused),
+                None,
                 &[vendor],
                 &ConsentConfig::default()
             ),
@@ -2445,6 +2476,7 @@ mod tests {
             !stored_consent_denies_any_vendor(
                 None,
                 Some(&granted),
+                None,
                 &[vendor],
                 &ConsentConfig::default()
             ),
@@ -2489,6 +2521,91 @@ mod tests {
             let result = stored_consent_denies_any_vendor(
                 Some(&standalone),
                 Some(&stored_gpp),
+                None,
+                &[vendor],
+                &ConsentConfig::default(),
+            );
+
+            // Assert
+            assert_eq!(result, denied, "{case}: should match the vendor decision");
+        }
+    }
+
+    #[test]
+    fn stored_consent_ignores_an_expired_source_while_the_other_is_fresh() {
+        // Arrange: vendor 7, a fresh source that grants it and a source past
+        // the default 13-month limit that refuses it.
+        let vendor = NonZeroU16::new(7).expect("should be nonzero");
+        let two_years_ds = 2 * 365 * 24 * 60 * 60 * 10;
+        let stale = super::now_deciseconds() - two_years_ds;
+        let at = |vendors: &[u16], updated: u64| {
+            crate::test_support::tests::encode_tc_string_at(&[1, 4], vendors, updated)
+        };
+        let gpp = |section: &str| super::gpp::tests::gpp_with_sections(&[(2, section)]);
+        let now = super::now_deciseconds();
+        for (case, standalone, stored_gpp, denied) in [
+            (
+                "fresh standalone grant, expired GPP refusal",
+                at(&[3, 7], now),
+                gpp(&at(&[3], stale)),
+                false,
+            ),
+            (
+                "expired standalone refusal, fresh GPP grant",
+                at(&[3], stale),
+                gpp(&at(&[3, 7], now)),
+                false,
+            ),
+            (
+                "fresh standalone grant, fresh GPP refusal",
+                at(&[3, 7], now),
+                gpp(&at(&[3], now)),
+                true,
+            ),
+            (
+                "both sources expired grants",
+                at(&[3, 7], stale),
+                gpp(&at(&[3, 7], stale)),
+                true,
+            ),
+        ] {
+            // Act
+            let result = stored_consent_denies_any_vendor(
+                Some(&standalone),
+                Some(&stored_gpp),
+                None,
+                &[vendor],
+                &ConsentConfig::default(),
+            );
+
+            // Assert
+            assert_eq!(result, denied, "{case}: should match the vendor decision");
+        }
+    }
+
+    #[test]
+    fn stored_gpp_sid_decides_whether_the_gpp_eu_tcf_section_governs() {
+        // Arrange: a stored GPP string whose EU TCF section refuses vendor 7,
+        // next to a US national section; no standalone TC string.
+        let vendor = NonZeroU16::new(7).expect("should be nonzero");
+        let refused_section = encode_tc_string(&[1, 4], &[3]);
+        let stored_gpp = super::gpp::tests::gpp_with_sections(&[
+            (2, refused_section.as_str()),
+            (7, "BVQqAAAAAgA.QA"),
+        ]);
+        for (case, gpp_sid, denied) in [
+            ("CMP declares only the US section", Some(&[7][..]), false),
+            ("CMP declares no section applies", Some(&[-1][..]), false),
+            ("CMP declares the EU TCF section", Some(&[2][..]), true),
+            ("CMP declares both sections", Some(&[7, 2][..]), true),
+            ("CMP stub value", Some(&[0][..]), true),
+            ("row stored no section list", None, true),
+        ] {
+            // Act
+            let result = stored_consent_denies_any_vendor(
+                None,
+                Some(&stored_gpp),
+                gpp_sid,
                 &[vendor],
                 &ConsentConfig::default(),
             );

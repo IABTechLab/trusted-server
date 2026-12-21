@@ -933,6 +933,7 @@ impl KvIdentityGraph {
             if crate::consent::stored_consent_denies_any_vendor(
                 entry.consent.tcf.as_deref(),
                 entry.consent.gpp.as_deref(),
+                entry.consent.gpp_sid.as_deref(),
                 gating_tcf_vendor_ids,
                 consent_config,
             ) {
@@ -2527,6 +2528,51 @@ mod tests {
         assert!(
             !stored.ids.contains_key("ssp_x"),
             "should leave the refusing row unchanged"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn upsert_partner_id_if_exists_reads_the_stored_gpp_sections() {
+        // Arrange: two rows store the same GPP string, whose EU TCF section
+        // refuses vendor 7, next to a US section. Only one row's CMP declared
+        // the EU TCF section applicable.
+        let kv = KvIdentityGraph::in_memory("test_store");
+        let vendor = NonZeroU16::new(7).expect("should be nonzero");
+        let refused_section = crate::test_support::tests::encode_tc_string(&[1, 4], &[3]);
+        let gpp = crate::consent::gpp::tests::gpp_with_sections(&[
+            (2, refused_section.as_str()),
+            (7, "BVQqAAAAAgA.QA"),
+        ]);
+        let us_only_id = format!("{}.ABC123", "c".repeat(64));
+        let eu_tcf_id = format!("{}.ABC123", "d".repeat(64));
+        for (ec_id, sections) in [(&us_only_id, vec![7]), (&eu_tcf_id, vec![2])] {
+            let mut entry = live_entry();
+            entry.consent.gpp = Some(gpp.clone());
+            entry.consent.gpp_sid = Some(sections);
+            kv.create(ec_id, &entry).await.expect("should create row");
+        }
+
+        // Act
+        let mut results = Vec::new();
+        for ec_id in [&us_only_id, &eu_tcf_id] {
+            results.push(
+                kv.upsert_partner_id_if_exists(
+                    ec_id,
+                    "ssp_x",
+                    "uid-1",
+                    &[vendor],
+                    &ConsentConfig::default(),
+                )
+                .await
+                .expect("should read the row"),
+            );
+        }
+
+        // Assert
+        assert_eq!(
+            results,
+            [UpsertResult::Written, UpsertResult::VendorConsentDenied],
+            "should apply the EU TCF section only where the stored sections declare it"
         );
     }
 

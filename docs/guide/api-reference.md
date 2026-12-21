@@ -530,13 +530,16 @@ request on this path is proxied to the publisher origin.
   `ineligible`. So does an entry whose stored consent withholds TCF vendor
   consent from the partner's `tcf_vendor_id` or from a provider vendor that
   gates its source. The request carries no reader consent, so the TCF or GPP
-  string stored with the entry decides. It is stored when the entry is created
+  string stored with the entry decides, with the applicable GPP sections
+  (`__gpp_sid`) stored alongside a GPP string deciding, as on a request,
+  whether its EU TCF section applies. It is stored when the entry is created
   and replaced by the reader's current strings whenever a later page load
   writes the entry, never cleared by a request without consent cookies. While
-  `[consent].check_expiration` is on (the default), a stored TC string older
-  than `[consent].max_consent_age_days` counts as refused, as it does on a
-  request. When the entry stored both a TC string and a GPP string with an EU
-  TCF section, a refusal in either one counts. An entry stored without either
+  `[consent].check_expiration` is on (the default), a stored TCF source older
+  than `[consent].max_consent_age_days` is ignored, and an entry whose every
+  stored TCF source is that old counts as refused, as on a request. When the
+  entry stored both a TC string and a GPP string with an EU TCF section, a
+  refusal in either fresh one counts. An entry stored without either
   string is not gated.
 - If a KV infrastructure failure occurs, every valid mapping in the failing
   group and each unprocessed valid group is rejected as `kv_unavailable`; no
