@@ -3542,6 +3542,13 @@ the browser-only policy. If a response using the generated inactive-stack
 policy later carries `Set-Cookie`, cookie privacy finalization replaces it with
 `Cache-Control: private, max-age=0` and removes the CDN-specific cache headers.
 
+A reader whose `Sec-GPC: 1` was honored is the exception, prefetches included.
+Their HTML carries that reader's decision, so it is served
+`Cache-Control: private, no-store` without origin validators or CDN-specific
+cache headers. Their `GET` document requests reach the origin without
+validators. See
+[Showing that GPC was honored](/guide/gdpr-compliance#showing-that-gpc-was-honored).
+
 ```toml
 [creative_opportunities]
 enabled = true # set to false to disable server-side ad templates
