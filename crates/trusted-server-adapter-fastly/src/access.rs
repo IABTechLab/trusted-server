@@ -8,10 +8,9 @@
 //! the delivery report and renders the access row, which the entry point
 //! queues for the post-delivery Tinybird send.
 
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use edgezero_core::http::Response as HttpResponse;
-use std::time::{SystemTime, UNIX_EPOCH};
 use trusted_server_core::access_telemetry::{
     AccessTelemetrySnapshot, RouteClass, RouteMetadata, access_event_row,
 };

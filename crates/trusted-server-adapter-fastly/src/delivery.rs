@@ -313,12 +313,27 @@ pub(crate) mod tests {
         envelope: ResponseEgressEnvelope,
         error: DeliveryError,
     ) -> FastlyResponseDelivery {
+        failed_after_bytes(envelope, error, 0)
+    }
+
+    /// Fails the committed body after the transport has accepted `bytes`.
+    pub(crate) fn failed_after_bytes(
+        envelope: ResponseEgressEnvelope,
+        error: DeliveryError,
+        bytes: u64,
+    ) -> FastlyResponseDelivery {
         let Ok((_prepared, _policy, mut attempt, clock)) =
             envelope.begin(ResponseEgressFramingMode::HostAutomatic)
         else {
             panic!("should begin response egress");
         };
         assert!(attempt.begin_writing(), "should start writing");
+        if bytes != 0 {
+            assert!(
+                attempt.account_bytes(bytes, clock.now()),
+                "should record accepted bytes"
+            );
+        }
         assert!(
             attempt.terminate(error.outcome(), clock.now()),
             "should fail the body"

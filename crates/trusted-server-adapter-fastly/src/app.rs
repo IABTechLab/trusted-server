@@ -1138,14 +1138,12 @@ impl NamedRouteHandler {
     /// The access-telemetry traffic class of this route's responses.
     const fn route_class(self) -> RouteClass {
         match self {
-            Self::VerifySignature
-            | Self::RotateKey
-            | Self::DeactivateKey
-            | Self::BatchSync
-            | Self::Identify
-            | Self::ConsentUpdate => RouteClass::Ec,
+            Self::BatchSync | Self::Identify | Self::ConsentUpdate => RouteClass::Ec,
             Self::Auction | Self::PageBids => RouteClass::AuctionApi,
             Self::TrustedServerDiscovery
+            | Self::VerifySignature
+            | Self::RotateKey
+            | Self::DeactivateKey
             | Self::AdminCachePurge
             | Self::LegacyAdminDenied
             | Self::SetTester
@@ -2901,6 +2899,17 @@ mod tests {
                 .find(|route| route.path == path)
                 .map(|route| route.handler)
         };
+        for path in [
+            "/verify-signature",
+            "/_ts/admin/keys/rotate",
+            "/_ts/admin/keys/deactivate",
+        ] {
+            assert_eq!(
+                handler_for(path).map(NamedRouteHandler::route_class),
+                Some(RouteClass::Other),
+                "signing routes should not be counted as identity traffic: {path}"
+            );
+        }
         let methods_for = |path: &str| {
             NAMED_ROUTES
                 .iter()

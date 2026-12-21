@@ -60,7 +60,7 @@ use crate::app::{
     AppState, EcFinalizeState, RuntimeStoreConfig, TrustedServerApp, assemble_app,
     load_settings_from_config_store,
 };
-use crate::delivery::{handle_delivery, handle_delivery_with_report};
+use crate::delivery::{CommittedDelivery, handle_delivery, handle_delivery_with_report};
 use crate::middleware::{
     HEADER_X_TS_FINALIZED, apply_finalize_headers, per_request_synthesized_headers,
     resolve_geo_for_response,
@@ -387,44 +387,21 @@ fn serve(
         values.prepare(extensions, settings, &queue);
         extensions.insert(timings.handle().clone());
     };
-    let response_timing = ResponseTiming {
-        timings,
-        method: &method,
-        settings,
-        geo: request_geo.geo(),
-    };
     let inputs = FinalizeInputs {
         state,
         geo: request_geo.geo(),
         counters,
     };
-    let delivery = with_finalization(&inputs, |finalize| {
-        send_request_with_registries_and_hooks(
-            &retained.app,
-            TrustedServerApp::stores(),
-            req,
-            prepare,
-            |response: &mut HttpResponse| {
-                let untouched = is_untouched_response(response);
-                // EC finalization finds the collector here, so its record
-                // store calls add to the KV phase.
-                response.extensions_mut().insert(timings.handle().clone());
-                let ec = finalize(response);
-                // Trace and operational responses keep their exact headers.
-                let access = if untouched {
-                    None
-                } else {
-                    response_timing.freeze(response, rand::random::<f64>)
-                };
-                Finalized { ec, access }
-            },
-        )
-    });
+    let delivery = send_request_with_registries_and_hooks(
+        &retained.app,
+        TrustedServerApp::stores(),
+        req,
+        prepare,
+        |response| finalize_and_freeze(response, &inputs, timings, &method, rand::random::<f64>),
+    );
     handle_delivery_with_report(delivery, counters, |finalized, committed| {
-        if let Some(access) = finalized.access {
-            queue.set_access_row(access.into_row(timings, &committed));
-        }
-        run_post_delivery(finalized.ec, &queue, settings, &counters.log_context());
+        let ec = finalized.queue_access(timings, &committed, &queue);
+        run_post_delivery(ec, &queue, settings, &counters.log_context());
     });
 }
 
@@ -445,12 +422,45 @@ fn is_untouched_response(response: &HttpResponse) -> bool {
         || response.extensions().get::<OperationalResponse>().is_some()
 }
 
-/// Supplies the production finalization callback to a request lifecycle.
-fn with_finalization<T>(
+/// Freeze only after filters and EC have settled the response's cache policy.
+fn finalize_and_freeze(
+    response: &mut HttpResponse,
     inputs: &FinalizeInputs<'_>,
-    send: impl FnOnce(&mut dyn FnMut(&mut HttpResponse) -> Option<FinalizeState>) -> T,
-) -> T {
-    send(&mut |response| finalize_response(response, inputs))
+    timings: &RequestTimings,
+    method: &str,
+    roll: impl FnOnce() -> f64,
+) -> Finalized {
+    if is_untouched_response(response) {
+        return Finalized {
+            ec: None,
+            access: None,
+        };
+    }
+    response.extensions_mut().insert(timings.handle().clone());
+    let ec = finalize_response(response, inputs);
+    let access = ResponseTiming {
+        timings,
+        method,
+        settings: &inputs.state.settings,
+        geo: inputs.geo,
+    }
+    .freeze(response, roll);
+    Finalized { ec, access }
+}
+
+impl Finalized {
+    /// Queue the completed sample before post-delivery work drains the queue.
+    fn queue_access(
+        self,
+        timings: &RequestTimings,
+        committed: &CommittedDelivery,
+        queue: &TelemetryQueue,
+    ) -> Option<FinalizeState> {
+        if let Some(access) = self.access {
+            queue.set_access_row(access.into_row(timings, committed));
+        }
+        self.ec
+    }
 }
 
 /// What the native work reads from the SDK client request before `EdgeZero` converts it.
@@ -907,15 +917,17 @@ mod tests {
     use fastly::mime;
     use std::net::{IpAddr, Ipv4Addr};
 
+    use edgezero_adapter_fastly::delivery::DeliveryError;
     use trusted_server_core::error::{TrustedServerError, startup_error};
     use trusted_server_core::integrations::HeaderMutation;
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::settings::TrustedClientIpConfig;
+    use trusted_server_core::test_support::identity_conformance::RecordingStore;
     use trusted_server_core::test_support::logging::LogCapture;
     use trusted_server_core::test_support::scripted_client::ScriptedHttpClient;
     use trusted_server_core::trace::TracePreDispatchHook;
 
-    use crate::delivery::tests::{committed, committed_then_failed};
+    use crate::delivery::tests::{committed, committed_then_failed, failed_after_bytes};
 
     fn test_settings() -> Settings {
         Settings::from_toml(
@@ -1013,16 +1025,28 @@ mod tests {
         let original = response.headers().clone();
         let counters = counters();
 
-        let state = finalize_response(
+        let timings = RequestTimings::new();
+        let state = finalize_and_freeze(
             &mut response,
             &FinalizeInputs {
                 state: &app_state(&settings),
                 geo: None,
                 counters: &counters,
             },
+            &timings,
+            "GET",
+            || panic!("should not sample trace responses"),
         );
 
-        assert!(state.is_none(), "should hand no pull-sync inputs on");
+        assert!(
+            state.ec.is_none() && state.access.is_none(),
+            "should hand no post-delivery work on"
+        );
+        assert_eq!(
+            timings.snapshot().time_elapsed_ms,
+            None,
+            "should bypass freeze"
+        );
         assert_eq!(
             response.headers(),
             &original,
@@ -1281,14 +1305,17 @@ mod tests {
     #[test]
     fn reused_sandbox_keeps_serving_after_delivery_failure() {
         let mut sandbox = Sandbox::default();
-        let settings = test_settings();
+        let mut settings = test_settings();
+        settings.tinybird.enabled = true;
+        settings.tinybird.access_enabled = true;
+        settings.tinybird.access_sample_rate = 1.0;
         let mut statuses = Vec::new();
         let mut post_delivery = 0;
 
-        // Two requests through one sandbox, each the way `handle_request`
-        // runs them. The first fails after commitment, which must neither
-        // end serving nor drop the retained app.
-        for request in 0..2 {
+        // Neither a partial nor a zero-byte failure should drop the retained app.
+        for (request, expected, bytes) in [(0, "partial", 7), (1, "error", 0), (2, "complete", 0)] {
+            let timings = RequestTimings::new();
+            let queue = TelemetryQueue::default();
             sandbox
                 .initialize(|| assemble_app(Ok(test_settings()), &""))
                 .expect("should assemble or reuse the app");
@@ -1313,26 +1340,45 @@ mod tests {
                     },
                     |response: &mut HttpResponse| {
                         statuses.push(response.status());
-                        finalize_response(response, &inputs)
+                        finalize_and_freeze(response, &inputs, &timings, "GET", || 0.0)
                     },
-                    |envelope| {
-                        if request == 0 {
-                            committed_then_failed(
-                                envelope,
-                                edgezero_adapter_fastly::delivery::DeliveryError::Transport,
-                            )
-                        } else {
-                            committed(envelope)
-                        }
+                    |envelope| match request {
+                        0 => failed_after_bytes(envelope, DeliveryError::Transport, bytes),
+                        1 => committed_then_failed(envelope, DeliveryError::Transport),
+                        _ => committed(envelope),
                     },
                 );
-            handle_delivery(delivery, &counters, |_state| post_delivery += 1);
+            assert!(
+                queue.take_access_row().is_none(),
+                "should not queue before delivery"
+            );
+            handle_delivery_with_report(delivery, &counters, |finalized, report| {
+                finalized.queue_access(&timings, &report, &queue);
+                post_delivery += 1;
+            });
+            let row = queue
+                .take_access_row()
+                .expect("should queue a sampled access row");
+            let row: serde_json::Value =
+                serde_json::from_str(&row).expect("should serialize one row");
+            assert_eq!(
+                row["delivery_result"], expected,
+                "should classify the actual handoff"
+            );
+            assert_eq!(
+                row["resp_bytes"], bytes,
+                "should carry the accepted byte count"
+            );
+            assert!(
+                queue.take_access_row().is_none(),
+                "should drain exactly once"
+            );
         }
 
         assert_eq!(
             statuses,
-            [StatusCode::OK, StatusCode::OK],
-            "should route both requests through the retained app"
+            [StatusCode::OK; 3],
+            "should route all requests through the retained app"
         );
         assert_eq!(
             sandbox.initialization_attempts(),
@@ -1340,8 +1386,8 @@ mod tests {
             "should serve the second request from the first build"
         );
         assert_eq!(
-            post_delivery, 2,
-            "should run post-delivery work after each committed application body, the one that failed after commitment included"
+            post_delivery, 3,
+            "should run post-delivery work after each committed application body, failures included"
         );
     }
 
@@ -1592,15 +1638,63 @@ mod tests {
     }
 
     #[test]
+    fn freeze_checks_the_cache_policy_after_request_filter_effects() {
+        let mut settings = test_settings();
+        settings.observability.server_timing_enabled = true;
+        let state = app_state(&settings);
+        let inputs = FinalizeInputs {
+            state: &state,
+            geo: None,
+            counters: &counters(),
+        };
+        let mut response = response_builder()
+            .header("cache-control", "private")
+            .body(EdgeBody::empty())
+            .expect("should build an initially private response");
+        response.extensions_mut().insert(RequestFilterEffects {
+            request_headers: Vec::new(),
+            response_headers: vec![HeaderMutation::set(
+                "cache-control",
+                "public, s-maxage=3600",
+            )],
+        });
+        let timings = RequestTimings::new();
+        let finalized = finalize_and_freeze(&mut response, &inputs, &timings, "GET", || 0.0);
+        assert_eq!(
+            response.headers()["cache-control"],
+            "public, s-maxage=3600",
+            "should apply filter"
+        );
+        assert!(
+            !response.headers().contains_key("server-timing"),
+            "should not expose private timings"
+        );
+        assert!(
+            timings.snapshot().time_elapsed_ms.is_some(),
+            "should still freeze headers"
+        );
+        assert!(
+            finalized.access.is_none(),
+            "should not sample disabled telemetry"
+        );
+    }
+
+    #[test]
     fn finalize_sets_ec_cookies_geo_headers_cache_policy_and_counters() {
         let mut settings = test_settings();
+        settings.observability.server_timing_enabled = true;
         settings.debug.sandbox_metrics_enabled = true;
         settings.response_headers =
             std::iter::once(("x-operator".to_owned(), "kept".to_owned())).collect();
         let geo = sample_geo();
         let counters = counters();
+        let mut app = app_state(&settings);
+        let state = Arc::get_mut(&mut app).expect("should own the state");
+        Arc::get_mut(&mut state.identity)
+            .expect("should own the identity app")
+            .bind_record_store(Arc::new(RecordingStore::new(false)));
         let inputs = FinalizeInputs {
-            state: &app_state(&settings),
+            state,
             geo: Some(&geo),
             counters: &counters,
         };
@@ -1632,15 +1726,26 @@ mod tests {
             .expect("should build the page response");
         page.extensions_mut().insert(EcFinalizeState {
             ec_context,
-            use_finalize_kv: false,
+            use_finalize_kv: true,
             eids_cookie: None,
             sharedid: trusted_server_core::ec::sharedid::SharedIdRequest::default(),
             after_response: None,
         });
 
-        let state = finalize_response(&mut page, &inputs);
+        let timings = RequestTimings::new();
+        let state = finalize_and_freeze(&mut page, &inputs, &timings, "GET", || 0.0);
 
-        assert!(state.is_some(), "should hand the EC state on for pull sync");
+        assert!(
+            state.ec.is_some(),
+            "should hand the EC state on for pull sync"
+        );
+        assert!(
+            page.headers()["server-timing"]
+                .to_str()
+                .expect("should read timings")
+                .contains("ts-kv;dur="),
+            "should include EC store work before freeze"
+        );
         let page_header = |name: &str| {
             page.headers()
                 .get(name)
@@ -2236,16 +2341,28 @@ mod tests {
             });
             let headers = response.headers().clone();
 
-            let finalized = finalize_response(
+            let timings = RequestTimings::new();
+            let finalized = finalize_and_freeze(
                 &mut response,
                 &FinalizeInputs {
                     state: &state,
                     geo: None,
                     counters: &counters,
                 },
+                &timings,
+                "GET",
+                || panic!("should not sample operational responses"),
             );
 
-            assert!(finalized.is_none(), "should hand no EC state on");
+            assert!(
+                finalized.ec.is_none() && finalized.access.is_none(),
+                "should hand no post-delivery work on"
+            );
+            assert_eq!(
+                timings.snapshot().time_elapsed_ms,
+                None,
+                "should bypass freeze"
+            );
             assert_eq!(
                 response.headers(),
                 &headers,

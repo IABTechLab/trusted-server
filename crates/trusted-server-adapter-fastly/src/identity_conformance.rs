@@ -32,7 +32,7 @@ use trusted_server_core::test_support::scripted_client::{
 
 use edgezero_core::outbound::HttpClient;
 
-use super::{ClientRequestValues, FinalizeInputs, handle_delivery, with_finalization};
+use super::{ClientRequestValues, FinalizeInputs, finalize_and_freeze, handle_delivery};
 use crate::app::assemble_app_with_middleware;
 use crate::platform::RequestGeo;
 use crate::sandbox::SandboxCounters;
@@ -335,12 +335,9 @@ impl FastlyAdapter {
         // its geo result and, where the scenario has one, the runtime TLS JA4
         // that `RuntimeTlsJa4` records in EdgeZero's ingress.
         let producer_settings = &self.settings;
-        let mut values = ClientRequestValues::read(
-            &mut request,
-            producer_settings,
-            false,
-            &trusted_server_core::request_timing::RequestTimings::new(),
-        );
+        let timings = trusted_server_core::request_timing::RequestTimings::new();
+        let mut values =
+            ClientRequestValues::read(&mut request, producer_settings, false, &timings);
         let ip = Some("192.0.2.7".parse().expect("should parse fixture IP"));
         if geo_request.is_none() {
             values.client_info = ClientInfo {
@@ -368,13 +365,15 @@ impl FastlyAdapter {
         let mut headers = None;
         let mut edge_cache_headers_present = false;
         let origin = self.origin.clone();
-        let delivery = with_finalization(&inputs, |finalize| {
+        let delivery = {
+            let method = request.get_method_str().to_owned();
             run_request_with_registries_and_hooks_for_test(
                 &self.retained.app,
                 TrustedServerApp::stores(),
                 request,
                 |_request, extensions| {
                     values.prepare(extensions, producer_settings, &queue);
+                    extensions.insert(timings.handle().clone());
                     // A known non-browser API client sends a browser
                     // User-Agent over a non-browser TLS stack, whose runtime
                     // JA4 the shared gate refuses. Geo consent requests model
@@ -398,7 +397,7 @@ impl FastlyAdapter {
                         .expect("should validate fixture public origin"),
                     ));
                 },
-                finalize,
+                |response| finalize_and_freeze(response, &inputs, &timings, &method, || 0.0),
                 |envelope| {
                     let (prepared, _policy, mut attempt, clock) = envelope
                         .begin(ResponseEgressFramingMode::HostAutomatic)
@@ -456,7 +455,7 @@ impl FastlyAdapter {
                     )
                 },
             )
-        });
+        };
         handle_delivery(delivery, &counters, |_| {});
         Execution {
             headers: headers.expect("should capture finalized headers"),
