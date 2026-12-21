@@ -1591,11 +1591,14 @@ fn rewrite_creative_html_impl(
     rewritten
 }
 
-/// Honor a recognized declaration even when the bytes also form valid UTF-8.
-/// Without one, keep UTF-8 intact and fall back to Windows-1252 for legacy bodies.
+/// A leading byte-order mark wins over the HTTP charset for both HTML and CSS.
+/// Without either, keep valid UTF-8 and fall back to Windows-1252 for legacy bodies.
 fn decode_proxied_body<'a>(bytes: &'a [u8], encoding: Option<&'static Encoding>) -> Cow<'a, str> {
+    if let Some((bom_encoding, length)) = Encoding::for_bom(bytes) {
+        return bom_encoding.decode_without_bom_handling(&bytes[length..]).0;
+    }
     if let Some(encoding) = encoding {
-        return encoding.decode_with_bom_removal(bytes).0;
+        return encoding.decode_without_bom_handling(bytes).0;
     }
 
     match str::from_utf8(bytes) {
@@ -1651,6 +1654,11 @@ impl StreamProcessor for CreativeHtmlProcessor<'_> {
         if is_last {
             let bytes = std::mem::take(&mut self.buffer);
             let markup = decode_proxied_body(&bytes, self.encoding);
+            if markup.len() > MAX_REWRITABLE_BODY_SIZE {
+                return Err(io::Error::other(format!(
+                    "decoded HTML exceeds maximum rewritable size of {MAX_REWRITABLE_BODY_SIZE} bytes"
+                )));
+            }
 
             let rewritten = rewrite_proxied_html(self.settings, &markup);
             Ok(rewritten.into_bytes())

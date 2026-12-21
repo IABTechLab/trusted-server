@@ -299,7 +299,7 @@ For the detailed signing algorithm, validation steps, and security notes, see [P
 
 ## Content Type Handling
 
-Before rewriting HTML or CSS, the proxy decodes the body using the `charset` in the upstream `Content-Type`. Invalid byte sequences in a supported encoding become replacement characters (`U+FFFD`). If the charset is missing, malformed, or unsupported, the proxy preserves valid UTF-8 and otherwise decodes the body as Windows-1252. Rewritten responses are always served as UTF-8.
+Before rewriting HTML or CSS, the proxy checks for a leading byte order mark (BOM). A UTF-8, UTF-16LE, or UTF-16BE BOM determines the encoding and is removed. Otherwise, the proxy uses the `charset` in the upstream `Content-Type`. Invalid byte sequences in a supported encoding become replacement characters (`U+FFFD`). If the charset is missing, malformed, or unsupported, the proxy preserves valid UTF-8 and otherwise decodes the body as Windows-1252. Rewritten responses are always served as UTF-8.
 
 ### HTML Rewriting
 

@@ -485,7 +485,7 @@ impl OriginResponseMeta {
     }
 }
 
-/// Extract content-type and content-encoding and log origin response metadata.
+/// Extract the content type and log origin response metadata.
 ///
 /// When `log_encoding` is `true`, the `ce=` field is included in the log line
 /// (used by the buffered finalizer which performs content-encoding processing).
@@ -5103,6 +5103,88 @@ mod tests {
         let body = response_body_string(out);
         assert!(body.contains("/first-party/proxy?tsurl="), "{}", body);
         assert_eq!(ct, "text/css; charset=utf-8");
+    }
+
+    #[test]
+    fn proxied_html_and_css_honor_the_leading_bom_before_charset_and_fallback() {
+        let settings = create_test_settings();
+        let req = build_http_request(Method::GET, "https://edge.example.com/first-party/proxy");
+
+        for (media_type, document) in [
+            (
+                "text/html",
+                r#"<p>café</p><img src="https://cdn.example.com/ad.png">"#,
+            ),
+            (
+                "text/css",
+                "/* café */body{background:url(https://cdn.example.com/ad.png)}",
+            ),
+        ] {
+            // Encode the whole document so the mark precedes even the first tag or comment.
+            let marked = format!("\u{feff}{document}");
+            for (params, bytes) in [
+                ("; charset=windows-1252", marked.as_bytes().to_vec()),
+                ("", marked.as_bytes().to_vec()),
+                (
+                    "",
+                    marked.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                ),
+                (
+                    "; charset=utf-8",
+                    marked.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+                ),
+            ] {
+                let content_type = format!("{media_type}{params}");
+                let mut upstream = build_http_response(StatusCode::OK, EdgeBody::from(bytes));
+                upstream.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_str(&content_type).expect("should build Content-Type"),
+                );
+
+                let response = finalize(&settings, &req, "https://cdn.example.com/ad", upstream)
+                    .expect("should rewrite a BOM-prefixed document");
+
+                assert_eq!(
+                    response_header(&response, header::CONTENT_TYPE),
+                    Some(format!("{media_type}; charset=utf-8").as_str()),
+                    "should label rewritten {content_type} as UTF-8"
+                );
+                let body = response_body_string(response);
+                assert!(
+                    body.contains("café"),
+                    "should decode {content_type}: {body}"
+                );
+                assert!(!body.contains('\u{feff}'), "should consume the BOM: {body}");
+                assert!(
+                    body.contains("/first-party/proxy?tsurl="),
+                    "should rewrite the asset URL: {body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn proxied_html_rejects_decoded_expansion_instead_of_serving_an_empty_success() {
+        let settings = create_test_settings();
+        let req = build_http_request(Method::GET, "https://edge.example.com/first-party/proxy");
+        // Each Windows-1252 euro sign becomes three UTF-8 bytes: 4 MiB expands to 12 MiB.
+        let mut upstream =
+            build_http_response(StatusCode::OK, EdgeBody::from(vec![0x80; 4 * 1024 * 1024]));
+        upstream.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=windows-1252"),
+        );
+
+        let error = finalize(&settings, &req, "https://cdn.example.com/ad", upstream)
+            .expect_err("should reject oversized decoded HTML instead of returning an empty 200");
+
+        let cause = error
+            .downcast_ref::<std::io::Error>()
+            .expect("should retain the processor error");
+        assert!(
+            cause.to_string().contains("decoded HTML exceeds"),
+            "should report the decoded size limit: {error:?}"
+        );
     }
 
     #[test]
