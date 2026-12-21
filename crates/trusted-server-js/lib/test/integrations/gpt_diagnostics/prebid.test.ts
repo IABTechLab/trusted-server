@@ -51,6 +51,16 @@ describe('optional Prebid diagnostics recorder', () => {
     });
   });
 
+  it('releases expired attempts on the next auction even without a win', () => {
+    const f = fixture();
+    f.diagnostics.recordCompletedPrebidAuction(f.prebid, 'old', [f.slot], ['slot']);
+    f.setNow(30_001);
+    f.diagnostics.recordCompletedPrebidAuction(f.prebid, 'new', [f.slot], ['slot']);
+    expect(Reflect.get(f.diagnostics, 'attempts').size).toBe(1);
+    f.win('new');
+    expect(f.recorder.recordPrebidWin).toHaveBeenCalledOnce();
+  });
+
   it('accepts the 30-second boundary, rejects expired and destroyed attempts', () => {
     const f = fixture();
     f.diagnostics.recordCompletedPrebidAuction(f.prebid, 'boundary', [f.slot], ['slot']);

@@ -1237,14 +1237,13 @@ function schedulePublisherFirstImpressionFallback(
 
       try {
         const trace = traceOpportunity(slot, bid.hb_auction_id);
-        const auctionFacts = diagnosticsAuctionFacts(generation, auctionDiagnostics, bid);
         ts.gptDiagnosticsRecorder?.recordTrustedServerOpportunity(
           gptSlot,
           slot.id,
           trustedServerOpportunity(bid),
           trace.auctionId,
           slot.formats,
-          auctionFacts,
+          diagnosticsAuctionFacts(generation, auctionDiagnostics, bid),
           ...(trace.identity ? ([trace.identity] as const) : [])
         );
       } catch {
@@ -1293,7 +1292,10 @@ export function installTsAdInit(): void {
     // first act and stands down rather than applying this invocation's
     // slots/bids to the newer route's DOM and double-requesting it.
     const generation = ts.navGeneration ?? 0;
-    const auctionDiagnostics = ts.auctionDiagnostics ? { ...ts.auctionDiagnostics } : undefined;
+    const auctionDiagnostics =
+      ts.gptDiagnosticsRecorder && ts.auctionDiagnostics
+        ? { ...ts.auctionDiagnostics }
+        : ts.auctionDiagnostics;
     const g = (window as GptWindow).googletag;
     if (!g) return;
     installFirstImpressionLifecycleObservers(ts, g);
@@ -1442,17 +1444,14 @@ export function installTsAdInit(): void {
         // Diagnostics are observational only. A missing or malformed debug
         // implementation must never interrupt slot mapping or delivery.
         try {
-          const requestedSlotSizes = ts.gptSlotHandoffs?.[slotDivId2]?.formats;
-          const opportunity = trustedServerOpportunity(bid);
           const trace = traceOpportunity(slot, bid.hb_auction_id);
-          const auctionFacts = diagnosticsAuctionFacts(generation, auctionDiagnostics, bid);
           ts.gptDiagnosticsRecorder?.recordTrustedServerOpportunity(
             gptSlot,
             slot.id,
-            opportunity,
+            trustedServerOpportunity(bid),
             trace.auctionId,
-            requestedSlotSizes,
-            auctionFacts,
+            ts.gptSlotHandoffs?.[slotDivId2]?.formats,
+            diagnosticsAuctionFacts(generation, auctionDiagnostics, bid),
             ...(trace.identity ? ([trace.identity] as const) : [])
           );
         } catch {
