@@ -734,6 +734,7 @@ mod tests {
             pull_sync_ttl_sec: EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: None,
+            tcf_vendor_id: None,
         }
     }
 

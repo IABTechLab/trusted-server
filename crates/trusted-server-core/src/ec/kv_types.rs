@@ -125,10 +125,27 @@ pub struct KvConsent {
     /// Raw GPP consent string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpp: Option<String>,
+    /// GPP section IDs the CMP declared applicable (`__gpp_sid`), stored
+    /// with `gpp` so batch sync decodes it as a request does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpp_sid: Option<Vec<i32>>,
     /// `true` for a live entry, `false` for a withdrawal tombstone.
     pub ok: bool,
     /// Unix timestamp (seconds) of last consent state change.
     pub updated: u64,
+    /// Random marker that [`KvIdentityGraph::create_or_revive`] writes into
+    /// every row it writes, as when a withdrawn EC ID is granted consent
+    /// again; `None` on a row it never wrote.
+    ///
+    /// Every other write keeps it. Lookups record it at dispatch, and their
+    /// results are discarded when the row's marker has changed by the write,
+    /// so IDs from before the withdrawal are not restored. It is random
+    /// rather than a time, so a revival is told apart whatever clocks stamped
+    /// the rows, even within one second.
+    ///
+    /// [`KvIdentityGraph::create_or_revive`]: super::kv::KvIdentityGraph::create_or_revive
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revival: Option<u64>,
 }
 
 /// Geo location within a KV entry.
@@ -872,8 +889,13 @@ impl KvEntry {
             consent: KvConsent {
                 tcf: consent.raw_tc_string.clone(),
                 gpp: consent.raw_gpp_string.clone(),
+                gpp_sid: consent
+                    .raw_gpp_string
+                    .as_ref()
+                    .and(consent.applicable_sections.clone()),
                 ok: true,
                 updated: now,
+                revival: None,
             },
             geo: KvGeo::from_geo_info(geo),
             pub_properties,
@@ -1014,8 +1036,10 @@ impl KvEntry {
             consent: KvConsent {
                 tcf: None,
                 gpp: None,
+                gpp_sid: None,
                 ok: true,
                 updated: now,
+                revival: None,
             },
             geo: KvGeo {
                 country: "ZZ".to_owned(),
@@ -1049,8 +1073,10 @@ impl KvEntry {
             consent: KvConsent {
                 tcf: None,
                 gpp: None,
+                gpp_sid: None,
                 ok: false,
                 updated: now,
+                revival: None,
             },
             geo: KvGeo {
                 country: "ZZ".to_owned(),
@@ -1199,6 +1225,7 @@ mod tests {
         ConsentContext {
             raw_tc_string: Some("CP_test_tc_string".to_owned()),
             raw_gpp_string: Some("DBA_test_gpp".to_owned()),
+            applicable_sections: Some(vec![7]),
             ..ConsentContext::default()
         }
     }
@@ -1239,6 +1266,11 @@ mod tests {
             Some("CP_test_tc_string")
         );
         assert_eq!(deserialized.consent.gpp.as_deref(), Some("DBA_test_gpp"));
+        assert_eq!(
+            deserialized.consent.gpp_sid.as_deref(),
+            Some(&[7][..]),
+            "should store the CMP's applicable GPP sections with the GPP string"
+        );
         assert!(deserialized.consent.ok, "should be a live entry");
         assert_eq!(deserialized.geo.country, "US");
         assert_eq!(deserialized.geo.region.as_deref(), Some("CA"));
@@ -1263,6 +1295,7 @@ mod tests {
             "ids",
             "tcf",
             "gpp",
+            "gpp_sid",
             "asn",
             "dma",
             "pub_properties",
