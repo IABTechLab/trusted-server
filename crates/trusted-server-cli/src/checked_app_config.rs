@@ -11,7 +11,9 @@
 //! certificates, so for every other adapter [`NoMtlsAppConfig`] also rejects
 //! auction providers that set `mtls`. Cloudflare and Spin run no identity
 //! providers either, so for them [`ProviderlessAppConfig`] also rejects every
-//! enabled provider. `validate` names no adapter and stays adapter-agnostic:
+//! enabled provider. Axum serves from an immutable startup snapshot, so for it
+//! [`AxumAppConfig`] also applies the snapshot and EC storage rules the
+//! adapter checks at startup. `validate` names no adapter and stays adapter-agnostic:
 //! it accepts both.
 
 use std::borrow::Cow;
@@ -23,6 +25,7 @@ use trusted_server_core::auction::compile_auction_plan;
 use trusted_server_core::auction::plan::reject_auction_mtls;
 use trusted_server_core::config::TrustedServerAppConfig;
 use trusted_server_core::ec::provider::{ProviderConfigError, reject_enabled_providers};
+use trusted_server_core::native_snapshot::validate_native_snapshot_settings;
 use trusted_server_core::settings::Settings;
 use trusted_server_identity_providers::{partner_tcf_vendor_warnings, validate_providers};
 use validator::{Validate, ValidationError, ValidationErrors};
@@ -32,6 +35,9 @@ const PROVIDER_VALIDATION_FIELD: &str = "identity_providers";
 
 /// Field that unsupported auction-provider `mtls` errors are reported under.
 const AUCTION_MTLS_VALIDATION_FIELD: &str = "auction_providers";
+
+/// Field that native snapshot and EC storage errors are reported under.
+const NATIVE_SNAPSHOT_VALIDATION_FIELD: &str = "native_snapshot";
 
 /// [`TrustedServerAppConfig`] whose validation also builds every enabled
 /// identity provider.
@@ -77,9 +83,9 @@ pub(crate) enum AdapterSupport {
     /// Runs identity providers and presents auction client certificates:
     /// [`CheckedAppConfig`].
     ProvidersAndMtls,
-    /// Runs identity providers but presents no client certificates:
-    /// [`NoMtlsAppConfig`].
-    ProvidersOnly,
+    /// Axum: runs identity providers, presents no client certificates and
+    /// serves from an immutable startup snapshot: [`AxumAppConfig`].
+    Axum,
     /// Runs neither: [`ProviderlessAppConfig`].
     Neither,
 }
@@ -88,13 +94,14 @@ pub(crate) enum AdapterSupport {
 ///
 /// Fastly runs identity providers and presents auction client certificates.
 /// Axum runs the shared identity coordinators but refuses to start with an
-/// auction provider that sets `mtls`. Cloudflare, Spin and any other adapter
+/// auction provider that sets `mtls`, a setting its startup snapshot cannot
+/// serve, or EC storage its runtime does not support. Cloudflare, Spin and any other adapter
 /// refuse to start with an enabled identity provider or with an `mtls`
 /// auction provider.
 pub(crate) fn adapter_support(adapter: &str) -> AdapterSupport {
     match adapter {
         "fastly" => AdapterSupport::ProvidersAndMtls,
-        "axum" => AdapterSupport::ProvidersOnly,
+        "axum" => AdapterSupport::Axum,
         _ => AdapterSupport::Neither,
     }
 }
@@ -135,6 +142,39 @@ impl Validate for NoMtlsAppConfig {
 impl AppConfigMeta for NoMtlsAppConfig {
     fn secret_fields() -> Vec<SecretField> {
         CheckedAppConfig::secret_fields()
+    }
+}
+
+/// [`NoMtlsAppConfig`] for the Axum adapter: validation also applies the
+/// snapshot and EC storage rules that Axum checks at startup, so `ts config
+/// push` and `diff` fail before deploying a config that would leave the next
+/// start answering 503.
+///
+/// The rules sit in their own wrapper because [`ProviderlessAppConfig`] nests
+/// [`NoMtlsAppConfig`], and Cloudflare and Spin must not inherit them.
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct AxumAppConfig(NoMtlsAppConfig);
+
+impl Validate for AxumAppConfig {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        let mut errors = self.0.validate().err().unwrap_or_default();
+        if let Err(report) = validate_native_snapshot_settings(self.0.settings()) {
+            let mut error = ValidationError::new("trusted_server_adapter_native_snapshot");
+            error.message = Some(Cow::Owned(report.current_context().to_string()));
+            errors.add(NATIVE_SNAPSHOT_VALIDATION_FIELD, error);
+        }
+        if errors.errors().is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+impl AppConfigMeta for AxumAppConfig {
+    fn secret_fields() -> Vec<SecretField> {
+        NoMtlsAppConfig::secret_fields()
     }
 }
 
@@ -268,7 +308,7 @@ mod tests {
     fn target_errors(adapter: &str, config: &str, case: &str) -> Option<ValidationErrors> {
         match adapter_support(adapter) {
             AdapterSupport::ProvidersAndMtls => validate_as::<CheckedAppConfig>(config, case),
-            AdapterSupport::ProvidersOnly => validate_as::<NoMtlsAppConfig>(config, case),
+            AdapterSupport::Axum => validate_as::<AxumAppConfig>(config, case),
             AdapterSupport::Neither => validate_as::<ProviderlessAppConfig>(config, case),
         }
     }
@@ -300,7 +340,7 @@ mod tests {
 
         for (adapter, expected) in [
             ("fastly", AdapterSupport::ProvidersAndMtls),
-            ("axum", AdapterSupport::ProvidersOnly),
+            ("axum", AdapterSupport::Axum),
             ("cloudflare", AdapterSupport::Neither),
             ("spin", AdapterSupport::Neither),
         ] {
@@ -411,5 +451,77 @@ mod tests {
             message.contains("cookie_nmes"),
             "should name the unknown setting, got: {message}"
         );
+    }
+
+    /// The example config with its `[ec.storage]` body replaced.
+    fn with_ec_storage(storage: &str) -> String {
+        let example_storage = "[ec.storage]\nstore = \"trusted_server_kv\"";
+        assert!(
+            EXAMPLE_CONFIG.contains(example_storage),
+            "should find the example's EC storage section"
+        );
+        EXAMPLE_CONFIG.replace(example_storage, &format!("[ec.storage]\n{storage}"))
+    }
+
+    #[test]
+    fn axum_rejects_a_fastly_ec_storage_provider_that_other_targets_leave_alone() {
+        let config = with_ec_storage("provider = \"fastly\"\nstore = \"ec_store\"");
+
+        let errors = target_errors("axum", &config, "axum fastly storage");
+        let message = field_message(errors.as_ref(), NATIVE_SNAPSHOT_VALIDATION_FIELD)
+            .expect("should reject Fastly EC storage for Axum");
+        assert!(
+            message.contains("ec.storage.provider is unsupported"),
+            "should name the storage provider, got: {message}"
+        );
+
+        for adapter in ["fastly", "cloudflare", "spin"] {
+            let errors = target_errors(adapter, &config, adapter);
+            assert_eq!(
+                field_message(errors.as_ref(), NATIVE_SNAPSHOT_VALIDATION_FIELD),
+                None,
+                "{adapter}: should not apply the Axum snapshot rules"
+            );
+        }
+    }
+
+    #[test]
+    fn axum_rejects_settings_its_startup_snapshot_cannot_serve() {
+        let config = format!(
+            "{EXAMPLE_CONFIG}\n[request_signing]\nenabled = true\n\
+             config_store_id = \"example-config\"\nsecret_store_id = \"example-secrets\"\n"
+        );
+
+        let errors = target_errors("axum", &config, "axum signing");
+        let message = field_message(errors.as_ref(), NATIVE_SNAPSHOT_VALIDATION_FIELD)
+            .expect("should reject request signing for Axum");
+        assert!(
+            message.contains("request_signing.enabled"),
+            "should name the unsupported setting, got: {message}"
+        );
+        for adapter in ["cloudflare", "spin"] {
+            let errors = target_errors(adapter, &config, adapter);
+            assert_eq!(
+                field_message(errors.as_ref(), NATIVE_SNAPSHOT_VALIDATION_FIELD),
+                None,
+                "{adapter}: should not apply the Axum snapshot rules"
+            );
+        }
+    }
+
+    #[test]
+    fn axum_accepts_records_storage_and_the_provider_less_shorthand() {
+        for storage in [
+            "provider = \"records\"\nstore = \"ec_store\"",
+            "store = \"ec_store\"",
+        ] {
+            let config = with_ec_storage(storage);
+            let errors = target_errors("axum", &config, storage);
+            assert_eq!(
+                field_message(errors.as_ref(), NATIVE_SNAPSHOT_VALIDATION_FIELD),
+                None,
+                "should accept `{storage}` for Axum"
+            );
+        }
     }
 }

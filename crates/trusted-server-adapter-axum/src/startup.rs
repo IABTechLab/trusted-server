@@ -17,7 +17,7 @@ use trusted_server_core::config_payload::{
     DEFAULT_CONFIG_STORE_ID, DEFAULT_SECRET_STORE_ID, VerifiedConfigBlob,
 };
 use trusted_server_core::ec::storage::{EcRuntime, EcStorageSelection};
-use trusted_server_core::integrations::datadome::{DataDomeConfig, ProtectionMatcherConfig};
+use trusted_server_core::native_snapshot::validate_native_snapshot_settings;
 use trusted_server_core::platform::{
     PlatformConfigStore, PlatformError, PlatformSecretStore, StoreId, StoreName,
 };
@@ -128,42 +128,7 @@ fn settings_error(error: Report<trusted_server_core::error::TrustedServerError>)
 }
 
 fn validate_snapshot_consumers(settings: &Settings) -> Result<(), EdgeError> {
-    let origin = settings
-        .publisher
-        .origin_url
-        .parse::<edgezero_core::http::Uri>()
-        .map_err(|_| {
-            configuration_error("publisher.origin_url must be an absolute HTTP or HTTPS URI")
-        })?;
-    if !matches!(origin.scheme_str(), Some("http" | "https")) || origin.authority().is_none() {
-        return Err(configuration_error(
-            "publisher.origin_url must be an absolute HTTP or HTTPS URI",
-        ));
-    }
-    if settings
-        .request_signing
-        .as_ref()
-        .is_some_and(|signing| signing.enabled)
-    {
-        return Err(configuration_error(
-            "native snapshots do not support request_signing.enabled; disable signing or add declared jwks_store/signing_keys snapshots with KID and key-pair validation before readiness",
-        ));
-    }
-    if let Some(datadome) = settings
-        .integrations
-        .get_typed::<DataDomeConfig>("datadome")
-        .map_err(settings_error)?
-        && datadome.enable_protection
-        && (!datadome.protection_excluded_ip_cidr_sources.is_empty()
-            || datadome.protection_exclusion_rules.iter().any(|rule| {
-                rule.enabled && matches!(rule.matcher, ProtectionMatcherConfig::IpCidrSource { .. })
-            }))
-    {
-        return Err(configuration_error(
-            "native snapshots do not support DataDome dynamic Config Store CIDR sources; use inline protection_excluded_ip_cidrs/ip_cidr rules or disable those sources before starting",
-        ));
-    }
-    Ok(())
+    validate_native_snapshot_settings(settings).map_err(settings_error)
 }
 
 /// Load and validate the finite native inputs before the framework listens.

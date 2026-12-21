@@ -9,7 +9,7 @@ use edgezero_cli::args::{
 use trusted_server_core::constants::TS_GIT_VERSION;
 
 use crate::checked_app_config::{
-    AdapterSupport, CheckedAppConfig, NoMtlsAppConfig, ProviderlessAppConfig, adapter_support,
+    AdapterSupport, AxumAppConfig, CheckedAppConfig, ProviderlessAppConfig, adapter_support,
 };
 use crate::commands::audit::{AuditArgs, run_audit};
 use crate::commands::config::ad_templates::{AdTemplatesCommand, run_ad_templates};
@@ -177,9 +177,7 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
                 AdapterSupport::ProvidersAndMtls => {
                     edgezero_cli::run_config_diff_typed::<CheckedAppConfig>(&args)
                 }
-                AdapterSupport::ProvidersOnly => {
-                    edgezero_cli::run_config_diff_typed::<NoMtlsAppConfig>(&args)
-                }
+                AdapterSupport::Axum => edgezero_cli::run_config_diff_typed::<AxumAppConfig>(&args),
                 AdapterSupport::Neither => {
                     edgezero_cli::run_config_diff_typed::<ProviderlessAppConfig>(&args)
                 }
@@ -198,9 +196,7 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
             AdapterSupport::ProvidersAndMtls => {
                 edgezero_cli::run_config_push_typed::<CheckedAppConfig>(&args)
             }
-            AdapterSupport::ProvidersOnly => {
-                edgezero_cli::run_config_push_typed::<NoMtlsAppConfig>(&args)
-            }
+            AdapterSupport::Axum => edgezero_cli::run_config_push_typed::<AxumAppConfig>(&args),
             AdapterSupport::Neither => {
                 edgezero_cli::run_config_push_typed::<ProviderlessAppConfig>(&args)
             }
