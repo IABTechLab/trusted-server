@@ -252,9 +252,9 @@ impl KvPartnerId {
     /// UIDs use the pulling partner's lifetime even after `SharedID` refiling.
     /// `created` never moves, and a bound already derived is kept, so
     /// applying the policy again never extends it. The bound is derived, not
-    /// stored: it costs the row no stored bytes until a write has room for it
-    /// ([`KvEntry::store_derived_expiries`]). Ownerless UIDs are kept as they
-    /// are.
+    /// stored: it costs the row no stored bytes until a write has room for
+    /// every bound its row derives ([`KvEntry::store_derived_expiries`]).
+    /// Ownerless UIDs are kept as they are.
     pub(crate) fn apply_provider_policy(
         &mut self,
         source: &str,
@@ -508,7 +508,8 @@ pub struct KvUid {
     /// The lifetime bound the provider policy derives for an owned UID stored
     /// with no `exp`. It is never serialized, so it costs the row no stored
     /// bytes: the identity graph stores it as `exp` only on a write whose row
-    /// has room for it, and a read derives it again until then.
+    /// has room for every bound it derives, and a read derives it again until
+    /// then.
     #[serde(skip)]
     derived: Option<UnixSeconds>,
 }

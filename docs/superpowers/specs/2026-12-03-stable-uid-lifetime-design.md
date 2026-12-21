@@ -172,8 +172,8 @@ reconciliation this design proposed:
   an older build stored without one, which is bounded from its row's creation.
   A legacy pulled UID refiled between SharedID aliases uses the lifetime of
   the partner that pulled it. The row stores that bound as `exp` only on a
-  write with room for it, and every read derives it until then, so it never
-  displaces a stored ID.
+  write with room for every bound the row derives, and every read derives it
+  until then, so it never displaces a stored ID.
 - a pull-sync UID expires at acquisition plus the lifetime, in place of
   having no expiry, so it is looked up again when that lifetime ends
 - its owner gating stays as it is, and removes the stale-owner risk a longer
