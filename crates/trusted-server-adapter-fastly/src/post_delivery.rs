@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use edgezero_adapter_fastly::outbound::FastlyOutboundClient;
 use edgezero_core::outbound::HttpClient;
+use edgezero_core::time::MonotonicClock;
 use trusted_server_core::ec::app::IdentityApp;
 use trusted_server_core::settings::Settings;
 
@@ -71,7 +72,14 @@ async fn post_delivery_work(
     client: &HttpClient,
     log_context: &dyn fmt::Display,
 ) {
-    send_queued_batches(client, &settings.tinybird, queue, log_context).await;
+    send_queued_batches(
+        client,
+        &settings.tinybird,
+        queue,
+        log_context,
+        &MonotonicClock::default(),
+    )
+    .await;
     if let Some(state) = state {
         let FinalizeState {
             identity,
