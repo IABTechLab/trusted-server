@@ -168,6 +168,7 @@ fn plan_follow_up(
         lookups,
         registry,
         now: UnixSeconds::new(current_timestamp()),
+        consent_refresh: None,
     });
     let Some(change) = change else {
         // A withdrawn row also plans no change.
