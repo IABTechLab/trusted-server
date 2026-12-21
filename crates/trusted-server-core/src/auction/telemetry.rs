@@ -380,6 +380,19 @@ pub struct AuctionEventRow {
 }
 
 impl AuctionEventRow {
+    /// Serialize this row as one compact JSON object without a trailing newline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the row cannot be serialized.
+    pub fn to_compact_json(&self) -> Result<String, Report<TrustedServerError>> {
+        serde_json::to_string(self).map_err(|err| {
+            Report::new(TrustedServerError::Proxy {
+                message: format!("failed to serialize auction telemetry row: {err}"),
+            })
+        })
+    }
+
     /// Serialize this row as one NDJSON line, trailing newline included.
     ///
     /// [`AuctionEventBatch::to_ndjson`] joins these lines, so a sink that packs
@@ -389,11 +402,7 @@ impl AuctionEventRow {
     ///
     /// Returns an error when the row cannot be serialized.
     pub fn to_ndjson_line(&self) -> Result<String, Report<TrustedServerError>> {
-        let mut line = serde_json::to_string(self).map_err(|err| {
-            Report::new(TrustedServerError::Proxy {
-                message: format!("failed to serialize auction telemetry row: {err}"),
-            })
-        })?;
+        let mut line = self.to_compact_json()?;
         line.push('\n');
         Ok(line)
     }
@@ -2161,7 +2170,13 @@ mod tests {
         let lines = batch
             .rows()
             .iter()
-            .map(|row| row.to_ndjson_line().expect("should encode the row"))
+            .map(|row| {
+                let record = row.to_compact_json().expect("should encode the record");
+                let line = row.to_ndjson_line().expect("should encode the row");
+                assert!(!record.contains('\n'), "should not frame the JSON record");
+                assert_eq!(line, format!("{record}\n"), "should add exactly one LF");
+                line
+            })
             .collect::<String>();
 
         assert_eq!(

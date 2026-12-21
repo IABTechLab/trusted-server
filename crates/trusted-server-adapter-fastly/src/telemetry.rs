@@ -29,10 +29,10 @@ impl QueuedAuction {
             return Ok(None);
         };
         Ok(Some(Self {
-            summary: encode_record(summary)?,
+            summary: summary.to_compact_json()?,
             details: details
                 .iter()
-                .map(encode_record)
+                .map(AuctionEventRow::to_compact_json)
                 .collect::<Result<_, _>>()?,
             synchronous_launch_failure: batch.is_synchronous_launch_failure(),
         }))
@@ -47,15 +47,6 @@ impl QueuedAuction {
     pub(crate) fn records(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.summary.as_str()).chain(self.details.iter().map(String::as_str))
     }
-}
-
-fn encode_record(row: &AuctionEventRow) -> Result<String, Report<TrustedServerError>> {
-    let mut line = row.to_ndjson_line()?;
-    // Remove only the delimiter supplied by the core serializer.
-    if line.ends_with('\n') {
-        line.pop();
-    }
-    Ok(line)
 }
 
 /// Records and exclusions drain together, only after response commitment.

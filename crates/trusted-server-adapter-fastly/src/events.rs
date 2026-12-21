@@ -109,24 +109,15 @@ impl WriteOutcomes {
 pub(crate) async fn submit_auctions(
     destinations: &[String],
     auctions: &[QueuedAuction],
-    create_registry: impl FnOnce() -> Result<EventRegistry, EventError>,
+    registry: &EventRegistry,
     log_context: &dyn fmt::Display,
 ) {
     if destinations.is_empty() || auctions.is_empty() {
         return;
     }
-    let registry = create_registry();
     for destination in destinations {
         let mut outcomes = WriteOutcomes::default();
-        let writer = registry
-            .as_ref()
-            .map_err(FailureReason::from)
-            .and_then(|registry| {
-                registry
-                    .writer(destination)
-                    .map_err(|error| FailureReason::from(&error))
-            });
-        match writer {
+        match registry.writer(destination) {
             Ok(writer) => {
                 for auction in auctions {
                     if !outcomes.write(writer.as_ref(), &auction.summary).await {
@@ -138,8 +129,8 @@ pub(crate) async fn submit_auctions(
                     }
                 }
             }
-            Err(reason) => {
-                outcomes.resolution = Some(reason);
+            Err(error) => {
+                outcomes.resolution = Some(FailureReason::from(&error));
                 outcomes.skipped = auctions.iter().map(QueuedAuction::row_count).sum();
             }
         }
@@ -264,7 +255,7 @@ pub(crate) mod tests {
                 "archive".to_owned(),
             ],
             &auctions,
-            || Ok(registry),
+            &registry,
             &" [request=example]",
         ));
 

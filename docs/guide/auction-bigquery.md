@@ -155,7 +155,7 @@ echo "Look for: $PROBE"
 curl --fail-with-body --show-error --connect-to "::${STAGING_IP:?}:443" \
   -A "$PROBE" -H 'Content-Type: application/json' \
   -d '{"adUnits":[{"code":"banner","mediaTypes":{"banner":{"sizes":[[300,250]]}}}]}' \
-  "https://$HOST/auction"
+  "https://${HOST:?}/auction"
 ```
 
 Use your test provider's eligible slot code and size if different. A successful

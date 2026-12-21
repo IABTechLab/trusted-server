@@ -96,9 +96,11 @@ use std::sync::Arc;
 use crate::ec_record_store::open_ec_records;
 use crate::rate_limiter::{FastlyRateLimiter, RATE_COUNTER_NAME};
 use edgezero_adapter_fastly::FASTLY_PLATFORM;
+use edgezero_adapter_fastly::events::event_registry;
 use edgezero_core::app::{App, Hooks, StoreMetadata, StoresMetadata};
 use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
+use edgezero_core::events::EventRegistry;
 use edgezero_core::http::{
     HandlerFuture, HeaderValue, Method, Request, RequestParts, Response, StatusCode, header,
 };
@@ -205,6 +207,8 @@ impl RuntimeStoreConfig {
 /// shared services live here; request-specific state must remain request-local.
 pub(crate) struct AppState {
     pub(crate) settings: Arc<Settings>,
+    /// Retain bindings only. Each callback opens its own endpoint handles.
+    pub(crate) event_registry: EventRegistry,
     pub(crate) orchestrator: Arc<AuctionOrchestrator>,
     pub(crate) registry: Arc<IntegrationRegistry>,
     pub(crate) default_kv_store: Arc<dyn PlatformKvStore>,
@@ -231,6 +235,11 @@ pub(crate) fn build_state_from_settings(
 ) -> Result<Arc<AppState>, Report<TrustedServerError>> {
     settings.proxy.prepare_runtime()?;
     settings.validate_fastly_events()?;
+    let event_registry = event_registry(&settings.events).map_err(|error| {
+        Report::new(TrustedServerError::Configuration {
+            message: error.to_string(),
+        })
+    })?;
     let plan = Arc::new(compile_auction_plan(&settings)?);
     validate_fastly_backend_bound(&plan)?;
     // Each request's synthesized set leaves these entries out at debug, so
@@ -246,6 +255,7 @@ pub(crate) fn build_state_from_settings(
 
     Ok(Arc::new(AppState {
         settings,
+        event_registry,
         orchestrator: Arc::new(orchestrator),
         registry: Arc::new(registry),
         default_kv_store,
@@ -2178,6 +2188,7 @@ mod tests {
             super::build_identity_app(Arc::clone(&settings)).expect("should build identity app");
         let state = Arc::new(super::AppState {
             settings,
+            event_registry: super::EventRegistry::default(),
             orchestrator: Arc::new(orchestrator),
             registry: Arc::new(registry),
             default_kv_store,

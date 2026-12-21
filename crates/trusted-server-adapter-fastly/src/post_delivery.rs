@@ -17,15 +17,14 @@
 use std::fmt;
 use std::sync::Arc;
 
-use edgezero_adapter_fastly::events::event_registry;
 use edgezero_adapter_fastly::outbound::FastlyOutboundClient;
-use edgezero_core::events::{EventError, EventRegistry};
+use edgezero_core::events::EventRegistry;
 use edgezero_core::outbound::HttpClient;
 use edgezero_core::time::MonotonicClock;
 use trusted_server_core::ec::app::IdentityApp;
 use trusted_server_core::settings::Settings;
 
-use crate::app::{AfterResponseLookups, EcFinalizeState};
+use crate::app::{AfterResponseLookups, AppState, EcFinalizeState};
 use crate::events::submit_auctions;
 use crate::telemetry::TelemetryQueue;
 use crate::tinybird::send_auctions;
@@ -46,16 +45,16 @@ pub(crate) struct FinalizeState {
 pub(crate) fn run_post_delivery(
     state: Option<FinalizeState>,
     queue: &TelemetryQueue,
-    settings: &Settings,
+    app: &AppState,
     log_context: &dyn fmt::Display,
 ) {
     let client = post_delivery_client();
     futures::executor::block_on(post_delivery_work(
         state,
         queue,
-        settings,
+        &app.settings,
         &client,
-        || event_registry(&settings.events).map_err(|_| EventError::ResolutionFailed),
+        &app.event_registry,
         log_context,
     ));
 }
@@ -75,14 +74,14 @@ pub(super) async fn post_delivery_work(
     queue: &TelemetryQueue,
     settings: &Settings,
     client: &HttpClient,
-    create_registry: impl FnOnce() -> Result<EventRegistry, EventError>,
+    registry: &EventRegistry,
     log_context: &dyn fmt::Display,
 ) {
     let pending = queue.take();
     submit_auctions(
         settings.auction_event_destinations(),
         &pending.auctions,
-        create_registry,
+        registry,
         log_context,
     )
     .await;
@@ -127,6 +126,7 @@ mod tests {
     use std::time::Duration;
 
     use edgezero_adapter_fastly::delivery::DeliveryError;
+    use edgezero_core::events::EventError;
     use edgezero_core::events::testing::RecordingEventWriter;
     use edgezero_core::http::{Method, StatusCode};
     use edgezero_core::outbound::{OutboundCachePolicy, ResponseDecoding, ResponseMode};
@@ -163,6 +163,10 @@ mod tests {
         EVENTS_URI, assert_events_request, enabled_config, test_row, test_services,
     };
 
+    fn forbidden_registry() -> EventRegistry {
+        EventRegistry::new(|_| panic!("should not resolve an event writer"))
+    }
+
     fn settings_with_tinybird() -> Settings {
         Settings {
             tinybird: enabled_config(),
@@ -170,7 +174,7 @@ mod tests {
         }
     }
 
-    /// A queue holding the NDJSON the queueing sink wrote for one auction, and that body.
+    /// A queue holding one auction and the expected Tinybird body.
     ///
     /// The sink emits through services built on `client`, so a test can show
     /// that queueing sent nothing.
@@ -206,7 +210,7 @@ mod tests {
                 &queue,
                 &settings,
                 &client.http_client(),
-                || panic!("should not build an unneeded platform registry"),
+                &forbidden_registry(),
                 &"",
             ));
         });
@@ -239,7 +243,7 @@ mod tests {
                 &queue,
                 &settings,
                 &client.http_client(),
-                || panic!("should not build an unneeded platform registry"),
+                &forbidden_registry(),
                 &"",
             ));
         };
@@ -276,7 +280,7 @@ mod tests {
             &queue,
             &settings_with_tinybird(),
             &client.http_client(),
-            || panic!("should not build an unneeded platform registry"),
+            &forbidden_registry(),
             &"",
         ));
 
@@ -300,7 +304,7 @@ mod tests {
             &TelemetryQueue::default(),
             &settings,
             &client.http_client(),
-            || panic!("should not build an unneeded platform registry"),
+            &forbidden_registry(),
             &"",
         ));
 
@@ -323,7 +327,7 @@ mod tests {
             &queue,
             &settings,
             &client.http_client(),
-            || Ok(EventRegistry::new(move |_name| Ok(Box::new(sink.clone())))),
+            &EventRegistry::new(move |_name| Ok(Box::new(sink.clone()))),
             &"",
         ));
         clock.drive(post_delivery_work(
@@ -331,7 +335,7 @@ mod tests {
             &queue,
             &settings,
             &client.http_client(),
-            || panic!("should not resolve a writer after the only drain"),
+            &forbidden_registry(),
             &"",
         ));
 
@@ -379,7 +383,7 @@ mod tests {
                 &queue,
                 &settings,
                 &client.http_client(),
-                || panic!("should not resolve writers for Tinybird alone"),
+                &forbidden_registry(),
                 &"",
             ));
         }
@@ -433,11 +437,7 @@ mod tests {
             &queue,
             &settings,
             &client.http_client(),
-            || {
-                Ok(EventRegistry::new(move |_name| {
-                    Ok(Box::new(recorded.clone()))
-                }))
-            },
+            &EventRegistry::new(move |_name| Ok(Box::new(recorded.clone()))),
             &"",
         ));
 
@@ -689,13 +689,11 @@ mod tests {
                     &queue,
                     &settings,
                     &client.http_client(),
-                    || {
-                        Ok(EventRegistry::new(move |name| match name {
-                            "broken" => Ok(Box::new(failed_writer.clone())),
-                            "warehouse" => Ok(Box::new(platform_copy.clone())),
-                            _ => panic!("should resolve only the selected destinations"),
-                        }))
-                    },
+                    &EventRegistry::new(move |name| match name {
+                        "broken" => Ok(Box::new(failed_writer.clone())),
+                        "warehouse" => Ok(Box::new(platform_copy.clone())),
+                        _ => panic!("should resolve only the selected destinations"),
+                    }),
                     &" [request=example]",
                 ));
             },
@@ -796,7 +794,7 @@ mod tests {
             &TelemetryQueue::default(),
             settings,
             &client.http_client().with_proxy_marker(false),
-            || panic!("should not build an unneeded platform registry"),
+            &forbidden_registry(),
             &"",
         ));
 
@@ -885,7 +883,7 @@ mod tests {
                     &TelemetryQueue::default(),
                     &settings,
                     &client.http_client(),
-                    || panic!("should not build an unneeded platform registry"),
+                    &forbidden_registry(),
                     &"",
                 ));
             },

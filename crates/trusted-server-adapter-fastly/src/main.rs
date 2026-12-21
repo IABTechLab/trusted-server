@@ -391,7 +391,7 @@ fn serve(
         )
     });
     handle_delivery(delivery, counters, |finalized| {
-        run_post_delivery(finalized, &queue, settings, &counters.log_context());
+        run_post_delivery(finalized, &queue, state, &counters.log_context());
     });
 }
 
@@ -835,7 +835,7 @@ pub(crate) fn require_identity_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use base64::Engine as _;
@@ -1241,6 +1241,14 @@ mod tests {
         select_destinations(&mut settings, &["warehouse"]);
         let mut statuses = Vec::new();
         let writer = RecordingEventWriter::default();
+        let recorded = writer.clone();
+        let resolutions = Arc::new(AtomicUsize::new(0));
+        let resolved = Arc::clone(&resolutions);
+        let registry = EventRegistry::new(move |name| {
+            assert_eq!(name, "warehouse", "should resolve the selected binding");
+            resolved.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(recorded.clone()))
+        });
         let client = ScriptedHttpClient::forbidding();
         let mut expected = Vec::new();
 
@@ -1251,6 +1259,11 @@ mod tests {
                 .initialize(|| assemble_app(Ok(settings.clone()), &""))
                 .expect("should assemble or reuse the app");
             let retained = retained_app(&sandbox).expect("should retain the app");
+            #[cfg(all(target_arch = "wasm32", target_env = "p1"))]
+            assert!(
+                retained.state.event_registry.is_supported(),
+                "should retain Fastly bindings"
+            );
             let counters = SandboxCounters::capture(&sandbox, request + 1, "request-example");
             let inputs = FinalizeInputs {
                 state: &retained.state,
@@ -1262,9 +1275,7 @@ mod tests {
             let mut row = test_row();
             row.auction_id = format!("550e8400-e29b-41d4-a716-{request:012}");
             if request != 1 {
-                let mut record = row.to_ndjson_line().expect("should serialize the row");
-                record.pop();
-                expected.push(record);
+                expected.push(row.to_compact_json().expect("should serialize the row"));
             }
             futures::executor::block_on(
                 sink.emit_auction_events(
@@ -1299,21 +1310,21 @@ mod tests {
                         _ => committed(envelope),
                     },
                 );
-            let writer_for_request = writer.clone();
             handle_delivery(delivery, &counters, |state| {
                 futures::executor::block_on(post_delivery_work(
                     state,
                     &queue,
                     &retained.state.settings,
                     &client.http_client(),
-                    || {
-                        Ok(EventRegistry::new(move |_name| {
-                            Ok(Box::new(writer_for_request.clone()))
-                        }))
-                    },
+                    &registry,
                     &"",
                 ));
             });
+            assert_eq!(
+                resolutions.load(Ordering::Relaxed),
+                expected.len(),
+                "should resolve one fresh writer per committed application response"
+            );
             assert_eq!(
                 writer.records(),
                 expected,
