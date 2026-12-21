@@ -100,11 +100,17 @@ impl Middleware for FinalizeResponseMiddleware {
         creative_error_privacy.apply(&mut response);
         let geo = resolve_geo_for_response(&response, geo.as_ref());
         apply_finalize_headers(&self.settings, geo, &mut response);
-        if let Some(policy) = response.extensions_mut().remove::<AssetProxyCachePolicy>() {
+        let asset_cache_policy = response.extensions_mut().remove::<AssetProxyCachePolicy>();
+        if let Some(policy) = asset_cache_policy {
             policy.apply_after_route_finalization(&mut response, EdgeCacheHeader::SMaxageFallback);
         }
         if let Some(effects) = response.extensions_mut().remove::<RequestFilterEffects>() {
             effects.apply_to_response(&mut response);
+            if asset_cache_policy == Some(AssetProxyCachePolicy::NoStorePrivate) {
+                trusted_server_core::cache_policy::apply_no_store_private_to_headers(
+                    response.headers_mut(),
+                );
+            }
             // A late filter cookie or private directive must veto shared caching.
             trusted_server_core::response_privacy::enforce_set_cookie_cache_privacy(&mut response);
             trusted_server_core::response_privacy::enforce_uncacheable_cache_privacy(&mut response);
@@ -517,7 +523,8 @@ mod tests {
             });
             Ok::<_, EdgeError>(response)
         };
-        let response = middleware.handle(empty_ctx(), Next::new(&[], &handler))
+        let response = middleware
+            .handle(empty_ctx(), Next::new(&[], &handler))
             .await
             .expect("should finalize the asset");
         assert_eq!(

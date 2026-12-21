@@ -208,8 +208,8 @@ impl AssetProxyCachePolicy {
 
 /// Asset proxy response plus metadata needed by the outer router.
 ///
-/// The response keeps the origin body: a stream for a `GET` that carries one,
-/// and an empty body for a `HEAD`, 204, or 304.
+/// A `GET` streams the origin body except for sanitized S3 errors.
+/// A `HEAD`, 204, or 304 carries no body.
 pub struct AssetProxyResponse {
     response: Response<EdgeBody>,
     cache_policy: AssetProxyCachePolicy,
@@ -223,24 +223,8 @@ impl AssetProxyResponse {
         }
     }
 
-    fn no_store_private(response: Response<EdgeBody>) -> Self {
-        Self {
-            response,
-            cache_policy: AssetProxyCachePolicy::NoStorePrivate,
-        }
-    }
-
     fn response(&self) -> &Response<EdgeBody> {
         &self.response
-    }
-
-    fn response_mut(&mut self) -> &mut Response<EdgeBody> {
-        &mut self.response
-    }
-
-    fn apply_no_store_private_policy(&mut self) {
-        self.cache_policy = AssetProxyCachePolicy::NoStorePrivate;
-        apply_no_store_cache_control(&mut self.response);
     }
 
     fn apply_normalized_cache_policy(&mut self, policy: CachePolicy) {
@@ -1357,11 +1341,50 @@ async fn send_asset_origin_request(
     Ok(AssetProxyResponse::origin_controlled(response))
 }
 
-fn strip_asset_proxy_response_headers(response: &mut Response<EdgeBody>) {
-    // Asset origins must not be able to mutate publisher-domain browser state
-    // or security policy through this proxy path.
+fn sanitize_asset_response(
+    asset: &mut AssetProxyResponse,
+    route: &ProxyAssetRoute,
+    method: &Method,
+) {
+    let response = &mut asset.response;
     for header_name in FIRST_PARTY_PASSTHROUGH_STRIP_HEADERS {
         response.headers_mut().remove(header_name);
+    }
+    if !matches!(route.auth, Some(AssetOriginAuth::S3SigV4(_))) {
+        return;
+    }
+
+    response
+        .headers_mut()
+        .retain(|name, _| !name.as_str().starts_with("x-amz-"));
+    if response.status().is_client_error() || response.status().is_server_error() {
+        // Drop the XML stream without reading it. Keep status-specific fields
+        // such as Retry-After and the unsatisfied Content-Range on a 416.
+        *response.body_mut() = if method == Method::HEAD {
+            EdgeBody::empty()
+        } else {
+            EdgeBody::from("Asset unavailable\n")
+        };
+        let headers = response.headers_mut();
+        for name in [
+            header::CONTENT_LENGTH,
+            header::CONTENT_ENCODING,
+            header::CONTENT_DISPOSITION,
+            header::CONTENT_LANGUAGE,
+            header::CONTENT_LOCATION,
+            header::ETAG,
+            header::LAST_MODIFIED,
+        ] {
+            headers.remove(name);
+        }
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        asset.cache_policy = AssetProxyCachePolicy::NoStorePrivate;
+    }
+    if asset.cache_policy == AssetProxyCachePolicy::NoStorePrivate {
+        apply_no_store_cache_control(response);
     }
 }
 
@@ -1391,13 +1414,11 @@ async fn preflight_s3_origin_for_image_optimizer(
     };
 
     // Fastly Image Optimizer can mask or transform S3 origin errors. A signed
-    // HEAD preflight lets missing or unauthorized objects return raw S3 errors
-    // without invoking IO on the failure path.
+    // HEAD preflight lets us bypass IO when the original object is unavailable.
     //
-    // The preflight HEAD and the raw error-body GET bypass the readthrough
+    // The preflight HEAD and the follow-up GET bypass the readthrough
     // cache. On a miss it can forward a signed HEAD as a GET, invalidating
-    // SigV4, and the error response must come from S3 rather than from a cached
-    // object.
+    // SigV4, and a cached object could mask the actual origin status.
     let mut head_headers = unsigned_headers.clone();
     apply_asset_origin_auth(&Method::HEAD, target_url, &mut head_headers, auth)?;
     let head_response = send_asset_origin_request(
@@ -1415,16 +1436,12 @@ async fn preflight_s3_origin_for_image_optimizer(
     }
 
     if request_method == Method::HEAD {
-        // The preflight buffers its bodiless HEAD, so no stream comes back.
-        let mut response = head_response.into_response();
-        strip_asset_proxy_response_headers(&mut response);
-        apply_no_store_cache_control(&mut response);
-        return Ok(Some(AssetProxyResponse::no_store_private(response)));
+        return Ok(Some(head_response));
     }
 
     let mut get_headers = unsigned_headers.clone();
     apply_asset_origin_auth(&Method::GET, target_url, &mut get_headers, auth)?;
-    let mut response = send_asset_origin_request(
+    let response = send_asset_origin_request(
         services,
         &Method::GET,
         target_url,
@@ -1433,9 +1450,6 @@ async fn preflight_s3_origin_for_image_optimizer(
         None,
     )
     .await?;
-    strip_asset_proxy_response_headers(response.response_mut());
-    response.apply_no_store_private_policy();
-
     Ok(Some(response))
 }
 
@@ -1463,8 +1477,9 @@ pub async fn dispatch_asset_fallback(
 
 /// Proxy a configured first-party asset path to its matched asset origin.
 ///
-/// This is a lean raw pass-through path: it preserves status/body/headers,
-/// does not follow redirects, and bypasses publisher-page processing. The flow
+/// This path preserves origin status, streams assets without publisher processing
+/// and does not follow redirects. S3 routes omit AWS metadata and replace origin
+/// error documents with generic, non-cacheable responses. The flow
 /// is path rewrite, profile-table Image Optimizer options, optional origin query
 /// stripping, optional origin authentication, then the origin request.
 ///
@@ -1522,7 +1537,7 @@ pub async fn handle_asset_proxy_request(
     outbound_headers.insert(header::HOST, asset_origin_host_header(&target_url)?);
 
     if should_preflight_s3(route, image_optimizer.is_some(), req.method())
-        && let Some(response) = preflight_s3_origin_for_image_optimizer(
+        && let Some(mut response) = preflight_s3_origin_for_image_optimizer(
             services,
             route,
             &target_url,
@@ -1531,6 +1546,9 @@ pub async fn handle_asset_proxy_request(
         )
         .await?
     {
+        // Even a successful follow-up GET must not cache an unoptimized fallback.
+        response.cache_policy = AssetProxyCachePolicy::NoStorePrivate;
+        sanitize_asset_response(&mut response, route, req.method());
         return Ok(response);
     }
 
@@ -1558,7 +1576,7 @@ pub async fn handle_asset_proxy_request(
         image_optimizer,
     )
     .await?;
-    strip_asset_proxy_response_headers(response.response_mut());
+    sanitize_asset_response(&mut response, route, req.method());
 
     let status = response.response().status();
     if (status.is_success() || status == StatusCode::NOT_MODIFIED)
@@ -6724,7 +6742,7 @@ mod tests {
 
     /// `transport` with the readthrough cache bypassed.
     ///
-    /// The signed S3 preflight `HEAD`, its raw error-body `GET`, and a signed raw
+    /// The signed S3 preflight `HEAD`, its follow-up `GET`, and a signed raw
     /// `HEAD` carry it.
     fn uncached(mut transport: ExpectedTransport) -> ExpectedTransport {
         transport.cache_policy = OutboundCachePolicy::Bypass;
@@ -7386,7 +7404,71 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_asset_proxy_request_returns_raw_s3_error_before_image_optimizer() {
+    async fn handle_asset_proxy_request_preserves_s3_ranges_and_revalidation() {
+        let mut route = test_s3_image_optimizer_route();
+        route.image_optimizer = None;
+        for (status, request_header, value, expected) in [
+            (
+                StatusCode::PARTIAL_CONTENT,
+                header::RANGE,
+                "bytes=0-2",
+                "abc",
+            ),
+            (
+                StatusCode::NOT_MODIFIED,
+                header::IF_NONE_MATCH,
+                "\"v1\"",
+                "",
+            ),
+        ] {
+            let (_clock, client, services) = scripted_services();
+            let mut reply = ScriptedReply::status(status)
+                .header("etag", "\"v1\"")
+                .header("x-amz-meta-object", "internal");
+            if status == StatusCode::PARTIAL_CONTENT {
+                reply = reply.header("content-range", "bytes 0-2/12").body(expected);
+            }
+            client.respond_to(Method::GET, S3_OBJECT, reply);
+            let mut req =
+                build_http_request(Method::GET, "https://www.example.com/.images/foo.jpg");
+            req.headers_mut()
+                .insert(request_header.clone(), HeaderValue::from_static(value));
+
+            let response =
+                handle_asset_proxy_request(&create_test_settings(), &services, req, &route)
+                    .await
+                    .expect("should proxy signed asset")
+                    .into_response();
+
+            assert_eq!(
+                client.requests()[0].headers[request_header],
+                value,
+                "should forward the condition"
+            );
+            assert_eq!(response.status(), status, "should keep S3 status");
+            assert_eq!(
+                response.headers()["etag"],
+                "\"v1\"",
+                "should keep validators"
+            );
+            assert!(
+                !response.headers().contains_key("x-amz-meta-object"),
+                "should strip S3 metadata"
+            );
+            if status == StatusCode::PARTIAL_CONTENT {
+                assert_eq!(response.headers()["content-range"], "bytes 0-2/12");
+            }
+            let body = response
+                .into_body()
+                .into_bytes_bounded(16)
+                .await
+                .expect("should read asset");
+            assert_eq!(body, expected, "should preserve the representation");
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_asset_proxy_request_redacts_s3_error_before_image_optimizer() {
         let (_clock, client, services) = scripted_services();
         client
             .respond_to(
@@ -7398,6 +7480,7 @@ mod tests {
                 Method::GET,
                 S3_OBJECT,
                 ScriptedReply::status(StatusCode::NOT_FOUND)
+                    .header("x-amz-request-id", "internal")
                     .header(header::CONTENT_TYPE.as_str(), "application/xml")
                     .header(header::CACHE_CONTROL.as_str(), "public, max-age=3600")
                     .header(header::SET_COOKIE.as_str(), "asset=1; Path=/")
@@ -7414,13 +7497,13 @@ mod tests {
         let asset_response =
             handle_asset_proxy_request(&settings, &services, req, &test_s3_image_optimizer_route())
                 .await
-                .expect("should return raw S3 error response");
+                .expect("should return a sanitized S3 error response");
         assert_eq!(
             asset_response.cache_policy(),
             AssetProxyCachePolicy::NoStorePrivate,
             "should carry a typed no-store policy for router finalization"
         );
-        let (response, body) = streamed_asset(asset_response).await;
+        let response = asset_response.into_response();
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert_eq!(
@@ -7430,19 +7513,25 @@ mod tests {
         );
         assert!(
             response.headers().get(header::SET_COOKIE).is_none(),
-            "raw S3 error should still strip unsafe response headers"
+            "S3 error should still strip unsafe response headers"
         );
-        let body = String::from_utf8(body).expect("should decode the S3 error body");
-        assert!(body.contains("NoSuchKey"), "should return S3 error body");
         assert!(
-            body.contains("image/upload/missing.jpg"),
-            "should expose the missing S3 key"
+            !response.headers().contains_key("x-amz-request-id"),
+            "should omit S3 diagnostics"
+        );
+        let body = response
+            .into_body()
+            .into_bytes()
+            .expect("should return a local error body");
+        assert_eq!(
+            body, "Asset unavailable\n",
+            "should not disclose S3 XML or the missing key"
         );
         let requests = client.requests();
         assert_eq!(
             sent_methods(&client),
             vec![Method::HEAD, Method::GET],
-            "should fetch S3 error body after failed HEAD preflight"
+            "should check the actual GET status after failed HEAD preflight"
         );
         requests[0].assert_transport(uncached(asset_head_transport()));
         requests[1].assert_transport(uncached(asset_get_transport()));
@@ -7450,12 +7539,17 @@ mod tests {
 
     #[tokio::test]
     async fn handle_asset_proxy_request_returns_s3_head_errors_without_cache_or_io() {
-        for status in [StatusCode::FORBIDDEN, StatusCode::NOT_FOUND] {
+        for status in [
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
             let (_clock, client, services) = scripted_services();
             client.respond_to(
                 Method::HEAD,
                 S3_OBJECT,
                 ScriptedReply::status(status)
+                    .header("x-amz-request-id", "internal")
                     .header(header::CONTENT_TYPE.as_str(), "application/xml")
                     .header(header::CONTENT_LENGTH.as_str(), "42")
                     .header(header::CACHE_CONTROL.as_str(), "public, max-age=3600")
@@ -7474,7 +7568,7 @@ mod tests {
                 &test_s3_image_optimizer_route(),
             )
             .await
-            .expect("should return the raw S3 preflight error");
+            .expect("should return the sanitized S3 preflight error");
 
             assert_eq!(
                 asset_response.cache_policy(),
@@ -7498,8 +7592,12 @@ mod tests {
             );
             assert_eq!(
                 response_header(&response, header::CONTENT_LENGTH),
-                Some("42"),
-                "S3 HEAD {status} should keep the origin Content-Length"
+                None,
+                "S3 HEAD {status} should not describe the hidden XML body"
+            );
+            assert!(
+                !response.headers().contains_key("x-amz-request-id"),
+                "S3 HEAD {status} should strip S3 diagnostics"
             );
             assert!(
                 response.headers().get(header::SET_COOKIE).is_none(),

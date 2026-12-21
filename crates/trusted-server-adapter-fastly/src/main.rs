@@ -546,6 +546,11 @@ fn finalize_response(
 
     if let Some(effects) = request_filter_effects.as_ref() {
         effects.apply_to_response(response);
+        if asset_cache_policy == Some(AssetProxyCachePolicy::NoStorePrivate) {
+            trusted_server_core::cache_policy::apply_no_store_private_to_headers(
+                response.headers_mut(),
+            );
+        }
     }
 
     let state = ec_state.map(|mut ec_state| {
@@ -1613,6 +1618,10 @@ mod tests {
         asset
             .extensions_mut()
             .insert(AssetProxyCachePolicy::NoStorePrivate);
+        asset.extensions_mut().insert(RequestFilterEffects {
+            response_headers: vec![HeaderMutation::set("cache-control", "public, max-age=600")],
+            ..Default::default()
+        });
 
         assert!(
             finalize_response(&mut asset, &inputs).is_none(),
@@ -1627,7 +1636,7 @@ mod tests {
         assert_eq!(
             asset_header("cache-control"),
             Some("no-store, private"),
-            "should apply the asset cache policy after the finalize headers"
+            "should protect the asset policy even after late filter headers"
         );
         assert_eq!(
             asset_header("x-ts-version"),

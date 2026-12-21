@@ -1539,6 +1539,8 @@ mod asset_routes {
                     method.clone(),
                     "https://bucket.example.com:8443/objects/a%20b.jpg",
                     ScriptedReply::status(StatusCode::OK)
+                        .header("x-amz-meta-object", "internal")
+                        .header("x-amz-request-id", "origin-id")
                         .header("content-length", "3")
                         .header("cache-control", "private")
                         .body("raw"),
@@ -1551,6 +1553,20 @@ mod asset_routes {
                 );
                 assert_eq!(response.headers()["content-length"], "3");
                 assert_eq!(response.headers()["cache-control"], "private");
+                assert!(
+                    !response.headers().contains_key("x-amz-meta-object"),
+                    "{adapter} should strip S3 metadata"
+                );
+                assert!(
+                    !response.headers().contains_key("x-amz-request-id"),
+                    "{adapter} should strip S3 request IDs"
+                );
+                if method == Method::GET {
+                    assert!(
+                        response.body().is_stream(),
+                        "{adapter} should stream signed assets"
+                    );
+                }
                 let requests = client.requests();
                 assert_eq!(requests.len(), before + 1, "{adapter} should not preflight");
                 let req = &requests[before];
@@ -1591,6 +1607,75 @@ mod asset_routes {
                     assert_eq!(req.cache_policy, OutboundCachePolicy::PlatformDefault);
                     assert_eq!(bytes, "raw");
                 }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hides_s3_errors_only_on_authenticated_routes() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        for (adapter, router) in routers(&client, &clock) {
+            for (path, origin, signed) in [
+                (
+                    "/private/a.jpg",
+                    "https://bucket.example.com:8443/objects/a.jpg",
+                    true,
+                ),
+                (
+                    "/public/a.jpg",
+                    "https://assets.example.com/public/a.jpg",
+                    false,
+                ),
+            ] {
+                let polls = Arc::new(AtomicUsize::new(0));
+                let xml = "<Error><Key>internal</Key></Error>";
+                client.respond_to(
+                    Method::GET,
+                    origin,
+                    ScriptedReply::status(StatusCode::FORBIDDEN)
+                        .header("x-amz-id-2", "origin-id")
+                        .header("content-type", "application/xml")
+                        .header("etag", "\"origin\"")
+                        .header("cache-control", "public, max-age=600")
+                        .body(xml)
+                        .counting_body_polls(&polls),
+                );
+                let response = send(&router, Method::GET, path).await;
+                assert_eq!(
+                    response.status(),
+                    403,
+                    "{adapter} should preserve the status"
+                );
+                assert_eq!(
+                    polls.load(Ordering::SeqCst),
+                    0,
+                    "{adapter} should not read ahead"
+                );
+                let headers = response.headers();
+                assert_eq!(
+                    headers.contains_key("x-amz-id-2"),
+                    !signed,
+                    "{adapter} should strip only S3 headers"
+                );
+                if signed {
+                    assert_eq!(headers["cache-control"], "no-store, private");
+                    assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
+                    assert!(
+                        !headers.contains_key("etag"),
+                        "{adapter} should discard stale validators"
+                    );
+                }
+                let bytes = response
+                    .into_body()
+                    .into_bytes_bounded(128)
+                    .await
+                    .expect("should read asset error");
+                assert_eq!(
+                    bytes,
+                    if signed { "Asset unavailable\n" } else { xml },
+                    "{adapter} should redact only signed errors"
+                );
             }
         }
     }

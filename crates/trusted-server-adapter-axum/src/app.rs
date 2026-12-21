@@ -1677,7 +1677,90 @@ mod tests {
         HeaderMutation, IntegrationRequestFilter, RequestFilterDecision, RequestFilterEffects,
         RequestFilterInput,
     };
+    use trusted_server_core::settings::ProxyAssetRoute;
     use trusted_server_core::test_support::nextjs_auction::{self, NextJsAuctionOrigin};
+    use trusted_server_core::test_support::scripted_client::{
+        ScriptedHttpClient, ScriptedReply, TestClock,
+    };
+
+    struct PublicCacheFilter;
+
+    #[async_trait::async_trait(?Send)]
+    impl IntegrationRequestFilter for PublicCacheFilter {
+        fn integration_id(&self) -> &'static str {
+            "public-cache"
+        }
+
+        async fn filter_request(
+            &self,
+            _input: RequestFilterInput<'_>,
+        ) -> Result<RequestFilterDecision, Report<TrustedServerError>> {
+            Ok(RequestFilterDecision::Continue(RequestFilterEffects {
+                response_headers: vec![
+                    HeaderMutation::set("cache-control", "public, max-age=600"),
+                    HeaderMutation::set("cdn-cache-control", "max-age=600"),
+                    HeaderMutation::set("x-filter", "kept"),
+                ],
+                ..Default::default()
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn asset_error_stays_private_after_filter_headers() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        client.respond_to(
+            Method::GET,
+            "https://assets.example.com/assets/unavailable",
+            ScriptedReply::error(EdgeError::bad_gateway("example transport failure")),
+        );
+        let services = nextjs_auction::services_with_outbound_client(&client, &clock);
+        let mut settings = nextjs_auction::settings();
+        settings.proxy.asset_routes.push(ProxyAssetRoute::new(
+            "/assets/",
+            "https://assets.example.com",
+        ));
+        let mut state =
+            build_state_with_services(settings, Some(services)).expect("should build app state");
+        Arc::get_mut(&mut state)
+            .expect("should uniquely own new app state")
+            .registry = Arc::new(IntegrationRegistry::from_request_filters(vec![Arc::new(
+            PublicCacheFilter,
+        )]));
+        let router = router_builder(&state)
+            .with_state(client.http_client())
+            .build();
+        let request = axum::http::Request::builder()
+            .uri("https://test-publisher.example.com/assets/unavailable")
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build asset request");
+
+        let response = router
+            .oneshot(request)
+            .await
+            .expect("should route asset request");
+
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_GATEWAY,
+            "should report the transport failure"
+        );
+        assert_eq!(
+            response.headers()["x-filter"],
+            "kept",
+            "should apply filter headers"
+        );
+        assert_eq!(
+            response.headers()["cache-control"],
+            "no-store, private",
+            "should protect the error"
+        );
+        assert!(
+            !response.headers().contains_key("cdn-cache-control"),
+            "should remove shared cache directives"
+        );
+    }
 
     /// Short-circuits routing with a 403, as a bot-protection challenge does.
     struct ChallengeRequestFilter;

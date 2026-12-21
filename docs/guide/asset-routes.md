@@ -25,7 +25,7 @@ Matching `cache.asset_rules` can override the origin's cache headers on successf
 
 On Fastly, the signed preflight bypasses the readthrough cache so the cache cannot change its method after signing. A successful or `304` preflight allows the final IO request to use its normal caching path. Even when the optimized image is already cached, each qualifying request first waits for an uncached origin `HEAD`. Account for that S3 request volume, cost, and latency. Origin throttling or unavailability can prevent a cached derivative from being served.
 
-An unsuccessful preflight does not invoke IO. For a `HEAD` client, Trusted Server returns the preflight status and headers without a body. For a `GET` client, it sends a separate uncached signed `GET` and returns that request's actual status and body, which can differ from the preflight if the object or permissions change. Both response paths strip unsafe origin headers and use `Cache-Control: no-store, private`. Transport failures can instead produce a proxy error.
+An unsuccessful preflight does not invoke IO. For a `HEAD` client, Trusted Server returns the preflight status and headers without a body. For a `GET` client, it sends a separate uncached signed `GET` and uses that request's actual status, which can differ from the preflight if the object or permissions change. Both paths strip unsafe origin headers, apply the S3 error handling described below, and use `Cache-Control: no-store, private`. Transport failures can instead produce a proxy error.
 
 Requests without effective IO do not preflight. Signed raw `HEAD` requests also bypass the readthrough cache, including SVG/SVGZ, debug-bypassed requests, and routes with absent or disabled IO. Raw `GET` requests retain normal readthrough caching.
 
@@ -86,12 +86,14 @@ secret_access_key = "s3_secret_access_key"
 
 - `origin_url` must be the real S3 host that AWS validates in the SigV4 canonical request.
 - S3-authenticated routes require an `https` origin.
+- Trusted Server does not renew temporary AWS STS credentials. Before they expire, rotate the access key ID, secret access key, and `session_token` together and ensure running instances reload the updated settings. S3 rejects requests signed with expired credentials.
 - S3 support is for `GET` and `HEAD` asset reads.
 - Signing uses header-based AWS SigV4, not presigned URLs.
 - The signer uses `x-amz-content-sha256: UNSIGNED-PAYLOAD`.
 - Credential references resolve from the logical `trusted_server_secrets` store while runtime settings are built. Signing performs no request-time secret-store reads.
 - Unless a cache rule overrides it, successful authenticated S3 responses preserve the origin `Cache-Control`; configure object cache headers intentionally.
 - Existing client `Authorization` and `x-amz-*` signing headers are replaced before signing.
+- Trusted Server removes all `x-amz-*` response headers on S3-authenticated routes. For `4xx` and `5xx` responses it preserves the status but replaces S3's error document with a generic message and sets `Cache-Control: no-store, private`. A `HEAD` response remains bodyless.
 
 ### Secret store values
 

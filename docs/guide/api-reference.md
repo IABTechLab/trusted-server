@@ -1306,7 +1306,9 @@ which authenticate Trusted Server to the origin rather than the caller.
 Request body: not applicable. The route maps the remainder of the path and the
 configured query policy to the selected origin, preserves range and conditional
 request semantics, and streams the origin body after stripping unsafe
-response headers. `HEAD` returns headers only. Origin cache headers apply
+response headers. S3-authenticated routes also strip `x-amz-*` response headers
+and return generic, non-cacheable errors for origin `4xx` and `5xx` responses
+without changing the status. `HEAD` returns headers only. Origin cache headers apply
 unless overridden by a matching [asset cache rule](/guide/configuration#cache-asset-rules)
 or response privacy policy. S3 signing alone does not make a response private.
 No dedicated CORS grant or rate limiter is installed. Example: if the prefix is
