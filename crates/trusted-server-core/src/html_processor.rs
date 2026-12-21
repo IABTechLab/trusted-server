@@ -286,6 +286,7 @@ pub(crate) fn create_html_processor_with_document_state(
         }
         [
             ("sol;", '/'),
+            ("bsol;", '\\'),
             ("quest;", '?'),
             ("num;", '#'),
             ("colon;", ':'),
@@ -348,6 +349,8 @@ pub(crate) fn create_html_processor_with_document_state(
     }
 
     impl UrlPatterns {
+        // Keep legacy bare-host matching for href, src and action only. Image
+        // candidates without a scheme or // are relative paths, not authorities.
         fn rewrite_url_value(&self, value: &str, allow_bare_host: bool) -> Option<String> {
             let url = value.trim_ascii_start();
             let leading = &value[..value.len() - url.len()];
@@ -364,25 +367,44 @@ pub(crate) fn create_html_processor_with_document_state(
             };
 
             let suffix = rest.strip_prefix(&self.origin_host)?;
-            let mut chars = attribute_chars(suffix.trim_ascii_end()).peekable();
-            let mut tail = suffix;
-            if chars.next_if(|(_, ch)| *ch == ':').is_some() {
-                chars.next_if(|(_, ch)| ch.is_ascii_digit())?;
-                while chars.next_if(|(_, ch)| ch.is_ascii_digit()).is_some() {}
-                // Never append the URL port to an explicit serving port.
-                if self.request_host.rsplit(']').next()?.contains(':') {
-                    let end = chars
-                        .peek()
-                        .map_or(suffix.trim_ascii_end().len(), |(i, _)| *i);
-                    tail = &suffix[end..];
+            let network_url = !separator.is_empty();
+            let trimmed = suffix.trim_ascii_end();
+            let mut chars = attribute_chars(trimmed).peekable();
+            let mut port = 0..0;
+            while let Some((offset, ch)) = chars.next() {
+                match ch {
+                    '/' | '?' | '#' => break,
+                    '\\' if network_url => break,
+                    // URL parsing removes these, so keep checking for a host
+                    // continuation or userinfo rather than accepting a boundary.
+                    '\t' | '\n' | '\r' if network_url => continue,
+                    ':' if port.is_empty() => {
+                        // Only a network URL can have an empty port.
+                        if !network_url {
+                            chars.next_if(|(_, ch)| ch.is_ascii_digit())?;
+                        }
+                        port.start = offset;
+                    }
+                    '0'..='9' if !port.is_empty() => {}
+                    _ => return None,
                 }
-            }
-            if !matches!(chars.next(), None | Some((_, '/' | '?' | '#'))) {
-                return None;
+                port.end = chars.peek().map_or(trimmed.len(), |(i, _)| *i);
             }
 
+            // Preserve the URL port for compatibility unless the serving host
+            // supplies its own. Only a colon outside IPv6 brackets counts.
             let host = &self.request_host;
-            let rewritten = format!("{leading}{scheme}{separator}{host}{tail}");
+            let (before, after) = if !port.is_empty()
+                && host
+                    .rsplit(']')
+                    .next()
+                    .is_some_and(|tail| tail.contains(':'))
+            {
+                (&suffix[..port.start], &suffix[port.end..])
+            } else {
+                ("", suffix)
+            };
+            let rewritten = format!("{leading}{scheme}{separator}{host}{before}{after}");
             (rewritten != value).then_some(rewritten)
         }
 
@@ -1394,6 +1416,11 @@ mod tests {
             r#"<form action="//example.com.test/submit"></form>"#,
             r#"<a href="https://other.test/?next=https://example.com/story">link</a>"#,
             r#"<img src="https://example.com:123@other.test/image">"#,
+            r#"<a href="https://example.com&#9;.test/story">link</a>"#,
+            r#"<img src="//example.com:&#10;@other.test/image">"#,
+            r#"<form action="//example.com:bad/submit"></form>"#,
+            r#"<a href="example.com\relative">link</a>"#,
+            r#"<a href="example.com:/relative">link</a>"#,
         ] {
             assert_origin_rewrite(html, html);
         }
@@ -1419,9 +1446,51 @@ mod tests {
     }
 
     #[test]
+    fn origin_host_rewrites_browser_normalized_boundaries_verbatim() {
+        for (tag, url) in [
+            ("a href", "https://example.com:/story"),
+            ("img src", r"https://example.com\image"),
+            ("form action", "https://example.com&#9;/submit"),
+            ("a href", "//example.com&bsol;path"),
+            ("a href", "//example.com&colon;?query"),
+            ("a href", "//example.com:#fragment"),
+            ("a href", "//example.com:"),
+            ("a href", "//example.com\t:8&#13;080&NewLine;/path"),
+        ] {
+            let expected = url.replace("example.com", "ts.example.com");
+            assert_origin_rewrite(
+                &format!(r#"<{tag}="{url}">"#),
+                &format!(r#"<{tag}="{expected}">"#),
+            );
+        }
+    }
+
+    #[test]
+    fn origin_host_rewrites_image_boundaries_after_splitting_candidates() {
+        for tag in ["img srcset", "link imagesrcset"] {
+            let input = r"//example.com:/a 1x, https://example.com\b 2x, //example.com&#9;3x, example.com/c 4x";
+            let expected = r"//ts.example.com:/a 1x, https://ts.example.com\b 2x, //ts.example.com&#9;3x, example.com/c 4x";
+            assert_origin_rewrite(
+                &format!(r#"<{tag}="{input}">"#),
+                &format!(r#"<{tag}="{expected}">"#),
+            );
+        }
+    }
+
+    #[test]
     fn origin_host_rewrite_uses_only_one_serving_port() {
         let mut config = create_test_config();
         config.request_host = "test.example.com:9000".to_owned();
+        assert_rewritten_html(
+            config.clone(),
+            r#"<img src="https://origin.example.com&#9;:8080&NewLine;/image">"#,
+            r#"<img src="https://test.example.com:9000&#9;&NewLine;/image">"#,
+        );
+        assert_rewritten_html(
+            config.clone(),
+            r#"<img src="https://origin.example.com:/image">"#,
+            r#"<img src="https://test.example.com:9000/image">"#,
+        );
         assert_rewritten_html(
             config,
             r#"<img src="https://origin.example.com:8080/image">"#,
