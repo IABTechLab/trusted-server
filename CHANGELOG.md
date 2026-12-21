@@ -5,7 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.0]
+## [Unreleased]
+
+### Added
+
+- Add `tcf_vendor_id` to `[[ec.partners]]` (#1684). Wherever TCF applies to a reader who refuses the partner's vendor, pull sync skips the partner, `/_ts/api/v1/identify` answers it `403` without the EC, batch sync rejects its mappings as `ineligible`, and its source's UIDs stay out of `user.eids`, `x-ts-eids` and the EID mirror. Batch sync, which carries no reader consent, checks the consent stored with the EC row, under the same `[consent].max_consent_age_days` limit a request uses while `check_expiration` is on, and refuses a vendor that either the stored TC string or the stored GPP EU TCF section withholds, unless that source is past the age limit while the other is not. The row also stores the CMP's applicable GPP sections (`__gpp_sid`) with its GPP string, so the stored GPP EU TCF section counts only where a request would apply it. Page loads that write a returning reader's row now also replace its stored TCF and GPP strings and GPP sections with the request's when they differ (a request without consent strings leaves them alone, and the refresh adds no KV read), so batch sync follows the reader's later choices. `ts config validate`, `push` and `diff` warn about a partner without one, except a SharedID source, which has no vendor, and a partner whose source an identity provider's vendor already gates and that does not run pull sync. **Behavior change (partner-visible):** batch sync now also checks the vendor of any identity provider gating the partner's source, including a known kind's default vendor even when the kind is not configured. A partner for such a source (for example `criteo.com` or `liveramp.com`) that sets no `tcf_vendor_id` now gets `ineligible` for an EC row whose stored TCF string refuses that vendor (91 or 97), where these mappings were accepted before. **Behavior change (provider-visible):** an identity provider whose every source has a partner `tcf_vendor_id` that TCF refuses makes no lookup, even when the provider sets no `tcf_vendor_id` of its own; a provider that also resolves other partners' sources still runs. Upgrading: binaries that predate the field reject a config that sets it, so upgrade the binary first, then push the config. A config error inside a list entry, such as an invalid `tcf_vendor_id` in `[[ec.partners]]` or `[[ec.identity_providers]]`, now names the entry by index and `name` or `id`, and the field, where it named only the list before.
+
+### Changed
+
+- **Breaking (bidder-visible):** After upgrade, publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the Edge Cookie from OpenRTB `user.id` by default (#1790). Set `send_to_bidders = true` under `[ec]` to restore forwarding subject to the existing consent and EC record checks. Deploy supporting runtimes before publishing the opt-in. See [Sending the EC to bidders](docs/guide/configuration.md#sending-the-ec-to-bidders) for rollout and rollback.
+
+### Fixed
+
+- An identity provider lookup whose vendor cookies showed an opt-back-in can no longer erase an opt-out the vendor's server reported after the lookup was dispatched (#1723). Dispatch now captures the row's remembered opt-outs alongside its revocations, and a result for a provider whose remembered opt-out changed since dispatch is discarded, also on the after-response retry. A server opt-out that knows a UID an earlier, still-remembered opt-out did not, such as one reported after a renewed cookie ID opted the visitor back in, now restarts the 30-day memory and adds that UID's hash to the remembered ones, so the newer opt-out supersedes earlier lookups and a cookie that only repeats the renewed UID no longer calls the vendor on every navigation. A vendor repeating an opt-out for the same UIDs still does not extend the memory.
+
+## [1.1.0] - 2026-12-17
+
+### Added
+
+- Add `ts keys rotate` and `ts keys deactivate` to drive a deployed service's signing-key admin routes, reading the admin password from `TRUSTED_SERVER_ADMIN_PASSWORD` only. `ts keys deactivate --delete` asks for confirmation first; runs whose stdin or stderr is not a terminal must pass `--yes` (#1430). The shared admin client behind `ts cache purge` and `ts ec` now tells an unreachable service apart from a lost reply, warns that a lost write may have been applied, and gives up on a connection after 10 s.
+
+### Changed
+
+- Upgraded to EdgeZero `v1.0.1` and its toolchain: Rust 1.100.1, Node.js 26.15.0, Fastly CLI 17.3.0, Viceroy 0.23.0, Spin 4.3.1, Wrangler 4.172.1, `worker` 0.9 and `http` 1.6 (#1801). The Cloudflare Worker moves to `compatibility_date = "2026-12-07"`.
+- **Breaking (local development):** `fastly.toml` moved to `crates/trusted-server-adapter-fastly/fastly.toml` (#1801), because EdgeZero `v1.0.1` requires each adapter manifest inside its crate for `config push --local`. Run `fastly compute serve -C crates/trusted-server-adapter-fastly` instead of `fastly compute serve` from the repository root.
+- Publisher-body Brotli coding moved from `brotli` 8 to `brotli` 9, the version EdgeZero `v1.0.1` pins, so the Wasm builds carry one Brotli stack (#1801, #1890). Its decoder is strict (RFC 7932): a publisher `br` body that uses the large-window extension (RFC 9841) now fails to decode on every adapter, as it already did on Cloudflare through EdgeZero.
+
+### Fixed
+
+- The Sourcepoint proxy now sends the reader's location to Sourcepoint and no longer shares its API answers between readers (#1755). Sourcepoint decides `gdpr.applies` and its US state rules from the connecting IP, which for proxied requests is the Fastly POP, so a German reader served from Berlin was told GDPR doesn't apply and a Serbian reader served from Frankfurt that it does. Fastly then cached that answer for every reader at the POP for up to an hour. Dynamic Sourcepoint calls, meaning every proxied path that isn't a static asset (`/unified/*`, or a `.js`, `.mjs`, `.css`, image or font file), now carry Sourcepoint's `geoOverride=<country>-<region>` query parameter from Trusted Server's geo lookup, with `XX` for a missing region outside the US. They skip the platform cache, and their responses always get `Cache-Control: no-store, private`. A `geoOverride` already on the request, as Sourcepoint's `_sp_geo_override` test parameter produces, is forwarded unchanged. Without a usable country, Trusted Server sends no `geoOverride`, logs a warning, and Sourcepoint decides from the POP as before. A US reader without a region also gets no `geoOverride`, because Sourcepoint turns off its US rules for `US-XX`. Static assets keep their cache behavior, and `cache_ttl_seconds` now applies only to them. See [Reader location](docs/guide/integrations/sourcepoint.md#reader-location).
+
+## [1.0.0] - 2026-12-08
 
 ### Added
 
@@ -256,13 +286,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial implementation of Trusted Server
 
-[Unreleased]: https://github.com/IABTechLab/trusted-server/compare/v1.2.0...HEAD
-[1.2.0]: https://github.com/IABTechLab/trusted-server/compare/v1.1.0...v1.2.0
-[1.1.0]: https://github.com/IABTechLab/trusted-server/compare/v1.0.6...v1.1.0
-[1.0.6]: https://github.com/IABTechLab/trusted-server/compare/v1.0.5...v1.0.6
-[1.0.5]: https://github.com/IABTechLab/trusted-server/compare/v1.0.4...v1.0.5
-[1.0.4]: https://github.com/IABTechLab/trusted-server/compare/v1.0.3...v1.0.4
-[1.0.3]: https://github.com/IABTechLab/trusted-server/compare/v1.0.2...v1.0.3
-[1.0.2]: https://github.com/IABTechLab/trusted-server/compare/v1.0.1...v1.0.2
-[1.0.1]: https://github.com/IABTechLab/trusted-server/compare/v1.0.0...v1.0.1
+[Unreleased]: https://github.com/IABTechLab/trusted-server/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/IABTechLab/trusted-server/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/IABTechLab/trusted-server/releases/tag/v1.0.0
