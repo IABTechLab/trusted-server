@@ -456,6 +456,9 @@ fn sanitize_diagnostic_ids(value: &mut JsonValue, registry: &PartnerRegistry) {
         }
         record.apply_provider_policy(source, registry, created);
         record.prune_expired(now);
+        // Show the lifetime bound the policy derives, as the live read uses
+        // it, even where the row has not stored it yet.
+        record.store_derived_expiries();
         if record.uid.is_empty() {
             return false;
         }
@@ -1859,6 +1862,42 @@ mod tests {
                     "reason": "expired"
                 })),
             "should explain that the legacy UID expired"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn admin_entry_shows_the_derived_bound_of_a_legacy_owned_uid() {
+        const DAY: u64 = 24 * 60 * 60;
+        // Arrange: a day-old row holds a UID its owner stored with no expiry.
+        let ec_id = test_ec_id();
+        let created = crate::ec::current_timestamp() - DAY;
+        let mut body = serde_json::to_value(sample_entry()).expect("should encode row");
+        body["created"] = serde_json::json!(created);
+        body["ids"]["bidstream.example"] = serde_json::json!({
+            "uid": "legacy-provider-uid",
+            "eids": [{"uids": [
+                {"id": "legacy-provider-uid", "atype": 1, "owner": "example-provider"}
+            ]}]
+        });
+        let kv = kv_with_raw_body(&ec_id, &body.to_string()).await;
+        let registry =
+            test_registry().with_stored_owner("example-provider", &["bidstream.example"], None);
+
+        // Act
+        let response = handle_admin_ec_lookup(
+            Some(&kv),
+            &registry,
+            &get_request(&format!("/_ts/admin/ec/{ec_id}")),
+        )
+        .await
+        .expect("should handle diagnostic lookup");
+
+        // Assert
+        let json = response_json(response);
+        assert_eq!(
+            json["entry"]["ids"]["bidstream.example"]["eids"][0]["uids"][0]["exp"],
+            serde_json::json!(created + 30 * DAY),
+            "should show the lifetime bound the live read derives"
         );
     }
 }

@@ -2187,4 +2187,84 @@ mod tests {
             "should preserve the unrelated write"
         );
     }
+
+    #[test]
+    fn a_derived_lifetime_bound_never_costs_a_stored_record() {
+        // Arrange: an older build stored a row just under the cap that holds
+        // an owned UID with no expiry. Storing its lifetime bound would take
+        // the row over the cap.
+        let registry = registry(&["ids.example.com"]);
+        let mut entry = live_entry();
+        let legacy = KvUid::new(
+            UidValue::try_from("p-old").expect("should build uid"),
+            AgentType::try_from(1).expect("should build atype"),
+            None,
+            Some(ProviderId::new("example-provider")),
+            Expiry::Never,
+        );
+        entry.ids.insert(
+            "ids.example.com".to_owned(),
+            KvPartnerId::from_eids(
+                vec![KvEid::new(EidFields::default(), vec![legacy])],
+                UnixSeconds::new(1000),
+            )
+            .expect("should keep the legacy UID"),
+        );
+        entry.ids.insert(
+            "batch.example.com".to_owned(),
+            KvPartnerId::single("z".repeat(600)),
+        );
+        let mut filler = 0;
+        loop {
+            let mut candidate = entry.clone();
+            candidate.ids.insert(
+                format!("filler{filler:03}.example.com"),
+                KvPartnerId::single("f".repeat(100)),
+            );
+            if serialized_len(&candidate) > MAX_ENTRY_BYTES - 300 {
+                break;
+            }
+            entry = candidate;
+            filler += 1;
+        }
+        let entry = (1..=500)
+            .rev()
+            .find_map(|len| {
+                let mut candidate = entry.clone();
+                candidate.ids.insert(
+                    "pad.example.com".to_owned(),
+                    KvPartnerId::single("p".repeat(len)),
+                );
+                (serialized_len(&candidate) <= MAX_ENTRY_BYTES - 2).then_some(candidate)
+            })
+            .expect("should pad the row to just under the cap");
+        let mut bounded = entry.clone();
+        bounded.apply_provider_policy(&registry);
+        bounded.store_derived_expiries();
+        assert!(
+            serialized_len(&bounded) > MAX_ENTRY_BYTES,
+            "should not fit once the lifetime bound is stored"
+        );
+        let snapshot = EcKvSnapshot::Present {
+            ec_id: EC_ID.to_owned(),
+            entry: Box::new(entry),
+            generation: Some(1),
+        };
+        let ingest = [PartnerIdUpdate::new("browser.example.com", "b-1")];
+
+        // Act
+        let change = plan_write(&input(
+            &snapshot,
+            None,
+            &ingest,
+            &LookupResults::default(),
+            &registry,
+        ));
+
+        // Assert
+        assert!(
+            change.is_none(),
+            "should drop only the browser ID that does not fit, leaving every stored record"
+        );
+    }
 }

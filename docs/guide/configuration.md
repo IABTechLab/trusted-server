@@ -1163,7 +1163,10 @@ pulled UID, is kept for its source's UID lifetime, or 30 days without one, and
 then looked up again. A provider UID that an older build stored without an
 expiry expires at its row's creation time plus that lifetime; reading the row
 again never extends it. A legacy pulled UID refiled between SharedID aliases
-uses the lifetime of the partner that pulled it.
+uses the lifetime of the partner that pulled it. The row stores that bound as
+the UID's `exp` on its next write that has room for it. Until then every read
+derives it again, so it never takes the place of a stored ID, an older build
+does not see it, and a `uid_lifetime_days` change moves it.
 
 The first deploy of a build with this bound expires every such UID at once in
 rows created longer ago than their source's lifetime: in practice, pulled UIDs
