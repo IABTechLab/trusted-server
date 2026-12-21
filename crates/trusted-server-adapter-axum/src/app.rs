@@ -302,7 +302,6 @@ async fn dispatch_ec_route(
     // A client refused creation keeps the graph so bidders receive only an EC
     // with a consented row; its writes are gated separately below.
     let graph = ec.graph.as_ref();
-    let use_store = ec.store_writes_allowed();
     let auction = AuctionDispatch {
         integration_registry: &state.registry,
         orchestrator: &state.orchestrator,
@@ -454,16 +453,7 @@ async fn dispatch_ec_route(
             .await;
     }
     effects.apply_to_response(&mut response);
-    state
-        .identity
-        .finalize(
-            &mut ec.context,
-            ec.eids_cookie.as_deref(),
-            &ec.sharedid,
-            use_store,
-            &mut response,
-        )
-        .await;
+    ec.finalize_response(&state.identity, &mut response).await;
     // Registration failures are logged inside; the response is sent either way.
     let _registered = state.identity.schedule_after_response(
         ec.context,

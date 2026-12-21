@@ -258,16 +258,7 @@ impl IdentityApp {
         // body then need not match the cookie the browser keeps. ID-9 adds
         // the SharedID the response leaves the reader with, only where SID-2
         // and SID-6 allow it.
-        let use_store = identity.store_writes_allowed();
-        let mirror = self
-            .finalize(
-                &mut identity.context,
-                identity.eids_cookie.as_deref(),
-                &identity.sharedid,
-                use_store,
-                &mut result,
-            )
-            .await;
+        let mirror = identity.finalize_response(self, &mut result).await;
         let mirror_json = match &mirror {
             Some(MirrorCookie::Set(value)) => value.json(),
             Some(MirrorCookie::Expire) | None => EMPTY_MIRROR_JSON,
