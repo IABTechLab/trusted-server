@@ -50,8 +50,10 @@ commands are shown explicitly.
 | `ts ec eids`                     | Linux + macOS | Preview which configured partners would match `ts-eids` and SharedID cookie values               | `ts ec eids [OPTIONS] --service <SERVICE> <--ts-eids <TS_EIDS>\|--shared-id <SHARED_ID>>`                      |
 | `ts ec show`                     | Linux + macOS | Show the identity-graph record stored for an EC ID and its auction EID preview                   | `ts ec show [OPTIONS] --service <SERVICE> <EC_ID>`                                                             |
 | `ts healthcheck`                 | Linux + macOS | Probe a deployed version until it reports healthy                                                | `ts healthcheck [OPTIONS] --adapter <ADAPTER> --domain <DOMAIN> --service-id <SERVICE_ID> --version <VERSION>` |
-| `ts keys`                        | Linux + macOS | Inspect a deployed service's request-signing keys                                                | `ts keys <COMMAND>`                                                                                            |
+| `ts keys`                        | Linux + macOS | Rotate, deactivate, list and verify a deployed service's request-signing keys                    | `ts keys <COMMAND>`                                                                                            |
+| `ts keys deactivate`             | Linux + macOS | Deactivate a request-signing key, optionally deleting it from storage                            | `ts keys deactivate [OPTIONS] --service <SERVICE> --kid <KID>`                                                 |
 | `ts keys list`                   | Linux + macOS | List the active signing keys a service publishes in its discovery document                       | `ts keys list [OPTIONS] --service <SERVICE>`                                                                   |
+| `ts keys rotate`                 | Linux + macOS | Generate a new request-signing key and make it the current key                                   | `ts keys rotate [OPTIONS] --service <SERVICE>`                                                                 |
 | `ts keys verify`                 | Linux + macOS | Ask a service whether a signature over a payload verifies under a key                            | `ts keys verify --service <SERVICE> --kid <KID> --payload <PAYLOAD> --signature <SIGNATURE>`                   |
 | `ts prebid`                      | Linux + macOS | Trusted Server Prebid commands                                                                   | `ts prebid <COMMAND>`                                                                                          |
 | `ts prebid client`               | Linux + macOS | Generate a local external Prebid client bundle and update config metadata                        | `ts prebid client [OPTIONS]`                                                                                   |
@@ -225,6 +227,11 @@ For CI-oriented assertions, exit code 0 means the assertion passed, 1 means the
 command ran and found drift (`config ad-templates check` or audit verification
 with `--strict`), and 2 means argument parsing, configuration, browser launch,
 or another tool operation failed.
+
+`ts keys verify` follows the same convention: 0 means the service reported that
+the signature verified, 1 means it checked the signature and it did not verify,
+and 2 means the check could not be made (the service was unreachable, answered
+with an error status, or answered `internal verification error`).
 
 ## Lifecycle commands
 

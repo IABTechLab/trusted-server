@@ -3,7 +3,8 @@
 > Implements [#1431](https://github.com/IABTechLab/trusted-server/issues/1431).
 > Sibling of [#1430](https://github.com/IABTechLab/trusted-server/issues/1430)
 > (`ts keys rotate` and `ts keys deactivate`, PR #1500), which lands first.
-> This PR is rebased onto it.
+> `main` already contains it, and this branch has merged `main`, so it builds on
+> that command's `KeysCommand`.
 
 ## Goal
 

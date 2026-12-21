@@ -13,7 +13,12 @@ use flate2::write::GzEncoder;
 use serde_json::json;
 use support_origin::{FixtureResponse, FixtureServer};
 use trusted_server_cli::RunOutcome;
-use trusted_server_cli::commands::keys::{KeysCommand, ListArgs, VerifyArgs, run};
+use trusted_server_cli::commands::keys::{KeysCommand, ListArgs, TerminalConfirm, VerifyArgs};
+
+/// Runs a credential-free `ts keys` subcommand; `list` and `verify` never prompt.
+fn run(command: KeysCommand, out: &mut impl std::io::Write) -> Result<RunOutcome, String> {
+    trusted_server_cli::commands::keys::run(command, &mut TerminalConfirm, out)
+}
 
 fn discovery_body() -> String {
     json!({
