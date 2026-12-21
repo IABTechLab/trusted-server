@@ -4627,22 +4627,24 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_lifetime_bound_without_room_stays_derived_and_costs_no_partner_id() {
-        const DAY: u64 = 24 * 60 * 60;
-        // Arrange: a legacy row so full that a batch ID fits only without the
-        // legacy UID's lifetime bound.
-        let ec_id = format!("{}.ABC123", "a".repeat(64));
-        let created = current_timestamp() - DAY;
+    /// A registry under which `example-provider` owns `ids.example.com`, with
+    /// the default 30-day UID lifetime.
+    fn legacy_bound_registry() -> Arc<PartnerRegistry> {
         let partner: crate::settings::EcPartner = serde_json::from_value(serde_json::json!({
             "name": "ids", "source_domain": "ids.example.com", "bidstream_enabled": true
         }))
         .expect("should build partner");
-        let registry = Arc::new(
+        Arc::new(
             PartnerRegistry::from_config(&[partner])
                 .expect("should build registry")
                 .with_stored_owner("example-provider", &["ids.example.com"], None),
-        );
+        )
+    }
+
+    /// A legacy row holding `b-1` for `batch.example.com`, padded to just
+    /// under the cap, so it fits only while its legacy UID's lifetime bound
+    /// stays out of the body.
+    fn near_cap_legacy_row(created: u64, registry: &PartnerRegistry) -> KvEntry {
         let mut with_id = legacy_owned_row(created);
         with_id.ids.insert(
             "batch.example.com".to_owned(),
@@ -4673,12 +4675,24 @@ mod tests {
             })
             .expect("should pad the row to just under the cap");
         let mut stored_bound = with_id.clone();
-        stored_bound.apply_provider_policy(&registry);
+        stored_bound.apply_provider_policy(registry);
         stored_bound.store_derived_expiries();
         assert!(
             serialized_len(&stored_bound) > MAX_ENTRY_BYTES,
             "should not fit once the bound is stored"
         );
+        with_id
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lifetime_bound_without_room_stays_derived_and_costs_no_partner_id() {
+        const DAY: u64 = 24 * 60 * 60;
+        // Arrange: a legacy row so full that a batch ID fits only without the
+        // legacy UID's lifetime bound.
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+        let created = current_timestamp() - DAY;
+        let registry = legacy_bound_registry();
+        let with_id = near_cap_legacy_row(created, &registry);
         let mut seed = with_id.clone();
         seed.ids.remove("batch.example.com");
         let raw_graph = KvIdentityGraph::in_memory("legacy-bound-room");
@@ -4729,6 +4743,60 @@ mod tests {
             legacy_uid_expiry(&read),
             bound,
             "should derive the same bound again on every read"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_planned_write_without_room_for_a_lifetime_bound_still_lands() {
+        const DAY: u64 = 24 * 60 * 60;
+        // Arrange: a legacy row so full that a browser ID planned for it fits
+        // only without the legacy UID's lifetime bound.
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+        let created = current_timestamp() - DAY;
+        let registry = legacy_bound_registry();
+        let with_id = near_cap_legacy_row(created, &registry);
+        let mut seed = with_id.clone();
+        seed.ids.remove("batch.example.com");
+        let raw_graph = KvIdentityGraph::in_memory("legacy-bound-planned");
+        raw_graph
+            .create(&ec_id, &seed)
+            .await
+            .expect("should seed the legacy row");
+        let graph = raw_graph.clone().with_registry(Arc::clone(&registry));
+        let snapshot = graph.load_snapshot(&ec_id).await;
+        let updates = [PartnerIdUpdate::new("batch.example.com", "b-1")];
+
+        // Act
+        let written = graph
+            .commit_auction_body(&ec_id, &snapshot, &updates, &registry)
+            .await
+            .expect("should write the browser ID without the bound");
+        let (persisted, _) = raw_graph
+            .get(&ec_id)
+            .await
+            .expect("should read the stored row")
+            .expect("should hold the stored row");
+
+        // Assert
+        assert!(written.is_some(), "should plan and write the browser ID");
+        assert_eq!(
+            persisted.ids.len(),
+            with_id.ids.len(),
+            "should keep every stored record beside the browser ID"
+        );
+        assert_eq!(
+            persisted.ids["batch.example.com"].uid, "b-1",
+            "should store the browser ID"
+        );
+        assert_eq!(
+            legacy_uid_expiry(&persisted),
+            Expiry::Never,
+            "should leave the bound out of a row without room for it"
+        );
+        assert_eq!(
+            legacy_uid_expiry(written.as_ref().expect("should hold the written row")),
+            Expiry::At(UnixSeconds::new(created + 30 * DAY)),
+            "should return the written row with the bound still derived"
         );
     }
 }
