@@ -29,6 +29,7 @@ use crate::trace_sources::trace_source_digest;
 const PREBUILT_DIR_VAR: &str = "TSJS_PREBUILT_DIR";
 const SKIP_BUILD_VAR: &str = "TSJS_SKIP_BUILD";
 const TEST_VAR: &str = "TSJS_TEST";
+const CHECKED_NODE_VERSION_VAR: &str = "TSJS_CHECKED_NODE_VERSION";
 const ALLOW_NODE_MISMATCH_VAR: &str = "TSJS_ALLOW_NODE_VERSION_MISMATCH";
 
 fn main() {
@@ -38,6 +39,7 @@ fn main() {
     for path in [
         "lib/src",
         "lib/build-all.mjs",
+        "lib/assert-node-version.mjs",
         "lib/trace-asset-sources.mjs",
         "lib/build-trace.mjs",
         "lib/trace-build-inputs.json",
@@ -128,7 +130,7 @@ fn build_bundles(ts_dir: &Path, bundle_dir: &Path) {
         panic!("tsjs: npm not found on PATH; Node.js is required to build the tsjs bundles. {how_to_prebuild}")
     });
 
-    check_node_version(ts_dir, &how_to_prebuild);
+    let checked_node = check_node_version(ts_dir, &how_to_prebuild);
     install_dependencies_if_missing(&npm, ts_dir);
     ensure_dependencies_fresh(ts_dir);
     // Watched only once it exists: Cargo reruns a build script on every
@@ -159,6 +161,8 @@ fn build_bundles(ts_dir: &Path, bundle_dir: &Path) {
     let status = Command::new(&npm)
         .args(["run", "build", "--", "--out-dir"])
         .arg(bundle_dir)
+        // Makes the bundler fail if npm resolves a different `node` than the one checked.
+        .env(CHECKED_NODE_VERSION_VAR, &checked_node)
         .current_dir(ts_dir)
         .status();
     assert!(
@@ -172,7 +176,9 @@ fn build_bundles(ts_dir: &Path, bundle_dir: &Path) {
 /// Deployed bundles are built on the operator's machine, so this keeps them
 /// on the Node version CI tests. Setting [`ALLOW_NODE_MISMATCH_VAR`] to `1`
 /// downgrades the mismatch to a warning.
-fn check_node_version(ts_dir: &Path, how_to_prebuild: &str) {
+///
+/// Returns the checked version so the bundler can confirm it runs on it too.
+fn check_node_version(ts_dir: &Path, how_to_prebuild: &str) -> String {
     let tool_versions_path = ts_dir.join("../../../.tool-versions");
     let tool_versions = fs::read_to_string(&tool_versions_path).unwrap_or_else(|err| {
         panic!(
@@ -200,7 +206,7 @@ fn check_node_version(ts_dir: &Path, how_to_prebuild: &str) {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let found = normalize_node_version(&stdout);
     if found == pinned {
-        return;
+        return found.to_owned();
     }
 
     let message = format!(
@@ -209,11 +215,15 @@ fn check_node_version(ts_dir: &Path, how_to_prebuild: &str) {
          `asdf install` at the repository root), or set {ALLOW_NODE_MISMATCH_VAR}=1 to \
          build with Node.js {found} anyway. {how_to_prebuild}"
     );
-    if env::var(ALLOW_NODE_MISMATCH_VAR).is_ok_and(|value| value == "1") {
-        warn!("{message}");
-    } else {
-        panic!("{message}");
-    }
+    assert!(
+        env::var(ALLOW_NODE_MISMATCH_VAR).is_ok_and(|value| value == "1"),
+        "{message}"
+    );
+    warn!(
+        "tsjs: Node.js {found} differs from the pinned {pinned}; building anyway because \
+         {ALLOW_NODE_MISMATCH_VAR}=1"
+    );
+    found.to_owned()
 }
 
 /// Run `npm ci` when `node_modules` is absent, serialized across build scripts.

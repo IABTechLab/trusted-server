@@ -15,7 +15,9 @@ built separately and is not the deferred Trusted Server Prebid shim.
 The build script requires the Node.js version pinned as `nodejs` in the
 repository's `.tool-versions` and fails on any other version. Set
 `TSJS_ALLOW_NODE_VERSION_MISMATCH=1` to build with another version anyway; the
-mismatch is then reported as a warning. `TSJS_PREBUILT_DIR` skips the Node
+mismatch is then reported as a warning. The bundler also fails if the `node`
+that `npm run build` resolves is not the version the build script checked.
+`TSJS_PREBUILT_DIR` skips the Node
 build and the check.
 
 Run the JavaScript checks from `crates/trusted-server-js/lib`:
