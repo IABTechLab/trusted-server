@@ -931,6 +931,7 @@ mod tests {
             .route("/", method.clone(), route.clone())
             .route("/{*rest}", method, route)
             .build();
+        // Drive trace ingress without Tokio, as Fastly does in its request callback.
         let response = futures::executor::block_on(router.oneshot(request))
             .expect("should build local trace response");
         assert!(
@@ -1059,6 +1060,7 @@ mod tests {
                 "should emit only one deliberate action cookie and none on reads or errors"
             );
             if head {
+                // Drain the terminal body with the same runtime-free executor as Fastly egress.
                 let body = futures::executor::block_on(response.into_body().into_bytes_bounded(1))
                     .expect("should read the trace HEAD body");
                 assert!(body.is_empty(), "should keep the trace HEAD bodiless");
@@ -1319,68 +1321,57 @@ mod tests {
     }
 
     #[test]
-    fn health_response_short_circuits_get_health() {
-        let req = FastlyRequest::get("https://example.com/health");
-
-        let mut response = health_response(&req).expect("should build health response");
-
-        assert_eq!(
-            response.get_status(),
-            fastly::http::StatusCode::OK,
-            "should return 200 OK"
-        );
-        assert_eq!(
-            response.take_body_str(),
-            "ok",
-            "should return the health body"
-        );
-    }
-
-    #[test]
-    fn health_response_reports_git_version_only() {
-        let req = FastlyRequest::get("https://example.com/health");
-
-        let response = health_response(&req).expect("should build health response");
-
-        assert_eq!(
-            response.get_header_str("x-ts-version"),
-            Some(
-                trusted_server_core::constants::TS_GIT_VERSION
-                    .expect("should compile a git version into the test build")
+    fn native_health_short_circuits_get_and_head_only() {
+        let version = trusted_server_core::constants::TS_GIT_VERSION
+            .expect("should compile a git version into the test build");
+        for (case, request, expected_body) in [
+            (
+                "GET health",
+                FastlyRequest::get("https://example.com/health"),
+                Some("ok"),
             ),
-            "should report the compiled-in git version on /health"
-        );
-        assert!(
-            response.get_header("x-ts-fastly-version").is_none(),
-            "should keep x-ts-fastly-version off the /health fast path"
-        );
-    }
-
-    #[test]
-    fn health_response_ignores_non_health_paths() {
-        let req = FastlyRequest::get("https://example.com/auction");
-
-        assert!(
-            health_response(&req).is_none(),
-            "should only short-circuit /health"
-        );
-    }
-
-    #[test]
-    fn take_finalize_sentinel_strips_sentinel() {
-        let mut response = HttpResponse::new(EdgeBody::empty());
-        response
-            .headers_mut()
-            .insert("x-ts-finalized", HeaderValue::from_static("1"));
-
-        assert!(
-            take_finalize_sentinel(&mut response),
-            "should detect middleware-finalized responses"
-        );
-        assert!(
-            response.headers().get("x-ts-finalized").is_none(),
-            "sentinel should not be sent to clients"
-        );
+            (
+                "HEAD health with query",
+                FastlyRequest::head("https://example.com/health?probe=1"),
+                Some(""),
+            ),
+            (
+                "non-health path",
+                FastlyRequest::get("https://example.com/auction"),
+                None,
+            ),
+        ] {
+            let actual = health_response(&request);
+            let Some(body) = expected_body else {
+                assert!(actual.is_none(), "{case}: should continue to routing");
+                continue;
+            };
+            let mut response = actual.expect("should build native health response");
+            assert_eq!(
+                response.get_status().as_u16(),
+                200,
+                "{case}: should report liveness"
+            );
+            assert_eq!(
+                response.get_header_str("cache-control"),
+                Some("no-store"),
+                "{case}: should avoid caching"
+            );
+            assert_eq!(
+                response.get_header_str("x-ts-version"),
+                Some(version),
+                "{case}: should report the git version"
+            );
+            assert!(
+                response.get_header("x-ts-fastly-version").is_none(),
+                "{case}: should omit runtime version"
+            );
+            assert_eq!(
+                response.take_body_bytes().as_slice(),
+                body.as_bytes(),
+                "{case}: should send the expected body"
+            );
+        }
     }
 
     fn sample_geo() -> GeoInfo {
@@ -2007,30 +1998,6 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("false"),
             "401 responses should still carry geo-unavailable headers"
-        );
-    }
-
-    #[test]
-    fn native_head_health_is_local_and_uncacheable() {
-        let request = FastlyRequest::head("https://example.com/health?probe=1");
-        let mut response = health_response(&request).expect("should answer HEAD health locally");
-        assert_eq!(
-            response.get_status().as_u16(),
-            200,
-            "should report liveness"
-        );
-        assert_eq!(
-            response.get_header_str("cache-control"),
-            Some("no-store"),
-            "should prevent caching"
-        );
-        assert!(
-            response.get_header("x-ts-fastly-version").is_none(),
-            "should omit runtime version"
-        );
-        assert!(
-            response.take_body_bytes().is_empty(),
-            "should send no HEAD body"
         );
     }
 

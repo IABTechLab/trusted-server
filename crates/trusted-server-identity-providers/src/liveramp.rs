@@ -521,140 +521,109 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_envelope_in_base64_and_base64url() {
+    fn reads_bare_and_encoded_envelopes_at_uid_size_boundaries() {
         let provider = provider(&json!({}));
-        let body = json!({ "envelope": "AjfowMv4ZHZQJFM8TpiUnYEyA81Vdgg", "ts": 1 });
-
-        for engine in [STANDARD, URL_SAFE_NO_PAD] {
-            let (id, expiry) = read(&*provider, &format!("_lr_env={}", encoded(&body, &engine)))
-                .expect("should read the envelope");
-
-            assert_eq!(
-                id, "AjfowMv4ZHZQJFM8TpiUnYEyA81Vdgg",
-                "should keep the envelope"
-            );
+        let envelope = "AjfowMv4ZHZQJFM8TpiUnYEyA81Vdgg";
+        let body = json!({"envelope": envelope, "ts": 1});
+        for (case, header) in [
+            (
+                "base64 ATS",
+                format!("_lr_env={}", encoded(&body, &STANDARD)),
+            ),
+            (
+                "base64url ATS",
+                format!("_lr_env={}", encoded(&body, &URL_SAFE_NO_PAD)),
+            ),
+            ("bare Prebid", format!("idl_env={envelope}")),
+        ] {
+            let (id, expiry) = read(&*provider, &header).expect("should read the envelope");
+            assert_eq!(id, envelope, "{case}: should keep the entire envelope");
             assert!(
                 matches!(expiry, ProviderExpiry::After(after) if after == ENVELOPE_TTL),
-                "should keep for 15 days"
+                "{case}: should keep for 15 days"
             );
         }
-    }
 
-    #[test]
-    fn collects_envelopes_up_to_the_uid_length_limit_and_drops_longer_ones() {
-        let provider = provider(&json!({}));
-
-        for len in [703, 1000, MAX_STORED_UID_LENGTH] {
+        for len in [703, 1000, MAX_STORED_UID_LENGTH, MAX_STORED_UID_LENGTH + 1] {
             let raw = "A".repeat(len);
-            let ats = encoded(&json!({ "envelope": raw }), &STANDARD);
-            for header in [format!("idl_env={raw}"), format!("_lr_env={ats}")] {
-                let (id, _) = read(&*provider, &header).expect("should read the envelope");
-
-                assert_eq!(id.len(), len, "should keep the whole envelope");
-                assert!(
-                    UidValue::try_from(id).is_ok(),
-                    "should pass validation at {len} bytes"
+            let ats = encoded(&json!({"envelope": raw}), &STANDARD);
+            for (case, header) in [
+                ("bare", format!("idl_env={raw}")),
+                ("encoded", format!("_lr_env={ats}")),
+            ] {
+                let (id, _) = read(&*provider, &header)
+                    .expect("should read envelope before stored-UID validation");
+                assert_eq!(
+                    id.len(),
+                    len,
+                    "{case}/{len}: should keep the whole envelope"
                 );
+                let validated = UidValue::try_from(id);
+                if len <= MAX_STORED_UID_LENGTH {
+                    assert!(
+                        validated.is_ok(),
+                        "{case}/{len}: should accept supported UID length"
+                    );
+                } else {
+                    assert!(
+                        matches!(validated, Err(EidValidationError::UidTooLong)),
+                        "{case}/{len}: should reject oversized UID"
+                    );
+                }
             }
         }
-
-        let (id, _) = read(
-            &*provider,
-            &format!("idl_env={}", "A".repeat(MAX_STORED_UID_LENGTH + 1)),
-        )
-        .expect("should read the oversized envelope");
-        assert!(
-            matches!(UidValue::try_from(id), Err(EidValidationError::UidTooLong)),
-            "should drop an envelope over the UID length limit in validation"
-        );
     }
 
     #[test]
-    fn reads_a_bare_prebid_idl_env_envelope() {
-        let provider = provider(&json!({}));
-
-        let (id, _) = read(&*provider, "idl_env=AjfowMv4ZHZQJFM8TpiUnYEyA81Vdgg")
-            .expect("should read the bare envelope");
-
-        assert_eq!(
-            id, "AjfowMv4ZHZQJFM8TpiUnYEyA81Vdgg",
-            "should keep the bare envelope"
-        );
-    }
-
-    #[test]
-    fn prefers_lr_env_over_idl_env() {
-        let provider = provider(&json!({}));
-        let value = encoded(&json!({ "envelope": "env-ats" }), &STANDARD);
-
-        let read = read(
-            &*provider,
-            &format!("idl_env=envPrebidExample; _lr_env={value}"),
-        );
-
-        assert_eq!(
-            read.map(|(id, _)| id).as_deref(),
-            Some("env-ats"),
-            "should prefer the ATS cookie"
-        );
-    }
-
-    #[test]
-    fn reads_a_configured_cookie_name() {
-        let provider = provider(&json!({ "cookie_names": ["example_lockr_env"] }));
-        let value = encoded(&json!({ "envelope": "env-example" }), &STANDARD);
-
-        let read = read(
-            &*provider,
-            &format!("_lr_env=ignored; example_lockr_env={value}"),
-        );
-
-        assert_eq!(
-            read.map(|(id, _)| id).as_deref(),
-            Some("env-example"),
-            "should read it"
-        );
-    }
-
-    #[test]
-    fn ignores_lockr_cookies_while_lockr_is_disabled() {
-        let provider = provider(&json!({
-            "lockr": { "cookie_names": ["example_lockr_env"] },
-        }));
-        let value = encoded(&json!({ "envelope": "env-example" }), &STANDARD);
-
-        let read = read(&*provider, &format!("example_lockr_env={value}"));
-
-        assert!(
-            read.is_none(),
-            "should not read a Lockr cookie when disabled"
-        );
-    }
-
-    #[test]
-    fn reads_a_custom_lockr_cookie_after_the_own_cookie() {
-        let provider = provider(&json!({
-            "lockr": { "enabled": true, "cookie_names": ["example_lockr_env"] },
-        }));
-        let own = encoded(&json!({ "envelope": "env-own" }), &STANDARD);
-        let lockr = encoded(&json!({ "envelope": "env-lockr" }), &STANDARD);
-
-        let both = read(
-            &*provider,
-            &format!("example_lockr_env={lockr}; _lr_env={own}"),
-        );
-        let lockr_only = read(&*provider, &format!("example_lockr_env={lockr}"));
-
-        assert_eq!(
-            both.map(|(id, _)| id).as_deref(),
-            Some("env-own"),
-            "should prefer the own cookie"
-        );
-        assert_eq!(
-            lockr_only.map(|(id, _)| id).as_deref(),
-            Some("env-lockr"),
-            "should fall back to the Lockr cookie"
-        );
+    fn selects_liveramp_cookie_by_precedence_and_lockr_configuration() {
+        let default = provider(&json!({}));
+        let configured = provider(&json!({"cookie_names": ["example_lockr_env"]}));
+        let disabled = provider(&json!({"lockr": {"cookie_names": ["example_lockr_env"]}}));
+        let enabled =
+            provider(&json!({"lockr": {"enabled": true, "cookie_names": ["example_lockr_env"]}}));
+        let envelope = |value| encoded(&json!({"envelope": value}), &STANDARD);
+        let ats = envelope("env-ats");
+        let value = envelope("env-example");
+        let own = envelope("env-own");
+        let lockr = envelope("env-lockr");
+        for (case, provider, header, expected) in [
+            (
+                "ATS overrides Prebid",
+                &*default,
+                format!("idl_env=envPrebidExample; _lr_env={ats}"),
+                Some("env-ats"),
+            ),
+            (
+                "configured cookie",
+                &*configured,
+                format!("_lr_env=ignored; example_lockr_env={value}"),
+                Some("env-example"),
+            ),
+            (
+                "Lockr disabled",
+                &*disabled,
+                format!("example_lockr_env={value}"),
+                None,
+            ),
+            (
+                "own cookie before Lockr",
+                &*enabled,
+                format!("example_lockr_env={lockr}; _lr_env={own}"),
+                Some("env-own"),
+            ),
+            (
+                "Lockr fallback",
+                &*enabled,
+                format!("example_lockr_env={lockr}"),
+                Some("env-lockr"),
+            ),
+        ] {
+            assert_eq!(
+                read(provider, &header).as_ref().map(|(id, _)| id.as_str()),
+                expected,
+                "{case}: should read only the selected envelope"
+            );
+        }
     }
 
     #[test]
@@ -890,116 +859,97 @@ mod tests {
             Some(&b"11.22.33.44"[..]),
             "should forward the visitor IP"
         );
-    }
-
-    #[test]
-    fn refreshes_a_due_envelope_without_a_hashed_email() {
-        // Arrange
-        let provider = lookup_provider();
-        let consent = ConsentContext::default();
-        let entry = stored("AhStoredEnvelope", NOW + 3600, Some(NOW - 1));
-        let sources = sources();
-        let owner = ProviderId::new("liveramp");
-        let hashed_email = hashed_email();
-
-        for hashed_email in [None, Some(&hashed_email)] {
-            let lookup = LookupInput {
-                due_sources: &sources,
-                current: OwnedEntries::new(Some(&entry), &sources, &owner),
-                ..input(&consent, Some("11.22.33.44"), hashed_email)
-            };
-
-            // Act
-            let request = provider
-                .build_request(&lookup)
-                .expect("should build request");
-
-            // Assert
-            assert_eq!(
-                request.url.path(),
-                "/api/identity/v2/envelope/refresh",
-                "should call the refresh API"
-            );
-            assert_eq!(
-                query(&request)[..4],
-                pairs(&[
-                    ("pid", "14"),
-                    ("it", "19"),
-                    ("iv", "AhStoredEnvelope"),
-                    ("atype", "3"),
-                ])[..],
-                "should refresh the stored envelope, preferring it over a hashed email"
-            );
-            assert_eq!(
-                request.context.as_deref(),
-                Some("refresh:AhStoredEnvelope"),
-                "should carry the refreshed envelope as context"
-            );
-        }
-    }
-
-    #[test]
-    fn looks_up_by_hashed_email_when_the_stored_envelope_is_not_refreshable() {
-        let provider = lookup_provider();
-        let consent = ConsentContext::default();
-        let sources = sources();
-        let owner = ProviderId::new("liveramp");
-        let hashed_email = hashed_email();
-
-        // An expired envelope and one read from a cookie (no refresh state).
-        for entry in [
-            stored("AhExpired", NOW - 1, Some(NOW - 10)),
-            stored("AhFromCookie", NOW + 3600, None),
-        ] {
-            let lookup = LookupInput {
-                due_sources: &sources,
-                current: OwnedEntries::new(Some(&entry), &sources, &owner),
-                ..input(&consent, Some("11.22.33.44"), Some(&hashed_email))
-            };
-
-            let request = provider
-                .build_request(&lookup)
-                .expect("should build request");
-
-            assert_eq!(
-                request.url.path(),
-                "/api/identity/v2/envelope",
-                "should look up by hashed email"
-            );
-        }
-    }
-
-    #[test]
-    fn builds_no_request_without_a_hashed_email_or_a_due_envelope() {
-        let consent = ConsentContext::default();
-
-        assert!(
-            lookup_provider()
-                .build_request(&input(&consent, Some("11.22.33.44"), None))
-                .is_err(),
-            "should not look up without a hashed email"
-        );
-    }
-
-    #[test]
-    fn sends_us_privacy_when_there_is_no_tcf_string() {
-        let provider = lookup_provider();
-        let consent = ConsentContext {
+        let unset = ConsentContext::default();
+        let usp = ConsentContext {
             raw_us_privacy: Some("1YNN".to_owned()),
             ..ConsentContext::default()
         };
-        let hashed_email = hashed_email();
-
-        let request = provider
-            .build_request(&input(&consent, Some("11.22.33.44"), Some(&hashed_email)))
-            .expect("should build request");
-
-        let query = query(&request);
-        assert!(
-            query.contains(&("ct".to_owned(), "3".to_owned()))
-                && query.contains(&("cv".to_owned(), "1YNN".to_owned())),
-            "should send the US Privacy string"
-        );
+        let sources = sources();
+        let owner = ProviderId::new("liveramp");
+        let due = stored("AhStoredEnvelope", NOW + 3600, Some(NOW - 1));
+        let expired = stored("AhExpired", NOW - 1, Some(NOW - 10));
+        let from_cookie = stored("AhFromCookie", NOW + 3600, None);
+        for (case, consent, entry, email, path) in [
+            (
+                "due envelope only",
+                &unset,
+                Some(&due),
+                None,
+                Some("/api/identity/v2/envelope/refresh"),
+            ),
+            (
+                "due envelope plus hash",
+                &unset,
+                Some(&due),
+                Some(&hashed_email),
+                Some("/api/identity/v2/envelope/refresh"),
+            ),
+            (
+                "expired envelope",
+                &unset,
+                Some(&expired),
+                Some(&hashed_email),
+                Some("/api/identity/v2/envelope"),
+            ),
+            (
+                "cookie envelope without refresh state",
+                &unset,
+                Some(&from_cookie),
+                Some(&hashed_email),
+                Some("/api/identity/v2/envelope"),
+            ),
+            ("no input", &unset, None, None, None),
+            (
+                "US Privacy without TCF",
+                &usp,
+                None,
+                Some(&hashed_email),
+                Some("/api/identity/v2/envelope"),
+            ),
+        ] {
+            let lookup = LookupInput {
+                due_sources: if entry.is_some() { &sources } else { &[] },
+                current: OwnedEntries::new(entry, &sources, &owner),
+                ..input(consent, Some("11.22.33.44"), email)
+            };
+            let result = provider.build_request(&lookup);
+            let Some(path) = path else {
+                assert!(result.is_err(), "{case}: should not send a request");
+                continue;
+            };
+            let request = result.expect("should build request");
+            assert_eq!(
+                request.url.path(),
+                path,
+                "{case}: should choose fetch or refresh endpoint"
+            );
+            if path.ends_with("/refresh") {
+                assert_eq!(
+                    query(&request)[..4],
+                    pairs(&[
+                        ("pid", "14"),
+                        ("it", "19"),
+                        ("iv", "AhStoredEnvelope"),
+                        ("atype", "3"),
+                    ])[..],
+                    "{case}: should refresh the stored envelope"
+                );
+                assert_eq!(
+                    request.context.as_deref(),
+                    Some("refresh:AhStoredEnvelope"),
+                    "{case}: should carry refreshed envelope context"
+                );
+            }
+            if consent.raw_us_privacy.is_some() {
+                let actual = query(&request);
+                assert!(
+                    pairs(&[("ct", "3"), ("cv", "1YNN")])
+                        .iter()
+                        .all(|pair| actual.contains(pair)),
+                    "{case}: should send US Privacy parameters"
+                );
+            }
+        }
     }
 
     #[test]

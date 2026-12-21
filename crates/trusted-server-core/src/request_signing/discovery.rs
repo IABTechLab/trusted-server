@@ -33,61 +33,31 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn test_discovery_document_structure() {
-        let jwks = json!({
-            "keys": [
-                {
-                    "kty": "OKP",
-                    "crv": "Ed25519",
-                    "x": "test_key",
-                    "kid": "test-kid"
-                }
-            ]
-        });
+    fn discovery_serializes_version_and_jwks() {
+        let jwks =
+            json!({"keys": [{"kty": "OKP", "kid": "test-key", "crv": "Ed25519", "x": "test_key"}]});
+        let discovery = TrustedServerDiscovery::new(jwks.clone());
+        assert_eq!(
+            discovery.version, "1.0",
+            "should build a version 1.0 discovery document"
+        );
+        assert!(
+            discovery.jwks.is_object(),
+            "should own the JWKS as a JSON object"
+        );
 
-        let discovery = TrustedServerDiscovery::new(jwks);
-
-        assert_eq!(discovery.version, "1.0");
-        assert!(discovery.jwks.is_object());
-    }
-
-    #[test]
-    fn test_discovery_document_serialization() {
-        let jwks = json!({
-            "keys": []
-        });
-
-        let discovery = TrustedServerDiscovery::new(jwks);
-        let serialized =
-            serde_json::to_string(&discovery).expect("should serialize discovery document");
-
-        // Verify it's valid JSON
-        let parsed: serde_json::Value =
-            serde_json::from_str(&serialized).expect("should parse serialized JSON");
-
-        assert_eq!(parsed["version"], "1.0");
-        assert!(parsed.get("jwks").is_some());
-        assert!(parsed.get("endpoints").is_none());
-    }
-
-    #[test]
-    fn test_discovery_includes_jwks() {
-        let jwks = json!({
-            "keys": [
-                {
-                    "kty": "OKP",
-                    "kid": "test-key"
-                }
-            ]
-        });
-
-        let discovery = TrustedServerDiscovery::new(jwks);
         let serialized =
             serde_json::to_string(&discovery).expect("should serialize discovery document");
         let parsed: serde_json::Value =
-            serde_json::from_str(&serialized).expect("should parse serialized JSON");
-
-        assert!(parsed["jwks"]["keys"].is_array());
-        assert_eq!(parsed["jwks"]["keys"][0]["kid"], "test-key");
+            serde_json::from_str(&serialized).expect("should parse emitted JSON");
+        assert_eq!(parsed["version"], "1.0", "should publish version 1.0");
+        assert_eq!(
+            parsed["jwks"], jwks,
+            "should publish the keys array with the supplied key ID"
+        );
+        assert!(
+            parsed.get("endpoints").is_none(),
+            "should not publish an endpoints field"
+        );
     }
 }
