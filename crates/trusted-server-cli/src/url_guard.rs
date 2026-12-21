@@ -42,7 +42,7 @@ pub(crate) fn require_credential_safe_transport(url: &reqwest::Url, flag: &str) 
     Ok(())
 }
 
-/// Join a service base URL and an endpoint path without doubling or dropping a slash.
+/// Parse and check a service base URL.
 ///
 /// The service must be a bare base URL: credentials, a path, a query, or a fragment would
 /// each let the typed value change which endpoint is reached.
@@ -51,8 +51,8 @@ pub(crate) fn require_credential_safe_transport(url: &reqwest::Url, flag: &str) 
 ///
 /// Returns an error when `service` is not an absolute URL, fails
 /// [`require_credential_safe_transport`], or carries more than a scheme, host, and port.
-pub(crate) fn service_endpoint(service: &str, path: &str) -> CliResult<String> {
-    let mut url =
+pub(crate) fn service_base_url(service: &str) -> CliResult<reqwest::Url> {
+    let url =
         reqwest::Url::parse(service).map_err(|_| "--service must be an absolute HTTPS URL")?;
     require_credential_safe_transport(&url, "--service")?;
     if url.host().is_none()
@@ -64,6 +64,16 @@ pub(crate) fn service_endpoint(service: &str, path: &str) -> CliResult<String> {
             "--service must be a base HTTPS URL without credentials, a path, query, or fragment",
         );
     }
+    Ok(url)
+}
+
+/// Join a service base URL and an endpoint path without doubling or dropping a slash.
+///
+/// # Errors
+///
+/// Returns an error when `service` fails [`service_base_url`].
+pub(crate) fn service_endpoint(service: &str, path: &str) -> CliResult<String> {
+    let mut url = service_base_url(service)?;
     url.set_path(path);
     Ok(url.to_string())
 }

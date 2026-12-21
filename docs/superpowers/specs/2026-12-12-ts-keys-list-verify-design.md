@@ -49,7 +49,7 @@ configuration and no new store.
 
 Both subcommands send one request through a private `send` helper:
 
-- **No credentials.** Neither command reads `TS_ADMIN_PASSWORD` or sends an
+- **No credentials.** Neither command reads `TRUSTED_SERVER_ADMIN_PASSWORD` or sends an
   `Authorization` header or cookie. Tests assert this.
 - **Service URL checks.** `url_guard::service_endpoint` applies
   `url_guard::require_credential_safe_transport`, the transport rule that

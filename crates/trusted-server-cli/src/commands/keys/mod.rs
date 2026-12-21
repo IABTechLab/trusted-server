@@ -18,7 +18,9 @@ use clap::Subcommand;
 use serde::Deserialize;
 
 use crate::ad_templates::output::escape_terminal_text;
-use crate::admin_client::{AdminClient, AdminRequest, AdminResponse, UNAUTHORIZED_HINT};
+use crate::admin_client::{
+    AdminClient, AdminRequest, AdminResponse, CONNECT_TIMEOUT, UNAUTHORIZED_HINT,
+};
 use crate::error::{CliResult, cli_error};
 use crate::run::RunOutcome;
 
@@ -47,7 +49,7 @@ pub enum KeysCommand {
     Verify(VerifyArgs),
 }
 
-/// Arguments shared by every `ts keys` subcommand.
+/// Target service and admin username for `ts keys rotate` and `ts keys deactivate`.
 #[derive(Debug, clap::Args)]
 pub struct ServiceArgs {
     /// HTTPS base URL of the service; HTTP is permitted only for loopback development.
@@ -320,6 +322,7 @@ fn send(endpoint: &str, request: &KeysRequest<'_>) -> CliResult<(reqwest::Status
     runtime.block_on(async {
         let client = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(CONNECT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| format!("failed to build the HTTP client: {error}"))?;
