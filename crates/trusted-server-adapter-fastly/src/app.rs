@@ -6699,6 +6699,30 @@ mod tests {
     }
 
     #[test]
+    fn request_filter_answer_wins_over_tester_routes() {
+        for enabled in [false, true] {
+            let mut settings = test_settings();
+            settings.tester_cookie.enabled = enabled;
+            let router = router_with_settings_and_request_filters(
+                settings,
+                vec![Arc::new(ChallengeRequestFilter)],
+            );
+            for path in ["/_ts/set-tester", "/_ts/clear-tester"] {
+                let response = route(&router, empty_request(Method::GET, path));
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "should challenge {path} before checking enabled={enabled}"
+                );
+                assert!(
+                    !response.headers().contains_key(header::SET_COOKIE),
+                    "should not change the tester cookie on a challenge"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn request_filter_answer_wins_over_a_turned_off_auction() {
         let mut settings = test_settings();
         settings.auction.enabled = false;

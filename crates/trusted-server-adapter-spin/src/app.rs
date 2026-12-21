@@ -1,4 +1,3 @@
-use std::future::ready;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -50,7 +49,7 @@ use trusted_server_core::request_signing::{
 use trusted_server_core::settings::Settings;
 #[cfg(all(feature = "spin", target_arch = "wasm32"))]
 use trusted_server_core::settings_data::{default_config_key, default_secret_store_name};
-use trusted_server_core::tester_cookie::{handle_clear_tester, handle_set_tester};
+use trusted_server_core::tester_cookie::TesterRoute;
 use trusted_server_core::trace::{TraceMetadata, TracePreDispatchHook};
 
 use crate::middleware::{
@@ -601,18 +600,21 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             }
         };
 
-        let settings = Arc::clone(&state.settings);
-        let set_tester_handler = move |_ctx: RequestContext| {
-            ready(Ok::<Response, EdgeError>(
-                handle_set_tester(&settings).unwrap_or_else(|e| http_error(&e)),
-            ))
-        };
-
-        let settings = Arc::clone(&state.settings);
-        let clear_tester_handler = move |_ctx: RequestContext| {
-            ready(Ok::<Response, EdgeError>(
-                handle_clear_tester(&settings).unwrap_or_else(|e| http_error(&e)),
-            ))
+        let tester_handler = |route: TesterRoute| {
+            let state = Arc::clone(&state);
+            move |ctx: RequestContext| {
+                let state = Arc::clone(&state);
+                async move {
+                    let services = state.services_for_request(&ctx)?;
+                    let req = ctx.into_request()?;
+                    Ok::<Response, EdgeError>(
+                        route
+                            .dispatch(&state.identity, &state.registry, &services, req)
+                            .await
+                            .unwrap_or_else(|error| http_error(&error)),
+                    )
+                }
+            }
         };
 
         let admin_not_supported_handler = |_ctx: RequestContext| async {
@@ -924,8 +926,8 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         builder = builder
             .get("/.well-known/trusted-server.json", discovery_handler)
             .post("/verify-signature", verify_handler)
-            .get("/_ts/set-tester", set_tester_handler)
-            .get("/_ts/clear-tester", clear_tester_handler)
+            .get("/_ts/set-tester", tester_handler(TesterRoute::Set))
+            .get("/_ts/clear-tester", tester_handler(TesterRoute::Clear))
             // Canonical admin key routes. These match `Settings::ADMIN_ENDPOINTS`
             // and the production basic-auth handler regex (`^/_ts/admin`), so they
             // are auth-gated under a production-shaped config.

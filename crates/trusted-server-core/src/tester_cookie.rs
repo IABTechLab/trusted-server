@@ -11,8 +11,66 @@ use error_stack::{Report, ResultExt};
 use http::{HeaderValue, Response, StatusCode, header};
 
 use crate::constants::COOKIE_TS_TESTER;
-use crate::error::TrustedServerError;
+use crate::ec::app::IdentityApp;
+use crate::error::{TrustedServerError, http_error};
+use crate::integrations::{
+    IntegrationRegistry, RequestFilterEffects, RequestFilterRegistryInput,
+    RequestFilterRegistryOutcome,
+};
+use crate::platform::RuntimeServices;
 use crate::settings::Settings;
+
+/// Tester operation selected by the adapter's GET route.
+#[derive(Clone, Copy)]
+pub enum TesterRoute {
+    /// Set the tester marker.
+    Set,
+    /// Expire the tester marker.
+    Clear,
+}
+
+impl TesterRoute {
+    /// Dispatches a tester request on adapters without an enclosing identity lifecycle.
+    ///
+    /// Request filters can answer before the feature flag is checked. Identity
+    /// cleanup still runs on challenges and disabled responses, as on Fastly.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request's identity inputs cannot be read.
+    pub async fn dispatch(
+        self,
+        identity: &IdentityApp,
+        registry: &IntegrationRegistry,
+        services: &RuntimeServices,
+        mut req: http::Request<EdgeBody>,
+    ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
+        let settings = identity.settings();
+        let mut ec = identity.read_request(services, &req)?;
+        identity.apply_cookie_opt_outs(&req, &mut ec.context);
+        let outcome = registry
+            .filter_request(RequestFilterRegistryInput {
+                settings,
+                services,
+                req: &mut req,
+                geo_info: ec.context.geo_info(),
+            })
+            .await;
+        let (mut response, effects) = match outcome {
+            Ok(RequestFilterRegistryOutcome::Continue(effects)) => {
+                let result = match self {
+                    Self::Set => handle_set_tester(settings),
+                    Self::Clear => handle_clear_tester(settings),
+                };
+                (result.unwrap_or_else(|error| http_error(&error)), effects)
+            }
+            Ok(RequestFilterRegistryOutcome::Respond { response, effects }) => (*response, effects),
+            Err(error) => (http_error(&error), RequestFilterEffects::default()),
+        };
+        effects.apply_to_response(&mut response);
+        Ok(ec.finalize(identity, response).await)
+    }
+}
 
 /// Formats the tester cookie `Set-Cookie` header value.
 fn format_tester_cookie(domain: &str, max_age_seconds: u32) -> String {

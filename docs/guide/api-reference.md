@@ -135,6 +135,11 @@ after the request arrived.
 
 Sets a first-party tester marker cookie for QA or troubleshooting workflows.
 
+The responses below apply when request protection allows the request through.
+A DataDome challenge can answer first, even when the route is disabled.
+Identity cleanup can still expire cookies such as `__Host-ts-eids-mirror`
+independently of the tester flag.
+
 **Contract:** Auth: none. Request body: not applicable. Rate limit: none.
 Endpoint-specific CORS: none.
 
@@ -161,7 +166,7 @@ from `[tester_cookie].max_age_seconds` and defaults to 30 days (2592000).
 **Response when disabled:**
 
 - **Status:** `404 Not Found`
-- **Set-Cookie:** none
+- **Set-Cookie:** No change to `ts-tester`.
 
 **Example:**
 
@@ -193,7 +198,10 @@ The cookie domain comes from `[publisher].cookie_domain`.
 **Response when disabled:**
 
 - **Status:** `404 Not Found`
-- **Set-Cookie:** none
+- **Set-Cookie:** No change to `ts-tester`.
+
+As with `/_ts/set-tester`, request protection can answer first, and identity
+cleanup can still expire other cookies.
 
 **Example:**
 

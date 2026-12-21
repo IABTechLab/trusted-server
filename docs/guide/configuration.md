@@ -886,7 +886,9 @@ Set-Cookie: ts-tester=; Domain=<publisher.cookie_domain>; Path=/; Secure; SameSi
 Cache-Control: no-store, private
 ```
 
-When disabled, both routes return `404 Not Found` and do not set a cookie.
+When disabled, both handlers return `404 Not Found` without changing
+`ts-tester`. Request protection can answer before either handler runs, and
+identity cleanup can still expire other cookies regardless of this flag.
 
 ::: warning
 The cookie is scoped with `[publisher].cookie_domain`, not the EC-specific

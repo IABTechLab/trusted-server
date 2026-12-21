@@ -810,12 +810,20 @@ async fn spin_auction_ignores_spoofed_forwarded_headers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tester_cookie_enabled_parity() {
-    check_tester_cookie_routes(true).await;
+    check_tester_cookie_routes(true, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tester_cookie_disabled_parity() {
-    check_tester_cookie_routes(false).await;
+    check_tester_cookie_routes(false, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tester_cookie_protection_precedes_the_feature_flag() {
+    for enabled in [false, true] {
+        check_tester_cookie_routes(enabled, Some(http::StatusCode::FORBIDDEN)).await;
+        check_tester_cookie_routes(enabled, Some(http::StatusCode::OK)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -835,8 +843,25 @@ async fn tester_cookie_post_keeps_local_fallback() {
     }
 }
 
-async fn check_tester_cookie_routes(enabled: bool) {
+async fn check_tester_cookie_routes(enabled: bool, verdict: Option<http::StatusCode>) {
+    const VALIDATE_URL: &str = "https://protection.example.com/validate-request";
+    const MIRROR_EXPIRY: &str = "__Host-ts-eids-mirror=; Path=/; Secure; SameSite=Lax; Max-Age=0";
+
     let mut settings = test_settings();
+    if verdict.is_some() {
+        settings
+            .integrations
+            .insert_config(
+                "datadome",
+                &serde_json::json!({
+                    "enabled": true,
+                    "enable_protection": true,
+                    "server_side_key_secret_name": "fictional-protection-key",
+                    "protection_api_origin": "https://protection.example.com",
+                }),
+            )
+            .expect("should configure request protection");
+    }
     settings.tester_cookie.enabled = enabled;
     settings.tester_cookie.max_age_seconds = 3600;
     let client = reqwest::Client::builder()
@@ -850,8 +875,9 @@ async fn check_tester_cookie_routes(enabled: bool) {
         ("Cloudflare", Adapter::Cloudflare),
         ("Spin", Adapter::Spin),
     ] {
-        let outbound = ScriptedHttpClient::forbidding();
+        let outbound = ScriptedHttpClient::new(&TestClock::new());
         let server = serve(adapter.app(settings.clone(), outbound.http_client())).await;
+        let mut expected_calls = 0;
         for (path, expected_cookie) in [
             (
                 "/_ts/set-tester",
@@ -862,42 +888,117 @@ async fn check_tester_cookie_routes(enabled: bool) {
                 "ts-tester=; Domain=.test-publisher.example.com; Path=/; Secure; SameSite=Lax; Max-Age=0",
             ),
         ] {
-            let response = client
-                .get(format!("http://{}{path}", server.address()))
-                .send()
-                .await
-                .expect("should answer the tester request");
-            let label = format!("{name} GET {path}");
-            let headers = response.headers();
-            if enabled {
-                assert_eq!(response.status(), 204, "{label} should answer 204");
+            for stale_mirror in [false, true] {
+                let label = format!(
+                    "{name} GET {path} enabled={enabled} verdict={verdict:?} stale_mirror={stale_mirror}"
+                );
+                if let Some(status) = verdict {
+                    outbound.respond_to(
+                        http::Method::POST,
+                        VALIDATE_URL,
+                        ScriptedReply::status(status)
+                            .header("x-datadomeresponse", status.as_str())
+                            .header("x-datadome-headers", "x-protection")
+                            .header("x-protection", "checked")
+                            .body("challenge"),
+                    );
+                    expected_calls += 1;
+                }
+                let mut request = client.get(format!("http://{}{path}", server.address()));
+                if stale_mirror {
+                    request = request.header("cookie", "__Host-ts-eids-mirror=stale");
+                }
+                let response = request
+                    .send()
+                    .await
+                    .expect("should answer the tester request");
+                let calls = outbound.requests();
                 assert_eq!(
-                    headers["set-cookie"], expected_cookie,
-                    "{label} should set or expire the configured tester cookie"
+                    calls.len(),
+                    expected_calls,
+                    "{label} should only call protection when enabled"
                 );
-                assert_eq!(
-                    headers["cache-control"], "no-store, private",
-                    "{label} should prevent caching"
-                );
-            } else {
-                assert_eq!(response.status(), 404, "{label} should answer 404");
-                assert!(
-                    !headers.contains_key("set-cookie"),
-                    "{label} should not set a cookie"
-                );
+                let headers = response.headers();
+                if verdict.is_some() {
+                    let call = calls.last().expect("should call protection");
+                    assert_eq!(
+                        call.method,
+                        http::Method::POST,
+                        "{label} should POST the verdict request"
+                    );
+                    assert_eq!(
+                        call.uri, VALIDATE_URL,
+                        "{label} should contact only protection"
+                    );
+                    assert_eq!(
+                        headers["x-protection"], "checked",
+                        "{label} should apply filter effects"
+                    );
+                }
+
+                assert_tester_response(
+                    response,
+                    enabled,
+                    verdict,
+                    stale_mirror.then_some(MIRROR_EXPIRY),
+                    expected_cookie,
+                    &label,
+                )
+                .await;
             }
-            let body = response
-                .bytes()
-                .await
-                .expect("should read the response body");
-            assert!(body.is_empty(), "{label} should return an empty body");
         }
         server
             .shutdown()
             .await
             .expect("should stop the test server");
-        outbound.assert_no_requests();
     }
+}
+
+async fn assert_tester_response(
+    response: reqwest::Response,
+    enabled: bool,
+    verdict: Option<http::StatusCode>,
+    mirror_expiry: Option<&str>,
+    tester_cookie: &str,
+    label: &str,
+) {
+    let (status, body) = match (verdict, enabled) {
+        (Some(http::StatusCode::FORBIDDEN), _) => (403, "challenge"),
+        (_, true) => (204, ""),
+        (_, false) => (404, ""),
+    };
+    assert_eq!(
+        response.status(),
+        status,
+        "{label} should respect protection before the flag"
+    );
+    let headers = response.headers();
+    let mut expected: Vec<_> = mirror_expiry.into_iter().collect();
+    if status == 204 {
+        expected.push(tester_cookie);
+    }
+    let mut cookies: Vec<_> = headers
+        .get_all("set-cookie")
+        .iter()
+        .map(|value| value.to_str().expect("should read cookie"))
+        .collect();
+    cookies.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(
+        cookies, expected,
+        "{label} should emit exactly the expected cookies"
+    );
+    if !expected.is_empty() {
+        assert_eq!(
+            headers["cache-control"], "no-store, private",
+            "{label} should prevent caching"
+        );
+    }
+    let actual = response
+        .bytes()
+        .await
+        .expect("should read the response body");
+    assert_eq!(actual, body, "{label} should return the selected body");
 }
 
 const TURNED_OFF_REQUESTS: &[(&str, &str)] = &[
