@@ -71,6 +71,7 @@ async fn identity_delivery_decodes_before_inline_and_eof_processing() {
                     &settings,
                     &services,
                     capable(reader("br, gzip, deflate")),
+                    gpc_reader(Jurisdiction::NonRegulated, false),
                     crate::auction::build_orchestrator(&settings)
                         .expect("should build orchestrator"),
                     registry,

@@ -3717,6 +3717,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn provider_cookie_opt_out_skips_the_page_lookup() {
+        for (cookie, suffix, expected_sends) in [
+            ("vendor_id=optout", "oo0001", 0),
+            ("vendor_id=c-1", "oo0002", 1),
+        ] {
+            // Arrange
+            let fixture = identity_fixture(false);
+            let ec_id = format!("{}.{suffix}", "a".repeat(64));
+            seed_live_row(&fixture.graph, &ec_id);
+            let mut request = consented_request(navigation_request("/article"), Some(&ec_id));
+            // `consented_request` replaces the Cookie header, so the vendor
+            // cookie joins the consent and EC cookies in one header.
+            request.headers_mut().insert(
+                header::COOKIE,
+                HeaderValue::from_str(&format!("us_privacy=1YNN; ts-ec={ec_id}; {cookie}"))
+                    .expect("should build the cookie header"),
+            );
+
+            // Act
+            let (response, _, _) = finalized_response(&fixture, request);
+
+            // Assert
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "should serve the document (cookie={cookie})"
+            );
+            assert_eq!(
+                fixture.sends(),
+                expected_sends,
+                "should look up only when the provider's cookies do not opt out (cookie={cookie})"
+            );
+        }
+    }
+
     /// The echo provider's lookup endpoint.
     const LOOKUP_URL: &str = "https://ids.example.com/lookup";
 
@@ -4178,6 +4214,24 @@ mod tests {
         bool,
         Option<super::AfterResponseLookups>,
     ) {
+        let (ec_state, page_dispatched, lookups, _) =
+            finalized_navigation_with_response(fixture, path, ec_id, client_ip);
+        (ec_state, page_dispatched, lookups)
+    }
+
+    /// Like [`finalized_navigation_to`], and also returns the finalized
+    /// response.
+    fn finalized_navigation_with_response(
+        fixture: &AfterResponseFixture,
+        path: &str,
+        ec_id: Option<&str>,
+        client_ip: IpAddr,
+    ) -> (
+        super::EcFinalizeState,
+        bool,
+        Option<super::AfterResponseLookups>,
+        Response,
+    ) {
         let router = TrustedServerApp::routes_for_state(&fixture.state);
         let mut request = navigation_request(path);
         request.extensions_mut().insert(ClientInfo {
@@ -4205,7 +4259,7 @@ mod tests {
             &mut ec_state,
             &mut response,
         ));
-        (ec_state, page_dispatched, lookups)
+        (ec_state, page_dispatched, lookups, response)
     }
 
     #[test]
@@ -4250,6 +4304,11 @@ mod tests {
             Some("p-1"),
             "should write the provider UID in the page-load write"
         );
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should send exactly one lookup to the provider"
+        );
     }
 
     #[test]
@@ -4271,6 +4330,11 @@ mod tests {
             owned_uid(&fixture, ec_id),
             None,
             "should not send a newly minted EC to a provider that sends the EC ID"
+        );
+        assert_eq!(
+            fixture.sends(),
+            0,
+            "should call no provider that needs the EC ID for a newly minted EC"
         );
     }
 
@@ -4294,6 +4358,84 @@ mod tests {
             owned_uid(&fixture, &ec_id).as_deref(),
             Some("p-1"),
             "should write the provider UID in the write that creates the row"
+        );
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should send exactly one lookup to the provider"
+        );
+    }
+
+    #[test]
+    fn unreachable_origin_answers_502_without_writing_identity() {
+        // Arrange: the other identity tests get a normal origin response; this
+        // one covers the origin-unreachable path on purpose.
+        // The row holds a stored UID, so the UID check also catches a 502 that
+        // rewrites or drops the row. Mirroring is on, but a navigation sets the
+        // mirror cookie only after its own lookup returns a UID, so the cookie
+        // check overlaps the write check rather than adding to it.
+        let mut fixture = mirrored_page_identity_fixture(Duration::ZERO);
+        fixture.client = ScriptedHttpClient::new(&fixture.clock);
+        let origin_url = format!("{}/article", fixture.state.settings.publisher.origin_url);
+        fixture.client.respond_to(
+            Method::GET,
+            &origin_url,
+            ScriptedReply::error(super::EdgeError::bad_gateway("example connection failure")),
+        );
+        fixture.client.respond_to(
+            Method::GET,
+            LOOKUP_URL,
+            ScriptedReply::status(StatusCode::OK).body("p-1"),
+        );
+        let ec_id = format!("{}.pg0004", "a".repeat(64));
+        let mut entry = trusted_server_core::ec::kv_types::KvEntry::tombstone(
+            trusted_server_core::ec::current_timestamp(),
+        );
+        entry.consent.ok = true;
+        entry.ids.insert(
+            "ids.example.com".to_owned(),
+            trusted_server_core::ec::kv_types::KvPartnerId::single("stored-uid"),
+        );
+        block_on(fixture.graph.create(&ec_id, &entry)).expect("should seed the row");
+
+        // Act
+        let (response, _, _) = finalized_response(
+            &fixture,
+            consented_request(navigation_request("/article"), Some(&ec_id)),
+        );
+
+        // Assert
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_GATEWAY,
+            "should answer 502 when the origin is unreachable"
+        );
+        assert_eq!(
+            fixture
+                .client
+                .requests()
+                .iter()
+                .filter(
+                    |request| request.method == Method::GET && request.uri == origin_url.as_str()
+                )
+                .count(),
+            1,
+            "should send the navigation to the scripted failing origin"
+        );
+        assert_eq!(
+            owned_uid(&fixture, &ec_id).as_deref(),
+            Some("stored-uid"),
+            "should keep the stored UID without an eligible document"
+        );
+        assert_eq!(
+            mirror_set_cookie(&response),
+            None,
+            "should set no mirror cookie on the error response"
+        );
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should send the lookup started beside the failed origin fetch"
         );
     }
 
@@ -4517,6 +4659,11 @@ mod tests {
             held < PAGE_LOOKUP_BUDGET / 2,
             "should start the lookup while the origin fetch is pending, not after it, held {held:?}"
         );
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should send exactly one lookup to the provider"
+        );
     }
 
     #[test]
@@ -4543,6 +4690,11 @@ mod tests {
         assert!(
             held <= PAGE_LOOKUP_BUDGET,
             "should release the response at the deadline, held {held:?}"
+        );
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should send the lookup even though its reply misses the deadline"
         );
     }
 
@@ -4688,6 +4840,11 @@ mod tests {
             "no-store, private",
             "should preserve terminal privacy for expiry cookies"
         );
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should send a lookup only for the returning reader's navigation"
+        );
     }
 
     /// The ID5 fetch URL for partner 1234 at the example endpoint.
@@ -4782,6 +4939,16 @@ mod tests {
             Some("id5-example-uid"),
             "should write the ID5 UID in the write that creates the record"
         );
+        assert_eq!(
+            fixture
+                .client
+                .requests()
+                .iter()
+                .filter(|request| request.method == Method::POST && request.uri == ID5_LOOKUP_URL)
+                .count(),
+            1,
+            "should send exactly one lookup to ID5"
+        );
         let decoded = decoded_mirror(&response)
             .expect("should set the mirror cookie on the same navigation response");
         assert!(
@@ -4817,6 +4984,11 @@ mod tests {
             lookups.and_then(|lookups| lookups.client_ip),
             Some(ipv6),
             "should pass the raw IPv6 address to providers"
+        );
+        assert_eq!(
+            fixture.sends(),
+            0,
+            "should send no lookup before the after-response phase runs"
         );
     }
 
@@ -4903,6 +5075,104 @@ mod tests {
 
         // Assert
         assert_eq!(fixture.sends(), 0, "should send nothing");
+    }
+
+    /// An after-response fixture whose publisher origin answers `origin`.
+    fn after_response_fixture_with_origin(origin: ScriptedReply) -> AfterResponseFixture {
+        let mut fixture = after_response_fixture();
+        fixture.client = ScriptedHttpClient::new(&fixture.clock);
+        fixture.client.respond_to(
+            Method::GET,
+            &format!("{}/article", fixture.state.settings.publisher.origin_url),
+            origin,
+        );
+        fixture.client.respond_to(
+            Method::GET,
+            LOOKUP_URL,
+            ScriptedReply::status(StatusCode::OK).body("p-1"),
+        );
+        fixture
+    }
+
+    #[test]
+    fn after_response_lookups_skip_a_generated_502_for_an_unreachable_origin() {
+        // Arrange
+        let fixture = after_response_fixture_with_origin(ScriptedReply::error(
+            edgezero_core::error::EdgeError::bad_gateway("example connection failure"),
+        ));
+        let ec_id = format!("{}.ar0502", "5".repeat(64));
+        seed_live_row(&fixture.graph, &ec_id);
+
+        // Act
+        let (mut ec_state, _, lookups, response) = finalized_navigation_with_response(
+            &fixture,
+            "/article",
+            Some(&ec_id),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        assert!(lookups.is_some(), "should capture after-response work");
+        run_after_response(&fixture, &mut ec_state, lookups);
+
+        // Assert
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_GATEWAY,
+            "should answer the unreachable origin with a generated 502"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/plain; charset=utf-8"),
+            "should generate the 502 as plain text"
+        );
+        assert_eq!(
+            fixture.sends(),
+            0,
+            "should send no vendor lookup behind a generated 502"
+        );
+    }
+
+    #[test]
+    fn after_response_lookups_run_behind_a_502_from_the_origin() {
+        // Arrange
+        let fixture = after_response_fixture_with_origin(
+            ScriptedReply::status(StatusCode::BAD_GATEWAY)
+                .header("content-type", "text/html")
+                .body("<html><head></head><body>Example outage</body></html>"),
+        );
+        let ec_id = format!("{}.ar0503", "6".repeat(64));
+        seed_live_row(&fixture.graph, &ec_id);
+
+        // Act
+        let (mut ec_state, _, lookups, response) = finalized_navigation_with_response(
+            &fixture,
+            "/article",
+            Some(&ec_id),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+        run_after_response(&fixture, &mut ec_state, lookups);
+
+        // Assert
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_GATEWAY,
+            "should pass the origin's 502 through"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("text/html"),
+            "should keep the origin's HTML error document"
+        );
+        assert_eq!(
+            fixture.sends(),
+            1,
+            "should keep lookups behind an origin-sent 502"
+        );
     }
 
     #[test]

@@ -52,7 +52,7 @@ use crate::auction::formats::sanitize_publisher_page_url;
 use crate::auction::orchestrator::{
     AuctionOrchestrator, DispatchAuctionOutcome, DispatchedAuction, ERROR_TYPE_ALL,
     ERROR_TYPE_HTTP_STATUS, ERROR_TYPE_LAUNCH_FAILED, ERROR_TYPE_PARSE_RESPONSE,
-    ERROR_TYPE_TIMEOUT, ERROR_TYPE_TRANSPORT,
+    ERROR_TYPE_TIMEOUT, ERROR_TYPE_TRANSPORT, failed_dispatch_responses,
 };
 use crate::auction::telemetry::{
     AuctionObservationContext, AuctionSource, AuctionTerminalOutcome, build_auction_events,
@@ -775,6 +775,7 @@ impl PublisherBodyProcessor {
                 suppress_datadome_client_side_tag: params.suppress_datadome_client_side_tag,
                 gpt_diagnostics: params.gpt_diagnostics.clone(),
                 trace_bootstrap: params.trace_bootstrap.clone(),
+                gpc_honored: params.gpc_honored,
                 shared_template_authorized: params.template_cache_key.is_some(),
                 csp_nonce_observed: params.csp_nonce_observed.clone(),
                 deferred_inline_marker: inline_seam_token
@@ -1348,6 +1349,8 @@ struct HtmlStreamProcessorParams<'a> {
     suppress_datadome_client_side_tag: bool,
     gpt_diagnostics: Option<crate::integrations::gpt_diagnostics::GptDiagnosticsRequestDecision>,
     trace_bootstrap: Option<String>,
+    /// Whether this reader's GPC signal was honored. Request-only, like `trace_bootstrap`.
+    gpc_honored: bool,
     /// Whether a shared template was authorized for this response.
     ///
     /// Carried rather than re-derived so both seams see the same answer. See
@@ -1567,6 +1570,11 @@ fn create_html_stream_processor_with_document_state(
             AssemblyMode::Inline => params.trace_bootstrap,
             AssemblyMode::Esi => None,
         })
+        // A shared template receives the decision through its per-reader seam instead.
+        .with_gpc_honored(match assembly_mode {
+            AssemblyMode::Inline => params.gpc_honored,
+            AssemblyMode::Esi => false,
+        })
         .with_body_close(body_close)
         .with_csp_nonce_observer(csp_nonce_observed)
         .with_datadome_client_tag_suppression(params.suppress_datadome_client_side_tag);
@@ -1770,6 +1778,11 @@ pub struct OwnedProcessResponseParams {
         Option<crate::integrations::gpt_diagnostics::GptDiagnosticsRequestDecision>,
     /// Request-only trace bootstrap, excluded from shared templates and ESI.
     pub(crate) trace_bootstrap: Option<String>,
+    /// Whether this reader's `Sec-GPC: 1` was honored as a sale/sharing opt-out.
+    ///
+    /// Delivered at the head of an inline document and through the per-reader seam of a
+    /// shared template, never inside the stored template.
+    pub(crate) gpc_honored: bool,
     /// Set by the transform when the document carries a response-bound CSP nonce.
     ///
     /// `None` wherever no transform runs. Recorded by the HTML parser rather than
@@ -2251,12 +2264,20 @@ fn response_carries_a_seam_marker(was_authorized: bool, settings: &Settings) -> 
 /// Shared by the miss path and by **both** hit finalizers. They previously each spelled
 /// the decision out, and the two hit paths spelled it `unwrap_or("[]")` — so the gate
 /// held on a cache miss and was ignored on every cache hit.
+///
+/// The GPC-honored script is independent of the ad stack: a reader whose opt-out was
+/// honored may well be one the ad stack skipped, and a shared template never carries
+/// the value itself.
 fn seam_script_for(params: &OwnedProcessResponseParams) -> String {
-    params
+    let mut seam = params
         .seam_ad_slots
         .as_deref()
         .map(|slots| params.ad_bids_state.build_seam_script(slots))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if params.gpc_honored {
+        seam.push_str(crate::html_processor::GPC_HONORED_SCRIPT);
+    }
+    seam
 }
 
 /// Builds the injection state a cached template needs on the way out.
@@ -2296,6 +2317,7 @@ fn build_template_assembly_params(
         price_granularity,
         gpt_diagnostics: None,
         trace_bootstrap: None,
+        gpc_honored: false,
         suppress_datadome_client_side_tag: false,
     }
 }
@@ -2956,10 +2978,15 @@ fn is_html_document_request(req: &Request<EdgeBody>) -> bool {
 
 /// Removes request headers that can produce a bodyless or partial origin response.
 fn strip_conditional_and_range_headers(req: &mut Request<EdgeBody>) {
-    req.headers_mut().remove(header::IF_NONE_MATCH);
-    req.headers_mut().remove(header::IF_MODIFIED_SINCE);
+    strip_cache_validators(req);
     req.headers_mut().remove(header::RANGE);
     req.headers_mut().remove(header::IF_RANGE);
+}
+
+/// Removes the request validators that can produce a bodyless `304` origin response.
+fn strip_cache_validators(req: &mut Request<EdgeBody>) {
+    req.headers_mut().remove(header::IF_NONE_MATCH);
+    req.headers_mut().remove(header::IF_MODIFIED_SINCE);
 }
 
 /// Returns `true` when a buffered publisher response should carry a body and a
@@ -3280,6 +3307,7 @@ pub async fn stream_publisher_body_async<W: Write>(
         suppress_datadome_client_side_tag: params.suppress_datadome_client_side_tag,
         gpt_diagnostics: params.gpt_diagnostics.clone(),
         trace_bootstrap: params.trace_bootstrap.clone(),
+        gpc_honored: params.gpc_honored,
         shared_template_authorized: params.template_cache_key.is_some(),
         csp_nonce_observed: params.csp_nonce_observed.clone(),
         deferred_inline_marker: inline_seam_token
@@ -4719,6 +4747,8 @@ pub async fn handle_publisher_request(
     );
 
     let consent_context = ec_context.consent().clone();
+    // Request-scoped: exposed to this reader only, never stored in a shared template.
+    let gpc_honored = crate::consent::gpc_honored(&consent_context, &settings.consent);
     // The active EC ID drives the internal snapshot preload and finalization —
     // including consent-withdrawal tombstoning — so it must NOT be filtered by
     // consent. The auction/EID identity is the consent-filtered view: under an
@@ -4907,6 +4937,14 @@ pub async fn handle_publisher_request(
         suppress_datadome_client_side_tag && is_html_document_request(&req);
     let diagnostics_requires_full_body =
         gpt_diagnostics.requires_private_no_store() && is_html_document_request(&req);
+    // An honored reader's document carries the decision only when the transform runs.
+    // A 304 would reuse a copy the browser stored before the signal was honored, and
+    // the copies it stores afterwards are `no-store`, so the full fetch costs little.
+    // Only a `GET` revalidates a stored copy; a write keeps its preconditions. The
+    // range stays too: a 206 is never rewritten, so dropping it would only turn a
+    // partial download, such as a PDF opened in a tab, into a full one.
+    let gpc_honored_requires_full_body =
+        gpc_honored && req.method() == Method::GET && is_html_document_request(&req);
     // The reader's own request semantics, read before any stripping. A reader who asked
     // for a range or a conditional response must not be handed a full document
     // synthesized from a template shared with other readers, whatever the origin is then
@@ -4927,6 +4965,8 @@ pub async fn handle_publisher_request(
         // receive a cached 304 or partial 206. Non-document subresources contain
         // no executable injected tag, so retain their validators and ranges.
         strip_conditional_and_range_headers(&mut req);
+    } else if gpc_honored_requires_full_body {
+        strip_cache_validators(&mut req);
     }
 
     // Computed *after* the strip above, deliberately. These conditions ask whether the
@@ -5416,6 +5456,7 @@ pub async fn handle_publisher_request(
                         ad_bids_state.clone(),
                     );
                     params.seam_ad_slots = seam_ad_slots.clone();
+                    params.gpc_honored = gpc_honored;
                     params.dispatched_auction = dispatched_auction.take();
                     params.auction_observation = auction_observation.take();
                     params.auction_request = auction_request_for_telemetry.clone();
@@ -5671,7 +5712,12 @@ pub async fn handle_publisher_request(
     if !range_associated_html_bypass
         && (is_html_content_type(&origin_content_type) || is_not_modified)
     {
-        if should_run_ad_stack || assembled_response_must_be_private {
+        // A GPC-honored HTML document carries a reader-specific value; a shared cache
+        // must not serve it to a reader whose signal was not honored. The decision holds
+        // for every request this reader makes, so an image's or script's 304 carries no
+        // value and keeps the origin's caching policy and validators.
+        let gpc_honored_html = gpc_honored && is_html_content_type(&origin_content_type);
+        if should_run_ad_stack || assembled_response_must_be_private || gpc_honored_html {
             enforce_synthesized_html_cache_privacy(&mut response);
         } else if is_server_side_ad_eligible_navigation(
             is_get,
@@ -5865,6 +5911,7 @@ pub async fn handle_publisher_request(
                     price_granularity,
                     gpt_diagnostics: Some(gpt_diagnostics),
                     trace_bootstrap,
+                    gpc_honored,
                 }),
             }
         }
@@ -7726,7 +7773,7 @@ pub async fn handle_page_bids(
                             observation,
                             AuctionTerminalOutcome::ExecutionFailed {
                                 request: Some(&auction_request),
-                                provider_responses: &[],
+                                provider_responses: failed_dispatch_responses(&e),
                                 reason: "execution_failed",
                                 elapsed_ms,
                             },
@@ -9697,6 +9744,7 @@ mod tests {
             price_granularity: Default::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
@@ -10827,6 +10875,7 @@ mod tests {
                     None,
                     fixed_clock(),
                 )),
+                gpc_honored: false,
                 shared_template_authorized: true,
                 csp_nonce_observed: None,
                 deferred_inline_marker: None,
@@ -10981,6 +11030,7 @@ mod tests {
                 max_buffered_body_bytes: 16 * 1024 * 1024,
                 gpt_diagnostics,
                 trace_bootstrap: None,
+                gpc_honored: false,
                 body_close,
                 suppress_datadome_client_side_tag: false,
             };
@@ -11589,6 +11639,7 @@ mod tests {
 
         use super::*;
         use crate::auction::test_support::{assert_no_user_eids, user_eids};
+        use crate::consent::jurisdiction::Jurisdiction;
         use crate::platform::ClientInfo;
         use crate::test_support::tests::crate_test_settings_str;
         use edgezero_core::delivery_compression::DeliveryCompressionIntent;
@@ -12426,12 +12477,37 @@ mod tests {
             orchestrator: AuctionOrchestrator,
             finalizer: Finalizer,
         ) -> Response<EdgeBody> {
+            let consent = crate::consent::ConsentContext {
+                jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+                ..Default::default()
+            };
+            run_with_consent(
+                settings,
+                services,
+                request,
+                consent,
+                orchestrator,
+                finalizer,
+            )
+            .await
+        }
+
+        /// [`run_with_orchestrator`], for a reader with the given consent context.
+        async fn run_with_consent(
+            settings: &Arc<Settings>,
+            services: &RuntimeServices,
+            request: Request<EdgeBody>,
+            consent: crate::consent::ConsentContext,
+            orchestrator: AuctionOrchestrator,
+            finalizer: Finalizer,
+        ) -> Response<EdgeBody> {
             let registry =
                 IntegrationRegistry::new(settings).expect("should create integration registry");
             run_with_registry(
                 settings,
                 services,
                 request,
+                consent,
                 orchestrator,
                 registry,
                 finalizer,
@@ -12443,16 +12519,13 @@ mod tests {
             settings: &Arc<Settings>,
             services: &RuntimeServices,
             request: Request<EdgeBody>,
+            consent: crate::consent::ConsentContext,
             orchestrator: AuctionOrchestrator,
             registry: IntegrationRegistry,
             finalizer: Finalizer,
         ) -> Response<EdgeBody> {
             let method = request.method().clone();
             let orchestrator = Arc::new(orchestrator);
-            let consent = crate::consent::ConsentContext {
-                jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
-                ..Default::default()
-            };
             let mut ec_context = EcContext::new_for_test(None, consent);
             let (publisher_response, owner) = handle_publisher_request(
                 settings,
@@ -12494,6 +12567,532 @@ mod tests {
             owner
                 .attach(response)
                 .expect("should attach the owner once, as the adapters do")
+        }
+
+        /// A reader with the given jurisdiction and `Sec-GPC` state.
+        fn gpc_reader(jurisdiction: Jurisdiction, gpc: bool) -> crate::consent::ConsentContext {
+            crate::consent::ConsentContext {
+                jurisdiction,
+                gpc,
+                ..Default::default()
+            }
+        }
+
+        /// Runs one reader through both phases and returns the headers with the body text.
+        async fn run_gpc_reader(
+            settings: &Arc<Settings>,
+            services: &RuntimeServices,
+            request: Request<EdgeBody>,
+            consent: crate::consent::ConsentContext,
+            finalizer: Finalizer,
+        ) -> (Response<EdgeBody>, String) {
+            let response = run_with_consent(
+                settings,
+                services,
+                request,
+                consent,
+                crate::auction::build_orchestrator(settings)
+                    .expect("should build the auction orchestrator"),
+                finalizer,
+            )
+            .await;
+            let (parts, body) = response.into_parts();
+            let html = String::from_utf8(body_of(Response::from_parts(parts.clone(), body)).await)
+                .expect("should emit example UTF-8 HTML");
+            (Response::from_parts(parts, EdgeBody::empty()), html)
+        }
+
+        /// The response's `Cache-Control` value, or empty when absent.
+        fn cache_control(response: &Response<EdgeBody>) -> String {
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        }
+
+        #[tokio::test]
+        async fn a_shared_template_exposes_gpc_honored_only_to_honored_readers() {
+            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+                let stub = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let settings = Arc::new(settings_with_mode("esi"));
+                let services = services(&stub, Arc::clone(&cache));
+                let california = || Jurisdiction::UsState("CA".to_owned());
+                queue_shareable_html(&stub);
+
+                let (miss, miss_html) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    navigation_request(),
+                    gpc_reader(california(), true),
+                    finalizer,
+                )
+                .await;
+                assert_eq!(
+                    miss.headers()
+                        .get(HEADER_X_TS_TEMPLATE_CACHE)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("miss-stored"),
+                    "should build the shared template on the first request"
+                );
+                assert_eq!(
+                    miss_html
+                        .matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                        .count(),
+                    1,
+                    "should expose the decision to the honored reader that built the template: \
+                     {miss_html}"
+                );
+                {
+                    let entries = cache.entries.lock().expect("should lock entries");
+                    let stored = entries.values().next().expect("should store a template");
+                    let template =
+                        core::str::from_utf8(&stored.body).expect("should store UTF-8 template");
+                    assert!(
+                        !template.contains("gpcHonored"),
+                        "should keep the reader-specific decision out of the shared template: \
+                         {template}"
+                    );
+                }
+
+                for (request, consent, expected, case) in [
+                    (
+                        navigation_request(),
+                        gpc_reader(california(), false),
+                        0,
+                        "a listed-state reader without GPC",
+                    ),
+                    (
+                        navigation_request(),
+                        gpc_reader(Jurisdiction::NonRegulated, true),
+                        0,
+                        "a GPC reader outside a regulated state",
+                    ),
+                    (
+                        navigation_request(),
+                        gpc_reader(california(), true),
+                        1,
+                        "a listed-state GPC reader",
+                    ),
+                    (
+                        prefetch_navigation_request(),
+                        gpc_reader(california(), true),
+                        1,
+                        "a listed-state GPC reader the ad stack skipped",
+                    ),
+                ] {
+                    let (hit, html) =
+                        run_gpc_reader(&settings, &services, request, consent, finalizer).await;
+                    assert_eq!(
+                        hit.headers()
+                            .get(HEADER_X_TS_TEMPLATE_CACHE)
+                            .and_then(|value| value.to_str().ok()),
+                        Some("hit"),
+                        "should serve {case} from the shared template"
+                    );
+                    assert_eq!(
+                        html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                            .count(),
+                        expected,
+                        "should expose the decision {expected} time(s) to {case}: {html}"
+                    );
+                    assert!(
+                        html.find("</body>").is_some_and(|body_end| {
+                            html.find("gpcHonored").is_none_or(|at| at < body_end)
+                        }),
+                        "should splice the decision before the structural body end for {case}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn an_inline_document_exposes_gpc_honored_in_the_head() {
+            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+                let settings = Arc::new(settings_with_mode("inline"));
+                for (consent, expected, case) in [
+                    (
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), true),
+                        1,
+                        "a listed-state GPC reader",
+                    ),
+                    (
+                        gpc_reader(Jurisdiction::UsState("US".to_owned()), true),
+                        1,
+                        "a GPC reader whose US state is unresolved",
+                    ),
+                    (
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), false),
+                        0,
+                        "a listed-state reader without GPC",
+                    ),
+                    (
+                        gpc_reader(Jurisdiction::Unknown, true),
+                        0,
+                        "a GPC reader without geolocation",
+                    ),
+                ] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    queue_shareable_html(&stub);
+                    let (_, html) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        navigation_request(),
+                        consent,
+                        finalizer,
+                    )
+                    .await;
+                    assert_eq!(
+                        html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                            .count(),
+                        expected,
+                        "should expose the decision {expected} time(s) to {case}: {html}"
+                    );
+                    if expected == 1 {
+                        let head_end = html.find("</head>").expect("should keep the head");
+                        assert!(
+                            html.find("gpcHonored").is_some_and(|at| at < head_end),
+                            "should expose the decision in the head for {case}: {html}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_transformed_template_bypass_delivers_gpc_honored_through_the_seam() {
+            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+                let stub = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let settings = Arc::new(settings_with_mode("esi"));
+                let services = services(&stub, Arc::clone(&cache));
+                // Publisher-authored ESI is detected only after the transform, so the
+                // shared reservation is revoked and this reader receives its own seam.
+                stub.queue_origin(
+                    200,
+                    b"<html><head></head><body><!--ESI publisher--></body></html>".to_vec(),
+                    vec![
+                        ("content-type", "text/html; charset=utf-8"),
+                        ("cache-control", "public, max-age=300"),
+                    ],
+                );
+                let (response, html) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    navigation_request(),
+                    gpc_reader(Jurisdiction::UsState("CA".to_owned()), true),
+                    finalizer,
+                )
+                .await;
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(HEADER_X_TS_TEMPLATE_CACHE)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("bypass-response"),
+                    "should bypass the shared template after the transform"
+                );
+                assert_eq!(
+                    html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                        .count(),
+                    1,
+                    "should deliver the decision once through the bypassed seam: {html}"
+                );
+                assert!(
+                    cache
+                        .entries
+                        .lock()
+                        .expect("should lock entries")
+                        .is_empty(),
+                    "should store nothing for a bypassed response"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn gpc_is_not_exposed_when_the_operator_disables_the_gpc_opt_out() {
+            let mut settings = settings_with_mode("inline");
+            settings.consent.us_privacy_defaults.gpc_implies_optout = false;
+            let settings = Arc::new(settings);
+            let stub = PublisherUpstream::new();
+            let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+            queue_shareable_html(&stub);
+            let (_, html) = run_gpc_reader(
+                &settings,
+                &services,
+                navigation_request(),
+                gpc_reader(Jurisdiction::UsState("CA".to_owned()), true),
+                Finalizer::Buffered,
+            )
+            .await;
+            assert!(
+                !html.contains("gpcHonored"),
+                "should not claim a sale opt-out the operator disabled: {html}"
+            );
+            assert!(
+                html.contains("window.tsjs"),
+                "should still rewrite the document, so absence is meaningful: {html}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_document_is_private_even_when_the_ad_stack_is_off() {
+            let settings = Arc::new(settings_with_mode("inline"));
+            for (gpc, expect_private, finalizer) in [
+                (true, true, Finalizer::Buffered),
+                (false, false, Finalizer::Buffered),
+                (true, true, Finalizer::Streaming),
+                (false, false, Finalizer::Streaming),
+            ] {
+                let stub = PublisherUpstream::new();
+                let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                queue_shareable_html(&stub);
+                let (response, html) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    prefetch_navigation_request(),
+                    gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                    finalizer,
+                )
+                .await;
+                assert_eq!(
+                    html.contains("gpcHonored"),
+                    gpc,
+                    "should expose the decision only with GPC: {html}"
+                );
+                let cache_control = cache_control(&response);
+                assert_eq!(
+                    cache_control.contains("private") && cache_control.contains("no-store"),
+                    expect_private,
+                    "should make the document private exactly when it carries the decision \
+                     (gpc={gpc}): {cache_control}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_readers_asset_revalidation_keeps_the_origin_cache_policy() {
+            let settings = Arc::new(settings_with_mode("inline"));
+            for gpc in [false, true] {
+                let stub = PublisherUpstream::new();
+                let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                stub.queue_origin(
+                    304,
+                    Vec::new(),
+                    vec![
+                        ("cache-control", "public, max-age=600"),
+                        ("etag", "\"logo-v1\""),
+                    ],
+                );
+                let request = HttpRequest::builder()
+                    .method(Method::GET)
+                    .uri("https://ts.example.com/images/logo.png")
+                    .header(header::HOST, "ts.example.com")
+                    .header("sec-fetch-dest", "image")
+                    .header(header::IF_NONE_MATCH, "\"logo-v1\"")
+                    .body(EdgeBody::empty())
+                    .expect("should build an image revalidation");
+                let (response, _) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    request,
+                    gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                    Finalizer::Buffered,
+                )
+                .await;
+                assert!(
+                    stub.origin_requests()
+                        .first()
+                        .is_some_and(|request| request.headers.contains_key(header::IF_NONE_MATCH)),
+                    "should forward the asset's validator to the origin (gpc={gpc})"
+                );
+                assert_eq!(
+                    response.status(),
+                    StatusCode::NOT_MODIFIED,
+                    "should pass the origin's 304 through (gpc={gpc})"
+                );
+                assert_eq!(
+                    cache_control(&response),
+                    "public, max-age=600",
+                    "should keep the asset's caching policy (gpc={gpc})"
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::ETAG)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("\"logo-v1\""),
+                    "should keep the asset's validator (gpc={gpc})"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_conditional_navigation_gets_a_full_document() {
+            for mode in ["inline", "esi"] {
+                let settings = Arc::new(settings_with_mode(mode));
+                for gpc in [false, true] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    stub.queue_origin(
+                        200,
+                        b"<html><head></head><body>origin</body></html>".to_vec(),
+                        vec![
+                            ("content-type", "text/html; charset=utf-8"),
+                            ("cache-control", "public, max-age=0"),
+                            ("etag", "\"page-v1\""),
+                        ],
+                    );
+                    // `/about` matches no slot, so the ad stack does not strip the
+                    // reader's validators and range on its own.
+                    let request = HttpRequest::builder()
+                        .method(Method::GET)
+                        .uri("https://ts.example.com/about")
+                        .header(header::HOST, "ts.example.com")
+                        .header("sec-fetch-dest", "document")
+                        .header("sec-fetch-mode", "navigate")
+                        .header(header::IF_NONE_MATCH, "\"page-v1\"")
+                        .header(header::IF_MODIFIED_SINCE, "Tue, 01 Dec 2026 00:00:00 GMT")
+                        .body(EdgeBody::empty())
+                        .expect("should build a conditional navigation");
+                    let (_, html) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        request,
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                        Finalizer::Buffered,
+                    )
+                    .await;
+                    let origin_requests = stub.origin_requests();
+                    let origin_request = origin_requests
+                        .first()
+                        .expect("should ask the origin for the document");
+                    for name in [header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE] {
+                        assert_eq!(
+                            origin_request.headers.contains_key(&name),
+                            !gpc,
+                            "should drop {name} only for an honored reader ({mode}, gpc={gpc})"
+                        );
+                    }
+                    assert_eq!(
+                        html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                            .count(),
+                        usize::from(gpc),
+                        "should deliver the decision in the full document ({mode}, gpc={gpc}): \
+                         {html}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_document_write_keeps_its_precondition() {
+            for mode in ["inline", "esi"] {
+                let settings = Arc::new(settings_with_mode(mode));
+                for gpc in [false, true] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    stub.queue_origin(
+                        412,
+                        Vec::new(),
+                        vec![("content-type", "text/html; charset=utf-8")],
+                    );
+                    // A form-style write is a document navigation too. Its
+                    // `If-None-Match: *` asks the origin to refuse an overwrite.
+                    let request = HttpRequest::builder()
+                        .method(Method::POST)
+                        .uri("https://ts.example.com/about")
+                        .header(header::HOST, "ts.example.com")
+                        .header("sec-fetch-dest", "document")
+                        .header("sec-fetch-mode", "navigate")
+                        .header(header::IF_NONE_MATCH, "*")
+                        .body(EdgeBody::from(b"field=example".to_vec()))
+                        .expect("should build a conditional document write");
+                    let (response, _) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        request,
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                        Finalizer::Buffered,
+                    )
+                    .await;
+                    let origin_requests = stub.origin_requests();
+                    let origin_request = origin_requests
+                        .first()
+                        .expect("should send the write to the origin");
+                    assert_eq!(
+                        origin_request
+                            .headers
+                            .get(header::IF_NONE_MATCH)
+                            .and_then(|value| value.to_str().ok()),
+                        Some("*"),
+                        "should keep the write's precondition ({mode}, gpc={gpc})"
+                    );
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::PRECONDITION_FAILED,
+                        "should relay the origin's precondition failure ({mode}, gpc={gpc})"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_range_navigation_keeps_its_range() {
+            for mode in ["inline", "esi"] {
+                let settings = Arc::new(settings_with_mode(mode));
+                for gpc in [false, true] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    stub.queue_origin(
+                        206,
+                        b"%PDF-example".to_vec(),
+                        vec![
+                            ("content-type", "application/pdf"),
+                            ("content-range", "bytes 0-11/4096"),
+                            ("etag", "\"report-v1\""),
+                        ],
+                    );
+                    // A PDF opened in a tab is a document navigation, and its
+                    // content type is unknown until the origin answers.
+                    let request = HttpRequest::builder()
+                        .method(Method::GET)
+                        .uri("https://ts.example.com/report.pdf")
+                        .header(header::HOST, "ts.example.com")
+                        .header("sec-fetch-dest", "document")
+                        .header("sec-fetch-mode", "navigate")
+                        .header(header::RANGE, "bytes=0-11")
+                        .header(header::IF_RANGE, "\"report-v1\"")
+                        .body(EdgeBody::empty())
+                        .expect("should build a range navigation");
+                    let (response, _) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        request,
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                        Finalizer::Buffered,
+                    )
+                    .await;
+                    let origin_requests = stub.origin_requests();
+                    let origin_request = origin_requests
+                        .first()
+                        .expect("should ask the origin for the range");
+                    for name in [header::RANGE, header::IF_RANGE] {
+                        assert!(
+                            origin_request.headers.contains_key(&name),
+                            "should forward {name} to the origin ({mode}, gpc={gpc})"
+                        );
+                    }
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::PARTIAL_CONTENT,
+                        "should relay the origin's partial response ({mode}, gpc={gpc})"
+                    );
+                }
+            }
         }
 
         async fn finalize_test_publisher_response(
@@ -22369,6 +22968,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let orchestrator = crate::auction::build_orchestrator(&settings)
@@ -22586,6 +23186,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
@@ -22724,6 +23325,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let body = EdgeBody::stream(futures::stream::iter(vec![
@@ -22802,6 +23404,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         // The `</body>` that triggers bid injection lives in the SECOND gzip
@@ -22883,6 +23486,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let body = EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from_static(
@@ -22959,6 +23563,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let publisher_response = PublisherResponse::Stream {
@@ -23457,6 +24062,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         let mut params = html_stream_params("", None);
         params.content_type = "text/html".to_owned();
         params.trace_bootstrap = Some("<script>window.__example_trace=1</script>".to_owned());
+        params.gpc_honored = true;
         let body = EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from_static(
             b"<html><head><title>Example</title></head><body>publisher</body></html>",
         )]));
@@ -23484,6 +24090,12 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         assert!(
             html.contains("window.__example_trace=1"),
             "should keep the trace bootstrap on the async EOF path"
+        );
+        assert_eq!(
+            html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                .count(),
+            1,
+            "should keep the GPC-honored decision on the async EOF path"
         );
     }
 
@@ -24299,6 +24911,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             suppress_datadome_client_side_tag: false,
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             shared_template_authorized: false,
             csp_nonce_observed: None,
             deferred_inline_marker: None,
@@ -24976,6 +25589,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
@@ -25603,6 +26217,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 price_granularity: PriceGranularity::default(),
                 gpt_diagnostics: None,
                 trace_bootstrap: None,
+                gpc_honored: false,
                 suppress_datadome_client_side_tag: false,
             }
         };
@@ -25765,6 +26380,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let publisher_response = PublisherResponse::Stream {
@@ -25847,6 +26463,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut output = Vec::new();
@@ -25913,6 +26530,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
 
@@ -25999,6 +26617,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut output = Vec::new();
@@ -26071,6 +26690,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
 
@@ -28881,7 +29501,11 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         use std::collections::HashMap;
         use std::sync::Mutex;
 
+        use edgezero_core::error::BadGatewayReason;
+        use edgezero_core::{FastlyFailureCause, ProviderFailureDetail, ProviderFailurePhase};
+
         use crate::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
+        use crate::auction::test_support::assert_launch_failure_telemetry;
         use crate::creative_opportunities::{CreativeOpportunityFormat, CreativeOpportunitySlot};
         use crate::test_support::tests::crate_test_settings_str;
 
@@ -29148,6 +29772,86 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             .expect("should return ok response");
 
             assert_configured_domain(&bidder, &telemetry_sink);
+        }
+
+        #[tokio::test]
+        async fn page_bids_all_launch_failures_keep_slots_and_attributed_telemetry() {
+            let settings = settings_with_capturing_provider();
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
+            let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
+            let upstream = PublisherUpstream::new();
+            upstream.client.respond_to(
+                Method::POST,
+                CAPTURING_ENDPOINT,
+                ScriptedReply::error(EdgeError::bad_gateway_with_detail(
+                    "Fastly failed to register a dynamic backend",
+                    BadGatewayReason::Unspecified,
+                    ProviderFailureDetail::Fastly {
+                        phase: ProviderFailurePhase::BackendRegistration,
+                        cause: FastlyFailureCause::BackendHostError { status: 1 },
+                    },
+                )),
+            );
+            let services = RuntimeServices {
+                auction_telemetry_sink: Arc::clone(&telemetry_sink) as Arc<_>,
+                ..upstream.services()
+            };
+            let mut ec_context = consent_allowing_ec_context();
+            let req = HttpRequest::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "https://{EDGE_HOST}/_ts/page-bids?path=/2024/01/my-article/"
+                ))
+                .header(header::HOST, EDGE_HOST)
+                .header("sec-fetch-site", "same-origin")
+                .body(EdgeBody::empty())
+                .expect("should build page-bids request");
+
+            let response = handle_page_bids(
+                &settings,
+                &services,
+                None,
+                AuctionDispatch {
+                    integration_registry: &IntegrationRegistry::empty_for_tests(),
+                    orchestrator: &orchestrator,
+                    slots: &article_slot(),
+                    registry: None,
+                },
+                &mut ec_context,
+                req,
+            )
+            .await
+            .expect("should return the page-bids fallback");
+
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "should preserve HTTP 200"
+            );
+            let body: serde_json::Value = serde_json::from_slice(
+                &response
+                    .into_body()
+                    .into_bytes()
+                    .expect("should read page-bids body"),
+            )
+            .expect("should return JSON");
+            let slots = body["slots"].as_array().expect("should return slots");
+            assert_eq!(slots.len(), 1, "should keep the renderable slot");
+            assert_eq!(slots[0]["id"], "atf", "should keep the requested slot");
+            assert_eq!(body["bids"], serde_json::json!({}), "should return no bids");
+            let requests = upstream.client.requests();
+            assert_eq!(requests.len(), 1, "should attempt one bidder request");
+            assert_eq!(
+                requests[0].uri, CAPTURING_ENDPOINT,
+                "should reach the configured bidder"
+            );
+
+            let batches = telemetry_sink
+                .batches
+                .lock()
+                .expect("should lock telemetry batches");
+            assert_launch_failure_telemetry(&batches, "spa_navigation", &[CAPTURING_PROVIDER]);
         }
 
         /// [`EcContext`] permitting the auction, carrying `ec_id` as a cookie EC.
