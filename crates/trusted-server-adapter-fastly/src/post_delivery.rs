@@ -310,6 +310,7 @@ mod tests {
             ts_pull_token: Some(Redacted::new("example-pull-token".to_owned())),
             mirror_enabled: false,
             uid_lifetime_days: None,
+            tcf_vendor_id: None,
         }];
         settings
     }
