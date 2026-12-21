@@ -362,7 +362,7 @@ pub struct AuctionEventRow {
     pub media_type: Option<String>,
     /// Seat/bidder.
     pub seat: Option<String>,
-    /// Decoded CPM.
+    /// Delivered CPM for a win (including mediator repricing), submitted CPM otherwise.
     pub price_cpm: Option<f64>,
     /// Currency.
     pub currency: Option<String>,

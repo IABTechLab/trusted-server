@@ -2645,8 +2645,8 @@ fn parse_planned_prebid_bid(
             (Some(host), path)
         })
         .unwrap_or((None, None));
-    if cache_id.is_some() && cache_path.is_none() {
-        log::debug!("PBS cache URL is not usable by the page bridge for slot '{slot_id}'");
+    if creative.is_none() && cache_id.is_some() && cache_path.is_none() {
+        log::warn!("PBS cache URL is not usable by the page bridge for slot '{slot_id}'");
     }
 
     Ok(AuctionBid {
@@ -9645,6 +9645,50 @@ set = { networkId = 42 }
                 && !parsed.metadata.contains_key("upstream_message_truncated"),
             "debug-disabled planned PBS must not expose upstream error metadata"
         );
+    }
+
+    #[test]
+    fn planned_parser_allows_cache_only_for_absent_markup() {
+        let dimensions = build_bid_dimension_index(&planned_prebid_input(&["atf"]));
+        let mut bid = json!({"impid":"atf","price":1.0,"ext":{"prebid":{"cache":{"bids":{
+            "cacheId":"cached","url":"https://cache.example/cache"
+        }}}}});
+        let parse = |value: &Json| parse_planned_prebid_bid(value, "example", None, &dimensions);
+        let cached = parse(&bid).expect("should accept absent markup");
+        assert!(cached.creative.is_none() && cached.page_cache().is_some());
+        for invalid in [Json::Null, json!(7), json!({})] {
+            bid["adm"] = invalid;
+            assert_eq!(parse(&bid), Err(BidRejectionReason::InvalidBid));
+        }
+        for supplied in ["", "   "] {
+            bid["adm"] = json!(supplied);
+            let parsed = parse(&bid).expect("should preserve supplied strings");
+            assert_eq!(parsed.creative.as_deref(), Some(supplied));
+        }
+    }
+
+    #[test]
+    fn planned_parser_warns_only_when_unusable_cache_is_the_only_source() {
+        let dimensions = build_bid_dimension_index(&planned_prebid_input(&["atf"]));
+        let mut bid = json!({"impid":"atf","price":1.0,"ext":{"prebid":{"cache":{"bids":{
+            "cacheId":"cached","url":"http://cache.example/cache"
+        }}}}});
+        let capture = crate::test_support::logging::LogCapture::start();
+        for inline in [false, true] {
+            if inline {
+                bid["adm"] = json!("<div>ad</div>");
+            }
+            let parsed = parse_planned_prebid_bid(&bid, "example", None, &dimensions)
+                .expect("should keep provider diagnostics");
+            assert!(parsed.page_cache().is_none());
+            assert_eq!(
+                capture
+                    .take_warnings()
+                    .iter()
+                    .any(|w| w.message.contains("PBS cache URL")),
+                !inline
+            );
+        }
     }
 
     #[tokio::test]

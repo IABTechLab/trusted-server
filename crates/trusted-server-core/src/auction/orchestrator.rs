@@ -1233,8 +1233,13 @@ async fn parse_mediator_response(
 }
 
 fn eligible_price(bid: &Bid, floors: &HashMap<String, f64>) -> Option<f64> {
-    bid.price
-        .filter(|price| floors.get(&bid.slot_id).is_none_or(|floor| price >= floor))
+    let price = bid.price?;
+    if floors.get(&bid.slot_id).is_none_or(|floor| price >= *floor) {
+        Some(price)
+    } else {
+        log::debug!("Skipping bid below the floor for slot '{}'", bid.slot_id);
+        None
+    }
 }
 
 /// The page bridge can fetch PBS Cache entries; the `OpenRTB` response cannot.
@@ -1266,10 +1271,21 @@ impl DeliveryPath {
         if responses.iter().flat_map(|r| &r.bids).all(eligible) {
             return std::borrow::Cow::Borrowed(responses);
         }
-        let mut filtered = responses.to_vec();
-        for response in &mut filtered {
-            response.bids.retain(eligible);
-        }
+        let filtered = responses
+            .iter()
+            .map(|response| AuctionResponse {
+                provider: response.provider.clone(),
+                bids: response
+                    .bids
+                    .iter()
+                    .filter(|bid| eligible(bid))
+                    .cloned()
+                    .collect(),
+                status: response.status.clone(),
+                response_time_ms: response.response_time_ms,
+                metadata: response.metadata.clone(),
+            })
+            .collect();
         std::borrow::Cow::Owned(filtered)
     }
 
@@ -1365,6 +1381,9 @@ impl RankedAuction {
                 for index in bids.iter().skip(1) {
                     let bid = index.get(&self.result.provider_responses);
                     if let Ok(value) = prepare(bid) {
+                        log::debug!(
+                            "Promoting a local alternative for slot '{slot}' after delivery rejection"
+                        );
                         *winner = bid.clone();
                         prepared = Ok(value);
                         break;
@@ -5103,16 +5122,21 @@ mod tests {
     async fn auction_skips_unsupported_pbs_sources_before_selection() {
         let clock = TestClock::new();
         let http = ScriptedHttpClient::new(&clock);
-        respond(&http, "https://pbs.example.test/openrtb", 200,
-            serde_json::to_vec(&serde_json::json!({
-                "seatbid": [{"seat": "example", "bid": [
-                    {"impid":"fictional-slot","price":6.0,"w":300,"h":250},
-                    {"impid":"fictional-slot","price":5.0,"w":300,"h":250,
-                     "ext":{"prebid":{"cache":{"bids":{"cacheId":"cache-a","url":"https://cache.example/cache"}}}}},
-                    {"impid":"fictional-slot","price":4.0,"w":300,"h":250,"adm":"  "},
-                    {"impid":"fictional-slot","price":3.0,"w":300,"h":250,"adm":"<div>ad</div>"}
-                ]}]
-            })).expect("should serialize PBS response"));
+        let offers = serde_json::json!({
+            "seatbid": [{"seat": "example", "bid": [
+                {"impid":"fictional-slot","price":6.0,"w":300,"h":250},
+                {"impid":"fictional-slot","price":5.0,"w":300,"h":250,
+                 "ext":{"prebid":{"cache":{"bids":{"cacheId":"cache-a","url":"https://cache.example/cache"}}}}},
+                {"impid":"fictional-slot","price":4.0,"w":300,"h":250,"adm":"  "},
+                {"impid":"fictional-slot","price":3.0,"w":300,"h":250,"adm":"<div>ad</div>"}
+            ]}]
+        });
+        respond(
+            &http,
+            "https://pbs.example.test/openrtb",
+            200,
+            serde_json::to_vec(&offers).expect("should serialize PBS response"),
+        );
         let services = build_services_with_outbound_client(&http, &clock);
         let plan = AuctionPlan::compile(planned_prebid_config(&[(
             "pbs",
@@ -7227,6 +7251,37 @@ mod tests {
                 .expect("should serialize routing metadata")
                 .contains("bidder_id"),
             "routing metadata must not expose bidder identifiers"
+        );
+    }
+
+    #[test]
+    fn mediator_inputs_preserve_diagnostics_and_eligible_order() {
+        let path = super::DeliveryPath::Auction;
+        let mut responses = [AuctionResponse::success(
+            "provider",
+            vec![auction_bid("first", 2.0), auction_bid("second", 2.0)],
+            17,
+        )
+        .with_metadata("example", serde_json::json!(true))];
+        assert!(matches!(
+            path.mediator_inputs(&responses),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let expected = responses[0].bids.clone();
+        let mut unsupported = auction_bid("unsupported", 3.0);
+        unsupported.creative = None;
+        responses[0].bids.insert(1, unsupported);
+        let filtered = path.mediator_inputs(&responses);
+        assert_eq!(
+            filtered[0].bids, expected,
+            "should retain eligible bids in order"
+        );
+        assert_eq!(filtered[0].metadata, responses[0].metadata);
+        assert_eq!(filtered[0].response_time_ms, 17);
+        assert_eq!(
+            responses[0].bids.len(),
+            3,
+            "should preserve the original response"
         );
     }
 

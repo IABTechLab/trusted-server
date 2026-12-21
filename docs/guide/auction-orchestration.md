@@ -279,7 +279,9 @@ provider = "pbs-main"
 
 Both `POST /auction` and page auctions support nonblank markup and typed APS renderers. Only page auctions (initial navigation and `/_ts/page-bids`) can use a PBS Cache entry instead of markup. This requires absent `adm`, a nonblank cache ID and an HTTPS cache URL with a host and non-root path. The bridge constructs `?uuid=<cache ID>` itself, so the URL must have no query or just the matching `uuid`. Empty, whitespace-only or rejected markup must never be replaced with the unprocessed cached copy.
 
-Targeting, notices and winner attribution use the delivered bid. Provider summaries still count the original bids.
+For page delivery, GAM must be able to echo an existing, nonblank `hb_adid` of at most 40 characters. Inline and renderer bids use the first usable cache, renderer, ad or bid ID, in that order. Cache-only bids require the cache ID itself. A local candidate without a usable ID gives way to the next eligible bid. This requirement does not apply to `POST /auction`.
+
+Targeting, notices and winner attribution use the delivered bid. Provider summaries still count the original bids. In auction telemetry, winning rows report the delivered CPM (`price_cpm`), including any price set by the mediator. Previously a matched provider’s submitted price took precedence. Losing rows retain the submitted price. This affects winning CPM quantiles for mediated auctions.
 
 APS OpenRTB supplies decoded prices, so eligible APS bids participate directly without requiring a mediator.
 
@@ -321,7 +323,7 @@ timeout_ms = 500
 2. Collect all responses.
 3. Forward only bids with decoded numeric prices and a supported render source to the mediator.
 4. Let the mediator apply policy and choose a winner.
-5. Restore render/accounting state from the selected source bid.
+5. Restore render/accounting state from the uniquely matched source bid. If the mediator omits markup, process the original markup rather than exposing the raw cached copy. A genuinely cache-only source remains eligible on page auctions.
 6. Omit any mediator winner without a decoded price, below the slot floor or rejected during delivery. A mediator decision, including no-bid, is final; only a failed or skipped mediation returns to local ranking.
 
 Mediation is optional for APS. APS reduces to one candidate per impression before mediation so the selected renderer can be restored without same-slot ambiguity.
