@@ -37,6 +37,44 @@ pub struct WritePlanInput<'a> {
     pub registry: &'a PartnerRegistry,
     /// Request time.
     pub now: UnixSeconds,
+    /// The request's consent strings, to store on an existing row whose
+    /// strings differ. `None` leaves the stored consent untouched.
+    pub consent_refresh: Option<ConsentRefresh<'a>>,
+}
+
+/// Consent strings a navigation carries, stored with an existing row so
+/// batch sync reads the reader's current consent.
+///
+/// Built only from a request that carries at least one string: a request
+/// without consent cookies never clears what the row stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsentRefresh<'a> {
+    /// Raw TC string, if the request carries one.
+    pub tcf: Option<&'a str>,
+    /// Raw GPP string, if the request carries one.
+    pub gpp: Option<&'a str>,
+    /// The CMP's applicable GPP sections (`__gpp_sid`), kept only with `gpp`.
+    pub gpp_sid: Option<&'a [i32]>,
+}
+
+impl<'a> ConsentRefresh<'a> {
+    /// The refresh for a request's consent strings, or `None` when it carries
+    /// neither TC nor GPP string.
+    ///
+    /// `gpp_sid` is the request's applicable GPP section list; it is stored
+    /// only alongside a GPP string, which it qualifies.
+    #[must_use]
+    pub fn from_request(
+        tcf: Option<&'a str>,
+        gpp: Option<&'a str>,
+        gpp_sid: Option<&'a [i32]>,
+    ) -> Option<Self> {
+        (tcf.is_some() || gpp.is_some()).then_some(Self {
+            tcf,
+            gpp,
+            gpp_sid: gpp.and(gpp_sid),
+        })
+    }
 }
 
 /// Plans the navigation's single row change.
@@ -100,12 +138,58 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
     enforce_size_cap(&mut entry, &pruned, &written, &ingested);
     // The cap may trim the only real change away; trimming alone never writes.
     let changed = had_change && entry != pruned;
+    // On an update without a real change the cap's trimming must not be
+    // written either, so a refresh alone starts from the pruned row; a row
+    // still over the cap then keeps its strings. A new row is always
+    // written, trimmed to fit.
+    if expected.is_some() && !changed {
+        entry = pruned;
+    }
+    // A new row already stores this request's consent. The refresh comes
+    // after the cap, so longer consent strings never cost a UID.
+    let consent_refreshed = expected.is_some()
+        && input
+            .consent_refresh
+            .is_some_and(|refresh| refresh_consent(&mut entry, refresh));
 
     match expected {
         None => Some(RowChange::Create(entry)),
-        Some(_) if !changed => None,
+        Some(_) if !changed && !consent_refreshed => None,
         Some(expected) => Some(RowChange::Update { entry, expected }),
     }
+}
+
+/// Stores the request's consent strings when they differ from the row's.
+///
+/// Both strings, and the GPP section list, are replaced, so a reader who
+/// moved from a TC string to GPP does not keep the stale one, which batch
+/// sync would read first. The row
+/// keeps its strings when the new ones would push it past
+/// [`MAX_ENTRY_BYTES`]. `consent.updated` is left alone: it records when
+/// the row's `ok` state last changed, which withdrawal handling relies on.
+///
+/// Returns whether the strings changed.
+fn refresh_consent(entry: &mut KvEntry, refresh: ConsentRefresh<'_>) -> bool {
+    if entry.consent.tcf.as_deref() == refresh.tcf
+        && entry.consent.gpp.as_deref() == refresh.gpp
+        && entry.consent.gpp_sid.as_deref() == refresh.gpp_sid
+    {
+        return false;
+    }
+    let previous = (
+        entry.consent.tcf.take(),
+        entry.consent.gpp.take(),
+        entry.consent.gpp_sid.take(),
+    );
+    entry.consent.tcf = refresh.tcf.map(ToOwned::to_owned);
+    entry.consent.gpp = refresh.gpp.map(ToOwned::to_owned);
+    entry.consent.gpp_sid = refresh.gpp_sid.map(<[i32]>::to_vec);
+    if serialized_len(entry) > MAX_ENTRY_BYTES {
+        (entry.consent.tcf, entry.consent.gpp, entry.consent.gpp_sid) = previous;
+        log::info!("EC write planner: keeping stored consent, the refreshed row would not fit");
+        return false;
+    }
+    true
 }
 
 /// Prunes `entry` as the planner does before applying a navigation's
@@ -481,6 +565,7 @@ mod tests {
             lookups,
             registry,
             now: UnixSeconds::new(2000),
+            consent_refresh: None,
         }
     }
 
@@ -672,6 +757,226 @@ mod tests {
                 "{case}: should not plan a write"
             );
         }
+    }
+
+    fn entry_with_consent(tcf: Option<&str>, gpp: Option<&str>) -> KvEntry {
+        let mut entry = live_entry();
+        entry.consent.tcf = tcf.map(ToOwned::to_owned);
+        entry.consent.gpp = gpp.map(ToOwned::to_owned);
+        entry
+    }
+
+    fn plan_with_refresh(
+        snapshot: &EcKvSnapshot,
+        registry: &PartnerRegistry,
+        refresh: Option<ConsentRefresh<'_>>,
+    ) -> Option<RowChange> {
+        let lookups = LookupResults::default();
+        plan_write(&WritePlanInput {
+            consent_refresh: refresh,
+            ..input(snapshot, None, &[], &lookups, registry)
+        })
+    }
+
+    fn updated_entry(change: Option<RowChange>) -> KvEntry {
+        match change {
+            Some(RowChange::Update { entry, .. }) => entry,
+            other => panic!("should plan an update, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn changed_request_consent_refreshes_the_stored_strings() {
+        // Arrange
+        let registry = registry(&[]);
+        let snapshot = present(&entry_with_consent(Some("old-tc"), None)).await;
+
+        // Act
+        let entry = updated_entry(plan_with_refresh(
+            &snapshot,
+            &registry,
+            ConsentRefresh::from_request(Some("new-tc"), None, None),
+        ));
+
+        // Assert
+        assert_eq!(
+            entry.consent.tcf.as_deref(),
+            Some("new-tc"),
+            "should store the request's TC string"
+        );
+        assert_eq!(
+            entry.consent.updated, 1000,
+            "should leave the consent state timestamp alone"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_move_to_gpp_drops_the_stale_tc_string() {
+        let registry = registry(&[]);
+        let snapshot = present(&entry_with_consent(Some("old-tc"), None)).await;
+
+        let entry = updated_entry(plan_with_refresh(
+            &snapshot,
+            &registry,
+            ConsentRefresh::from_request(None, Some("new-gpp"), None),
+        ));
+
+        assert_eq!(
+            (entry.consent.tcf.as_deref(), entry.consent.gpp.as_deref()),
+            (None, Some("new-gpp")),
+            "should store the request's pair so batch sync does not read the stale TC string"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_changed_gpp_section_list_refreshes_the_stored_consent() {
+        // Arrange: same GPP string, but the CMP now declares only section 7.
+        let registry = registry(&[]);
+        let snapshot = present(&entry_with_consent(None, Some("same-gpp"))).await;
+
+        // Act
+        let entry = updated_entry(plan_with_refresh(
+            &snapshot,
+            &registry,
+            ConsentRefresh::from_request(None, Some("same-gpp"), Some(&[7])),
+        ));
+
+        // Assert
+        assert_eq!(
+            entry.consent.gpp_sid.as_deref(),
+            Some(&[7][..]),
+            "should store the CMP's applicable sections with the GPP string"
+        );
+    }
+
+    #[test]
+    fn a_gpp_section_list_is_kept_only_with_a_gpp_string() {
+        let refresh = ConsentRefresh::from_request(Some("tc"), None, Some(&[2]))
+            .expect("should build a refresh from a TC string");
+
+        assert_eq!(
+            refresh.gpp_sid, None,
+            "should not store a section list without the GPP string it qualifies"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn unchanged_or_absent_request_consent_plans_no_write() {
+        let registry = registry(&[]);
+        let snapshot = present(&entry_with_consent(Some("same-tc"), Some("same-gpp"))).await;
+
+        assert!(
+            plan_with_refresh(
+                &snapshot,
+                &registry,
+                ConsentRefresh::from_request(Some("same-tc"), Some("same-gpp"), None),
+            )
+            .is_none(),
+            "should not write when the strings already match"
+        );
+        assert!(
+            ConsentRefresh::from_request(None, None, None).is_none(),
+            "should build no refresh from a request without consent strings"
+        );
+        assert!(
+            plan_with_refresh(&snapshot, &registry, None).is_none(),
+            "should leave the stored strings alone without a refresh"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_consent_refresh_alone_never_writes_a_trimmed_over_cap_row() {
+        // Arrange: a legacy row already over the size cap, written before it.
+        // The store refuses to write such a row now, so the snapshot of a
+        // seeded row is grown past the cap in place.
+        let registry = registry(&[]);
+        let mut snapshot = present(&entry_with_consent(Some("old-tc"), None)).await;
+        let EcKvSnapshot::Present { entry: base, .. } = &mut snapshot else {
+            panic!("should hold the seeded row");
+        };
+        for index in 0..40 {
+            base.ids.insert(
+                format!("legacy{index}.example.com"),
+                KvPartnerId::single("u".repeat(500)),
+            );
+        }
+        assert!(
+            serialized_len(base) > MAX_ENTRY_BYTES,
+            "should start over the cap"
+        );
+
+        // Act
+        let change = plan_with_refresh(
+            &snapshot,
+            &registry,
+            ConsentRefresh::from_request(Some("new-tc"), None, None),
+        );
+
+        // Assert
+        assert!(
+            change.is_none(),
+            "should neither write the cap's trimming nor the refresh alone"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_consent_refresh_never_writes_over_a_tombstone() {
+        let registry = registry(&[]);
+        let snapshot = present(&KvEntry::tombstone(1000)).await;
+
+        assert!(
+            plan_with_refresh(
+                &snapshot,
+                &registry,
+                ConsentRefresh::from_request(Some("new-tc"), None, None),
+            )
+            .is_none(),
+            "should never revive a withdrawn row"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_oversized_consent_refresh_keeps_the_old_strings_and_every_uid() {
+        // Arrange: a row with a UID, and a GPP string too long to fit.
+        let registry = registry(&[]);
+        let mut base = entry_with_consent(Some("old-tc"), None);
+        base.ids.insert(
+            "browser.example.com".to_owned(),
+            KvPartnerId::single("b-1".to_owned()),
+        );
+        let snapshot = present(&base).await;
+        let huge = "g".repeat(MAX_ENTRY_BYTES);
+
+        // Act
+        let change = plan_with_refresh(
+            &snapshot,
+            &registry,
+            ConsentRefresh::from_request(None, Some(&huge), None),
+        );
+
+        // Assert
+        assert!(
+            change.is_none(),
+            "should not write a refresh that would not fit"
+        );
+
+        // A real change still lands, with the old strings and every UID.
+        let ingest = [PartnerIdUpdate::new("ids.example.com", "i-1")];
+        let lookups = LookupResults::default();
+        let entry = updated_entry(plan_write(&WritePlanInput {
+            consent_refresh: ConsentRefresh::from_request(None, Some(&huge), None),
+            ..input(&snapshot, None, &ingest, &lookups, &registry)
+        }));
+        assert_eq!(
+            entry.consent.tcf.as_deref(),
+            Some("old-tc"),
+            "should keep the stored strings"
+        );
+        assert!(
+            entry.ids.contains_key("browser.example.com")
+                && entry.ids.contains_key("ids.example.com"),
+            "should keep every UID"
+        );
     }
 
     #[test]
