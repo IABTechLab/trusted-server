@@ -165,7 +165,7 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn kinds_and_sources_are_unique() {
+    fn default_endpoints_are_allowed_and_sources_are_valid() {
         let mut kinds = HashSet::new();
         let mut sources = HashSet::new();
         for defaults in KIND_DEFAULTS {
@@ -174,15 +174,6 @@ mod tests {
                 "should list `{}` once",
                 defaults.kind
             );
-            for source in defaults.sources {
-                assert!(sources.insert(*source), "should claim `{source}` once");
-            }
-        }
-    }
-
-    #[test]
-    fn default_endpoints_are_allowed_and_sources_are_valid() {
-        for defaults in KIND_DEFAULTS {
             if let Some(endpoint) = defaults.endpoint {
                 let url = url::Url::parse(endpoint).expect("should parse default endpoint");
                 assert_eq!(
@@ -200,10 +191,11 @@ mod tests {
                 );
             }
             for source in defaults.sources {
+                assert!(sources.insert(*source), "should claim `{source}` once");
                 EcPartner::validate_source_domain(source).expect("should be a valid source");
             }
             if let Some(id) = defaults.tcf_vendor_id {
-                assert_ne!(id, 0, "should not use vendor ID 0");
+                assert_ne!(id, 0, "{}: should not use vendor ID 0", defaults.kind);
             }
         }
     }

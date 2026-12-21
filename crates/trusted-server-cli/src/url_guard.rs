@@ -51,35 +51,35 @@ mod tests {
     }
 
     #[test]
-    fn https_is_accepted() {
-        assert!(check("https://example.com/article").is_ok());
-    }
-
-    #[test]
-    fn plain_http_is_refused_off_loopback() {
-        assert!(
-            check("http://example.com/article").is_err(),
-            "a probe cookie sent over HTTP is readable by every hop in between"
-        );
-        assert!(
-            check("http://192.0.2.10:8080/article").is_err(),
-            "a private-range address is still not loopback"
-        );
-    }
-
-    #[test]
-    fn http_is_allowed_only_on_loopback() {
-        assert!(check("http://127.0.0.1:8080/article").is_ok());
-        assert!(check("http://localhost:8080/article").is_ok());
-        assert!(check("http://[::1]:8080/article").is_ok());
-    }
-
-    #[test]
-    fn userinfo_is_refused() {
-        assert!(
-            check("https://user:example-password@example.com/").is_err(),
-            "credentials in the URL reach proxy logs and shell history"
-        );
-        assert!(check("https://user@example.com/").is_err());
+    fn credential_transport_requires_https_or_loopback_and_no_userinfo() {
+        for (case, url, accepted) in [
+            ("HTTPS", "https://example.com/article", true),
+            ("remote HTTP hostname", "http://example.com/article", false),
+            (
+                "remote HTTP address",
+                "http://192.0.2.10:8080/article", // allow-domain: 192.0.2.10
+                false,
+            ),
+            ("HTTP IPv4 loopback", "http://127.0.0.1:8080/article", true),
+            ("HTTP localhost", "http://localhost:8080/article", true),
+            ("HTTP IPv6 loopback", "http://[::1]:8080/article", true),
+            (
+                "HTTPS embedded password",
+                "https://user:example-password@example.com/",
+                false,
+            ),
+            (
+                "HTTPS embedded username",
+                "https://user@example.com/",
+                false,
+            ),
+        ] {
+            let result = check(url);
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "{case}: should enforce safe credential transport: {result:?}"
+            );
+        }
     }
 }

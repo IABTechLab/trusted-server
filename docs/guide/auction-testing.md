@@ -18,7 +18,7 @@ starting the adapter:
 
 ```bash
 ts config push --adapter fastly --local
-fastly compute serve
+fastly compute serve -C crates/trusted-server-adapter-fastly
 ```
 
 `fastly compute serve` alone is insufficient: the checked-in config store is

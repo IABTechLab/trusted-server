@@ -303,23 +303,8 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_helper_handles_protocol_relative_urls() {
-        let content = r#"{"props":{"pageProps":{"link":"//origin.example.com/image.png"}}}"#;
-        let rewritten = rewrite_nextjs_values(
-            content,
-            "origin.example.com",
-            "ts.example.com",
-            "https",
-            &["link".into()],
-        )
-        .expect("should rewrite protocol relative link");
-
-        assert!(rewritten.contains("ts.example.com") && rewritten.contains("/image.png"));
-    }
-
-    #[test]
-    fn rewrite_helper_handles_whitespace_around_colons() {
-        let content = r#"{
+    fn structured_script_rewrites_only_complete_owned_url_values() {
+        let formatted = r#"{
             "props": {
                 "pageProps": {
                     "siteProductionDomain": "origin.example.com",
@@ -328,169 +313,140 @@ mod tests {
                 }
             }
         }"#;
-        let rewritten = rewrite_nextjs_values(
-            content,
-            "origin.example.com",
-            "ts.example.com",
-            "https",
-            &[
-                "href".into(),
-                "siteBaseUrl".into(),
-                "siteProductionDomain".into(),
-            ],
-        )
-        .expect("should rewrite pretty-printed JSON values");
-
-        assert!(rewritten.contains(r#""siteProductionDomain": "ts.example.com""#));
-        assert!(rewritten.contains(r#""siteBaseUrl": "https://ts.example.com""#));
-        assert!(rewritten.contains(r#""href": "https://ts.example.com/reviews""#));
-    }
-
-    #[test]
-    fn rewrite_helper_rewrites_explicit_port_urls() {
-        let content = r#"{"props":{"pageProps":{"url":"https://origin.example.com:8443/news","link":"//origin.example.com:9443/image.png"}}}"#;
-        let rewritten = rewrite_nextjs_values(
-            content,
-            "origin.example.com",
-            "ts.example.com",
-            "https",
-            &["url".into(), "link".into()],
-        )
-        .expect("should rewrite explicit port URLs");
-
-        assert!(rewritten.contains("https://ts.example.com:8443/news"));
-        assert!(rewritten.contains("//ts.example.com:9443/image.png"));
-    }
-
-    #[test]
-    fn truncated_string_without_urls_is_not_modified() {
-        let truncated = r#"self.__next_f.push([
+        let formatted_expected = formatted.replace("origin.example.com", "ts.example.com");
+        let cases: [(_, _, _, _, &[&str], Option<&str>); 8] = [
+            (
+                "protocol-relative link",
+                r#"{"props":{"pageProps":{"link":"//origin.example.com/image.png"}}}"#,
+                "ts.example.com",
+                "https",
+                &["link"],
+                Some(r#"{"props":{"pageProps":{"link":"//ts.example.com/image.png"}}}"#),
+            ),
+            (
+                "whitespace around fields",
+                formatted,
+                "ts.example.com",
+                "https",
+                &["href", "siteBaseUrl", "siteProductionDomain"],
+                Some(&formatted_expected),
+            ),
+            (
+                "explicit ports",
+                r#"{"props":{"pageProps":{"url":"https://origin.example.com:8443/news","link":"//origin.example.com:9443/image.png"}}}"#,
+                "ts.example.com",
+                "https",
+                &["url", "link"],
+                Some(
+                    r#"{"props":{"pageProps":{"url":"https://ts.example.com:8443/news","link":"//ts.example.com:9443/image.png"}}}"#,
+                ),
+            ),
+            (
+                "incomplete string with no URL",
+                r#"self.__next_f.push([
   1,
   '430:I[6061,["749","static/chunks/16bf9003-553c36acd7d8a04b.js","4669","static/chun'
-]);"#;
-
-        let result = rewrite_nextjs_values(
-            truncated,
-            "origin.example.com",
-            "proxy.example.com",
-            "http",
-            &["url".into()],
-        );
-
-        assert!(
-            result.is_none(),
-            "Truncated content without URLs should not be modified"
-        );
-    }
-
-    #[test]
-    fn complete_string_with_url_is_rewritten() {
-        let complete = r#"self.__next_f.push([
-  1,
-  '{"url":"https://origin.example.com/path/to/resource"}'
-]);"#;
-
-        let result = rewrite_nextjs_values(
-            complete,
-            "origin.example.com",
-            "proxy.example.com",
-            "http",
-            &["url".into()],
-        )
-        .expect("should rewrite URL");
-
-        assert!(
-            result.contains("proxy.example.com") && result.contains("/path/to/resource"),
-            "Complete URL should be rewritten. Got: {result}"
-        );
-    }
-
-    #[test]
-    fn truncated_url_without_closing_quote_is_not_modified() {
-        let truncated_url = r#"self.__next_f.push([
-  1,
-  '\"url\":\"https://origin.example.com/rss?title=%20'
-]);"#;
-
-        let result = rewrite_nextjs_values(
-            truncated_url,
-            "origin.example.com",
-            "proxy.example.com",
-            "http",
-            &["url".into()],
-        );
-
-        assert!(
-            result.is_none(),
-            "Truncated URL without closing quote should not be modified"
-        );
-    }
-
-    #[test]
-    fn backslash_n_is_preserved() {
-        let input =
-            r#"self.__next_f.push([1, 'foo\n{"url":"https://origin.example.com/test"}\nbar']);"#;
-
-        let backslash_n_pos = input.find(r"\n").expect("should contain \\n");
-        assert_eq!(
-            &input.as_bytes()[backslash_n_pos..backslash_n_pos + 2],
-            [0x5C, 0x6E],
-            "Input should have literal backslash-n"
-        );
-
-        let rewritten = rewrite_nextjs_values(
-            input,
-            "origin.example.com",
-            "proxy.example.com",
-            "http",
-            &["url".into()],
-        )
-        .expect("should rewrite URL");
-
-        let new_pos = rewritten.find(r"\n").expect("should contain \\n");
-        assert_eq!(
-            &rewritten.as_bytes()[new_pos..new_pos + 2],
-            [0x5C, 0x6E],
-            "Rewritten should preserve literal backslash-n"
-        );
-    }
-
-    #[test]
-    fn site_production_domain_is_rewritten() {
-        let input = r#"self.__next_f.push([1, '{"siteProductionDomain":"origin.example.com","url":"https://origin.example.com/news"}']);"#;
-
-        let rewritten = rewrite_nextjs_values(
-            input,
-            "origin.example.com",
-            "proxy.example.com",
-            "http",
-            &["url".into(), "siteProductionDomain".into()],
-        )
-        .expect("should rewrite URLs");
-
-        assert!(
-            rewritten.contains("proxy.example.com") && rewritten.contains("/news"),
-            "Expected host to be rewritten. Got: {rewritten}"
-        );
-        assert!(
-            !rewritten.contains("origin.example.com"),
-            "Original host should not remain"
-        );
-    }
-
-    #[test]
-    fn url_rewriter_rewrites_url() {
-        let rewriter = UrlRewriter::new(&["url".into()]).expect("should build URL rewriter");
-
-        let new_url = rewriter
-            .rewrite_url_value(
-                "origin.example.com",
-                "https://origin.example.com/news",
+]);"#,
                 "proxy.example.com",
                 "http",
-            )
-            .expect("URL should be rewritten");
-        assert_eq!(new_url, "http://proxy.example.com/news");
+                &["url"],
+                None,
+            ),
+            (
+                "complete URL in script string",
+                r#"self.__next_f.push([
+  1,
+  '{"url":"https://origin.example.com/path/to/resource"}'
+]);"#,
+                "proxy.example.com",
+                "http",
+                &["url"],
+                Some(
+                    r#"self.__next_f.push([
+  1,
+  '{"url":"http://proxy.example.com/path/to/resource"}'
+]);"#,
+                ),
+            ),
+            (
+                "incomplete escaped URL",
+                r#"self.__next_f.push([
+  1,
+  '\"url\":\"https://origin.example.com/rss?title=%20'
+]);"#,
+                "proxy.example.com",
+                "http",
+                &["url"],
+                None,
+            ),
+            (
+                "literal escaped newlines",
+                r#"self.__next_f.push([1, 'foo\n{"url":"https://origin.example.com/test"}\nbar']);"#,
+                "proxy.example.com",
+                "http",
+                &["url"],
+                Some(
+                    r#"self.__next_f.push([1, 'foo\n{"url":"http://proxy.example.com/test"}\nbar']);"#,
+                ),
+            ),
+            (
+                "bare siteProductionDomain and full URL",
+                r#"self.__next_f.push([1, '{"siteProductionDomain":"origin.example.com","url":"https://origin.example.com/news"}']);"#,
+                "proxy.example.com",
+                "http",
+                &["url", "siteProductionDomain"],
+                Some(
+                    r#"self.__next_f.push([1, '{"siteProductionDomain":"proxy.example.com","url":"http://proxy.example.com/news"}']);"#,
+                ),
+            ),
+        ];
+        for (case, input, request_host, scheme, attributes, expected) in cases {
+            let attributes = attributes
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>();
+            let output = rewrite_nextjs_values(
+                input,
+                "origin.example.com",
+                request_host,
+                scheme,
+                &attributes,
+            );
+            assert_eq!(
+                output.as_deref(),
+                expected,
+                "{case}: should rewrite only complete owned values and preserve the surrounding bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn url_rewriter_rewrites_to_the_request_scheme_and_preserves_ports() {
+        let rewriter = UrlRewriter::new(&["url".into()]).expect("should build URL rewriter");
+        for (case, input, expected) in [
+            (
+                "standard port",
+                "https://origin.example.com/news",
+                "http://proxy.example.com/news",
+            ),
+            (
+                "explicit port",
+                "https://origin.example.com:8443/news",
+                "http://proxy.example.com:8443/news",
+            ),
+        ] {
+            let url = rewriter.rewrite_url_value(
+                "origin.example.com",
+                input,
+                "proxy.example.com",
+                "http",
+            );
+            assert_eq!(
+                url.as_deref(),
+                Some(expected),
+                "{case}: should preserve the destination path and port"
+            );
+        }
     }
 
     #[test]
@@ -506,21 +462,6 @@ mod tests {
             rewritten.is_none(),
             "should not rewrite partial hostname matches"
         );
-    }
-
-    #[test]
-    fn url_rewriter_rewrites_explicit_port_url() {
-        let rewriter = UrlRewriter::new(&["url".into()]).expect("should build URL rewriter");
-
-        let new_url = rewriter
-            .rewrite_url_value(
-                "origin.example.com",
-                "https://origin.example.com:8443/news",
-                "proxy.example.com",
-                "http",
-            )
-            .expect("URL with explicit port should be rewritten");
-        assert_eq!(new_url, "http://proxy.example.com:8443/news");
     }
 
     #[test]

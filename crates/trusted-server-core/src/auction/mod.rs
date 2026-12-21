@@ -163,10 +163,24 @@ mod plan_sharing_tests {
 
     #[test]
     fn configured_mediator_requires_enabled_exact_registration() {
-        for mediator_config in [None, Some(serde_json::json!({"enabled": false}))] {
+        for (label, config, enabled) in [
+            ("unregistered", None, false),
+            (
+                "disabled",
+                Some(serde_json::json!({"enabled": false})),
+                false,
+            ),
+            (
+                "enabled",
+                Some(
+                    serde_json::json!({"enabled": true, "endpoint": "https://mediator.example/mediate"}),
+                ),
+                true,
+            ),
+        ] {
             let mut settings = create_test_settings();
-            settings.auction.mediator = Some("adserver_mock".to_string());
-            if let Some(config) = mediator_config {
+            settings.auction.mediator = Some("adserver_mock".to_owned());
+            if let Some(config) = config {
                 settings
                     .integrations
                     .insert_config("adserver_mock", &config)
@@ -175,33 +189,17 @@ mod plan_sharing_tests {
                 settings.integrations.remove("adserver_mock");
             }
             let plan = Arc::new(compile_auction_plan(&settings).expect("should compile plan"));
-
-            let error = match build_orchestrator_with_plan(plan, &settings) {
-                Ok(_) => panic!("should require enabled mediator registration"),
-                Err(error) => error,
-            };
-            assert!(error.to_string().contains("adserver_mock"));
+            match build_orchestrator_with_plan(plan, &settings) {
+                Ok(_) => assert!(
+                    enabled,
+                    "{label}: should build only with an enabled exact registration"
+                ),
+                Err(error) => assert!(
+                    !enabled && error.to_string().contains("adserver_mock"),
+                    "{label}: should identify the unavailable registration: {error}"
+                ),
+            }
         }
-    }
-
-    #[test]
-    fn configured_mediator_builds_when_exact_registration_is_enabled() {
-        let mut settings = create_test_settings();
-        settings.auction.mediator = Some("adserver_mock".to_string());
-        settings
-            .integrations
-            .insert_config(
-                "adserver_mock",
-                &serde_json::json!({
-                    "enabled": true,
-                    "endpoint": "https://mediator.example/mediate"
-                }),
-            )
-            .expect("should insert mediator config");
-        let plan = Arc::new(compile_auction_plan(&settings).expect("should compile plan"));
-
-        build_orchestrator_with_plan(plan, &settings)
-            .expect("should build with enabled exact mediator registration");
     }
 
     #[test]

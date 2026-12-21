@@ -1198,7 +1198,7 @@ format = "pretty"
 ```bash
 ts config validate
 ts config push --adapter fastly --local
-fastly compute serve
+fastly compute serve -C crates/trusted-server-adapter-fastly
 ```
 
 This example is useful when investigating raw Prebid Server requests and
