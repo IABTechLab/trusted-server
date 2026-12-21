@@ -402,6 +402,81 @@ mod tests {
         }
     }
 
+    /// A found result for `ids.example.com` carrying `id`, expiring at
+    /// `until`, from a provider that keeps fresher stored UIDs.
+    fn expiring_found(id: &str, until: u64) -> LookupResults {
+        let uid = KvUid::new(
+            UidValue::try_from(id).expect("should build uid"),
+            AgentType::try_from(1).expect("should build atype"),
+            None,
+            Some(ProviderId::new("example-provider")),
+            Expiry::At(UnixSeconds::new(until)),
+        );
+        let found = found(EC_ID, id);
+        let mut lookup = found.iter().next().expect("should hold a lookup").clone();
+        lookup.entries = vec![(
+            SourceDomain::try_from("ids.example.com").expect("should build source"),
+            vec![KvEid::new(EidFields::default(), vec![uid])],
+        )];
+        let mut results = LookupResults::new(EC_ID, vec![lookup]);
+        results.set_keeps_fresher_stored_uids(
+            std::iter::once(ProviderId::new("example-provider")).collect(),
+        );
+        results
+    }
+
+    /// A competing request storing a token that expires at `until`.
+    fn refresh_write(until: u64) -> impl Fn(&mut KvEntry) + Send + Sync + 'static {
+        move |entry| {
+            let uid = KvUid::new(
+                UidValue::try_from("fresh").expect("should build uid"),
+                AgentType::try_from(1).expect("should build atype"),
+                None,
+                Some(ProviderId::new("example-provider")),
+                Expiry::At(UnixSeconds::new(until)),
+            );
+            entry.ids.insert(
+                "ids.example.com".to_owned(),
+                KvPartnerId::from_eids(
+                    vec![KvEid::new(EidFields::default(), vec![uid])],
+                    UnixSeconds::new(1000),
+                )
+                .expect("should build record"),
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_retry_keeps_a_fresher_uid_stored_while_the_lookup_was_in_flight() {
+        // Arrange: the row is read before a competing request refreshes the
+        // source, so the first plan loses its CAS and the retry re-plans.
+        let store = racing(1, refresh_write(current_timestamp() + 10_000));
+        let graph = seeded_graph(&store).await;
+
+        // Act
+        let (outcome, conflicts) = write_lookups(
+            &graph,
+            AfterResponseWrite::for_test(),
+            &registry(),
+            EC_ID,
+            &expiring_found("stale", current_timestamp() + 60),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(conflicts, 1, "should lose the first CAS to the refresh");
+        assert_eq!(
+            outcome,
+            AfterResponseOutcome::Unchanged,
+            "should find nothing to write once the retry sees the fresher UID"
+        );
+        assert_eq!(
+            stored_uid(&graph, "ids.example.com").await.as_deref(),
+            Some("fresh"),
+            "should keep the token the competing request stored"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn writes_against_the_row_as_read_just_before_the_write() {
         // Arrange

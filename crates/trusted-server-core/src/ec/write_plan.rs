@@ -12,6 +12,7 @@ use std::collections::btree_map;
 
 use super::EcKvSnapshot;
 use super::coordinator::results::{LookupResults, LookupStatus, OptOutMemory, SkipReason};
+use super::coordinator::stored_outlives_incoming;
 use super::eid_types::{SourceDomain, UnixSeconds};
 use super::kv::PartnerIdUpdate;
 use super::kv_types::{KvEntry, KvPartnerId, MAX_ENTRY_BYTES};
@@ -283,7 +284,18 @@ fn apply_lookups(
         if lookup.opt_out == OptOutMemory::Forget {
             entry.forget_opt_out(&lookup.provider);
         }
+        let keeps_fresher = lookups.keeps_fresher_stored_uids(&lookup.provider);
         for (source, eids) in &lookup.entries {
+            // A request that ran since dispatch may have stored a UID that
+            // outlives the result's, so the row being written decides, not
+            // the one dispatch read.
+            if keeps_fresher && stored_outlives_incoming(Some(entry), source, eids, now) {
+                log::debug!(
+                    "EC write planner: keeping the fresher stored UID of '{source}' over the result of provider '{}'",
+                    lookup.provider
+                );
+                continue;
+            }
             if let Some(record) = KvPartnerId::from_eids(eids.clone(), now) {
                 entry.ids.insert(source.as_str().to_owned(), record);
                 written.push(source.clone());
@@ -1398,6 +1410,83 @@ mod tests {
                 .map(|record| record.uid.as_str()),
             Some("browser-1"),
             "should store the browser UID in place of the expired record"
+        );
+    }
+
+    /// A single-UID provider record for `ids.example.com` that expires at
+    /// `until`.
+    fn expiring_eids(id: &str, until: u64) -> Vec<KvEid> {
+        let uid = KvUid::new(
+            UidValue::try_from(id).expect("should build uid"),
+            AgentType::try_from(1).expect("should build atype"),
+            None,
+            Some(ProviderId::new("example-provider")),
+            Expiry::At(UnixSeconds::new(until)),
+        );
+        vec![KvEid::new(EidFields::default(), vec![uid])]
+    }
+
+    fn row_holding(id: &str, until: u64) -> KvEntry {
+        let mut entry = live_entry();
+        entry.ids.insert(
+            "ids.example.com".to_owned(),
+            KvPartnerId::from_eids(expiring_eids(id, until), UnixSeconds::new(1000))
+                .expect("should build record"),
+        );
+        entry
+    }
+
+    /// A found result for `ids.example.com` whose UID expires at `until`,
+    /// from a provider that keeps fresher stored UIDs when `keeps_fresher`.
+    fn expiring_lookup(id: &str, until: u64, keeps_fresher: bool) -> LookupResults {
+        let found = found("ids.example.com", &[id]);
+        let mut lookup = found.iter().next().expect("should hold a lookup").clone();
+        lookup.entries = vec![(
+            SourceDomain::try_from("ids.example.com").expect("should build source"),
+            expiring_eids(id, until),
+        )];
+        let mut lookups = LookupResults::new(EC_ID, vec![lookup]);
+        if keeps_fresher {
+            lookups.set_keeps_fresher_stored_uids(
+                std::iter::once(ProviderId::new("example-provider")).collect(),
+            );
+        }
+        lookups
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_result_never_replaces_a_fresher_uid_the_row_holds_at_the_write() {
+        // Arrange: the row already holds a token that outlives the result's,
+        // as when a newer request refreshed it while the lookup was in flight.
+        let registry = registry(&["ids.example.com"]);
+        let snapshot = present(&row_holding("fresh", 9000)).await;
+        let stale = expiring_lookup("stale", 5000, true);
+        let newer = expiring_lookup("newer", 12_000, true);
+        let unguarded = expiring_lookup("stale", 5000, false);
+
+        // Act
+        let kept = plan_write(&input(&snapshot, None, &[], &stale, &registry));
+        let replaced = plan_write(&input(&snapshot, None, &[], &newer, &registry));
+        let overwritten = plan_write(&input(&snapshot, None, &[], &unguarded, &registry));
+
+        // Assert
+        assert!(
+            kept.is_none(),
+            "should write nothing when the row's UID outlives the result's"
+        );
+        let Some(RowChange::Update { entry, .. }) = replaced else {
+            panic!("should update the row with a fresher result");
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "newer",
+            "should store a result that outlives the row's UID"
+        );
+        let Some(RowChange::Update { entry, .. }) = overwritten else {
+            panic!("should update the row for a provider with no freshness rule");
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "stale",
+            "should leave providers without the rule as they were"
         );
     }
 

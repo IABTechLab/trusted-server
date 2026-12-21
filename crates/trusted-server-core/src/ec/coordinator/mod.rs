@@ -1065,7 +1065,7 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                     // roll the refreshed UID back.
                     if registered.provider.keeps_fresher_stored_uids() {
                         found.entries.retain(|(source, eids)| {
-                            !stored_outlives_cookie(entry, source, eids, lookup.now)
+                            !stored_outlives_incoming(entry, source, eids, lookup.now)
                         });
                         recount_found(&mut found);
                     }
@@ -1388,6 +1388,13 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
             .dispatched_with_opt_outs(opt_outs)
             .dispatched_for_revival(revival);
         results.set_known_uids(known_uids);
+        results.set_keeps_fresher_stored_uids(
+            self.providers
+                .iter()
+                .filter(|registered| registered.provider.keeps_fresher_stored_uids())
+                .map(|registered| registered.id.clone())
+                .collect(),
+        );
         results
     }
 }
@@ -1570,9 +1577,10 @@ fn recount_found(lookup: &mut ProviderLookup) {
 }
 
 /// Whether the row holds a live UID for `source` whose absolute expiry is
-/// later than that of every UID in `eids`, so the cookie is older than the
-/// stored record.
-fn stored_outlives_cookie(
+/// later than that of every UID in `eids`, so the cookie or lookup result is
+/// older than the stored record. A stored UID that never expires sets no
+/// expiry to compare, so it does not protect itself.
+pub(super) fn stored_outlives_incoming(
     entry: Option<&KvEntry>,
     source: &SourceDomain,
     eids: &[KvEid],
