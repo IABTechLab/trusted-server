@@ -415,15 +415,9 @@ else
   bad "second response body is empty"
 fi
 
-# Content assertions must never run against compressed bytes. `inline` responses stay
-# gzipped end to end — only the shared path decodes, because its seam split is textual —
-# and `grep` over a gzip stream matches nothing, which reads as a pass for every
-# "must not contain" check and as a silent failure for every "must contain" one.
-# Decode a copy and assert against that, in both modes.
-SERVED="$WORK/r2.served.html"
-if ! gzip -dc "$WORK/r2.html" > "$SERVED" 2>/dev/null; then
-  cp "$WORK/r2.html" "$SERVED"
-fi
+# Viceroy exposes the guest's identity bytes, before Fastly delivery compression.
+# Don't transparently decompress them: a guest still emitting gzip is a regression.
+SERVED="$WORK/r2.html"
 AFTER=$(origin_gets)
 FETCHES=$((AFTER - BEFORE))
 
@@ -454,18 +448,6 @@ template_cache_state() {
 
 assembly_state() {
   awk 'tolower($1) == "x-ts-assembly:" { gsub(/\r/, "", $2); print $2 }' "$1" | tail -1
-}
-
-# Shared by the ESI assertions below.
-check_hit_is_private() {
-  local hdrs
-  hdrs=$(curl -sS --max-time "$REQUEST_TIMEOUT_SECONDS" -D- -o /dev/null \
-    -H "Host: ts.example.com" \
-    -H "Accept-Encoding: gzip" \
-    -H "sec-fetch-dest: document" -H "sec-fetch-mode: navigate" \
-    "http://127.0.0.1:$TS_PORT/article")
-  check "cache hit is not shared-cacheable" \
-    "$(echo "$hdrs" | grep -ci 'cache-control: no-store, private' || true)" "1"
 }
 
 check_post_reaches_origin() {
@@ -527,11 +509,30 @@ else
     bad "the generated GPT module cannot be found"
   else
     cat > "$WORK/verify-seam.mjs" <<'NODEEOF'
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
 
 const [documentPath, gptPath] = process.argv.slice(2);
-const html = fs.readFileSync(documentPath, "utf8");
+const headers = new Headers();
+for (const line of fs.readFileSync(documentPath + ".headers", "latin1").split(/\r?\n/)) {
+  const colon = line.indexOf(":");
+  if (colon > 0) headers.append(line.slice(0, colon), line.slice(colon + 1));
+}
+const bytes = fs.readFileSync(documentPath);
+assert.equal(headers.get("x-compress-hint"), "on");
+assert.equal(headers.get("content-encoding"), null);
+// A host can supply a fresh length for the buffered miss, never the origin gzip length.
+if (headers.has("content-length")) {
+  assert.equal(headers.get("content-length"), String(bytes.length));
+}
+const vary = headers.get("vary")?.toLowerCase().split(",").map(name => name.trim());
+assert.ok(vary?.includes("accept-encoding") || vary?.includes("*"), "missing encoding variation");
+assert.equal(headers.get("cache-control"), "no-store, private");
+
+const html = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+assert.ok(html.includes("<h1>Stub article</h1>"), "missing article");
+assert.ok(!html.includes("<!--ts-ad-seam-->"), "unresolved assembly seam");
 const gpt = fs.readFileSync(gptPath, "utf8");
 const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/gi)].map((match) => match[1]);
 const seam = scripts.find((script) => script.includes('var b=JSON.parse("'));
@@ -618,16 +619,16 @@ if (defined.length !== 1 || defined[0].divId !== "ts-slot-header") {
 }
 console.log(`slots=${slots.length} bids=${Object.keys(bids).length} defined=${defined.length}`);
 NODEEOF
-    GPT_RESULT=$(node "$WORK/verify-seam.mjs" "$SERVED" "$GPT_BUNDLE" 2>&1) || {
-      bad "the served seam failed the real GPT module contract: $GPT_RESULT"
-      GPT_RESULT=""
-    }
-    [ -z "$GPT_RESULT" ] || check \
-      "the real scheduler defines the populated GPT slot" "$GPT_RESULT" \
-      "slots=1 bids=1 defined=1"
+    for document in "$WORK/r1.html" "$WORK/r2.html"; do
+      GPT_RESULT=$(node "$WORK/verify-seam.mjs" "$document" "$GPT_BUNDLE" 2>&1) || {
+        bad "$(template_cache_state "$document.headers") failed delivery or GPT checks: $GPT_RESULT"
+        continue
+      }
+      check "$(template_cache_state "$document.headers") hands off private identity HTML with a working GPT slot" \
+        "$GPT_RESULT" "slots=1 bids=1 defined=1"
+    done
   fi
 
-  check_hit_is_private
   check_post_reaches_origin
 fi
 

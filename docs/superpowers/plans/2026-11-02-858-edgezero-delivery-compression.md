@@ -27,6 +27,7 @@ cargo test --locked -p trusted-server-core --lib -- \
   one_identity_template esi_reader_encoding
 cargo test-fastly
 cargo test-fastly-reuse
+BID_DELAY=3 ./scripts/template-cache-local-test.sh esi
 ./scripts/async-html-finalization-local-test.sh axum --auction
 ./scripts/async-html-finalization-local-test.sh fastly --release --auction
 ```
@@ -38,7 +39,7 @@ includes the required stores and managed Fastly egress. The earlier draft pin
 did not. All eight workspace declarations and ten lock sources must move
 together. Do not restore the old custom sender.
 
-Before merge, verify a merged release contains the checked identity contract
+**Pending merge requirement:** verify a merged release contains the checked identity contract
 and managed egress behavior. Replace the test revision with that release and
 rerun the consumer gates, including adapter parity, reusable sandboxes, the
 local runtime cases and repository CI.
@@ -49,7 +50,11 @@ After separate staging approval, compare baseline and candidate at matching
 origin and service settings. Record revision, service version, page, request
 preferences and confirmed inline/miss/hit state. For each, record guest vCPU,
 TTFB, origin and browser transfer bytes, wire encoding, decoded HTML equivalence
-and privacy. Test progressive delivery, shielding/service chaining and actual
+and privacy. On metered services, compare billed delivery volume and cost
+against Compute savings for each path. Dynamic compression is billed on the
+pre-compression size, not browser transfer bytes.
+
+Test progressive delivery, shielding/service chaining and actual
 reader negotiation (absent, identity-only, gzip, Brotli, deflate, identity
 refused and unacceptable preferences). A local hint is not a wire result.
 

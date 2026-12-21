@@ -3504,10 +3504,19 @@ This is automatic for successful, body-bearing documents, including assembled
 template hits. It does not change the `Accept-Encoding` sent to the origin, the
 reader-neutral template, or the response's privacy policy. No setting is needed.
 
+On services with metered delivery charges, [Fastly bills dynamically compressed responses](https://www.fastly.com/documentation/guides/concepts/compression/)
+by their size before compression. Compare delivery charges with Compute vCPU
+savings, not just the bytes transferred to the browser.
+
 When reader negotiation selects deflate or fails, Trusted Server keeps its
 existing encoding behavior. Other adapters and requests that skip the ad stack
-also keep that behavior. Unsupported or stacked origin codings pass through
-without rewriting or template storage.
+also keep that behavior.
+
+On all adapters, an absent origin `Content-Encoding` means identity. An empty
+field now bypasses rewriting instead of being treated as absent. Repeated
+fields, stacked or unsupported codings, and malformed values such as `gzip,`
+also pass through without script injection or template storage. For unencoded
+HTML, omit the field rather than sending an empty value.
 
 #### Publisher document cache policy
 

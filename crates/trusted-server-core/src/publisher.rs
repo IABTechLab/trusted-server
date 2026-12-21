@@ -5820,8 +5820,14 @@ pub async fn handle_publisher_request(
                     content_type,
                     status,
                 );
-            } else if matches!(content_encoding, ContentEncoding::Passthrough(_)) {
-                log::warn!("Unsupported Content-Encoding; returning response unmodified");
+            } else if let ContentEncoding::Passthrough(reason) = content_encoding {
+                let reason = match reason {
+                    PassthroughReason::Malformed => "malformed",
+                    PassthroughReason::Stacked => "stacked",
+                    PassthroughReason::Unsupported(_) => "unsupported",
+                    _ => "unrecognized",
+                };
+                log::warn!("Returning response unmodified: {reason} Content-Encoding");
             } else {
                 log::debug!(
                     "Skipping response processing - Content-Type: '{}', status: {}",
@@ -14186,10 +14192,7 @@ mod tests {
             request
         }
 
-        mod delivery_compression_tests {
-            use super::*;
-            include!("publisher/delivery_compression_tests.rs");
-        }
+        mod delivery_compression_tests;
 
         /// The `Cookie` fields the origin receives for a request carrying
         /// `ts-eids` beside other first-party cookies.
@@ -14313,6 +14316,7 @@ mod tests {
                 (&["identity", "gzip"], &gzip),
                 (&["gzip", "br"], &brotli_encode(&gzip)),
                 (&["gzip,"], &gzip),
+                (&[""], b"<html><head></head><body>article</body></html>"),
                 (&[""], &gzip),
                 (&["\u{80}"], &gzip),
                 (&["zstd"], b"opaque-zstd-wire-bytes"),

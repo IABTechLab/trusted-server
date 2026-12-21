@@ -1,3 +1,5 @@
+use super::*;
+
 const ARTICLE: &[u8] = b"<html><head></head><body>Example article</body></html>";
 
 fn reader(encoding: &str) -> Request<EdgeBody> {
