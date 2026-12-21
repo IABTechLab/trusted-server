@@ -93,8 +93,9 @@ The new emitter uses a versioned datasource rather than evolving
    decision.
 
 Rollback disables access emission before restoring an older binary. Re-push a
-compatible config with no non-default `[observability]` table; for access-only
-telemetry also set `tinybird.enabled = false`, since older binaries interpret it
+compatible config without `[observability]` or `tinybird.auction_enabled`,
+including their overrides. For access-only telemetry also set
+`tinybird.enabled = false`, since older binaries interpret it
 as auction enablement. Keep both datasets and tokens intact during rollback.
 Do not redeploy an older `tinybird/` project that omits `access_logs_v2`;
 its deployment may propose removing the new datasource. Inspect the dry-run

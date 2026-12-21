@@ -2916,7 +2916,8 @@ pub struct TinybirdSettings {
     /// `enabled` on for other Tinybird telemetry (e.g. `access_enabled`).
     /// The default `true` is omitted from serialized config; `false` is an
     /// explicit opt-out for binaries that support this field. Older binaries
-    /// may ignore that opt-out and resume auction telemetry on rollback.
+    /// reject the key, so remove it before rollback and disable the master
+    /// switch on access-only deployments.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub auction_enabled: bool,
     /// Regional Tinybird API host, without scheme or path.
@@ -7336,6 +7337,46 @@ mod tests {
         assert!(
             toml.contains("auction_enabled = false"),
             "should serialize the operator's explicit disable"
+        );
+    }
+
+    #[test]
+    fn access_only_rollback_removes_both_unknown_fields_from_pushed_json() {
+        let mut settings = create_test_settings();
+        settings.tinybird.enabled = true;
+        settings.tinybird.access_enabled = true;
+        settings.tinybird.auction_enabled = false;
+        settings.observability.server_timing_enabled = true;
+        let active = serde_json::to_value(&settings).expect("should serialize access-only config");
+        assert_eq!(
+            active["tinybird"]["auction_enabled"], false,
+            "should retain explicit opt-out"
+        );
+        assert!(
+            active.get("observability").is_some(),
+            "should retain enabled observability"
+        );
+
+        settings.observability = ObservabilitySettings::default();
+        settings.tinybird.auction_enabled = TinybirdSettings::default().auction_enabled;
+        settings.tinybird.access_enabled = false;
+        settings.tinybird.enabled = false;
+        let compatible = serde_json::to_value(&settings).expect("should serialize rollback config");
+        assert!(
+            compatible.get("observability").is_none(),
+            "should omit unknown table"
+        );
+        assert!(
+            compatible["tinybird"].get("auction_enabled").is_none(),
+            "should omit unknown key"
+        );
+        assert_eq!(
+            compatible["tinybird"]["access_enabled"], false,
+            "should disable access"
+        );
+        assert_eq!(
+            compatible["tinybird"]["enabled"], false,
+            "should keep auction disabled"
         );
     }
 

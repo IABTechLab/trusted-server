@@ -4074,12 +4074,10 @@ collection-time and delivery-result contracts, and privacy.
 ### Deploy and rollback ordering
 
 ::: warning Push a compatibility config before rolling back
-The compatibility boundary is uneven. The top-level `Settings` schema uses
-`deny_unknown_fields`, so an older binary rejects a config carrying the
-`[observability]` table. The nested `[tinybird]` table does not: an older
-binary accepts unknown keys there, rejects `access_enabled = true` through
-validation, ignores `auction_enabled` entirely, and reads `enabled = true`
-as "auction telemetry on".
+Older binaries reject unknown fields in both the top-level `Settings` schema
+and the nested `[tinybird]` table. They reject the `[observability]` table and
+the `tinybird.auction_enabled` key, even when the Tinybird master switch is off.
+They recognize `access_enabled` but reject `true` during validation.
 
 **Deploying**: create the versioned `access_logs_v2` datasource and its scoped
 `ts_access_v2_ingest` APPEND token before deploying the emitting binary. Preserve
@@ -4093,10 +4091,12 @@ Follow the workspace cutover in
 [`tinybird/README.md`](https://github.com/IABTechLab/trusted-server/blob/main/tinybird/README.md).
 
 **Rolling back**: push a compatibility config first, then roll the binary
-back. The compatibility config removes the `[observability]` table, sets
-`access_enabled = false`, and, for a deployment that only used the access
-sink, sets `enabled = false` as well. Otherwise the older binary tries to enable
-auction telemetry, or fails startup if no auction token is present. Keep both
+back. Remove the `[observability]` table and `tinybird.auction_enabled`,
+including any environment overrides. Set `tinybird.access_enabled = false`.
+For access-only deployments also set `tinybird.enabled = false` in the same
+config: without the opt-out, the master switch enables auction telemetry and
+startup requires an auction token. Verify the pushed config omits both unknown
+fields before activating the old binary. Keep both
 Tinybird datasources during rollback. Do not redeploy an older Tinybird project
 that omits `access_logs_v2`; inspect the deployment dry-run for proposed removals.
 :::
