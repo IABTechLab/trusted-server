@@ -38,7 +38,7 @@ Spec:
 - [ ] JS format: `cd crates/trusted-server-js/lib && npm run format`
 - [ ] Docs format: `cd docs && npm run format`
 - [ ] WASM build: `cargo build --package trusted-server-adapter-fastly --release --target wasm32-wasip1`
-- [ ] Manual testing via `fastly compute serve`
+- [ ] Manual testing via `fastly compute serve -C crates/trusted-server-adapter-fastly`
 - [ ] Other: <!-- describe -->
 
 ## Checklist

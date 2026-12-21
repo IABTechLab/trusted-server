@@ -361,139 +361,107 @@ mod tests {
     }
 
     #[test]
-    fn absent_counters_report_unverified_not_negative() {
-        let observations = vec![observation(None, None, None), observation(None, None, None)];
+    fn reuse_requires_complete_consistent_attribution() {
+        let absent = || observation(None, None, None);
+        let seen = |id, ordinal| observation(Some(id), Some(ordinal), Some(1));
+        for (case, observations, ending, state, details, excluded) in [
+            (
+                "no counters",
+                vec![absent(), absent()],
+                Ending::Completed,
+                "unverified",
+                &["no counters"][..],
+                // Counters are feature-independent, so the hint must not name the feature.
+                &["reusable-sandbox"][..],
+            ),
+            (
+                "unavailable instance",
+                vec![seen(INSTANCE_UNAVAILABLE, 1), seen(INSTANCE_UNAVAILABLE, 2)],
+                Ending::Completed,
+                "unverified",
+                &["runtime reported no instance identity"],
+                &[],
+            ),
+            (
+                "repeated ordinal",
+                vec![seen("a", 1), seen("a", 1)],
+                Ending::Completed,
+                "unverified",
+                &["repeated or decreasing"],
+                &[],
+            ),
+            (
+                "decreasing ordinal",
+                vec![seen("a", 3), seen("a", 2)],
+                Ending::Completed,
+                "unverified",
+                &["repeated or decreasing"],
+                &[],
+            ),
+            (
+                "incomplete attribution",
+                vec![seen("a", 1), absent()],
+                Ending::Completed,
+                "unverified",
+                &["incomplete attribution"],
+                &[],
+            ),
+            (
+                "transport error",
+                vec![seen("a", 1), seen("a", 2)],
+                Ending::TransportError("reset".to_owned()),
+                "unverified",
+                &["transport error: reset"],
+                &[],
+            ),
+            (
+                "distinct instances",
+                vec![seen("a", 1), seen("b", 1)],
+                Ending::Completed,
+                "not observed",
+                &["distinct instances: 2"],
+                &[],
+            ),
+            (
+                "increasing ordinal",
+                vec![seen("a", 1), seen("a", 2), seen("a", 3)],
+                Ending::Completed,
+                "observed",
+                &["max requests per instance: 3", "max builds per instance: 1"],
+                &[],
+            ),
+            (
+                "empty run",
+                vec![],
+                Ending::Completed,
+                "unverified",
+                &["no responses"],
+                &[],
+            ),
+        ] {
+            let output = report(&observations, &ending);
+            let verdict_line = output
+                .lines()
+                .find_map(|line| line.strip_prefix("reuse: "))
+                .expect("should report the reuse outcome");
+            let (actual, _) = verdict_line
+                .split_once(" (")
+                .expect("should include an explanation");
 
-        let verdict = verdict(&observations, &Ending::Completed);
-
-        assert!(
-            verdict.contains("unverified"),
-            "missing counters are not evidence that reuse failed"
-        );
-        assert!(
-            !verdict.contains("reusable-sandbox"),
-            "counters are feature-independent, so the hint must not name the feature: {verdict}"
-        );
-    }
-
-    #[test]
-    fn an_unavailable_instance_id_reports_unverified() {
-        let observations = vec![
-            observation(Some(INSTANCE_UNAVAILABLE), Some(1), Some(1)),
-            observation(Some(INSTANCE_UNAVAILABLE), Some(2), Some(1)),
-        ];
-
-        assert!(
-            verdict(&observations, &Ending::Completed).contains("unverified"),
-            "a runtime with no identity cannot establish reuse"
-        );
-    }
-
-    #[test]
-    fn repeated_ordinals_on_one_instance_are_not_reuse() {
-        // Unreliable attribution: one id reporting ordinal 1 twice. A bare
-        // repeat count would call this reuse.
-        let observations = vec![
-            observation(Some("a"), Some(1), Some(1)),
-            observation(Some("a"), Some(1), Some(1)),
-        ];
-
-        let verdict = verdict(&observations, &Ending::Completed);
-
-        assert!(
-            verdict.contains("unverified"),
-            "duplicate ordinals must not read as reuse, got: {verdict}"
-        );
-        assert!(
-            verdict.contains("repeated or decreasing"),
-            "should name the anomaly, got: {verdict}"
-        );
-    }
-
-    #[test]
-    fn decreasing_ordinals_are_not_reuse() {
-        let observations = vec![
-            observation(Some("a"), Some(3), Some(1)),
-            observation(Some("a"), Some(2), Some(1)),
-        ];
-
-        assert!(
-            verdict(&observations, &Ending::Completed).contains("unverified"),
-            "ordinals going backwards mean the identity is untrustworthy"
-        );
-    }
-
-    #[test]
-    fn incomplete_attribution_reports_unverified() {
-        let observations = vec![
-            observation(Some("a"), Some(1), Some(1)),
-            observation(None, None, None),
-        ];
-
-        let verdict = verdict(&observations, &Ending::Completed);
-
-        assert!(
-            verdict.contains("incomplete attribution"),
-            "a response that cannot be placed in a sandbox blocks a verdict, got: {verdict}"
-        );
-    }
-
-    #[test]
-    fn a_transport_error_invalidates_the_run() {
-        let observations = vec![
-            observation(Some("a"), Some(1), Some(1)),
-            observation(Some("a"), Some(2), Some(1)),
-        ];
-
-        let verdict = verdict(&observations, &Ending::TransportError("reset".to_owned()));
-
-        assert!(
-            verdict.contains("unverified"),
-            "a transport error makes the run unreliable, got: {verdict}"
-        );
-    }
-
-    #[test]
-    fn distinct_instances_report_reuse_not_observed() {
-        let observations = vec![
-            observation(Some("a"), Some(1), Some(1)),
-            observation(Some("b"), Some(1), Some(1)),
-        ];
-
-        let verdict = verdict(&observations, &Ending::Completed);
-
-        assert!(
-            verdict.contains("not observed"),
-            "one request per instance is arm A, got: {verdict}"
-        );
-        assert!(
-            verdict.contains("distinct instances: 2"),
-            "should report the instance count, got: {verdict}"
-        );
-    }
-
-    #[test]
-    fn increasing_ordinals_on_one_instance_report_reuse() {
-        let observations = vec![
-            observation(Some("a"), Some(1), Some(1)),
-            observation(Some("a"), Some(2), Some(1)),
-            observation(Some("a"), Some(3), Some(1)),
-        ];
-
-        let verdict = verdict(&observations, &Ending::Completed);
-
-        assert!(
-            verdict.contains("reuse: observed"),
-            "three increasing ordinals on one instance is reuse, got: {verdict}"
-        );
-        assert!(
-            verdict.contains("max requests per instance: 3"),
-            "should report the depth reached, got: {verdict}"
-        );
-        assert!(
-            verdict.contains("max builds per instance: 1"),
-            "one build across three requests is the arm-C signal, got: {verdict}"
-        );
+            assert_eq!(actual, state, "{case}: should report the correct verdict");
+            for fragment in details {
+                assert!(
+                    output.contains(fragment),
+                    "{case}: should include {fragment:?}, got {output}"
+                );
+            }
+            for fragment in excluded {
+                assert!(
+                    !output.contains(fragment),
+                    "{case}: should not include {fragment:?}, got {output}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -544,13 +512,5 @@ mod tests {
                 "should explain why `{path}` cannot measure reuse, got: {error}"
             );
         }
-    }
-
-    #[test]
-    fn an_empty_run_is_unverified() {
-        assert!(
-            report(&[], &Ending::Completed).contains("unverified"),
-            "no responses cannot establish anything"
-        );
     }
 }

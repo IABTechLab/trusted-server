@@ -20,6 +20,7 @@ fn make_config() -> HtmlProcessorConfig {
         max_buffered_body_bytes: 16 * 1024 * 1024,
         gpt_diagnostics: None,
         trace_bootstrap: None,
+        gpc_honored: false,
         // The benchmark measures URL rewriting, not ad injection, and
         // `ad_slots_script` is `None` here — matching the previous behaviour,
         // which inferred no body-close work from that.

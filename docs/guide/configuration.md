@@ -209,11 +209,11 @@ prevent startup and cause the service to return its startup-error response.
 
 ## Configuration Files
 
-| File                  | Purpose                         |
-| --------------------- | ------------------------------- |
-| `trusted-server.toml` | Main application configuration  |
-| `fastly.toml`         | Fastly Compute service settings |
-| `.env.dev`            | Local development overrides     |
+| File                                               | Purpose                         |
+| -------------------------------------------------- | ------------------------------- |
+| `trusted-server.toml`                              | Main application configuration  |
+| `crates/trusted-server-adapter-fastly/fastly.toml` | Fastly Compute service settings |
+| `.env.dev`                                         | Local development overrides     |
 
 ## Key Sections
 
@@ -927,6 +927,7 @@ be at least 32 bytes. Keep it stable to preserve EC identifier continuity.
 | `passphrase`                        | String         | Yes      | Publisher passphrase used as HMAC key                                                 |
 | `max_age_days`                      | Integer        | No       | Positive EC cookie lifetime, 1–400 days; default 365                                  |
 | `sliding_refresh`                   | Boolean        | No       | Same-value renewal on every eligible visit; default false                             |
+| `send_to_bidders`                   | Boolean        | No       | Send an eligible EC to bidders as OpenRTB `user.id` (default `false`)                 |
 | `ec_store`                          | String or null | No       | Legacy Fastly-only logical record-store reference; cannot be combined with `storage`  |
 | `storage`                           | Table          | No       | Explicit `provider = "records"` and declared logical `store` for Fastly/Axum identity |
 | `pull_sync_concurrency`             | Integer        | No       | Maximum pull-sync lookups dispatched per navigation (0 = no limit)                    |
@@ -978,6 +979,36 @@ only for an origin that reads `ts-eids` itself.
 `source_domain` is the canonical partner key. It matches incoming OpenRTB EID `source` values and is also used as the EC KV `ids` map key.
 :::
 
+`tcf_vendor_id` is the partner's IAB Global Vendor List ID, from 1 to 65535.
+Wherever TCF applies to a reader who refuses that vendor, the partner is
+withheld: pull sync skips it, `/_ts/api/v1/identify` answers it `403` without
+the EC, batch sync rejects its mappings as `ineligible`, and its source's UIDs
+are left out of auction `user.eids`, `x-ts-eids` and the
+`__Host-ts-eids-mirror` cookie. Batch sync carries no reader consent, so it
+checks the TCF or GPP string stored with the EC row, and the applicable GPP
+sections (`__gpp_sid`) stored with a GPP string, which decide as on a request
+whether its EU TCF section applies: set when the row is created and replaced
+by the reader's current values whenever a later page load writes the row. A navigation with nothing else to write does not read the
+row just to refresh them, so they can lag a reader's latest choice until the
+next write, and a legacy row still over the size cap keeps its strings until a
+write trims it; while `[consent].check_expiration` is on, a stored TCF source
+older than `[consent].max_consent_age_days` is ignored, and a row whose every
+stored TCF source is that old counts as refused. When the row stored both a TC
+string and a GPP string with an EU TCF section, a refusal in either fresh one
+counts. Without `tcf_vendor_id`, a partner's vendor gate in batch sync,
+identify and egress is only the vendor of any identity provider that claims
+its source, enabled or disabled, or of a known provider kind whose default
+sources include it (for example vendor 91 for `criteo.com`); identify and
+egress also require the EID-persistence purposes. Pull sync checks only the
+partner's own `tcf_vendor_id`, so without it no vendor gates the pull. `ts config validate`, `push` and `diff` warn about each partner that sets none, unless such a provider
+vendor already gates its source and it does not run pull sync, or it is a
+SharedID source (`pubcid.org` or `sharedid.org`), which has no vendor. A
+source withheld wherever GDPR applies is still listed: only its stored UIDs
+are withheld, while identify and pull sync still give the partner the EC and
+batch sync still accepts its mappings. An older Trusted Server rejects a config that
+sets the field, so deploy the release that reads it before pushing such a
+config.
+
 `api_token` is optional. Set it to a key in `trusted_server_secrets` only when
 the partner calls the inbound identify or batch-sync APIs. A partner without
 `api_token` remains available for source-domain lookup, bidstream EIDs, and
@@ -999,6 +1030,7 @@ source_domain = "mocktioneer.example"
 bidstream_enabled = true
 # mirror_enabled = true  # mirror provider-written UIDs to a JS-readable cookie (default false)
 # uid_lifetime_days = 365  # keep each provider-written UID this many days (1-365)
+# tcf_vendor_id = 1234  # the partner's IAB Global Vendor List ID
 # api_token = "partner_api_token"  # only for inbound identify or batch sync
 # ts_pull_token = "partner_ts_pull_token"  # required when pull sync is enabled
 ```
@@ -1009,6 +1041,33 @@ bidstream_enabled = true
 TRUSTED_SERVER__EC__PASSPHRASE=ec_passphrase
 TRUSTED_SERVER__EC__STORAGE__STORE=trusted_server_kv
 ```
+
+### Sending the EC to bidders
+
+Publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the EC
+from OpenRTB `user.id` by default. To opt in, set `send_to_bidders = true`
+under `[ec]`. Forwarding requires current-request consent, including TCF
+Purposes 1 and 4 when applicable, and a matching live, consented EC record
+when a store is configured. Stored and browser-supplied EIDs follow their own
+consent rules.
+
+To use the environment override `TRUSTED_SERVER__EC__SEND_TO_BIDDERS`, add an
+uncommented `send_to_bidders` key to the TOML before running the typed CLI.
+
+::: warning Upgrade sequencing and rollback
+Upgrade all readers before publishing a blob with `send_to_bidders = true`.
+Before rolling back, set the option to `false` or remove it, clear any
+environment override or pass `--no-env`, and republish with the newer CLI.
+The CLI omits the key from the blob when its value is `false`. On Fastly,
+allow the updated blob to propagate before activating the older runtime.
+Axum applies the published configuration at startup, so restart or redeploy
+to load it. Remove the key from TOML before using an older CLI or runtime
+that reads that file directly.
+
+Rolling back to a runtime without this setting can resume sending eligible
+Edge Cookies to bidders. These steps make the configuration compatible with
+the older runtime; they do not preserve the new default of withholding the EC.
+:::
 
 ### Configurable EC lifetime and sliding expiration
 
@@ -1086,7 +1145,10 @@ times out or fails leaves the row unchanged.
 
 Lookups run only when consent allows EID persistence, and, when
 `tcf_vendor_id` is set and TCF applies to the request, only with TCF vendor
-consent for that vendor. They run for an EC whose row already exists, with one
+consent for that vendor. A provider whose every source has an
+`[[ec.partners]]` entry with its own `tcf_vendor_id` also makes no lookup while
+TCF refuses each of those vendors; a provider that also resolves other sources
+still runs, and egress withholds the refused partners' UIDs. They run for an EC whose row already exists, with one
 exception: on the navigation that mints an EC, the page-phase lookups of
 providers whose requests do not carry the EC ID (each provider kind declares
 this) run against the row the navigation creates, whose consent gates them, and
@@ -1103,7 +1165,8 @@ partner `403` without the EC. Removing the provider's
 entry removes that gate, so keep a provider with `enabled = false` while its
 stored UIDs may still be live. Without `tcf_vendor_id`, a provider is gated by
 the EID-persistence purposes alone, so set it for any provider that has a TCF
-vendor ID.
+vendor ID, and set the partner's own `tcf_vendor_id` on its `[[ec.partners]]`
+entry.
 
 Identity providers run through the shared application on Fastly and Axum.
 `ts config validate`, `push` and `diff` build every enabled provider and reject
@@ -1137,7 +1200,9 @@ opt-out is forgotten. A cookie that only repeats an ID the cookies or the row
 held when the opt-out was reported does not count, because a server refresh
 never rewrites the cookie; the row keeps short hashes of those IDs, not the
 IDs. A vendor that issues the same ID again after an opt-back-in is called
-again once the 30 days pass. An opt-out read from the vendor's cookies is not
+again once the 30 days pass. If the vendor's server reports an opt-out again
+after such an opt-back-in, the 30 days restart and the renewed ID counts as
+opted out. An opt-out read from the vendor's cookies is not
 remembered, because the cookies are read again on every navigation. It also
 applies to the request it arrives on: on every route, the vendor's cookies are
 read before any ID leaves the server, and the provider's sources are withheld
@@ -1145,7 +1210,9 @@ from the publisher auction, `/_ts/page-bids` and `/auction`, whether the ID
 comes from the row or from the browser, and identify answers the source's
 partner `403` without the EC. No lookup is made to do so.
 An opt-out that clears a source also records its time in the row for a day, so
-a slower lookup dispatched before it cannot restore the source.
+a slower lookup dispatched before it cannot restore the source. A slower lookup
+that saw an opt-back-in in the vendor's cookies cannot erase an opt-out the
+vendor's server reported after it was dispatched either.
 
 Some kinds keep private refresh state with a UID, such as a vendor refresh
 token, and refresh it server side once it is due, also after the UID expires
@@ -1265,7 +1332,13 @@ eligible HTML document navigation or admitted EC POST. Navigation eligibility is
 own write must have succeeded (or had nothing to change), the row must be live,
 and the EC must not have been minted on this request. A row recovered from an
 orphaned cookie gets a newly minted EC, so its lookups wait for a later request.
-Redirect statuses 301, 302, 303, 307 and 308 do not authorize follow-up writes. Non-HTML responses other than cached-document `304` also lose the navigation permit; HTML error documents retain it. Results reach the row in a conditional follow-up
+Redirect statuses 301, 302, 303, 307 and 308 do not authorize follow-up writes. Non-HTML responses other than cached-document `304` also lose the navigation permit; HTML error documents retain it. The plain-text `5xx` that Trusted Server
+generates itself, such as the `502` returned when the publisher origin is
+unreachable, is not an HTML document, so no page rendered and no after-response
+lookup is sent to a provider behind it. Page-phase lookups run beside the
+origin fetch, so they are sent before Trusted Server learns that the origin is
+unreachable. An HTML `5xx` page that the origin sends is an HTML error
+document, so after-response lookups still run behind it. Results reach the row in a conditional follow-up
 write. Providers run on Fastly and Axum; Axum registers this work with EdgeZero's
 bounded, shutdown-drained after-response API.
 
@@ -3069,6 +3142,11 @@ See [Sourcepoint](/guide/integrations/sourcepoint).
 | `shim_src`        | String  | `/static/tsjs=tsjs-unified.min.js` | Nonempty script source for the shim |
 | `rewrite_scripts` | Boolean | `false`                            | Rewrite Testlight script references |
 
+The [Testlight development proxy](/guide/integrations/testlight) uses the
+`ts-ec` cookie as upstream `user.id` whenever the integration is enabled and
+the request carries an accepted cookie. It applies independently of
+`[ec].send_to_bidders` and the built-in auction consent checks.
+
 **Example**:
 
 ```toml
@@ -3445,6 +3523,13 @@ unchanged. Those headers continue to control supporting CDNs independently of
 the browser-only policy. If a response using the generated inactive-stack
 policy later carries `Set-Cookie`, cookie privacy finalization replaces it with
 `Cache-Control: private, max-age=0` and removes the CDN-specific cache headers.
+
+A reader whose `Sec-GPC: 1` was honored is the exception, prefetches included.
+Their HTML carries that reader's decision, so it is served
+`Cache-Control: private, no-store` without origin validators or CDN-specific
+cache headers. Their `GET` document requests reach the origin without
+validators. See
+[Showing that GPC was honored](/guide/gdpr-compliance#showing-that-gpc-was-honored).
 
 ```toml
 [creative_opportunities]

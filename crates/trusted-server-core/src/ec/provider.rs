@@ -1054,16 +1054,11 @@ mod tests {
 
             assert_eq!(parsed.read(&body), expected, "should read {path}");
         }
-    }
-
-    #[test]
-    fn hashed_email_path_reads_a_top_level_array() {
         let parsed = HashedEmailPath::parse(".[1]").expect("should parse the path");
-
         assert_eq!(
             parsed.read(&json!(["a", "b"])),
             Some("b"),
-            "should index the top-level array"
+            "top-level array: should index the array itself"
         );
     }
 
@@ -1095,42 +1090,34 @@ mod tests {
     }
 
     #[test]
-    fn hashed_email_accepts_only_non_empty_bounded_values_and_hides_them() {
-        assert!(
-            HashedEmail::new("").is_none(),
-            "should reject an empty value"
-        );
-        assert!(
-            HashedEmail::new(&"a".repeat(MAX_HASHED_EMAIL_BYTES + 1)).is_none(),
-            "should reject an oversized value"
-        );
-        let value = HashedEmail::new(&"a".repeat(MAX_HASHED_EMAIL_BYTES))
-            .expect("should accept a value at the limit");
-
-        assert_eq!(
-            value.as_str().len(),
-            MAX_HASHED_EMAIL_BYTES,
-            "should keep the value"
-        );
-        assert_eq!(
-            format!("{value:?}"),
-            "HashedEmail(..)",
-            "should hide the value in Debug"
-        );
-    }
-
-    #[test]
-    fn hashed_email_refuses_a_plain_email_address() {
-        for value in ["reader@example.com", "ab cd", "abcd\n", "\tabcd"] {
-            assert!(
-                HashedEmail::new(value).is_none(),
-                "should refuse {value:?}, which is not a digest"
+    fn hashed_email_accepts_only_bounded_opaque_values_and_redacts_debug() {
+        let oversized = "a".repeat(MAX_HASHED_EMAIL_BYTES + 1);
+        let at_limit = "a".repeat(MAX_HASHED_EMAIL_BYTES);
+        for (case, input, accepted) in [
+            ("empty", "", false),
+            ("oversized", oversized.as_str(), false),
+            ("at limit", at_limit.as_str(), true),
+            ("plain email", "reader@example.com", false),
+            ("spaces", "ab cd", false),
+            ("newline", "abcd\n", false),
+            ("tab", "\tabcd", false),
+            ("opaque digest", "ab+c/=d", true),
+        ] {
+            let value = HashedEmail::new(input);
+            assert_eq!(
+                value.is_some(),
+                accepted,
+                "{case}: should accept only bounded opaque values"
             );
+            if let Some(value) = value {
+                assert_eq!(value.as_str(), input, "{case}: should preserve value");
+                assert_eq!(
+                    format!("{value:?}"),
+                    "HashedEmail(..)",
+                    "{case}: should hide value in Debug"
+                );
+            }
         }
-        assert!(
-            HashedEmail::new("ab+c/=d").is_some(),
-            "should keep accepting an opaque digest"
-        );
     }
 
     struct Fixed(ProviderCapabilities);
@@ -1212,43 +1199,33 @@ mod tests {
         PartnerRegistry::from_config(&[partner]).expect("should build registry")
     }
 
-    fn assert_invalid(error: &Report<ProviderConfigError>) {
-        assert!(
-            matches!(error.current_context(), ProviderConfigError::Invalid),
-            "should report invalid config"
-        );
-    }
-
     #[test]
-    fn build_kind_parses_typed_settings_and_boxes_provider() {
-        let provider = build_kind::<FixedKind>(
-            &config(&json!({ "max_eids": 2 })),
-            &ProviderSecrets::default(),
-        )
-        .expect("should build");
-
-        assert_eq!(
-            provider.capabilities().sources.len(),
-            1,
-            "should claim configured source"
-        );
-        assert_eq!(
-            provider.capabilities().shape.max_eids.get(),
-            2,
-            "should apply typed settings"
-        );
-    }
-
-    #[test]
-    fn build_kind_rejects_unknown_settings() {
-        let error = build_kind::<FixedKind>(
-            &config(&json!({ "unexpected": true })),
-            &ProviderSecrets::default(),
-        )
-        .err()
-        .expect("should reject");
-
-        assert_invalid(&error);
+    fn build_kind_applies_only_known_typed_settings() {
+        for (case, settings, expected) in [
+            ("typed shape", json!({"max_eids": 2}), Some(2)),
+            ("unknown field", json!({"unexpected": true}), None),
+        ] {
+            let result = build_kind::<FixedKind>(&config(&settings), &ProviderSecrets::default());
+            match (result, expected) {
+                (Ok(provider), Some(max)) => {
+                    assert_eq!(
+                        provider.capabilities().sources.len(),
+                        1,
+                        "{case}: should claim configured source"
+                    );
+                    assert_eq!(
+                        provider.capabilities().shape.max_eids.get(),
+                        max,
+                        "{case}: should apply typed setting"
+                    );
+                }
+                (Err(error), None) => assert!(
+                    matches!(error.current_context(), ProviderConfigError::Invalid),
+                    "{case}: should report invalid config"
+                ),
+                _ => panic!("{case}: should return the expected outcome"),
+            }
+        }
     }
 
     #[test]
@@ -1360,62 +1337,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_enabled_configs_accepts_valid_config() {
-        validate_enabled_configs([&config(&json!({}))], &partners())
-            .expect("should accept valid config");
-    }
-
-    #[test]
-    fn validate_enabled_configs_rejects_endpoint_outside_allowlist() {
-        let mut outside = config(&json!({}));
-        outside.endpoint = Some("https://other.example.com/".to_owned());
-        let mut plain_http = config(&json!({}));
-        plain_http.endpoint = Some("http://ids.example.com/".to_owned());
-
-        for rejected in [outside, plain_http] {
-            let error = validate_enabled_configs([&rejected], &partners())
-                .expect_err("should reject endpoint");
-            assert_invalid(&error);
-        }
-    }
-
-    #[test]
-    fn validate_enabled_configs_rejects_source_without_partner() {
-        let mut unknown = config(&json!({}));
-        unknown.sources = vec!["unknown.example.com".to_owned()];
-
-        let error = validate_enabled_configs([&unknown], &partners())
-            .expect_err("should reject source without partner");
-
-        assert_invalid(&error);
-    }
-
-    #[test]
-    fn validate_enabled_configs_rejects_source_claimed_twice() {
-        let first = config(&json!({}));
-        let mut second = config(&json!({}));
-        second.id = "second-provider".to_owned();
-
-        let error = validate_enabled_configs([&first, &second], &partners())
-            .expect_err("should reject double claim");
-
-        assert_invalid(&error);
-    }
-
-    #[test]
-    fn validate_enabled_configs_rejects_a_provider_without_sources() {
-        let mut empty = config(&json!({}));
-        empty.sources = Vec::new();
-
-        let error = validate_enabled_configs([&empty], &partners())
-            .expect_err("should reject a provider that claims no sources");
-
-        assert_invalid(&error);
-    }
-
-    #[test]
-    fn validate_enabled_configs_rejects_shared_or_empty_id() {
-        let registry = PartnerRegistry::from_config(&[
+    fn validates_endpoint_identity_and_owned_sources_of_enabled_providers() {
+        let two_sources = PartnerRegistry::from_config(&[
             serde_json::from_value(json!({
                 "name": "ids", "source_domain": "ids.example.com"
             }))
@@ -1426,18 +1349,112 @@ mod tests {
             .expect("should build partner"),
         ])
         .expect("should build registry");
-        let first = config(&json!({}));
-        let mut shared = config(&json!({}));
-        shared.sources = vec!["other.example.com".to_owned()];
-        let mut empty = config(&json!({}));
-        empty.id = "  ".to_owned();
 
-        let error = validate_enabled_configs([&first, &shared], &registry)
-            .expect_err("should reject a shared provider id");
-        assert_invalid(&error);
-        let error = validate_enabled_configs([&empty], &registry)
-            .expect_err("should reject an empty provider id");
-        assert_invalid(&error);
+        let registry = partners();
+        let make = || config(&json!({}));
+        let changed = |change: fn(&mut IdentityProviderConfig)| {
+            let mut config = make();
+            change(&mut config);
+            config
+        };
+        for (case, configs, registry, accepted) in [
+            ("valid", vec![make()], &registry, true),
+            (
+                "outside allowlist",
+                vec![changed(|config| {
+                    config.endpoint = Some("https://other.example.com/".to_owned());
+                })],
+                &registry,
+                false,
+            ),
+            (
+                "plaintext endpoint",
+                vec![changed(|config| {
+                    config.endpoint = Some("http://ids.example.com/".to_owned());
+                })],
+                &registry,
+                false,
+            ),
+            (
+                "unknown source",
+                vec![changed(|config| {
+                    config.sources = vec!["unknown.example.com".to_owned()];
+                })],
+                &registry,
+                false,
+            ),
+            (
+                "duplicate source claim",
+                vec![
+                    make(),
+                    changed(|config| {
+                        config.id = "second-provider".to_owned();
+                    }),
+                ],
+                &registry,
+                false,
+            ),
+            (
+                "missing sources",
+                vec![changed(|config| {
+                    config.sources = Vec::new();
+                })],
+                &registry,
+                false,
+            ),
+            (
+                "duplicate provider ID",
+                vec![
+                    make(),
+                    changed(|config| {
+                        config.sources = vec!["other.example.com".to_owned()];
+                    }),
+                ],
+                &two_sources,
+                false,
+            ),
+            (
+                "blank provider ID",
+                vec![changed(|config| {
+                    config.id = "  ".to_owned();
+                })],
+                &two_sources,
+                false,
+            ),
+            (
+                "ignore invalid disabled provider",
+                vec![
+                    make(),
+                    changed(|config| {
+                        config.enabled = false;
+                        config.endpoint = Some("https://other.example.com/".to_owned());
+                    }),
+                ],
+                &registry,
+                true,
+            ),
+            (
+                "cookie-only without endpoint",
+                vec![changed(|config| {
+                    config.endpoint = None;
+                })],
+                &registry,
+                true,
+            ),
+        ] {
+            let result = validate_enabled_configs(&configs, registry);
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "{case}: should validate configuration"
+            );
+            if let Err(error) = result {
+                assert!(
+                    matches!(error.current_context(), ProviderConfigError::Invalid),
+                    "{case}: should report invalid config"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1462,26 +1479,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_enabled_configs_ignores_disabled_providers() {
-        let first = config(&json!({}));
-        let mut disabled = config(&json!({}));
-        disabled.enabled = false;
-        disabled.endpoint = Some("https://other.example.com/".to_owned());
-
-        validate_enabled_configs([&first, &disabled], &partners())
-            .expect("should ignore disabled provider");
-    }
-
-    #[test]
-    fn validate_enabled_configs_accepts_cookie_only_provider_without_endpoint() {
-        let mut cookie_only = config(&json!({}));
-        cookie_only.endpoint = None;
-
-        validate_enabled_configs([&cookie_only], &partners())
-            .expect("should accept a provider without endpoint");
-    }
-
-    #[test]
     fn request_cookies_finds_named_values() {
         let cookies = RequestCookies::new("a=1; vendor_id=\"v-1\" ;empty=; vendor_id=v-2");
 
@@ -1501,64 +1498,52 @@ mod tests {
     }
 
     #[test]
-    fn owned_entries_yields_only_configured_sources() {
-        let entry: KvEntry = serde_json::from_value(json!({
-            "v": 1,
-            "created": 1,
-            "consent": { "ok": true, "updated": 1 },
-            "geo": { "country": "US" },
-            "ids": {
-                "ids.example.com": { "uid": "u-1", "eids": [{ "uids": [{ "id": "u-1", "atype": 3, "owner": "example-provider" }] }] },
-                "other.example.com": { "uid": "u-2", "eids": [{ "uids": [{ "id": "u-2", "atype": 3, "owner": "example-provider" }] }] }
-            }
-        }))
-        .expect("should build entry");
-        let sources = [SourceDomain::try_from("ids.example.com").expect("should parse")];
+    fn owned_entries_requires_both_configured_source_and_matching_owner() {
+        let sources = [SourceDomain::try_from("ids.example.com").expect("should parse source")];
         let owner = ProviderId::new("example-provider");
-
-        let owned: Vec<&str> = OwnedEntries::new(Some(&entry), &sources, &owner)
-            .iter()
-            .map(|(source, _)| source)
-            .collect();
-
-        assert_eq!(
-            owned,
-            ["ids.example.com"],
-            "should yield owned sources only"
-        );
-    }
-
-    #[test]
-    fn empty_owned_entries_yields_nothing() {
-        assert_eq!(
-            OwnedEntries::empty().iter().count(),
-            0,
-            "should yield no entries"
-        );
-    }
-
-    #[test]
-    fn owned_entries_hides_entries_another_provider_wrote() {
-        let entry: KvEntry = serde_json::from_value(json!({
-            "v": 1,
-            "created": 1,
-            "consent": { "ok": true, "updated": 1 },
-            "geo": { "country": "US" },
-            "ids": {
-                "ids.example.com": { "uid": "u-1", "eids": [
-                    { "uids": [{ "id": "u-1", "atype": 3, "owner": "former-provider" }] },
-                    { "uids": [{ "id": "u-2", "atype": 3 }] }
-                ] }
-            }
-        }))
-        .expect("should build entry");
-        let sources = [SourceDomain::try_from("ids.example.com").expect("should parse")];
-        let owner = ProviderId::new("example-provider");
-
-        let count = OwnedEntries::new(Some(&entry), &sources, &owner)
-            .iter()
-            .count();
-
-        assert_eq!(count, 0, "should hide entries this provider did not write");
+        for (case, entry, expected) in [
+            (
+                "configured and other source",
+                Some(json!({
+                    "v": 1,
+                    "created": 1,
+                    "consent": { "ok": true, "updated": 1 },
+                    "geo": { "country": "US" },
+                    "ids": {
+                        "ids.example.com": { "uid": "u-1", "eids": [{ "uids": [{ "id": "u-1", "atype": 3, "owner": "example-provider" }] }] },
+                        "other.example.com": { "uid": "u-2", "eids": [{ "uids": [{ "id": "u-2", "atype": 3, "owner": "example-provider" }] }] }
+                    }
+                })),
+                &["ids.example.com"][..],
+            ),
+            (
+                "former owner and unattributed ID",
+                Some(json!({
+                    "v": 1,
+                    "created": 1,
+                    "consent": { "ok": true, "updated": 1 },
+                    "geo": { "country": "US" },
+                    "ids": {
+                        "ids.example.com": { "uid": "u-1", "eids": [
+                            { "uids": [{ "id": "u-1", "atype": 3, "owner": "former-provider" }] },
+                            { "uids": [{ "id": "u-2", "atype": 3 }] }
+                        ] }
+                    }
+                })),
+                &[],
+            ),
+            ("no entries", None, &[]),
+        ] {
+            let entry = entry
+                .map(|entry| serde_json::from_value::<KvEntry>(entry).expect("should build entry"));
+            let owned = entry.as_ref().map_or_else(OwnedEntries::empty, |entry| {
+                OwnedEntries::new(Some(entry), &sources, &owner)
+            });
+            let actual: Vec<_> = owned.iter().map(|(source, _)| source).collect();
+            assert_eq!(
+                actual, expected,
+                "{case}: should yield only owned, configured sources"
+            );
+        }
     }
 }

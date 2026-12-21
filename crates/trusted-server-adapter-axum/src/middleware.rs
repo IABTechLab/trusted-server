@@ -217,7 +217,6 @@ mod tests {
     use edgezero_core::http::{Method, request_builder, response_builder};
     use edgezero_core::middleware::Next;
     use edgezero_core::params::PathParams;
-    use futures::executor::block_on;
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::settings::TrustedClientIpConfig;
     use trusted_server_core::test_support::logging::LogCapture;
@@ -289,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn sets_geo_unavailable_header() {
+    fn sets_unavailable_geo_and_git_version_headers() {
         let settings = settings_with_response_headers(vec![]);
         let mut response = empty_response();
 
@@ -303,12 +302,25 @@ mod tests {
             Some("false"),
             "should set X-Geo-Info-Available: false"
         );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-ts-version")
+                .and_then(|v| v.to_str().ok()),
+            Some(
+                trusted_server_core::constants::TS_GIT_VERSION
+                    .expect("should compile a git version into the test build")
+            ),
+            "should report the compiled-in git version as x-ts-version"
+        );
     }
 
     #[test]
     fn operator_response_headers_override_geo_header() {
-        let settings =
-            settings_with_response_headers(vec![("X-Geo-Info-Available", "operator-override")]);
+        let settings = settings_with_response_headers(vec![
+            ("X-Geo-Info-Available", "operator-override"),
+            ("X-Custom-Header", "custom-value"),
+        ]);
         let mut response = empty_response();
 
         apply_finalize_headers(&settings, None, &mut response);
@@ -321,15 +333,6 @@ mod tests {
             Some("operator-override"),
             "should override the managed geo header with the operator-configured value"
         );
-    }
-
-    #[test]
-    fn applies_custom_operator_headers() {
-        let settings = settings_with_response_headers(vec![("X-Custom-Header", "custom-value")]);
-        let mut response = empty_response();
-
-        apply_finalize_headers(&settings, None, &mut response);
-
         assert_eq!(
             response
                 .headers()
@@ -413,8 +416,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sanitize_middleware_strips_configured_trust_headers_before_routing() {
+    #[tokio::test]
+    async fn sanitize_middleware_strips_configured_trust_headers_before_routing() {
         let mut settings = settings_with_response_headers(vec![]);
         settings.trusted_client_ip = Some(TrustedClientIpConfig {
             ip_header: "x-reader-ip".to_owned(),
@@ -435,7 +438,9 @@ mod tests {
             }
         });
 
-        block_on(middleware.handle(empty_ctx(), Next::new(&[], &*handler)))
+        middleware
+            .handle(empty_ctx(), Next::new(&[], &*handler))
+            .await
             .expect("should run middleware");
 
         assert_eq!(
@@ -445,8 +450,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn auth_handle_logs_a_configuration_error_once() {
+    #[tokio::test]
+    async fn auth_handle_logs_a_configuration_error_once() {
         let mut settings = settings_with_response_headers(vec![]);
         settings.handlers.clear();
         let middleware = AuthMiddleware::new(Arc::new(settings));
@@ -462,7 +467,9 @@ mod tests {
         let ctx = RequestContext::new(request, PathParams::new(HashMap::new()));
         let capture = LogCapture::start();
 
-        let response = block_on(middleware.handle(ctx, Next::new(&[], &*handler)))
+        let response = middleware
+            .handle(ctx, Next::new(&[], &*handler))
+            .await
             .expect("should answer the configuration error");
 
         assert_eq!(
@@ -482,8 +489,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn finalize_handle_adds_version_header_to_a_handler_error() {
+    #[tokio::test]
+    async fn finalize_handle_adds_version_header_to_a_handler_error() {
         let version = trusted_server_core::constants::TS_GIT_VERSION
             .expect("should compile a git version into the test build");
         let middleware =
@@ -495,7 +502,9 @@ mod tests {
         });
         let capture = LogCapture::start();
 
-        let response = block_on(middleware.handle(empty_ctx(), Next::new(&[], &*handler)))
+        let response = middleware
+            .handle(empty_ctx(), Next::new(&[], &*handler))
+            .await
             .expect("should render the handler error as a response");
 
         assert_eq!(
@@ -519,23 +528,6 @@ mod tests {
                     && !record.message.contains("example handler failure")
             ),
             "should log the handler error once, without its message"
-        );
-    }
-
-    #[test]
-    fn emits_git_version_header() {
-        let mut response = empty_response();
-        apply_finalize_headers(&settings_with_response_headers(vec![]), None, &mut response);
-        assert_eq!(
-            response
-                .headers()
-                .get("x-ts-version")
-                .and_then(|v| v.to_str().ok()),
-            Some(
-                trusted_server_core::constants::TS_GIT_VERSION
-                    .expect("should compile a git version into the test build")
-            ),
-            "should report the compiled-in git version as x-ts-version"
         );
     }
 }
