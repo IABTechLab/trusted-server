@@ -330,9 +330,7 @@ checked the signature and it did not verify, and `2` when the check could not be
 the service was unreachable, answered with an error status, or answered
 `internal verification error`. The service gives that last answer for an unknown kid,
 a signature that is not 64 bytes of base64, or a signing store it cannot read, so the
-CLI cannot tell those apart. The service checks the key stored under the kid whether or not that kid is
-still active, so a deactivated key that was kept in storage still verifies. Use
-`ts keys list` to see which keys partners can fetch.
+CLI cannot tell those apart. Use `ts keys list` to see which keys partners can fetch.
 
 Both commands require HTTPS, with plain HTTP allowed only for loopback development
 services.
