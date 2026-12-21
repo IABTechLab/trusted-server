@@ -712,10 +712,17 @@ impl KvIdentityGraph {
     /// lookups dispatched against an earlier live row of `ec_id` are
     /// discarded at their write.
     ///
+    /// The marker adds about 30 bytes to the serialized row. It is added
+    /// before the store is read, so an `entry` that serialized within
+    /// [`MAX_ENTRY_BYTES`] without it can exceed the limit with it. That fails
+    /// even for a key that already holds a live row, which would otherwise be
+    /// a no-op. Callers must leave room for the marker.
+    ///
     /// # Errors
     ///
-    /// Returns [`TrustedServerError::KvStore`] on store error or CAS
-    /// exhaustion.
+    /// Returns [`TrustedServerError::KvStore`] on store error, CAS
+    /// exhaustion, or an `entry` that exceeds [`MAX_ENTRY_BYTES`] once the
+    /// marker is added.
     pub async fn create_or_revive(
         &self,
         ec_id: &str,
