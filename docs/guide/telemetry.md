@@ -5,6 +5,9 @@ log endpoints, directly to Tinybird, to both, or to neither (the default).
 BigQuery is a reference destination, not a requirement. Publishers provision
 and operate their own destinations.
 
+**New to BigQuery?** [Send your first auction to BigQuery](/guide/auction-bigquery)
+walks through Google IAM, Fastly setup and a staging request you can verify in SQL.
+
 ## Data path
 
 Trusted Server builds a summary row and, where applicable, provider-call and
@@ -104,54 +107,13 @@ Volume Logging if the projected average exceeds the standard allowance.
 
 ## Qualify BigQuery delivery on staging
 
-1. Use an isolated physical staging Config Store under the normal logical ID.
-   Save the rollback version and an older-compatible config with no `events`
-   or `telemetry` subsections from this feature. Push that base config and
-   stage the compatible binary with platform delivery still disabled. See the
-   [Fastly staging workflow](/guide/cli#lifecycle-commands).
-2. Create a dataset and the
-   [reference `auction_events_raw` table](https://github.com/IABTechLab/trusted-server/blob/main/bigquery/auction_events_raw.sql)
-   in BigQuery. Substitute the publisher's project and dataset in the DDL. Enable
-   the BigQuery API, grant the logging service account write access to the
-   destination, and set up
-   [Google IAM service-account impersonation for Fastly](https://www.fastly.com/documentation/guides/integrations/streaming-logs/configuring-google-iam-service-account-impersonation-for-fastly-logging/).
-   Neither the table nor the endpoint is provisioned by Trusted Server.
-3. Clone the compatible version to an editable service version if needed,
-   retaining the staging store link and compatible package. Create the
-   [Fastly BigQuery logging endpoint](https://www.fastly.com/documentation/reference/cli/service/logging/bigquery/create/)
-   on that exact numeric version. `$GOOGLE_SERVICE_ACCOUNT_ID` is the name before
-   `@` in the service-account email. `--placement none` is for Compute; do not
-   configure a VCL formatter because Trusted Server already writes JSON.
-
-   ```bash
-   fastly service logging bigquery create \
-     --service-id "$FASTLY_SERVICE_ID" --version "$EDITABLE_VERSION" \
-     --name ts_auction_events --placement none \
-     --project-id "$GOOGLE_CLOUD_PROJECT" --dataset "$BIGQUERY_DATASET" \
-     --table auction_events_raw --account-name "$GOOGLE_SERVICE_ACCOUNT_ID"
-   ```
-
-4. Stage that exact version before enabling event delivery. In the staging app
-   config, bind `warehouse` to the exact endpoint name `ts_auction_events` and
-   select `destinations = ["warehouse"]`. Enable direct Tinybird with a staging
-   datasource for comparison. Use the release's CLI directly: EdgeZero's
-   `config-push-fastly` action clears `FASTLY_SERVICE_ID`, so it cannot select
-   a service different from the release manifest. Use a separate publisher
-   `edgezero.toml` (`$PUBLISHER_MANIFEST`) with the same logical stores. Its
-   referenced `fastly.toml` must omit `service_id` or match the environment ID.
-   With the API token available, select the same physical staging store and service:
-
-   ```bash
-   FASTLY_SERVICE_ID="$STAGING_SERVICE_ID" \
-     EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__NAME="$STAGING_STORE" \
-     ts config push --adapter fastly --staging \
-       --manifest "$PUBLISHER_MANIFEST" --app-config "$STAGING_CONFIG"
-   ```
-
-   Wait for store propagation and test with a fresh sandbox. A warm
-   reusable sandbox retains its original settings, including old destinations.
-
-5. Run synthetic completed, failed, and skipped (including `consent_denied`)
+1. Follow [Send your first auction to BigQuery](/guide/auction-bigquery)
+   to stage the endpoint on an isolated store and verify one synthetic auction.
+   Keep the original version number and older-compatible configuration.
+2. Enable [direct Tinybird delivery](/guide/configuration#tinybird-configuration)
+   with a staging datasource for comparison. Keep the BigQuery selection,
+   push the updated staging config and verify a fresh sandbox loads it.
+3. Run synthetic completed, failed, and skipped (including `consent_denied`)
    auctions whose application responses commit. Read back rows from both warehouses. Group by `auction_id`
    and `event_kind`; compare counts and full row **multisets**, not sets or a
    single row per key. Normalize warehouse timestamp and UUID representations
@@ -160,11 +122,11 @@ Volume Logging if the projected average exceeds the standard allowance.
    User-Agent. Confirm that known synthetic EC and internal request IDs are
    absent from records and diagnostics. Explain deviations outside the common
    supported limits; a successful submission alone does not qualify ingestion.
-6. Disable and retarget delivery across warm and fresh sandboxes. Check that
+4. Disable and retarget delivery across warm and fresh sandboxes. Check that
    fresh requests use the new selection and let old sandboxes drain before
    retiring an endpoint. Remove the last selection. Rolling back staging only
    deactivates the staged version; it does not reactivate an older binary.
-7. On an isolated service, test production-mode rollback separately. Restore
+5. On an isolated service, test production-mode rollback separately. Restore
    the older-compatible blob in the store linked to the rollback target, wait
    for propagation, then reactivate the explicit prior version. Confirm startup
    and a successful request. Apply future downstream schema changes **before**

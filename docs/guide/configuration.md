@@ -2495,6 +2495,8 @@ See [Asset Routes](/guide/asset-routes) for request flow, S3 auth details, and I
 
 ## Fastly auction event destinations
 
+For a first deployment, follow the [BigQuery quickstart](/guide/auction-bigquery).
+
 Use `[events.destinations.<name>.fastly]` to bind a logical name to an
 existing Fastly Compute log endpoint. Select the bindings in
 `[telemetry.auction].destinations` to send auction events to them:
