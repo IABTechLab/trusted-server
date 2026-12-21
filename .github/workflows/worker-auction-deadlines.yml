@@ -26,7 +26,7 @@ jobs:
       matrix:
         adapter: [cloudflare, spin]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Read tool versions
         id: versions
         shell: bash
@@ -36,7 +36,7 @@ jobs:
             echo "spin=$(awk '$1 == "spin" { print $2 }' .tool-versions)"
             echo "bindgen=$(sed -n '/^name = "wasm-bindgen"$/ { n; s/version = "\(.*\)"/\1/p; }' Cargo.lock)"
           } >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.versions.outputs.node }}
       - name: Restore npm cache

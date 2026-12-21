@@ -18,10 +18,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Use Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version-file: .tool-versions
 
@@ -108,7 +108,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Rust jobs must set up the toolchain through ./.github/actions/setup-rust,
       # which removes the image's stable and only saves caches from main. A
@@ -143,7 +143,7 @@ jobs:
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
       - name: Use Node.js for the TSJS build
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version-file: .tool-versions
 
@@ -231,7 +231,7 @@ jobs:
         working-directory: crates/trusted-server-js/lib
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Retrieve Node.js version
         id: node-version
@@ -240,7 +240,7 @@ jobs:
         shell: bash
 
       - name: Use Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
 
@@ -266,7 +266,7 @@ jobs:
         working-directory: docs
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Retrieve Node.js version
         id: node-version
@@ -275,7 +275,7 @@ jobs:
         shell: bash
 
       - name: Use Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
 
@@ -291,7 +291,7 @@ jobs:
       # Only main saves: PR-scoped npm caches evict main's shared caches.
       - name: Save npm cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: ~/.npm
           key: npm-${{ runner.os }}-${{ hashFiles('docs/package-lock.json') }}

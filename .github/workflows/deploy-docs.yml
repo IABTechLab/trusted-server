@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0 # For lastUpdated feature
 
@@ -35,7 +35,7 @@ jobs:
       # No dependency cache: the docs-proposal workflow runs generated content
       # on the main ref, where it could save a poisoned entry under this key.
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
 
