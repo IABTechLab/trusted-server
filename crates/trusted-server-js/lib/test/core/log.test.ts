@@ -16,11 +16,6 @@ describe('shared logger', () => {
     vi.restoreAllMocks();
   });
 
-  it('defaults to warn', async () => {
-    const { log } = await import('../../src/core/log');
-    expect(log.getLevel()).toBe('warn');
-  });
-
   it('shares level changes between separately loaded module instances', async () => {
     const first = await import('../../src/core/log');
     first.log.setLevel('debug');
@@ -35,7 +30,7 @@ describe('shared logger', () => {
   it.each([
     ['silent', []],
     ['error', ['error']],
-    ['warn', ['error', 'warn']],
+    ['default', ['error', 'warn']],
     ['info', ['error', 'warn', 'info']],
     ['debug', ['error', 'warn', 'info', 'debug']],
   ] as const)('gates all console methods at %s', async (level, enabled) => {
@@ -46,10 +41,14 @@ describe('shared logger', () => {
       debug: vi.spyOn(console, 'log').mockImplementation(() => {}),
     };
     const { log } = await import('../../src/core/log');
-    log.setLevel(level);
+    if (level === 'default') {
+      expect(log.getLevel(), level).toBe('warn');
+    } else {
+      log.setLevel(level);
+    }
     for (const method of ['error', 'warn', 'info', 'debug'] as const) {
       log[method]('example');
-      expect(spies[method]).toHaveBeenCalledTimes(
+      expect(spies[method], `${level} / ${method}`).toHaveBeenCalledTimes(
         enabled.some((value) => value === method) ? 1 : 0
       );
     }

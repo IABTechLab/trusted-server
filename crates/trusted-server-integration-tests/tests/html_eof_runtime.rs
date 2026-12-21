@@ -26,6 +26,11 @@ use serde_json::{Value, json};
 
 use process::{Cancellation, ManagedChild};
 
+// EdgeZero `config push` accepts only project-relative adapter paths and
+// validates every adapter, so the workspace mirrors these repository paths.
+const FASTLY_MANIFEST: &str = "crates/trusted-server-adapter-fastly/fastly.toml";
+const SPIN_MANIFEST: &str = "crates/trusted-server-adapter-spin/spin.toml";
+
 #[derive(Debug, derive_more::Display)]
 enum HarnessError {
     #[display("Invalid isolated runtime configuration")]
@@ -335,7 +340,7 @@ impl<'a> Harness<'a> {
             }
             "fastly" => {
                 let mut manifest = config::parse(
-                    &fs::read_to_string(self.workspace.join("fastly.toml"))
+                    &fs::read_to_string(self.workspace.join(FASTLY_MANIFEST))
                         .change_context(HarnessError::Io)?,
                 )?;
                 let secrets: Vec<_> = config::SECRETS
@@ -357,14 +362,14 @@ impl<'a> Harness<'a> {
                 );
                 local.insert("secret_stores".to_owned(), toml::Value::Table(stores));
                 fs::write(
-                    self.workspace.join("fastly.toml"),
+                    self.workspace.join(FASTLY_MANIFEST),
                     config::serialize(&manifest)?,
                 )
                 .change_context(HarnessError::Io)?;
                 command = self.command("viceroy");
                 command
                     .arg("--config")
-                    .arg(self.workspace.join("fastly.toml"))
+                    .arg(self.workspace.join(FASTLY_MANIFEST))
                     .args(["--addr", &format!("127.0.0.1:{port}")])
                     .arg(artifact);
             }
@@ -372,7 +377,7 @@ impl<'a> Harness<'a> {
                 command = self.command("spin");
                 command
                     .args(["up", "--from"])
-                    .arg(self.workspace.join("spin.toml"))
+                    .arg(self.workspace.join(SPIN_MANIFEST))
                     .args(["--listen", &format!("127.0.0.1:{port}"), "--state-dir"])
                     .arg(self.workspace.join(".spin"))
                     .arg("--cache-dir")
@@ -639,27 +644,28 @@ fn actual_runtime() -> HarnessResult<()> {
         .change_context(HarnessError::Io)?;
     fs::write(
         harness.workspace.join("edgezero.toml"),
-        config::fixture_manifest(
-            include_str!("../../../edgezero.toml"),
-            &harness.root,
-            &harness.workspace,
-        )?,
+        include_str!("../../../edgezero.toml"),
     )
     .change_context(HarnessError::Io)?;
+    for manifest in [FASTLY_MANIFEST, SPIN_MANIFEST] {
+        if let Some(directory) = harness.workspace.join(manifest).parent() {
+            fs::create_dir_all(directory).change_context(HarnessError::Io)?;
+        }
+    }
+    let mut spin_manifest =
+        config::parse(include_str!("../../trusted-server-adapter-spin/spin.toml"))?;
     if adapter == "spin" {
-        let mut manifest =
-            config::parse(include_str!("../../trusted-server-adapter-spin/spin.toml"))?;
         config::replace(
-            &mut manifest,
+            &mut spin_manifest,
             &["component", "trusted-server", "source"],
             toml::Value::String(artifact.to_string_lossy().into_owned()),
         )?;
-        fs::write(
-            harness.workspace.join("spin.toml"),
-            config::serialize(&manifest)?,
-        )
-        .change_context(HarnessError::Io)?;
     }
+    fs::write(
+        harness.workspace.join(SPIN_MANIFEST),
+        config::serialize(&spin_manifest)?,
+    )
+    .change_context(HarnessError::Io)?;
     let client = Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
@@ -687,7 +693,8 @@ fn actual_runtime() -> HarnessResult<()> {
         )?;
         fs::write(harness.workspace.join("trusted-server.toml"), config)
             .change_context(HarnessError::Io)?;
-        fs::write(harness.workspace.join("fastly.toml"), "manifest_version = 3\nname = 'example-finalization'\nlanguage = 'rust'\n[local_server]\n").change_context(HarnessError::Io)?;
+        // EdgeZero's local push writes into an existing config-store table.
+        fs::write(harness.workspace.join(FASTLY_MANIFEST), "manifest_version = 3\nname = 'example-finalization'\nlanguage = 'rust'\n[local_server.config_stores.trusted_server_config]\nformat = 'inline-toml'\n[local_server.config_stores.trusted_server_config.contents]\n").change_context(HarnessError::Io)?;
         harness.push("axum")?;
         if matches!(adapter.as_str(), "fastly" | "spin") {
             harness.push(&adapter)?;

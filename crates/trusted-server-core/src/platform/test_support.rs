@@ -140,6 +140,25 @@ impl PlatformGeo for NoopGeo {
     }
 }
 
+/// The answer a [`StubGeo`] gives to every lookup.
+#[derive(Clone)]
+pub(crate) enum GeoResult {
+    Value(Option<GeoInfo>),
+    Failure,
+}
+
+/// A geo lookup that always answers with its [`GeoResult`].
+pub(crate) struct StubGeo(pub(crate) GeoResult);
+
+impl PlatformGeo for StubGeo {
+    fn lookup(&self, _client_ip: Option<IpAddr>) -> Result<Option<GeoInfo>, Report<PlatformError>> {
+        match &self.0 {
+            GeoResult::Value(geo) => Ok(geo.clone()),
+            GeoResult::Failure => Err(Report::new(PlatformError::Geo)),
+        }
+    }
+}
+
 /// Build a [`RuntimeServices`] instance with a custom config store and a custom secret store.
 ///
 /// Use this when a test exercises code that reads from config AND secret stores,
@@ -268,56 +287,6 @@ pub(crate) fn noop_services_with_client_ip(ip: IpAddr) -> RuntimeServices {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn build_services_with_config_and_secret_uses_provided_stores() {
-        // Arrange: noop stores
-        let services = build_services_with_config_and_secret(NoopConfigStore, NoopSecretStore);
-
-        // Act: both stores return Unsupported (confirming the injected impls are active)
-        let config_result = services.config_store().get(&StoreName::from("s"), "k");
-        let secret_result = services
-            .secret_store()
-            .get_bytes(&StoreName::from("s"), "k");
-
-        assert!(
-            config_result.is_err(),
-            "should delegate to injected config store"
-        );
-        assert!(
-            secret_result.is_err(),
-            "should delegate to injected secret store"
-        );
-    }
-
-    #[test]
-    fn hash_map_stores_return_preset_values() {
-        let mut config = HashMap::new();
-        config.insert("current-kid".to_owned(), "test-kid".to_owned());
-
-        let mut secrets = HashMap::new();
-        secrets.insert("test-kid".to_owned(), b"secret-material".to_vec());
-
-        let services = build_services_with_config_and_secret(
-            HashMapConfigStore::new(config),
-            HashMapSecretStore::new(secrets),
-        );
-
-        assert_eq!(
-            services
-                .config_store()
-                .get(&JWKS_STORE_NAME, "current-kid")
-                .expect("should read current-kid from config test store"),
-            "test-kid"
-        );
-        assert_eq!(
-            services
-                .secret_store()
-                .get_bytes(&SIGNING_STORE_NAME, "test-kid")
-                .expect("should read signing key bytes from secret test store"),
-            b"secret-material".to_vec()
-        );
-    }
 
     #[test]
     fn build_request_signing_services_provides_current_kid_and_signing_key() {

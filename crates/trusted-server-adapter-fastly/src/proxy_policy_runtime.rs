@@ -74,6 +74,7 @@ fn signed_url(settings: &Settings, services: &RuntimeServices, target: &str) -> 
         .uri("https://publisher.example.com/first-party/proxy/sign")
         .body(Body::from(serde_json::json!({ "url": target }).to_string()))
         .expect("should build sign request");
+    // Use the same runtime-free executor as Fastly for signing and the live proxy cases.
     let response =
         futures::executor::block_on(handle_first_party_proxy_sign(settings, services, request))
             .expect("should sign the real origin URL");

@@ -11,6 +11,10 @@
 use std::fs;
 use std::path::PathBuf;
 
+#[allow(
+    clippy::print_stderr,
+    reason = "manual codegen tool reports progress on the terminal"
+)]
 fn main() {
     let openrtb_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../trusted-server-openrtb");
     let proto_path = openrtb_dir.join("proto/openrtb.proto");
