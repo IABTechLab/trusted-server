@@ -229,6 +229,10 @@ pub fn enforce_set_cookie_cache_privacy(response: &mut Response) {
         .remove::<GeneratedInactiveAdStackBrowserCachePolicy>();
 }
 
+/// Keep the handler's Content-Type and Vary through both operator header passes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FixedRepresentationHeaders;
+
 #[derive(Clone, Copy, Debug)]
 struct OperatorResponseHeadersApplied;
 
@@ -284,6 +288,10 @@ fn apply_operator_response_headers(
 
     // Representation and cookie provenance settle before identity finalization.
     // Ordinary overrides still run after adapters emit standard geo/version headers.
+    let fixed_representation = response
+        .extensions()
+        .get::<FixedRepresentationHeaders>()
+        .is_some();
     let repeated = response
         .extensions_mut()
         .insert(OperatorResponseHeadersApplied)
@@ -292,6 +300,9 @@ fn apply_operator_response_headers(
         let Ok((name, value)) = operator_response_header(key, value) else {
             continue;
         };
+        if fixed_representation && (name == header::CONTENT_TYPE || name == header::VARY) {
+            continue;
+        }
         let identity_header = name == header::CONTENT_TYPE || name == header::SET_COOKIE;
         if matches!(scope, OperatorHeaderScope::Identity) && !identity_header {
             continue;

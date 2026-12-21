@@ -1829,6 +1829,11 @@ mod tests {
             |enabled| {
                 let mut settings = test_settings();
                 settings.debug.ja4_endpoint_enabled = enabled;
+                settings.response_headers = [
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("vary".to_owned(), "Accept-Encoding".to_owned()),
+                ]
+                .into();
                 TrustedServerApp::routes_for_state(&app_state_for_settings(settings))
             },
         ));

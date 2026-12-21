@@ -914,6 +914,18 @@ fn ja4_debug_route_uses_managed_proxy_capture() {
     let origin = origin::Origin::start("ja4-debug");
     let mut prepared = Prepared::new(&origin.base_url);
     prepared.ja4_proxy_header = Some(JA4_HEADER);
+    let mut handler = prepared.data["handlers"][0].clone();
+    handler["path"] = json!("^/_ts/debug");
+    prepared.data["handlers"]
+        .as_array_mut()
+        .expect("should have fixture handlers")
+        .push(handler);
+    prepared.data["response_headers"] = json!({
+        "Content-Type": "application/json",
+        "Vary": "Accept-Encoding",
+        "Cache-Control": "public, max-age=3600",
+        "X-Example": "present",
+    });
     let client = client();
 
     for enabled in [false, true] {
@@ -921,9 +933,17 @@ fn ja4_debug_route_uses_managed_proxy_capture() {
         prepared.publish();
         let mut app = prepared.spawn(false);
         app.ready();
+        let url = format!("{}/_ts/debug/ja4", app.base_url());
+        let challenge = client.get(&url).send().expect("should reach auth");
+        assert_eq!(
+            challenge.status().as_u16(),
+            401,
+            "should authenticate before checking the debug flag"
+        );
         for (value, expected) in [(CHROMIUM_JA4, CHROMIUM_JA4), ("invalid", "unavailable")] {
             let response = client
-                .get(format!("{}/_ts/debug/ja4", app.base_url()))
+                .get(&url)
+                .basic_auth("admin", Some(ADMIN_PASSWORD))
                 .header(JA4_HEADER, value)
                 .send()
                 .expect("should reach the managed debug route");
@@ -932,6 +952,25 @@ fn ja4_debug_route_uses_managed_proxy_capture() {
                 if enabled { 200 } else { 404 },
                 "should enforce the flag"
             );
+            let headers = response.headers();
+            assert_eq!(
+                headers["x-example"], "present",
+                "should apply unrelated overrides"
+            );
+            if enabled {
+                assert_eq!(
+                    headers["content-type"], "text/plain; charset=utf-8",
+                    "should describe the diagnostic body"
+                );
+                assert_eq!(
+                    headers["vary"], "User-Agent, Sec-CH-UA-Mobile, Sec-CH-UA-Platform",
+                    "should vary on reflected headers"
+                );
+                assert_eq!(
+                    headers["cache-control"], "no-store, private",
+                    "should keep the diagnostic private"
+                );
+            }
             let body = response.text().expect("should read the debug response");
             if enabled {
                 assert!(

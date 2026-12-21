@@ -540,6 +540,14 @@ fn check_policy_matrix(
         "Authorization: Basic {}\r\n",
         STANDARD.encode("example-user:integration-admin-password-32-bytes-ok")
     );
+    let credentials = [
+        (false, b"".as_slice()),
+        (
+            false,
+            b"Authorization: Basic ZXhhbXBsZS11c2VyOndyb25n\r\n".as_slice(),
+        ),
+        (true, authenticated.as_bytes()),
+    ];
     for (method, path, route_status) in [
         (b"GET".as_slice(), "/_ts/trace/state", 200),
         (b"HEAD".as_slice(), "/_ts/trace", 200),
@@ -561,17 +569,10 @@ fn check_policy_matrix(
         (b"GET".as_slice(), "/%5Fts/trace", 400),
         (b"GET".as_slice(), "/_ts//trace/state", 404),
     ] {
-        for (credentials, headers) in [
-            (false, b"".as_slice()),
-            (
-                false,
-                b"Authorization: Basic ZXhhbXBsZS11c2VyOndyb25n\r\n".as_slice(),
-            ),
-            (true, authenticated.as_bytes()),
-        ] {
+        for (authorized, headers) in credentials {
             let protected =
                 pattern.is_some_and(|pattern| pattern == "^/" || path.starts_with("/_ts"));
-            let expected = if protected && !credentials {
+            let expected = if protected && !authorized {
                 401
             } else if !enabled {
                 404
@@ -620,12 +621,20 @@ fn check_policy_matrix(
             }
         }
     }
-    if matches!(runtime, TraceRuntime::Fastly) {
-        for path in ["/_ts/debug/ja4", "/_ts/trace/../../_ts/debug/ja4"] {
-            let response = raw_request(&authority, b"GET", path, b"");
+    let paths: &[&str] = match runtime {
+        TraceRuntime::Fastly => &["/_ts/debug/ja4", "/_ts/trace/../../_ts/debug/ja4"],
+        TraceRuntime::Cloudflare | TraceRuntime::Spin => &["/_ts/debug/ja4"],
+    };
+    for path in paths {
+        for (authorized, headers) in credentials {
+            let expected = if pattern.is_some() && !authorized {
+                401
+            } else {
+                404
+            };
+            let response = raw_request(&authority, b"GET", path, headers);
             assert_eq!(
-                response.status,
-                if pattern.is_some() { 401 } else { 404 },
+                response.status, expected,
                 "should apply ordinary auth before the disabled JA4 route for {path}"
             );
             assert!(
