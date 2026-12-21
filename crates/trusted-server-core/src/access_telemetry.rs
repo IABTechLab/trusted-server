@@ -5,7 +5,7 @@
 //! [`publisher_route_template`]) instead of the raw request path, which would
 //! otherwise carry identifiers, search terms, and other user-generated
 //! content into a 30-day dataset. See the design spec
-//! `docs/superpowers/specs/2026-08-24-request-phase-timing-design.md`
+//! `docs/superpowers/archive/2026-08-24-request-phase-timing-design.md`
 //! section 9.
 
 use serde_json::json;

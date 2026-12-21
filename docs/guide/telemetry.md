@@ -68,8 +68,12 @@ to where collection runs. A measured wait under one millisecond is `0`, with its
 placement retained. Empty plans, routing-only or immediate outcomes with no network
 work, and failures before collection leave wait timing null with `none` placement.
 
-`auction_dispatched_ms` records bidder dispatch only: at least one bidder request
-left the edge when the bidder batch started. Mediator-only collection can
+`auction_dispatched_ms` records the bidder dispatch offset, not the time a
+response arrived. If every bidder fails registration or request preparation,
+including failures reported during collection, the offset stays null. When
+collection is abandoned or cut off, a pending request is counted unless the
+deadline had already expired before handoff. The adapter does not confirm
+whether bytes reached the wire in those cases. Mediator-only collection can
 therefore have a wait, `auction_collected_ms` and commit offset while bidder
 dispatch is null. A configured mediator alone is not launch evidence; the mediator
 request must have been sent, whether it answered or failed in transport. An
@@ -168,8 +172,9 @@ deployment checks are required; source/schema alignment alone does not validate
 a workspace cutover.
 
 Before rolling back to a pre-observability binary, disable access telemetry,
-remove the non-default `[observability]` table, and re-push compatible config. An
-access-only deployment must also disable the Tinybird master switch. Keep both
+remove `[observability]` and `tinybird.auction_enabled` (including overrides),
+and re-push compatible config. Access-only deployments must also disable the
+Tinybird master switch in that config. Keep both
 datasources during rollback; do not drop or recreate the legacy dataset or redeploy
 an older Tinybird project that omits `access_logs_v2`.
 

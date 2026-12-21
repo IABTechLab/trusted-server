@@ -5335,12 +5335,8 @@ pub async fn handle_publisher_request(
                 )
                 .await
             {
-                DispatchAuctionOutcome::Dispatched(dispatched) => {
-                    // The outcome can also carry skipped-provider diagnostics;
-                    // only a started provider request establishes dispatch.
-                    if dispatched.has_provider_launch() {
-                        timings.mark_auction_dispatched();
-                    }
+                DispatchAuctionOutcome::Dispatched(mut dispatched) => {
+                    dispatched.track_dispatch(&timings);
                     auction_request_for_telemetry = Some(auction_request);
                     auction_observation = Some(observation);
                     Some(dispatched)
@@ -7847,16 +7843,11 @@ pub async fn handle_page_bids(
                 provider_responses: None,
                 services,
             };
-            let mut dispatch_failure_responses = Vec::new();
-            let result = auction
+            match auction
                 .orchestrator
                 .run_auction_with_timings(&auction_request, &auction_context, &timings)
                 .await
-                .map_err(|failure| {
-                    dispatch_failure_responses = failure.provider_responses;
-                    failure.error
-                });
-            match result {
+            {
                 Ok((result, auction_work_started)) => {
                     let winning_bids = result.winning_bids.clone();
                     let diagnostics_request_id = trace_auction
@@ -7897,17 +7888,16 @@ pub async fn handle_page_bids(
                     .await;
                     (winning_bids, Some(bid_map))
                 }
-                Err(e) => {
-                    log::warn!("page-bids auction failed: {e:?}");
-                    let elapsed_ms = observation.elapsed_ms();
+                Err(failure) => {
+                    log::warn!("page-bids auction failed: {:?}", failure.error);
                     emit_auction_events_best_effort_lazy(services, || {
                         build_auction_events(
                             observation,
                             AuctionTerminalOutcome::ExecutionFailed {
                                 request: Some(&auction_request),
-                                provider_responses: &dispatch_failure_responses,
+                                provider_responses: &failure.provider_responses,
                                 reason: "execution_failed",
-                                elapsed_ms,
+                                elapsed_ms: failure.elapsed_ms,
                             },
                         )
                     })
@@ -12928,6 +12918,53 @@ mod tests {
                     assert_eq!(actual, expected, "{mediator:?}");
                 }
             }
+        }
+
+        #[test]
+        fn delayed_preparation_failure_does_not_time_navigation() {
+            let stub = PublisherUpstream::new();
+            let sink = Arc::new(RecordingTelemetrySink::default());
+            let services = services_with_cache_and_telemetry(
+                &stub,
+                Arc::new(MemoryTemplateCache::default()),
+                Arc::clone(&sink),
+            );
+            let settings = Arc::new(settings_with_bidder("esi"));
+            queue_shareable_html(&stub);
+            stub.client.respond_to(
+                Method::POST,
+                STUB_BIDDER_ENDPOINT,
+                crate::auction::orchestrator::timing_test_support::delayed_preparation_failure(),
+            );
+            let mut request = navigation_request();
+            let timings = RequestTimings::new();
+            request.extensions_mut().insert(timings.handle().clone());
+            stub.clock.drive(async {
+                let response = run(&settings, &services, request).await;
+                let _ = body_of(response).await;
+            });
+            let snapshot = timings.snapshot();
+            let summary = last_summary_row(&sink).expect("should emit the navigation summary");
+            assert_eq!(
+                snapshot.auction_id.map(|id| id.to_string()),
+                Some(summary.auction_id)
+            );
+            assert_eq!(
+                snapshot.auction_dispatched_ms, None,
+                "should not invent dispatch"
+            );
+            assert_eq!(
+                snapshot.auction_wait_ms, None,
+                "should not time a failed preparation"
+            );
+            assert_eq!(
+                snapshot.auction_resolved_ms, None,
+                "should not invent collection"
+            );
+            assert_eq!(
+                snapshot.auction_committed_ms, None,
+                "should not invent commit"
+            );
         }
 
         #[tokio::test]
@@ -30189,13 +30226,14 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             }
         }
 
-        #[tokio::test]
-        async fn planned_page_bids_keeps_installed_collector_after_launch_and_transport_failure() {
+        #[test]
+        fn planned_page_bids_keeps_installed_collector_after_launch_and_transport_failure() {
             let bidder_url = "https://bidder.example.com/auction";
             for (reply, launched) in [
                 (ScriptedReply::status(StatusCode::NO_CONTENT), true),
                 (ScriptedReply::error(EdgeError::bad_gateway("scripted transport failure")), true),
                 (ScriptedReply::error(crate::auction::orchestrator::timing_test_support::backend_registration_error()), false),
+                (crate::auction::orchestrator::timing_test_support::delayed_preparation_failure(), false),
             ] {
                 let mut settings = settings_with_co();
                 settings.auction = toml::from_str(
@@ -30225,7 +30263,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                 req.extensions_mut().insert(timings.handle().clone());
                 let mut ec_context = consent_allowing_ec_context();
 
-                let response = handle_page_bids(
+                let response = clock.drive(handle_page_bids(
                     &settings,
                     &services,
                     None,
@@ -30237,8 +30275,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                     },
                     &mut ec_context,
                     req,
-                )
-                .await
+                ))
                 .expect("should build a page-bids response for every attempt");
 
                 assert_eq!(

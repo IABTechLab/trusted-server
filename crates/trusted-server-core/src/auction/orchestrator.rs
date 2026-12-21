@@ -41,11 +41,7 @@ use crate::trace::{
 pub struct DispatchedAuction {
     /// The bidder batch, absent when no bidder request was built.
     batch: Option<OutboundBatch>,
-    /// Whether at least one bidder request left the edge.
-    ///
-    /// False when every built request failed to launch while the batch
-    /// started, and for immediate or routing-only outcomes.
-    provider_launched: bool,
+    dispatch: BidderDispatch,
     /// The bidder behind each batch slot, at the slot's index, until the slot
     /// is settled.
     slot_providers: Vec<Option<BidderSlot>>,
@@ -60,6 +56,27 @@ pub struct DispatchedAuction {
     planned_unroutable_bidder_count: u32,
     planned_provider_order: HashMap<String, usize>,
     trace: Option<TraceAuctionCarry>,
+}
+
+/// A batch can report request preparation failures asynchronously. Retain
+/// the original dispatch offset until settlement instead of timestamping the
+/// last response or exposing a speculative milestone during collection.
+#[derive(Default)]
+struct BidderDispatch {
+    candidates: usize,
+    timing: Option<(RequestTimings, Duration)>,
+}
+
+impl Drop for BidderDispatch {
+    fn drop(&mut self) {
+        // Also preserve the dispatch-only timeline when the publisher abandons
+        // a batch before collection (including a dropped response stream).
+        if self.candidates != 0
+            && let Some((timings, offset)) = &self.timing
+        {
+            timings.record_auction_dispatch(*offset);
+        }
+    }
 }
 
 /// One bidder request's provider and the state its response needs.
@@ -109,10 +126,16 @@ pub(crate) struct AuctionExecutionFailure {
 }
 
 impl DispatchedAuction {
-    /// Whether at least one bidder request left the edge during dispatch.
+    /// Whether any bidder has not been ruled out by a launch failure yet.
     #[must_use]
     pub fn has_provider_launch(&self) -> bool {
-        self.provider_launched
+        self.dispatch.candidates != 0
+    }
+
+    pub(crate) fn track_dispatch(&mut self, timings: &RequestTimings) {
+        if self.has_provider_launch() {
+            self.dispatch.timing = Some((timings.clone(), timings.handle().elapsed()));
+        }
     }
 
     /// Consume the dispatch token without collecting provider responses.
@@ -168,7 +191,7 @@ impl DispatchedAuction {
         let auction_start = clock.now();
         Self {
             batch: None,
-            provider_launched: false,
+            dispatch: BidderDispatch::default(),
             slot_providers: Vec::new(),
             completed_responses: Vec::new(),
             auction_deadline: clock.deadline_after(Duration::from_millis(u64::from(timeout_ms))),
@@ -186,7 +209,7 @@ impl DispatchedAuction {
     /// A token modeling a started bidder request that resolved to no bid.
     pub(crate) fn launched_no_bid_for_test(request: AuctionRequest, timeout_ms: u32) -> Self {
         let mut dispatched = Self::empty_for_test(request, timeout_ms);
-        dispatched.provider_launched = true;
+        dispatched.dispatch.candidates = 1;
         dispatched
             .completed_responses
             .push(AuctionResponse::no_bid("example", 0));
@@ -285,16 +308,15 @@ fn provider_skipped_response(provider_name: &str) -> AuctionResponse {
 /// Whether `error` failed the request before any byte of it left: a failed
 /// backend registration, or a request the adapter could not prepare.
 ///
-/// A launch step that runs out of budget stays a timeout.
-fn failed_to_launch(error: &EdgeError) -> bool {
-    !matches!(error, EdgeError::GatewayTimeout { .. })
-        && error.provider_failure_detail().is_some_and(|detail| {
-            matches!(
-                detail.phase(),
-                ProviderFailurePhase::BackendRegistration
-                    | ProviderFailurePhase::RequestPreparation
-            )
-        })
+/// A timeout in either phase is not network work, but remains a timeout
+/// for provider reporting and the fatal dispatch boundary.
+fn failed_before_transport(error: &EdgeError) -> bool {
+    error.provider_failure_detail().is_some_and(|detail| {
+        matches!(
+            detail.phase(),
+            ProviderFailurePhase::BackendRegistration | ProviderFailurePhase::RequestPreparation
+        )
+    })
 }
 
 /// Whole milliseconds in `duration`, saturating.
@@ -423,11 +445,9 @@ impl AuctionOrchestrator {
         let clock = context.services.clock().clone();
         let started = clock.now();
         match self.dispatch_planned_auction(request, context).await {
-            DispatchAuctionOutcome::Dispatched(dispatched) => {
-                if dispatched.has_provider_launch()
-                    && let Some(timings) = timings
-                {
-                    timings.mark_auction_dispatched();
+            DispatchAuctionOutcome::Dispatched(mut dispatched) => {
+                if let Some(timings) = timings {
+                    dispatched.track_dispatch(timings);
                 }
                 Ok(self
                     .collect_with_timing(
@@ -825,11 +845,16 @@ impl AuctionOrchestrator {
         // Every bidder request leaves together, after all are built and
         // signed. An auction whose providers were all filtered out starts no
         // batch, so it completes without waiting for the deadline.
-        let bidder_request_count = bidder_requests.len();
-        let mut recorded_launch_failures = 0;
+        let mut dispatch = BidderDispatch::default();
         let batch = if bidder_requests.is_empty() {
             None
         } else {
+            // Building/signing the final request may have consumed the remaining
+            // budget. An already-expired batch cannot start transport. Keep the
+            // batch's normal timeout outcomes and dispatch failure policy.
+            if !auction_deadline.is_expired_at(clock.now()) {
+                dispatch.candidates = bidder_requests.len();
+            }
             let mut batch = context
                 .services
                 .outbound_client()
@@ -842,17 +867,17 @@ impl AuctionOrchestrator {
             // `launch_failed` and does not count toward the all-launch-failed
             // boundary below: an auction whose bidders all fail preparation
             // completes without bids.
-            recorded_launch_failures = settle_recorded_slots(
+            let recorded_launch_failures = settle_recorded_slots(
                 &mut batch,
                 &mut slot_providers,
                 &mut completed_responses,
+                &mut dispatch,
                 trace.as_ref(),
             )
             .await;
             launch_failure_count += recorded_launch_failures;
             Some(batch)
         };
-        let provider_launched = bidder_request_count > recorded_launch_failures;
 
         // A pre-launch timeout is a completed provider outcome. Only a set
         // made entirely of launch failures crosses the fatal boundary.
@@ -878,7 +903,7 @@ impl AuctionOrchestrator {
         }
         DispatchAuctionOutcome::Dispatched(DispatchedAuction {
             batch,
-            provider_launched,
+            dispatch,
             slot_providers,
             completed_responses,
             clock,
@@ -900,10 +925,11 @@ impl AuctionOrchestrator {
     /// [`DispatchedAuction`] token. The bids progress while the caller waits
     /// on the publisher origin.
     ///
-    /// Returns [`DispatchAuctionOutcome::NotStarted`] when no providers are configured or
-    /// all providers are disabled / over budget. Returns
-    /// [`DispatchAuctionOutcome::DispatchFailed`] when provider launch attempts
-    /// happened but none could be started.
+    /// Returns [`DispatchAuctionOutcome::NotStarted`] for an empty provider plan
+    /// or when routing produces no inputs or immediate results.
+    /// Admission errors and all-provider launch failures known at dispatch
+    /// return [`DispatchAuctionOutcome::DispatchFailed`]. Budget exhaustion
+    /// and later preparation failures are collected as provider outcomes.
     #[must_use]
     pub async fn dispatch_auction(
         &self,
@@ -1011,7 +1037,7 @@ impl AuctionOrchestrator {
     ) -> (OrchestrationResult, bool) {
         let DispatchedAuction {
             batch,
-            provider_launched,
+            mut dispatch,
             slot_providers,
             completed_responses,
             clock,
@@ -1043,7 +1069,9 @@ impl AuctionOrchestrator {
                             log::warn!("Auction batch reported unknown slot {index}, ignoring");
                             continue;
                         };
-                        responses.push(settle_bidder_slot(slot, result, trace.as_ref()).await);
+                        responses.push(
+                            settle_bidder_slot(slot, result, &mut dispatch, trace.as_ref()).await,
+                        );
                     }
                     Ok(OutboundBatchNext::Finished(_termination)) => break false,
                     Err(error) => {
@@ -1150,7 +1178,7 @@ impl AuctionOrchestrator {
                 total_time_ms: elapsed_ms(&clock, auction_start),
                 metadata: routing_metadata(planned_unroutable_bidder_count),
             },
-            provider_launched || mediator_started,
+            dispatch.candidates != 0 || mediator_started,
         )
     }
 
@@ -1245,7 +1273,7 @@ impl AuctionOrchestrator {
                 }
                 Err(error) => {
                     // A request that never left the edge is not upstream work.
-                    started = !failed_to_launch(&error);
+                    started = !failed_before_transport(&error);
                     log_request_failure("Mediator", mediator.provider_name(), error);
                     None
                 }
@@ -1304,6 +1332,7 @@ struct MediatorRun<'a> {
 async fn settle_bidder_slot(
     slot: BidderSlot,
     result: OutboundSlotResult,
+    dispatch: &mut BidderDispatch,
     trace: Option<&TraceAuctionCarry>,
 ) -> AuctionResponse {
     let OutboundSlotResult {
@@ -1334,7 +1363,10 @@ async fn settle_bidder_slot(
         },
         Err(error) => {
             let timed_out = matches!(error, EdgeError::GatewayTimeout { .. });
-            let launch_failed = failed_to_launch(&error);
+            let launch_failed = failed_before_transport(&error);
+            if launch_failed {
+                dispatch.candidates = dispatch.candidates.saturating_sub(1);
+            }
             log_request_failure("Planned provider", provider_name, error);
             let response = if timed_out {
                 provider_timeout_response(provider_name, response_time_ms)
@@ -1364,6 +1396,7 @@ async fn settle_recorded_slots(
     batch: &mut OutboundBatch,
     slots: &mut [Option<BidderSlot>],
     responses: &mut Vec<AuctionResponse>,
+    dispatch: &mut BidderDispatch,
     trace: Option<&TraceAuctionCarry>,
 ) -> usize {
     let mut launch_failures = 0;
@@ -1375,10 +1408,13 @@ async fn settle_recorded_slots(
                     log::warn!("Auction batch reported unknown slot {index}, ignoring");
                     continue;
                 };
-                if result.outcome.as_ref().is_err_and(failed_to_launch) {
+                if result.outcome.as_ref().is_err_and(|error| {
+                    failed_before_transport(error)
+                        && !matches!(error, EdgeError::GatewayTimeout { .. })
+                }) {
                     launch_failures += 1;
                 }
-                responses.push(settle_bidder_slot(slot, result, trace).await);
+                responses.push(settle_bidder_slot(slot, result, dispatch, trace).await);
             }
             Ok(OutboundBatchCheck::Pending | OutboundBatchCheck::Finished(_)) => {
                 return launch_failures;
@@ -1485,6 +1521,17 @@ pub(crate) mod timing_test_support {
     use http::{Method, StatusCode};
 
     pub(crate) const MEDIATOR_ENDPOINT: &str = "https://mediator.example.com/auction";
+
+    pub(crate) fn delayed_preparation_failure() -> ScriptedReply {
+        ScriptedReply::error(EdgeError::bad_request_with_detail(
+            "Spin rejected an outbound request header",
+            ProviderFailureDetail::Spin {
+                phase: ProviderFailurePhase::RequestPreparation,
+                cause: edgezero_core::SpinFailureCause::HeaderOther,
+            },
+        ))
+        .after(Duration::from_millis(10))
+    }
 
     pub(crate) fn backend_registration_error() -> EdgeError {
         EdgeError::bad_gateway_with_detail(
@@ -1945,6 +1992,7 @@ mod tests {
     /// or a request the Spin or Cloudflare adapter could not prepare.
     mod launch_failure_tests {
         use super::*;
+        use crate::request_timing::RequestTimings;
 
         #[tokio::test]
         async fn all_planned_launch_failures_error_direct_and_surface_split_failure() {
@@ -2212,9 +2260,26 @@ mod tests {
                 );
                 let context = launch_context(&settings, &inbound, &services);
 
-                let result = clock
-                    .drive(orchestrator.run_auction(&planned_request(), &context))
-                    .expect("should complete the auction beside the preparation failure");
+                let timings = RequestTimings::new();
+                let (result, started) = clock
+                    .drive(orchestrator.run_auction_with_timings(
+                        &planned_request(),
+                        &context,
+                        &timings,
+                    ))
+                    .unwrap_or_else(|_| panic!("should complete beside the preparation failure"));
+
+                assert!(started, "should count the successful bidder");
+                let snapshot = timings.snapshot();
+                assert!(
+                    snapshot.auction_dispatched_ms.is_some(),
+                    "should retain dispatch"
+                );
+                assert_eq!(
+                    snapshot.auction_wait_ms,
+                    Some(100),
+                    "should measure collection"
+                );
 
                 assert_eq!(
                     error_types(&result),
@@ -2263,9 +2328,31 @@ mod tests {
                 );
                 let context = launch_context(&settings, &inbound, &services);
 
-                let result = clock
-                    .drive(orchestrator.run_auction(&planned_request(), &context))
-                    .expect("should complete the auction when every bidder fails preparation");
+                let timings = RequestTimings::new();
+                let (result, started) = clock
+                    .drive(orchestrator.run_auction_with_timings(
+                        &planned_request(),
+                        &context,
+                        &timings,
+                    ))
+                    .unwrap_or_else(|_| {
+                        panic!("should complete when every bidder fails preparation")
+                    });
+
+                assert!(!started, "preparation failures are not network work");
+                let snapshot = timings.snapshot();
+                assert_eq!(
+                    snapshot.auction_dispatched_ms, None,
+                    "should not invent dispatch"
+                );
+                assert_eq!(
+                    snapshot.auction_wait_ms, None,
+                    "should not count preparation as wait"
+                );
+                assert_eq!(
+                    snapshot.auction_resolved_ms, None,
+                    "should not invent collection"
+                );
 
                 assert_eq!(
                     error_types(&result),
@@ -2338,10 +2425,16 @@ mod tests {
                 AuctionOrchestrator::from_plan(launch_plan(&[("timeout", TIMED_OUT_BIDDER)]), None);
             let context = launch_context(&settings, &inbound, &services);
 
-            let result = orchestrator
-                .run_auction(&planned_request(), &context)
+            let timings = RequestTimings::new();
+            let (result, started) = orchestrator
+                .run_auction_with_timings(&planned_request(), &context, &timings)
                 .await
-                .expect("should complete an auction whose only bidder timed out registering");
+                .unwrap_or_else(|_| {
+                    panic!("should complete an auction whose only bidder timed out registering")
+                });
+
+            assert!(!started, "should not count registration as transport");
+            assert_eq!(timings.snapshot().auction_dispatched_ms, None);
 
             assert_eq!(
                 error_types(&result),
@@ -2683,6 +2776,7 @@ mod tests {
         use crate::platform::test_support::{
             build_services_with_outbound_client, noop_services_with_client_ip,
         };
+        use crate::request_timing::{AuctionWaitPlacement, RequestTimings};
         use crate::test_support::scripted_client::{
             ExpectedTransport, RecordedRequest, ReplyRelease, ScriptedReply,
         };
@@ -3169,11 +3263,26 @@ mod tests {
             let inbound = inbound_request();
             let context = batch_context(&settings, &inbound, &services, AUCTION_TIMEOUT);
 
-            let dispatched = dispatched(
+            let mut dispatched = dispatched(
                 clock.drive(orchestrator.dispatch_auction(&planned_request(), &context)),
             );
+            let timings = RequestTimings::new();
+            dispatched.track_dispatch(&timings);
             let awaited_in_flight = release.is_awaited();
             let (_request, completed, abandoned, _elapsed_ms) = dispatched.abandon();
+            let snapshot = timings.snapshot();
+            assert!(
+                snapshot.auction_dispatched_ms.is_some(),
+                "should retain the abandoned launch"
+            );
+            assert_eq!(
+                snapshot.auction_wait_ms, None,
+                "should not time an abandoned collection"
+            );
+            assert_eq!(
+                snapshot.auction_resolved_ms, None,
+                "should not resolve an abandoned auction"
+            );
 
             assert!(
                 awaited_in_flight,
@@ -3216,12 +3325,47 @@ mod tests {
             let context = batch_context(&settings, &inbound, &services, AUCTION_TIMEOUT);
             let request = planned_request();
 
-            let dispatched =
+            let timings = RequestTimings::new();
+            let mut dispatched =
                 dispatched(clock.drive(orchestrator.dispatch_auction(&request, &context)));
+            dispatched.track_dispatch(&timings);
+            let dispatch_bound = duration_ms(timings.handle().elapsed());
+            assert_eq!(
+                timings.snapshot().auction_dispatched_ms,
+                None,
+                "should await launch evidence"
+            );
             // The bid arrives at 100 ms, and a slow origin delays collection to 400 ms.
             clock.advance(Duration::from_millis(400));
-            let result = clock
-                .drive(orchestrator.collect_dispatched_auction(dispatched, &services, &context));
+            // The request collector uses a different clock than the scripted transport.
+            std::thread::sleep(Duration::from_millis(5));
+            let (result, started) =
+                clock.drive(orchestrator.collect_dispatched_auction_with_timings(
+                    dispatched,
+                    &services,
+                    &context,
+                    &timings,
+                    AuctionWaitPlacement::InStream,
+                ));
+            assert!(started, "should observe the launched bidder");
+            let snapshot = timings.snapshot();
+            assert!(
+                snapshot
+                    .auction_dispatched_ms
+                    .is_some_and(|ms| ms <= dispatch_bound),
+                "should publish the original offset, not the later collection time"
+            );
+            assert!(
+                snapshot
+                    .auction_resolved_ms
+                    .is_some_and(|ms| ms > dispatch_bound),
+                "should measure collection after the origin delay"
+            );
+            assert_eq!(
+                snapshot.auction_wait_ms,
+                Some(0),
+                "should preserve a measured zero wait"
+            );
 
             assert_eq!(
                 response_for(&result, "fast").response_time_ms,

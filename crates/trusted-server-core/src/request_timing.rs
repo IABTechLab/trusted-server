@@ -5,7 +5,7 @@
 //! best-effort without rollback. TS callbacks only assign plain optional facts
 //! under the shared clock and mutex. Rendering and exposure remain TS policy.
 //! See the design spec
-//! `docs/superpowers/specs/2026-08-24-request-phase-timing-design.md`.
+//! `docs/superpowers/archive/2026-08-24-request-phase-timing-design.md`.
 
 use std::time::Duration;
 
@@ -219,8 +219,13 @@ impl RequestTimings {
     /// Drops the sample silently on lock contention; a poisoned lock is
     /// recovered.
     pub fn mark_auction_dispatched(&self) {
-        let _ = self.0.update_data(|data, elapsed| {
-            data.auction_dispatched.get_or_insert(elapsed);
+        self.record_auction_dispatch(self.0.elapsed());
+    }
+
+    /// Records the original dispatch offset once launch evidence is available.
+    pub(crate) fn record_auction_dispatch(&self, offset: Duration) {
+        let _ = self.0.update_data(|data, _| {
+            data.auction_dispatched.get_or_insert(offset);
         });
     }
 

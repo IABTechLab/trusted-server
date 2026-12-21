@@ -867,7 +867,7 @@ mod tests {
     use super::*;
     use crate::auction::config::AuctionConfig;
     use crate::auction::orchestrator::timing_test_support::{
-        MEDIATOR_ENDPOINT, MediatorCase, backend_registration_error,
+        MEDIATOR_ENDPOINT, MediatorCase, backend_registration_error, delayed_preparation_failure,
     };
     use crate::request_timing::{AuctionWaitPlacement, Phase};
 
@@ -2090,8 +2090,8 @@ mod tests {
         request
     }
 
-    #[tokio::test]
-    async fn planned_endpoint_preserves_installed_collector_across_terminal_states() {
+    #[test]
+    fn planned_endpoint_preserves_installed_collector_across_terminal_states() {
         let provider = [("example", TIMING_BIDDER, "all_eligible")];
         for (providers, reply, provider_status) in [
             (
@@ -2105,6 +2105,11 @@ mod tests {
                     "scripted transport failure",
                 ))),
                 Some("transport_error"),
+            ),
+            (
+                provider.as_slice(),
+                Some(delayed_preparation_failure()),
+                Some("launch_error"),
             ),
             ([].as_slice(), None, None),
         ] {
@@ -2124,16 +2129,16 @@ mod tests {
             };
             let timings = RequestTimings::new();
             timings.record(Phase::Filter, std::time::Duration::from_millis(11));
-            let response = handle_auction(
-                &settings,
-                &orchestrator,
-                AuctionIdentity::default(),
-                &mut make_ec_context(Jurisdiction::NonRegulated, None),
-                &services,
-                timing_auction_request(&timings),
-            )
-            .await
-            .expect("should build a no-bid response, even after transport error");
+            let response = clock
+                .drive(handle_auction(
+                    &settings,
+                    &orchestrator,
+                    AuctionIdentity::default(),
+                    &mut make_ec_context(Jurisdiction::NonRegulated, None),
+                    &services,
+                    timing_auction_request(&timings),
+                ))
+                .expect("should build a no-bid response, even after transport error");
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(bidders.requests().len(), providers.len());
 
@@ -2162,7 +2167,7 @@ mod tests {
                     .and_then(|row| row.status.as_deref()),
                 provider_status,
             );
-            if providers.is_empty() {
+            if providers.is_empty() || provider_status == Some("launch_error") {
                 assert!(snapshot.auction_dispatched_ms.is_none());
                 assert!(snapshot.auction_resolved_ms.is_none());
                 assert!(snapshot.auction_committed_ms.is_none());
