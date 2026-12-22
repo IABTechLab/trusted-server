@@ -2,13 +2,13 @@
 # Validate the generated release package and the manual fallback without deployment.
 set -euxo pipefail
 fastly_version=$(awk '$1 == "fastly" { print $2 }' .tool-versions)
-test "$fastly_version" = 16.0.0
+test "$fastly_version" = 17.3.0
 route=$(mktemp -d "$RUNNER_TEMP/fastly-route.XXXXXX")
 mkdir "$route/tool" "$route/config" "$route/cache" "$route/tmp" "$route/package"
 archive="fastly_v${fastly_version}_linux-amd64.tar.gz"
 curl --fail --silent --show-error --location --proto '=https' --retry 2 --max-time 30 \
   "https://github.com/fastly/cli/releases/download/v${fastly_version}/$archive" --output "$route/$archive"
-printf '%s  %s\n' b1b89112f1f1291ff275393779ffdacba8724ac64091bda0fa6000ae06308459 "$archive" > "$route/CLI.sha256"
+printf '%s  %s\n' d620cb99c9d8c48cb7573aa91830999a6a9713861dc53653c1a003120ea5c94e "$archive" > "$route/CLI.sha256"
 (cd "$route" && sha256sum --check CLI.sha256)
 tar -xzf "$route/$archive" -C "$route/tool"
 cp release-assets/trusted-server-fastly.wasm "$route/package/trusted-server-fastly.wasm"
@@ -31,7 +31,7 @@ active_interfaces=$(ip -o link show up)
 test -z "$active_interfaces"
 cd "$1"
 timeout 15 fastly version | tee cli-version.txt
-grep -E '^Fastly CLI version v16\.0\.0( |$)' cli-version.txt
+grep -E '^Fastly CLI version v17\.3\.0( |$)' cli-version.txt
 timeout 30 fastly compute validate --package ./trusted-server-fastly.tar.gz
 timeout 30 "$2" inspect-fastly-package --package-dir . --manifest ./release-fastly.toml \
   --expected-manifest-sha256 "$(sha256sum release-fastly.toml | awk '{print $1}')" --expected-wasm-sha256 "$3"
