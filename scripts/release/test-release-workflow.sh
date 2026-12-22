@@ -75,6 +75,15 @@ for job in "$release" "$packages" "$image"; do
   [[ $(grep -c 'uses: actions/checkout@' <<< "$job") == 1 ]]
   grep -Fxq '          persist-credentials: false' <<< "$job"
 done
+# The package jobs can push packages and the image job can sign attestations,
+# so every action they run must be pinned to a full commit, not a movable tag.
+for job in "$packages" "$image"; do
+  uses=$(grep -E '^ +(- )?uses: ' <<< "$job")
+  [[ -n "$uses" ]] || fail 'Package jobs must use actions'
+  if grep -Evq '^ +(- )?uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$uses"; then
+    fail 'Package jobs must pin every action to a full commit SHA with its version'
+  fi
+done
 for job in "$release" "$packages"; do
   grep -Fxq '          sparse-checkout-cone-mode: false' <<< "$job"
   grep -Eq 'GH_SHA256: [a-f0-9]{64}$' <<< "$job"
