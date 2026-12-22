@@ -11,6 +11,7 @@ use edgezero_core::outbound::{
     OutboundRedirectAction, OutboundRedirectContext, OutboundRedirectLimit, OutboundRequest,
     OutboundResponse, ResponseDecoding,
 };
+use encoding_rs::Encoding;
 use error_stack::{Report, ResultExt};
 use http::{HeaderValue, Method, Request, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
@@ -416,6 +417,23 @@ fn rebuild_response_with_body(
     Response::from_parts(parts, EdgeBody::from(body))
 }
 
+/// Only pass identity or a single supported coding to the rewrite pipeline.
+/// Otherwise the charset fallback could interpret compressed bytes as text.
+fn rewrite_compression(headers: &http::HeaderMap) -> Option<Compression> {
+    let mut codings = headers.get_all(header::CONTENT_ENCODING).iter();
+    let Some(value) = codings.next() else {
+        return Some(Compression::None);
+    };
+    if codings.next().is_some() {
+        return None;
+    }
+    let coding = value.to_str().ok()?.trim();
+    match Compression::from_content_encoding(coding) {
+        Compression::None if !coding.is_empty() && !coding.eq_ignore_ascii_case("identity") => None,
+        compression => Some(compression),
+    }
+}
+
 /// Process a response body through a streaming pipeline with the given processor.
 ///
 /// Handles decompression, content processing, and re-compression while preserving
@@ -423,10 +441,14 @@ fn rebuild_response_with_body(
 fn process_response_with_pipeline<P: StreamProcessor>(
     mut beresp: Response<EdgeBody>,
     processor: P,
-    compression: Compression,
     content_type: &'static str,
     error_context: &'static str,
 ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
+    let compression = rewrite_compression(beresp.headers()).ok_or_else(|| {
+        Report::new(TrustedServerError::Proxy {
+            message: "Unsupported Content-Encoding for proxy rewrite".to_owned(),
+        })
+    })?;
     let config = PipelineConfig {
         input_compression: compression,
         output_compression: compression,
@@ -450,13 +472,20 @@ fn process_response_with_pipeline<P: StreamProcessor>(
     ))
 }
 
-/// Extracted content-type and content-encoding from an origin response.
+/// Origin content type, including parameters used for rewriting.
 struct OriginResponseMeta {
     ct_raw: String,
-    content_encoding: String,
 }
 
-/// Extract content-type and content-encoding and log origin response metadata.
+impl OriginResponseMeta {
+    fn charset(&self) -> Option<&'static Encoding> {
+        let content_type = self.ct_raw.parse::<mime::Mime>().ok()?;
+        let label = content_type.get_param(mime::CHARSET)?;
+        Encoding::for_label_no_replacement(label.as_str().as_bytes())
+    }
+}
+
+/// Extract the content type and log origin response metadata.
 ///
 /// When `log_encoding` is `true`, the `ce=` field is included in the log line
 /// (used by the buffered finalizer which performs content-encoding processing).
@@ -474,12 +503,6 @@ fn origin_response_metadata(
         .and_then(|h| h.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let content_encoding = beresp
-        .headers()
-        .get(header::CONTENT_ENCODING)
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("")
-        .to_string();
     let cl_raw = beresp
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -494,11 +517,12 @@ fn origin_response_metadata(
     let ct_for_log: &str = if ct_raw.is_empty() { "-" } else { &ct_raw };
 
     if log_encoding {
-        let ce_for_log: &str = if content_encoding.is_empty() {
-            "-"
-        } else {
-            &content_encoding
-        };
+        let ce_for_log = beresp
+            .headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| !value.is_empty())
+            .unwrap_or("-");
         log::info!(
             "origin response status={} ct={} ce={} cl={} accept={} url={}",
             status_code,
@@ -519,10 +543,7 @@ fn origin_response_metadata(
         );
     }
 
-    OriginResponseMeta {
-        ct_raw,
-        content_encoding,
-    }
+    OriginResponseMeta { ct_raw }
 }
 
 /// Apply image content-type header and log pixel heuristics.
@@ -594,7 +615,6 @@ fn finalize_proxied_response(
 ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
     let meta = origin_response_metadata(req, &beresp, target_url, true);
     let ct = meta.ct_raw.to_ascii_lowercase();
-    let compression = Compression::from_content_encoding(&meta.content_encoding);
     // The creative pass writes `/first-party/proxy` URLs, which answer only
     // while `[auction] rewrite_creatives = true`. While the pass runs, its click
     // wrapping (`rewrites_proxied_clicks()`) agrees with the `/first-party/click`
@@ -618,22 +638,20 @@ fn finalize_proxied_response(
     }
 
     if rewrites_body && ct.contains("text/html") {
-        let processor = CreativeHtmlProcessor::new(settings);
+        let processor = CreativeHtmlProcessor::with_encoding(settings, meta.charset());
         return process_response_with_pipeline(
             beresp,
             processor,
-            compression,
             "text/html; charset=utf-8",
             "Failed to process HTML response",
         );
     }
 
     if rewrites_body && ct.contains("text/css") {
-        let processor = CreativeCssProcessor::new(settings);
+        let processor = CreativeCssProcessor::with_encoding(settings, meta.charset());
         return process_response_with_pipeline(
             beresp,
             processor,
-            compression,
             "text/css; charset=utf-8",
             "Failed to process CSS response",
         );
@@ -2412,6 +2430,7 @@ mod tests {
         OriginQueryPolicy, ProxyAssetRoute, S3SigV4AuthConfig, Settings, UnknownProfilePolicy,
     };
     use crate::test_support::body_read::body_read_failure_cases;
+    use crate::test_support::gzip;
     use crate::test_support::logging::{LogCapture, RecordCapture};
     use crate::test_support::scripted_client::{
         ExpectedTransport, RecordedRequest, ScriptedHttpClient, ScriptedReply, TestClock,
@@ -5087,6 +5106,148 @@ mod tests {
     }
 
     #[test]
+    fn proxied_html_and_css_honor_the_leading_bom_before_charset_and_fallback() {
+        let settings = create_test_settings();
+        let req = build_http_request(Method::GET, "https://edge.example.com/first-party/proxy");
+
+        for (media_type, document) in [
+            (
+                "text/html",
+                r#"<p>café</p><img src="https://cdn.example.com/ad.png">"#,
+            ),
+            (
+                "text/css",
+                "/* café */body{background:url(https://cdn.example.com/ad.png)}",
+            ),
+        ] {
+            // Encode the whole document so the mark precedes even the first tag or comment.
+            let marked = format!("\u{feff}{document}");
+            for (params, bytes) in [
+                ("; charset=windows-1252", marked.as_bytes().to_vec()),
+                ("", marked.as_bytes().to_vec()),
+                (
+                    "",
+                    marked.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                ),
+                (
+                    "; charset=utf-8",
+                    marked.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+                ),
+            ] {
+                let content_type = format!("{media_type}{params}");
+                let mut upstream = build_http_response(StatusCode::OK, EdgeBody::from(bytes));
+                upstream.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_str(&content_type).expect("should build Content-Type"),
+                );
+
+                let response = finalize(&settings, &req, "https://cdn.example.com/ad", upstream)
+                    .expect("should rewrite a BOM-prefixed document");
+
+                assert_eq!(
+                    response_header(&response, header::CONTENT_TYPE),
+                    Some(format!("{media_type}; charset=utf-8").as_str()),
+                    "should label rewritten {content_type} as UTF-8"
+                );
+                let body = response_body_string(response);
+                assert!(
+                    body.contains("café"),
+                    "should decode {content_type}: {body}"
+                );
+                assert!(!body.contains('\u{feff}'), "should consume the BOM: {body}");
+                assert!(
+                    body.contains("/first-party/proxy?tsurl="),
+                    "should rewrite the asset URL: {body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn proxied_html_rejects_decoded_expansion_instead_of_serving_an_empty_success() {
+        let settings = create_test_settings();
+        let req = build_http_request(Method::GET, "https://edge.example.com/first-party/proxy");
+        // Each Windows-1252 euro sign becomes three UTF-8 bytes: 4 MiB expands to 12 MiB.
+        let mut upstream =
+            build_http_response(StatusCode::OK, EdgeBody::from(vec![0x80; 4 * 1024 * 1024]));
+        upstream.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=windows-1252"),
+        );
+
+        let error = finalize(&settings, &req, "https://cdn.example.com/ad", upstream)
+            .expect_err("should reject oversized decoded HTML instead of returning an empty 200");
+
+        let cause = error
+            .downcast_ref::<std::io::Error>()
+            .expect("should retain the processor error");
+        assert!(
+            cause.to_string().contains("decoded HTML exceeds"),
+            "should report the decoded size limit: {error:?}"
+        );
+    }
+
+    #[test]
+    fn proxied_html_and_css_decode_before_rewriting_urls() {
+        let settings = create_test_settings();
+        let req = build_http_request(Method::GET, "https://edge.example.com/first-party/proxy");
+        let cases: &[(&str, &[u8], &str)] = &[
+            ("; charset=iso-8859-1", b"\xa9 2019", "© 2019"),
+            (r#"; CHARSET="Windows-1251""#, b"\xcf\xf0", "Пр"),
+            ("; charset=windows-1252", b"\xc2\xa3", "Â£"),
+            ("; charset=utf-8", b"\xff", "\u{fffd}"),
+            ("", "café".as_bytes(), "café"),
+            ("", b"\x80", "€"),
+            ("; charset=", b"\x80", "€"),
+            ("; charset=\"unterminated", "café".as_bytes(), "café"),
+            ("; charset=replacement", b"\x80", "€"),
+            ("; charset=unknown", "café".as_bytes(), "café"),
+            ("; charset=unknown", b"\x80", "€"),
+        ];
+
+        for (media_type, prefix, suffix) in [
+            (
+                "text/html",
+                "<p>",
+                r#"</p><img src="https://cdn.example.com/ad.png">"#,
+            ),
+            (
+                "text/css",
+                "/* ",
+                " */body{background:url(https://cdn.example.com/ad.png)}",
+            ),
+        ] {
+            for &(params, bytes, expected) in cases {
+                let content_type = format!("{media_type}{params}");
+                let body = [prefix.as_bytes(), bytes, suffix.as_bytes()].concat();
+                let mut upstream = build_http_response(StatusCode::OK, EdgeBody::from(body));
+                upstream.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_str(&content_type).expect("should build Content-Type"),
+                );
+
+                let response = finalize(&settings, &req, "https://cdn.example.com/ad", upstream)
+                    .unwrap_or_else(|err| panic!("should rewrite {content_type}: {err:?}"));
+
+                assert_eq!(
+                    response_header(&response, header::CONTENT_TYPE),
+                    Some(format!("{media_type}; charset=utf-8").as_str()),
+                    "should label rewritten {content_type} as UTF-8"
+                );
+                let body = response_body_string(response);
+                assert!(
+                    body.contains(&format!("{prefix}{expected}")),
+                    "should decode {content_type} {bytes:?}: {body}"
+                );
+                assert!(
+                    body.contains("/first-party/proxy?tsurl="),
+                    "should rewrite the asset URL in {content_type}: {body}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn auction_clicks_switch_names_the_setting_that_decides_click_wrapping() {
         let cases = [
             (None, "auction.rewrite_creatives"),
@@ -5326,6 +5487,33 @@ mod tests {
         assert_eq!(ct, "application/json");
         let body = response_body_string(out);
         assert_eq!(body, "{\"ok\":true}");
+    }
+
+    #[test]
+    fn proxy_rejects_undecoded_content_before_charset_conversion() {
+        let settings = create_test_settings();
+        let req = build_http_request(Method::GET, "https://edge.example.com/first-party/proxy");
+        let compressed = gzip(&gzip(b"<p>Ad</p>"));
+
+        for codings in [&["gzip, gzip"][..], &["gzip", "gzip"]] {
+            let mut upstream =
+                build_http_response(StatusCode::OK, EdgeBody::from(compressed.clone()));
+            upstream
+                .headers_mut()
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
+            for coding in codings {
+                upstream
+                    .headers_mut()
+                    .append(header::CONTENT_ENCODING, HeaderValue::from_static(coding));
+            }
+
+            let error = finalize(&settings, &req, "https://cdn.example.com/ad", upstream)
+                .expect_err("should reject stacked compression instead of transcoding gzip bytes");
+            assert!(
+                error.to_string().contains("Unsupported Content-Encoding"),
+                "should report the unsupported content coding: {error:?}"
+            );
+        }
     }
 
     #[test]

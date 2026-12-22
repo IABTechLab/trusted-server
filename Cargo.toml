@@ -68,6 +68,7 @@ edgezero-cli = { git = "https://github.com/IABTechLab/edgezero", tag = "v1.0.1" 
 edgezero-core = { git = "https://github.com/IABTechLab/edgezero", tag = "v1.0.1", default-features = false }
 edgezero-store-aws = { git = "https://github.com/IABTechLab/edgezero", tag = "v1.0.1", default-features = false }
 edgezero-store-celld = { git = "https://github.com/IABTechLab/edgezero", tag = "v1.0.1", default-features = false }
+encoding_rs = "0.8"
 env_logger = "0.11"
 error-stack = "0.6"
 esi = "0.7.2"
