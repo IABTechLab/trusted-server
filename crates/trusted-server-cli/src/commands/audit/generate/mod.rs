@@ -5,6 +5,7 @@ mod crawl_plan;
 mod evidence;
 mod gpt_slots;
 mod page_patterns;
+mod prebid_user_ids;
 mod slot_toml;
 mod unit_template;
 mod validate;
@@ -30,6 +31,7 @@ use crate::commands::audit::generate::slot_toml::{
 use crate::commands::config::init::EXAMPLE_CONFIG;
 use crate::error::{CliResult, cli_error, report_error, toml_error_location};
 use crate::fs_util::write_file_atomically;
+use crate::prebid_bundle::PrebidUserIdModuleRegistry;
 
 use analyzer::{analyze_collected_page, extract_gtm_container_id};
 
@@ -108,6 +110,8 @@ pub(crate) struct AuditArtifact {
 #[derive(Debug, Clone)]
 pub(crate) struct AuditOutputs {
     pub(crate) artifact: AuditArtifact,
+    /// Summary line for the Prebid User ID modules, when the page runs Prebid.
+    pub(crate) prebid_user_id_summary: Option<String>,
     pub(crate) js_assets_toml: String,
     pub(crate) draft_config_toml: String,
     pub(crate) ad_slot_count: usize,
@@ -263,11 +267,19 @@ fn build_audit_outputs(collected: &collector::CollectedPage) -> CliResult<AuditO
         &slots,
         &mut RandomOpaqueAssetPathGenerator,
     )?;
+    let registry = PrebidUserIdModuleRegistry::embedded()?;
+    let user_id_modules = prebid_user_ids::detect_user_id_modules(
+        &collected.prebid_user_ids,
+        page_has_prebid,
+        &registry,
+    );
+    let draft_config_toml = prebid_user_ids::apply_to_draft(&draft.toml, &user_id_modules)?;
 
     Ok(AuditOutputs {
         artifact,
+        prebid_user_id_summary: user_id_modules.summary(),
         js_assets_toml,
-        draft_config_toml: draft.toml,
+        draft_config_toml,
         ad_slot_count,
         js_asset_proxy_candidate_count: draft.js_asset_proxy_candidate_count,
     })
@@ -367,7 +379,16 @@ fn write_success_summary(
         },
         draft_note
     )
-    .map_err(|error| report_error(format!("failed to write command output: {error}")))
+    .map_err(|error| report_error(format!("failed to write command output: {error}")))?;
+    if let Some(summary) = &outputs.prebid_user_id_summary {
+        writeln!(
+            out,
+            "Prebid User ID modules: {}",
+            crate::ad_templates::output::escape_terminal_text(summary)
+        )
+        .map_err(|error| report_error(format!("failed to write command output: {error}")))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1721,7 +1742,7 @@ mod tests {
     use super::*;
     use crate::app_config::AppConfigArgs;
     use crate::commands::audit::generate::collector::{
-        CollectedPage, CollectedRequest, CollectedScriptTag,
+        CollectedPage, CollectedRequest, CollectedScriptTag, PrebidUserIdEvidence,
     };
     use crate::commands::config::init::EXAMPLE_CONFIG;
 
@@ -2063,6 +2084,7 @@ mod tests {
             gpt_slots: Vec::new(),
             links: Vec::new(),
             sitemap_locs: Vec::new(),
+            prebid_user_ids: PrebidUserIdEvidence::NotCollected,
             warnings: Vec::new(),
         }
     }
@@ -2356,6 +2378,101 @@ mod tests {
         assert!(summary.contains("Audited https://publisher.example/page"));
         assert!(summary.contains("Detected integrations: google_tag_manager, gpt"));
         assert!(summary.contains("Draft config: review before validation and push"));
+    }
+
+    #[test]
+    fn run_generate_writes_detected_prebid_user_id_modules() {
+        let temp = TempDir::new().expect("should create temp dir");
+        let config = temp.path().join("trusted-server.toml");
+        let mut args = audit_args("https://publisher.example/page");
+        args.config = Some(config.clone());
+        args.no_js_assets = true;
+        let mut page = collected_page();
+        page.script_tags.push(CollectedScriptTag {
+            src: Some("https://cdn.publisher.example/prebid.js".to_string()),
+            inline_text: None,
+        });
+        page.prebid_user_ids = PrebidUserIdEvidence::Read {
+            instances: vec![collector::PrebidInstanceUserIds {
+                global: "pbjs".to_string(),
+                config: collector::PrebidUserIdConfig::Listed {
+                    names: vec![
+                        "sharedId".to_string(),
+                        "pubCommonId".to_string(),
+                        "exampleId".to_string(),
+                    ],
+                    unreported: 0,
+                    retain_config: true,
+                },
+            }],
+        };
+        let collector = FakeCollector::new(page);
+        let mut out = Vec::new();
+
+        run_generate(&args, &collector, &mut out).expect("should run audit");
+
+        let draft = fs::read_to_string(&config).expect("should read draft config");
+        let value = toml::from_str::<toml::Value>(&draft).expect("draft should parse as TOML");
+        assert_eq!(
+            value["integrations"]["prebid"]["bundle"]["modules"]["user_id"],
+            toml::Value::Array(vec![toml::Value::String("sharedIdSystem".to_string())]),
+            "should write the deduplicated stem for sharedId and its alias"
+        );
+        assert_eq!(
+            value["integrations"]["prebid"]["enabled"].as_bool(),
+            Some(false),
+            "should not enable Prebid"
+        );
+        assert!(
+            value["integrations"]["prebid"]
+                .get("managed_user_ids")
+                .is_none(),
+            "should not add managed User IDs"
+        );
+        let warnings =
+            validate::check_candidate(&draft, &draft).expect("should validate draft config");
+        assert!(
+            warnings.is_empty(),
+            "should pass deploy validation, got {warnings:?}"
+        );
+        let summary = String::from_utf8(out).expect("summary should be UTF-8");
+        assert!(
+            summary.contains("Prebid User ID modules: sharedIdSystem; unmapped: exampleId"),
+            "should report stems and unmapped names, got {summary}"
+        );
+    }
+
+    #[test]
+    fn run_generate_keeps_curated_preset_when_prebid_config_is_unreadable() {
+        let temp = TempDir::new().expect("should create temp dir");
+        let config = temp.path().join("trusted-server.toml");
+        let mut args = audit_args("https://publisher.example/page");
+        args.config = Some(config.clone());
+        args.no_js_assets = true;
+        let mut page = collected_page();
+        page.script_tags.push(CollectedScriptTag {
+            src: Some("https://cdn.publisher.example/prebid.js".to_string()),
+            inline_text: None,
+        });
+        page.prebid_user_ids = PrebidUserIdEvidence::Read {
+            instances: Vec::new(),
+        };
+        let collector = FakeCollector::new(page);
+        let mut out = Vec::new();
+
+        run_generate(&args, &collector, &mut out).expect("should run audit");
+
+        let draft = fs::read_to_string(&config).expect("should read draft config");
+        let value = toml::from_str::<toml::Value>(&draft).expect("draft should parse as TOML");
+        assert!(
+            value["integrations"]["prebid"].get("bundle").is_none(),
+            "should leave user_id unset so the curated preset applies"
+        );
+        let summary = String::from_utf8(out).expect("summary should be UTF-8");
+        assert!(
+            summary.contains("Prebid User ID modules: not written, curated preset kept"),
+            "should report the inconclusive read, got {summary}"
+        );
     }
 
     #[test]
@@ -2972,6 +3089,7 @@ mod tests {
             gpt_slots: Vec::new(),
             links: Vec::new(),
             sitemap_locs: Vec::new(),
+            prebid_user_ids: PrebidUserIdEvidence::NotCollected,
             warnings: Vec::new(),
         };
 
