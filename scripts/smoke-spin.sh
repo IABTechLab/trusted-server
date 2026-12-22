@@ -51,16 +51,14 @@ ORIGIN_PID=$SMOKE_ORIGIN_PID
 # The positive case uses the final listener in the case sequence.
 smoke_initialize_config "$REPO_ROOT" "$WORKSPACE" "$ORIGIN_PORT" "$POSITIVE_PORT" "spin"
 
-SPIN_WORK="$WORKSPACE/spin"
+# EdgeZero `config push --local` needs project-relative adapter paths with the
+# manifest inside its crate, so mirror the repository layout in the workspace.
+SPIN_WORK="$WORKSPACE/crates/trusted-server-adapter-spin"
 mkdir -p "$SPIN_WORK"
 sed \
     "s|source = \"../../target/wasm32-wasip1/release/trusted_server_adapter_spin.wasm\"|source = \"$SPIN_WASM\"|" \
     "$REPO_ROOT/crates/trusted-server-adapter-spin/spin.toml" >"$SPIN_WORK/spin.toml"
-sed \
-    -e "s|= \"crates/|= \"$REPO_ROOT/crates/|g" \
-    -e "s|manifest = \"fastly.toml\"|manifest = \"$REPO_ROOT/fastly.toml\"|" \
-    -e "s|manifest = \"$REPO_ROOT/crates/trusted-server-adapter-spin/spin.toml\"|manifest = \"$SPIN_WORK/spin.toml\"|" \
-    "$REPO_ROOT/edgezero.toml" >"$WORKSPACE/edgezero.toml"
+cp "$REPO_ROOT/edgezero.toml" "$WORKSPACE/edgezero.toml"
 
 SPIN_HANDLER_VAR=v_trusted_x5fserver_x5fsecrets_v_handler_x5fpassword
 SPIN_PROXY_VAR=v_trusted_x5fserver_x5fsecrets_v_publisher_x5fproxy_x5fsecret

@@ -379,7 +379,8 @@ fn operator_response_header(
     }
     let name =
         HeaderName::from_bytes(key.as_bytes()).map_err(|_| SkippedOperatorHeader::InvalidName)?;
-    let value = HeaderValue::from_str(value).map_err(|_| SkippedOperatorHeader::InvalidValue)?;
+    let value = HeaderValue::from_bytes(value.as_bytes())
+        .map_err(|_| SkippedOperatorHeader::InvalidValue)?;
     Ok((name, value))
 }
 
@@ -391,6 +392,23 @@ mod tests {
 
     use crate::cache_policy::EDGE_CACHE_HEADER_NAMES;
     use crate::test_support::logging::LogCapture;
+
+    #[test]
+    fn operator_response_header_keeps_non_ascii_values() {
+        let (name, value) = operator_response_header("x-example-label", "Zürich")
+            .unwrap_or_else(|_| panic!("should accept a non-ASCII operator header value"));
+
+        assert_eq!(
+            name.as_str(),
+            "x-example-label",
+            "should keep the header name"
+        );
+        assert_eq!(
+            value.as_bytes(),
+            "Zürich".as_bytes(),
+            "should keep the UTF-8 header octets"
+        );
+    }
 
     #[test]
     fn identity_then_adapter_pass_shares_cookie_and_representation_provenance() {
