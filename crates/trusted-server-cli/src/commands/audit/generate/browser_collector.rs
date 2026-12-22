@@ -2590,6 +2590,56 @@ mod tests {
             .expect("should collect the Prebid fixture")
     }
 
+    /// Runs `script` on a fixture page and returns its raw CDP result.
+    ///
+    /// The collector decodes into types that ignore unknown fields, so only
+    /// the raw value shows everything that crossed the browser boundary.
+    fn evaluate_on_fixture(html: &'static str, script: &str) -> serde_json::Value {
+        let fixture = gpt_fixture_server(html);
+        let chrome = resolve_chrome(None).expect("should find Chrome/Chromium");
+        let profile_dir = TempDir::new().expect("should create a browser profile directory");
+        let config = build_browser_config(BrowserLaunchOptions {
+            chrome: &chrome,
+            profile_dir: profile_dir.path(),
+            headful: false,
+            proxy: None,
+            accept_invalid_certs: false,
+            viewport: DeviceProfile::Desktop.viewport(),
+            user_agent: DeviceProfile::Desktop.user_agent(),
+        })
+        .expect("should build the browser config");
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("should build a Tokio runtime");
+        runtime.block_on(async {
+            let (mut browser, mut handler) = Browser::launch(config)
+                .await
+                .expect("should launch Chrome/Chromium");
+            let handler_task = tokio::spawn(async move { while handler.next().await.is_some() {} });
+            let page = browser
+                .new_page("about:blank")
+                .await
+                .expect("should open a browser tab");
+            page.goto(fixture.url().as_str())
+                .await
+                .expect("should load the fixture page");
+            let raw = page
+                .evaluate(script)
+                .await
+                .expect("should evaluate the script")
+                .into_value::<serde_json::Value>()
+                .expect("should return a JSON value");
+            browser.close().await.expect("should close the browser");
+            browser
+                .wait()
+                .await
+                .expect("should reap the browser process");
+            handler_task.abort();
+            raw
+        })
+    }
+
     fn single_instance(collected: &CollectedPage) -> &PrebidInstanceUserIds {
         match &collected.prebid_user_ids {
             PrebidUserIdEvidence::Read { instances } if instances.len() == 1 => &instances[0],
@@ -2624,6 +2674,24 @@ mod tests {
         );
         let evidence = serde_json::to_string(&collected.prebid_user_ids)
             .expect("should serialize Prebid evidence");
+
+        // Typed decoding drops unknown fields, so check what crossed CDP too.
+        let raw = evaluate_on_fixture(PREBID_USER_IDS_FIXTURE, PREBID_USER_IDS_SCRIPT);
+
+        assert_eq!(
+            raw,
+            serde_json::json!([{
+                "global": "examplePbjs",
+                "config": {
+                    "state": "listed",
+                    "names": ["sharedId", "pubCommonId", "exampleId"],
+                    "unreported": 2,
+                    "retain_config": true
+                }
+            }]),
+            "should send only names, counts and the retention flag across CDP"
+        );
+        let raw_text = raw.to_string();
         for sentinel in [
             "FIXTURE_STORAGE_SENTINEL",
             "FIXTURE_ID_SENTINEL",
@@ -2632,6 +2700,10 @@ mod tests {
             assert!(
                 !evidence.contains(sentinel),
                 "should not capture {sentinel} from the page"
+            );
+            assert!(
+                !raw_text.contains(sentinel),
+                "should keep {sentinel} inside the page"
             );
         }
     }
