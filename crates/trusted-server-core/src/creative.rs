@@ -1837,8 +1837,8 @@ impl StreamProcessor for CreativeCssProcessor<'_> {
 mod tests {
     use super::{
         CreativeCssProcessor, StreamProcessor as _, build_click_url, build_proxy_url,
-        decode_attribute_value, normalize_creative_url, process_auction_creative, proxy_if_abs,
-        rewrite_creative_html, rewrite_css_body, rewrite_inline_creative_html,
+        decode_attribute_value, encode_attribute, normalize_creative_url, process_auction_creative,
+        proxy_if_abs, rewrite_creative_html, rewrite_css_body, rewrite_inline_creative_html,
         rewrite_proxied_html, rewrite_srcset, rewrite_style_urls, sanitize_creative_html,
     };
 
@@ -1946,7 +1946,11 @@ mod tests {
         ] {
             let out = rewrite_creative_html(&settings, html);
             assert!(
-                out.contains(&build_proxy_url(&settings, destination, &origin)),
+                out.contains(&encode_attribute(&build_proxy_url(
+                    &settings,
+                    destination,
+                    &origin
+                ))),
                 "{case}: should proxy the image: {out}"
             );
         }
@@ -2035,14 +2039,22 @@ mod tests {
         ] {
             let out = rewrite_inline_creative_html(&settings, origin, html);
             if expect_asset {
-                let expected = build_proxy_url(&settings, "https://cdn.example/pixel.png", origin);
+                let expected = encode_attribute(&build_proxy_url(
+                    &settings,
+                    "https://cdn.example/pixel.png",
+                    origin,
+                ));
                 assert!(
                     out.contains(&format!("src=\"{expected}\"")),
                     "{case}: should emit an exact absolute proxy URL: {out}"
                 );
             }
             if expect_click {
-                let expected = build_click_url(&settings, "https://ads.example/click", origin);
+                let expected = encode_attribute(&build_click_url(
+                    &settings,
+                    "https://ads.example/click",
+                    origin,
+                ));
                 assert!(
                     out.contains(&format!("href=\"{expected}\"")),
                     "{case}: should emit an exact absolute click URL: {out}"
