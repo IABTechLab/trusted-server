@@ -1631,6 +1631,15 @@ consent decision comes from its live signals.
 | `conflict_resolution.mode`                     | String        | `"restrictive"`             | `restrictive`, `newest`, or `permissive`                              |
 | `conflict_resolution.freshness_threshold_days` | Integer       | `30`                        | Age difference required by `newest`                                   |
 
+`conflict_resolution` applies when a request carries both a standalone TC
+string and a GPP EU TCF section that disagree on storage (Purpose 1) or on EID
+transmission (Purposes 1 and 4). `restrictive` picks the string that grants
+less, `permissive` the one that grants more, and `newest` the string newer by
+more than `freshness_threshold_days`, falling back to `restrictive` otherwise.
+With `check_expiration = true`, each string older than `max_consent_age_days`
+is dropped before conflict resolution, so an expired string never replaces a
+fresh one.
+
 In `proxy` mode Trusted Server does not decode the TC string, so it cannot
 confirm TCF Purpose 1 + 4. When a TC cookie is present, it fails closed:
 browser-supplied EIDs are neither forwarded in bid requests nor written to the
