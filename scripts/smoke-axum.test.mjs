@@ -26,6 +26,10 @@ function manifestProbe(t, transform = (value) => value) {
   }
   const manifest = transform(readFileSync(join(root, 'edgezero.toml'), 'utf8'))
   writeFileSync(join(repository, 'edgezero.toml'), manifest)
+  for (const adapter of ['crates/trusted-server-adapter-axum/axum.toml', 'crates/trusted-server-adapter-spin/spin.toml']) {
+    mkdirSync(join(repository, adapter, '..'), { recursive: true })
+    copyFileSync(join(root, adapter), join(repository, adapter))
+  }
   writeFileSync(
     join(repository, 'scripts/smoke-common.sh'),
     readFileSync(join(repository, 'scripts/smoke-common.sh'), 'utf8') +
@@ -47,7 +51,7 @@ const values = stringValues(readFileSync(args[args.indexOf('--manifest') + 1], '
 for (const [key, expected] of [
   ['adapters.axum.commands.serve', 'exec "$AXUM_SMOKE_BINARY"'],
   ['stores.config.default', 'trusted_server_config'],
-  ['adapters.fastly.commands.serve', 'fastly compute serve'],
+  ['adapters.fastly.commands.serve', 'fastly compute serve -C crates/trusted-server-adapter-fastly'],
 ]) {
   if (values.get(key) !== expected) throw new Error(key + ': ' + values.get(key))
 }

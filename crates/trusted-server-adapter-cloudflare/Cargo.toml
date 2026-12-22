@@ -41,7 +41,6 @@ worker = { workspace = true }
 
 [dev-dependencies]
 trusted-server-core = { workspace = true, features = ["test-utils"] }
-base64 = { workspace = true }
 edgezero-core = { workspace = true }
 toml = { workspace = true }
 web-time = { workspace = true }

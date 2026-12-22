@@ -1226,15 +1226,17 @@ describe('identity-only mode through the production Prebid bidder consumer', () 
         pageWindow.eval(shimCode);
         const native = { source: 'pubcid.org', uids: [{ id: 'server-overlap', atype: 1 }] };
         pageWindow.document.cookie = `__Host-ts-eids-mirror=${Buffer.from(JSON.stringify({ v: 1, eids: [native] })).toString('base64url')}; Path=/; Secure`;
+        // Gzip compresses the payload asynchronously before sending; a short
+        // auction timeout let a loaded runner end the auction before the request.
         pbjs.setConfig({
-          bidderTimeout: 50,
+          bidderTimeout: 1000,
           s2sConfig: {
             enabled: true,
             endpointCompression: gzip,
             accountId: 'example-account',
             bidders: ['exampleServer'],
             allowUnknownBidderCodes: true,
-            timeout: 50,
+            timeout: 1000,
             endpoint: 'https://pbs.example.com/openrtb2/auction',
           },
           userSync: {
