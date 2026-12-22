@@ -151,6 +151,65 @@ gates and their fail-closed defaults are built in.
   these decoded refusals cannot be inferred from raw strings in that mode; GPC
   remains directly available.
 
+### Showing that GPC was honored
+
+California requires a business to display whether it processed a reader's
+opt-out preference signal as a valid opt-out of sale or sharing
+(11 CCR §7025(c)(6)). Trusted Server exposes that decision on each HTML
+document it rewrites:
+
+```js
+window.tsjs.privacy.gpcHonored // true when Sec-GPC: 1 was honored
+```
+
+The value is `true` only when the request sent `Sec-GPC: 1`, its jurisdiction
+is a US state (including an unresolved US state), and
+`consent.us_privacy_defaults.gpc_implies_optout` is `true`. Otherwise
+`window.tsjs.privacy` is left undefined, so check it with optional chaining:
+
+```js
+if (window.tsjs?.privacy?.gpcHonored === true) {
+  showOptOutHonoredNotice()
+}
+```
+
+Inline documents set the value at the start of `<head>`. A document served
+from a shared template receives it just before `</body>`, so read it after
+`DOMContentLoaded`. A document carrying the value is served
+`Cache-Control: private, no-store`, so a shared cache cannot replay one
+reader's decision to another. A `GET` document request from a reader whose
+signal was honored is sent to the origin without its `If-None-Match` and
+`If-Modified-Since` headers. The origin then returns a full document that
+carries the value, rather than a `304` that would make the browser reuse a copy
+stored before the signal was honored. The request keeps any `Range` header,
+and other methods keep their preconditions. A non-HTML document, such as a PDF
+opened in a tab, cannot be told apart before the origin answers, so its
+revalidation also returns the full file rather than a `304`.
+
+Responses Trusted Server does not rewrite carry no value. These include
+non-HTML responses, `HEAD`, `204`/`205`, range responses, a `304` to a request
+that is not a `GET` document request, unsupported content encodings and an
+inline document without a `<head>` element. A document served from a shared
+template needs no `<head>`: it receives the value before `</body>`, or at the
+end of the document when there is no `</body>`. Non-HTML responses keep the origin's caching policy, so an
+image's `304` stays cacheable for a reader whose signal was honored.
+
+The value is an inline script without a nonce, like Trusted Server's other
+injected scripts, so a Content Security Policy that blocks inline scripts also
+hides it.
+
+The value reports the edge's own handling of GPC: no new Edge Cookie, a held
+Edge Cookie withdrawn, no EC disclosure, and a constructed US Privacy opt-out.
+Two cases construct no opt-out string, and bidders receive only the signals the
+request already carried:
+
+- A request that already carries a US Privacy string keeps that string.
+- Consent proxy mode (`consent.mode = "proxy"`) forwards raw signals without
+  decoding them.
+
+Check those cases before showing a notice that promises more than the edge
+handling.
+
 ## Best Practices
 
 1. Configure the consent surface to match the deployer's policy and

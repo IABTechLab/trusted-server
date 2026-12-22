@@ -73,7 +73,7 @@ impl GeoInfo {
 }
 
 fn insert_geo_header(headers: &mut http::HeaderMap, name: http::header::HeaderName, value: &str) {
-    match HeaderValue::from_str(value) {
+    match HeaderValue::from_bytes(value.as_bytes()) {
         Ok(header_value) => {
             headers.insert(name, header_value);
         }
@@ -187,6 +187,26 @@ mod tests {
                 .expect("should be valid str"),
             "true",
             "should set geo info available to true"
+        );
+    }
+
+    #[test]
+    fn set_response_headers_keeps_non_ascii_place_names() {
+        let geo = GeoInfo {
+            city: Some("Zürich".to_string()),
+            ..sample_geo_info()
+        };
+        let mut response = build_response();
+
+        geo.set_response_headers(&mut response);
+
+        assert_eq!(
+            response
+                .headers()
+                .get(HEADER_X_GEO_CITY)
+                .map(HeaderValue::as_bytes),
+            Some("Zürich".as_bytes()),
+            "should keep the UTF-8 city octets"
         );
     }
 
