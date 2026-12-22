@@ -3,8 +3,7 @@
 //! This module provides functionality for replacing patterns in content
 //! in streaming fashion, handling content that may be split across multiple chunks.
 
-// Note: std::io::{Read, Write} were previously used by stream_process function
-// which has been removed in favor of StreamingPipeline
+use memchr::memmem;
 
 /// A replacement pattern configuration
 #[derive(Debug, Clone)]
@@ -19,10 +18,8 @@ pub struct Replacement {
 pub struct StreamingReplacer {
     /// List of replacements to apply
     pub replacements: Vec<Replacement>,
-    // Buffer to handle partial matches at chunk boundaries
-    overlap_buffer: Vec<u8>,
-    // Maximum pattern length to determine overlap size
-    max_pattern_length: usize,
+    // Each rule consumes the previous rule's output, including matches split across calls.
+    pending: Vec<Vec<u8>>,
 }
 
 impl StreamingReplacer {
@@ -33,109 +30,50 @@ impl StreamingReplacer {
     /// * `replacements` - List of string replacements to perform
     #[must_use]
     pub fn new(replacements: Vec<Replacement>) -> Self {
-        // Calculate the maximum pattern length we need to buffer
-        let max_pattern_length = replacements.iter().map(|r| r.find.len()).max().unwrap_or(0);
-
         Self {
             replacements,
-            overlap_buffer: Vec::with_capacity(max_pattern_length),
-            max_pattern_length,
+            pending: Vec::new(),
         }
     }
 
-    /// Process a chunk of data and return the processed output
+    /// Apply literal replacements in order without decoding the surrounding bytes.
+    ///
+    /// Each nonempty pattern retains at most its length minus one bytes between
+    /// chunks. The final call flushes every rule, even when the input is empty.
     pub fn process_chunk(&mut self, chunk: &[u8], is_last_chunk: bool) -> Vec<u8> {
-        // Combine overlap buffer with new chunk
-        let mut combined = self.overlap_buffer.clone();
-        combined.extend_from_slice(chunk);
+        self.pending.resize_with(self.replacements.len(), Vec::new);
+        let mut output = chunk.to_vec();
+        for (rule, pending) in self.replacements.iter().zip(&mut self.pending) {
+            let pattern = rule.find.as_bytes();
+            if pattern.is_empty() {
+                continue;
+            }
 
-        if combined.is_empty() {
-            return Vec::new();
-        }
+            pending.append(&mut output);
+            let mut start = 0;
+            for pos in memmem::find_iter(pending.as_slice(), pattern) {
+                output.extend_from_slice(&pending[start..pos]);
+                output.extend_from_slice(rule.replace_with.as_bytes());
+                start = pos + pattern.len();
+            }
 
-        // Determine how much content to process
-        let process_end_bytes = if is_last_chunk {
-            combined.len()
-        } else {
-            // To avoid splitting patterns, we need to be careful about where we cut.
-            // We want to keep at least (max_pattern_length - 1) bytes for overlap.
-            if combined.len() <= self.max_pattern_length {
-                // Not enough data to process safely
-                0
+            // A complete match can consume part or all of the potential overlap.
+            let end = if is_last_chunk {
+                pending.len()
             } else {
-                // Start with a safe boundary
-                let mut boundary = combined.len().saturating_sub(self.max_pattern_length - 1);
-
-                // Check if we might be splitting a pattern at this boundary
-                // by looking for pattern starts near the boundary
-                let check_start = boundary.saturating_sub(self.max_pattern_length);
-                let check_end = (boundary + self.max_pattern_length).min(combined.len());
-
-                if let Ok(check_str) = std::str::from_utf8(&combined[check_start..check_end]) {
-                    // Look for any pattern that would be split by our boundary
-                    for replacement in &self.replacements {
-                        if let Some(pos) = check_str.find(&replacement.find) {
-                            let pattern_start = check_start + pos;
-                            let pattern_end = pattern_start + replacement.find.len();
-
-                            // If the pattern crosses our boundary, adjust the boundary
-                            if pattern_start < boundary && pattern_end > boundary {
-                                boundary = pattern_start;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                boundary
-            }
-        };
-
-        if process_end_bytes == 0 {
-            // Not enough data to process yet
-            self.overlap_buffer = combined;
-            return Vec::new();
+                start.max(pending.len().saturating_sub(pattern.len() - 1))
+            };
+            output.extend_from_slice(&pending[start..end]);
+            pending.drain(..end);
         }
-
-        // Find a valid UTF-8 boundary at or before process_end_bytes
-        let mut adjusted_end_bytes = process_end_bytes;
-        while adjusted_end_bytes > 0 {
-            // Check if this is a valid UTF-8 boundary
-            if let Ok(s) = std::str::from_utf8(&combined[..adjusted_end_bytes]) {
-                // Valid UTF-8 up to this point, process it
-                let mut processed = s.to_owned();
-
-                // Apply all replacements
-                for replacement in &self.replacements {
-                    processed = processed.replace(&replacement.find, &replacement.replace_with);
-                }
-
-                // Save the overlap for the next chunk
-                if is_last_chunk {
-                    self.overlap_buffer.clear();
-                } else {
-                    self.overlap_buffer = combined[adjusted_end_bytes..].to_vec();
-                }
-
-                return processed.into_bytes();
-            }
-            adjusted_end_bytes -= 1;
-        }
-
-        // This should never happen, but handle it gracefully
-        self.overlap_buffer = combined;
-        Vec::new()
+        output
     }
 
-    /// Reset the internal buffer (useful when reusing the replacer)
+    /// Discard partial matches before processing a new stream.
     pub fn reset(&mut self) {
-        self.overlap_buffer.clear();
+        self.pending.clear();
     }
 }
-
-// Note: The stream_process function has been removed in favor of using
-// `StreamingPipeline` from the `streaming_processor` module, which provides
-// a more comprehensive solution with compression support.
 
 /// Helper function to create a `StreamingReplacer` for URL replacements
 #[must_use]
@@ -308,6 +246,39 @@ mod tests {
     }
 
     #[test]
+    fn preserves_non_utf8_bytes_across_url_rewrites() {
+        let input = b"@import 'http://origin.example/a';/* \xA9 */a{background:url(//origin.example/b)}\xA9";
+        let expected =
+            b"@import 'https://cdn.example/a';/* \xA9 */a{background:url(//cdn.example/b)}\xA9";
+        let make_replacer = || {
+            create_url_replacer(
+                "origin.example",
+                "https://origin.example",
+                "cdn.example",
+                "https",
+            )
+        };
+
+        for split in 0..=input.len() {
+            let mut replacer = make_replacer();
+            let mut output = replacer.process_chunk(&input[..split], false);
+            output.extend(replacer.process_chunk(&input[split..], true));
+            assert_eq!(output, expected, "should preserve bytes at split {split}");
+        }
+
+        let config = PipelineConfig {
+            input_compression: Compression::None,
+            output_compression: Compression::None,
+            chunk_size: 1,
+        };
+        let mut output = Vec::new();
+        StreamingPipeline::new(config, make_replacer())
+            .process(Cursor::new(input), &mut output)
+            .expect("should stream CSS one byte at a time");
+        assert_eq!(output, expected, "should flush the final non-UTF-8 byte");
+    }
+
+    #[test]
     fn test_url_replacer_comprehensive() {
         let mut replacer = create_url_replacer(
             "origin.example.com",
@@ -446,6 +417,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn streams_ordered_replacements_with_bounded_overlap() {
+        let mut replacer = build_replacer(&[("aa", "b"), ("bb", "c")]);
+        let mut output = replacer.process_chunk(b"\xA9", false);
+        for _ in 0..1024 {
+            output.extend(replacer.process_chunk(b"a", false));
+            assert!(
+                replacer.pending.iter().all(|bytes| bytes.len() < 2),
+                "each rule should retain at most one byte"
+            );
+        }
+        output.extend(replacer.process_chunk(b"", true));
+        let mut expected = vec![0xA9];
+        expected.extend([b'c'; 256]);
+        assert_eq!(
+            output, expected,
+            "adjacent matches should feed the next rule"
+        );
     }
 
     #[test]

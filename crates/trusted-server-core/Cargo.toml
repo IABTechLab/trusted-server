@@ -36,6 +36,7 @@ jose-jwk = { workspace = true }
 log = { workspace = true }
 lol_html = { workspace = true }
 matchit = { workspace = true }
+memchr = { workspace = true }
 mime = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
