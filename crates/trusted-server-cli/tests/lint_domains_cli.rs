@@ -31,73 +31,49 @@ fn repo_with_initial_commit() -> TempDir {
 // === --staged mode ===
 
 #[test]
-fn staged_clean_exits_zero() {
-    let temp = repo_with_initial_commit();
-    ts_in(&temp)
-        .args(["dev", "lint", "domains", "--staged"])
-        .assert()
-        .code(0);
-}
-
-#[test]
-fn staged_violation_exits_one_human() {
+fn staged_scan_exits_zero_without_new_violations() {
     let temp = repo_with_initial_commit();
     let repo = gix::open(temp.path()).expect("should reopen repo");
-    std::fs::write(
-        temp.path().join("bad.rs"),
-        "let bad = \"https://test.com\";\n",
-    )
-    .expect("should write bad.rs");
-    common::stage_all(&repo);
+    let assert_clean = |case: &str| {
+        common::stage_all(&repo);
+        let output = ts_in(&temp)
+            .args(["dev", "lint", "domains", "--staged"])
+            .output()
+            .expect("should run staged lint");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{case}: should report no violations: {output:?}"
+        );
+    };
 
-    ts_in(&temp)
-        .args(["dev", "lint", "domains", "--staged"])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::contains(
-            "bad.rs:1: disallowed host test.com",
-        ))
-        .stdout(predicate::str::contains("1 disallowed host(s) found"));
-}
-
-#[test]
-fn staged_violation_json_format() {
-    let temp = repo_with_initial_commit();
-    let repo = gix::open(temp.path()).expect("should reopen repo");
-    std::fs::write(
-        temp.path().join("bad.rs"),
-        "let bad = \"https://test.com\";\n",
-    )
-    .expect("should write bad.rs");
-    common::stage_all(&repo);
-
-    let assert = ts_in(&temp)
-        .args(["dev", "lint", "domains", "--staged", "--format", "json"])
-        .assert()
-        .code(1);
-    let stdout =
-        String::from_utf8(assert.get_output().stdout.clone()).expect("stdout should be UTF-8");
-    let parsed: serde_json::Value =
-        serde_json::from_str(&stdout).expect("stdout should be valid JSON");
-    assert_eq!(parsed["count"], 1);
-    assert_eq!(parsed["violations"][0]["host"], "test.com");
-}
-
-#[test]
-fn staged_suppression_marker_passes() {
-    let temp = repo_with_initial_commit();
-    let repo = gix::open(temp.path()).expect("should reopen repo");
+    assert_clean("clean index");
     std::fs::write(
         temp.path().join("sec.rs"),
-        "let attacker = \"https://evil.com\"; // allow-domain: evil.com\n",
+        "let x = \"https://evil.com\"; // allow-domain: evil.com\n",
     )
-    .expect("should write sec.rs");
-    common::stage_all(&repo);
+    .expect("should write suppressed file");
+    assert_clean("suppressed addition");
 
-    ts_in(&temp)
-        .args(["dev", "lint", "domains", "--staged"])
-        .assert()
-        .code(0);
+    std::fs::write(
+        temp.path().join("old.rs"),
+        "let bad = \"https://test.com\";\n",
+    )
+    .expect("should write pre-existing violation");
+    common::stage_all(&repo);
+    common::commit_all(&repo, "commit pre-existing violation");
+    std::fs::write(temp.path().join("clean.rs"), "let ok = 1;\n")
+        .expect("should write clean addition");
+    assert_clean("unrelated clean change");
+    common::commit_all(&repo, "unrelated clean change");
+
+    std::fs::rename(temp.path().join("old.rs"), temp.path().join("new.rs"))
+        .expect("should rename without edits");
+    assert_clean("pure rename");
+    common::commit_all(&repo, "pure rename");
+
+    std::fs::remove_file(temp.path().join("new.rs")).expect("should delete committed file");
+    assert_clean("deletion");
 }
 
 /// Spec test case 25: non-UTF-8 staged paths are reported (not
@@ -121,79 +97,6 @@ fn staged_non_utf8_path_warns_and_reports() {
         .code(1)
         .stdout(predicate::str::contains("disallowed host test.com"))
         .stderr(predicate::str::contains("not valid UTF-8"));
-}
-
-/// Regression for the rename bug: a pure rename of a file containing
-/// a disallowed URL must exit clean. The previous implementation
-/// reported every line of the renamed file as added.
-#[test]
-fn staged_pure_rename_exits_zero() {
-    let temp = tempfile::tempdir().expect("should create tempdir");
-    let repo = common::init_repo(temp.path());
-    std::fs::write(
-        temp.path().join("old.rs"),
-        "let bad = \"https://test.com\";\n",
-    )
-    .expect("should write old");
-    common::stage_all(&repo);
-    common::commit_all(&repo, "initial");
-
-    std::fs::remove_file(temp.path().join("old.rs")).expect("should remove old");
-    std::fs::write(
-        temp.path().join("new.rs"),
-        "let bad = \"https://test.com\";\n",
-    )
-    .expect("should write new");
-    common::stage_all(&repo);
-
-    ts_in(&temp)
-        .args(["dev", "lint", "domains", "--staged"])
-        .assert()
-        .code(0);
-}
-
-#[test]
-fn staged_deletion_exits_zero() {
-    let temp = tempfile::tempdir().expect("should create tempdir");
-    let repo = common::init_repo(temp.path());
-    std::fs::write(
-        temp.path().join("doomed.rs"),
-        "let bad = \"https://test.com\";\n",
-    )
-    .expect("should write doomed");
-    common::stage_all(&repo);
-    common::commit_all(&repo, "initial");
-
-    std::fs::remove_file(temp.path().join("doomed.rs")).expect("should remove doomed");
-    common::stage_all(&repo);
-
-    ts_in(&temp)
-        .args(["dev", "lint", "domains", "--staged"])
-        .assert()
-        .code(0);
-}
-
-/// Existing committed violations must not be re-reported when an
-/// unrelated, clean change is staged.
-#[test]
-fn staged_existing_violation_with_unrelated_change_exits_zero() {
-    let temp = tempfile::tempdir().expect("should create tempdir");
-    let repo = common::init_repo(temp.path());
-    std::fs::write(
-        temp.path().join("legacy.rs"),
-        "let pre_existing = \"https://test.com\";\n",
-    )
-    .expect("should write legacy");
-    common::stage_all(&repo);
-    common::commit_all(&repo, "commit pre-existing violation");
-
-    std::fs::write(temp.path().join("clean.rs"), "let ok = 1;\n").expect("should write clean");
-    common::stage_all(&repo);
-
-    ts_in(&temp)
-        .args(["dev", "lint", "domains", "--staged"])
-        .assert()
-        .code(0);
 }
 
 /// Multi-hunk same-file edit: both added regions are scanned and
@@ -227,10 +130,12 @@ fn staged_multi_hunk_reports_both_added_violations() {
         ));
 }
 
-/// JSON output shape: `count`, `files_affected`, and each
-/// violation's `path`, `line_no`, `host`, `line` fields.
+/// One staged violation in every output format: the human report, the
+/// `--verbose` run (the same stdout, with progress on stderr), and the JSON
+/// shape: `count`, `files_affected`, and each violation's `path`, `line_no`,
+/// `host`, `line` fields.
 #[test]
-fn staged_violation_json_full_shape() {
+fn staged_violation_preserves_human_json_and_verbose_output() {
     let temp = repo_with_initial_commit();
     let repo = gix::open(temp.path()).expect("should reopen repo");
     std::fs::write(
@@ -239,6 +144,26 @@ fn staged_violation_json_full_shape() {
     )
     .expect("should write bad.rs");
     common::stage_all(&repo);
+
+    let human = ts_in(&temp)
+        .args(["dev", "lint", "domains", "--staged"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(
+            "bad.rs:1: disallowed host test.com",
+        ))
+        .stdout(predicate::str::contains("1 disallowed host(s) found"));
+    let verbose = ts_in(&temp)
+        .args(["dev", "lint", "domains", "--staged", "--verbose"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("scanned"))
+        .stderr(predicate::str::contains("bad.rs"));
+    assert_eq!(
+        human.get_output().stdout,
+        verbose.get_output().stdout,
+        "verbose: should preserve the human report and put progress on stderr"
+    );
 
     let assert = ts_in(&temp)
         .args(["dev", "lint", "domains", "--staged", "--format", "json"])
@@ -249,35 +174,13 @@ fn staged_violation_json_full_shape() {
     let parsed: serde_json::Value =
         serde_json::from_str(&stdout).expect("stdout should be valid JSON");
 
-    assert_eq!(parsed["count"], 1);
+    assert_eq!(parsed["count"], 1, "JSON: should count one violation");
     assert_eq!(parsed["files_affected"], 1);
     let v = &parsed["violations"][0];
     assert_eq!(v["path"], "bad.rs");
     assert_eq!(v["line_no"], 1);
     assert_eq!(v["host"], "test.com");
     assert_eq!(v["line"], "let bad = \"https://test.com\";");
-}
-
-/// `--verbose` writes a per-file scan-progress note to stderr; exit
-/// code and violation count are unchanged.
-#[test]
-fn staged_verbose_writes_per_file_progress_to_stderr() {
-    let temp = repo_with_initial_commit();
-    let repo = gix::open(temp.path()).expect("should reopen repo");
-    std::fs::write(
-        temp.path().join("bad.rs"),
-        "let bad = \"https://test.com\";\n",
-    )
-    .expect("should write bad.rs");
-    common::stage_all(&repo);
-
-    ts_in(&temp)
-        .args(["dev", "lint", "domains", "--staged", "--verbose"])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::contains("disallowed host test.com"))
-        .stderr(predicate::str::contains("scanned"))
-        .stderr(predicate::str::contains("bad.rs"));
 }
 
 // === --changed-vs mode ===
@@ -407,6 +310,21 @@ fn full_repo_reports_committed_violation() {
         "let bad = \"https://partner.com\";\n",
     )
     .expect("should write bad.rs");
+    for (path, content) in [
+        (
+            "crates/trusted-server-core/src/html_processor.test.html",
+            "<a href=\"https://test.com\">x</a>\n",
+        ),
+        (
+            "crates/integration-tests/fixtures/frameworks/nextjs/app/page.tsx",
+            "fetch(\"https://test.com\");\n",
+        ),
+    ] {
+        let file = temp.path().join(path);
+        std::fs::create_dir_all(file.parent().expect("should have parent"))
+            .expect("should create fixture directory");
+        std::fs::write(file, content).expect("should write in-scope fixture");
+    }
     common::stage_all(&repo);
     common::commit_all(&repo, "commit with a violation");
 
@@ -414,7 +332,15 @@ fn full_repo_reports_committed_violation() {
         .args(["dev", "lint", "domains"])
         .assert()
         .code(1)
-        .stdout(predicate::str::contains("disallowed host partner.com"));
+        .stdout(predicate::str::contains(
+            "bad.rs:1: disallowed host partner.com",
+        ))
+        .stdout(predicate::str::contains(
+            "html_processor.test.html:1: disallowed host test.com",
+        ))
+        .stdout(predicate::str::contains(
+            "page.tsx:1: disallowed host test.com",
+        ));
 }
 
 /// Binary-level coverage for spec cases 30, 31, 32, 34: paths under
@@ -519,6 +445,12 @@ curl https://test.com/foo
 ```
 
 [1]: https://test.com
+ok: see [docs](https://test.com) <!-- allow-domain: test.com -->
+bad: see [docs](https://test.com) <!-- allow-domain: other.com -->
+See [the Fastly docs](https://developer.fastly.com/learning).
+```
+cargo add clap  # see https://docs.rs/clap
+```
 ";
     std::fs::write(temp.path().join("doc.md"), body).expect("write doc.md");
     common::stage_all(&repo);
@@ -526,8 +458,20 @@ curl https://test.com/foo
     let assert = ts_in(&temp)
         .args(["dev", "lint", "domains", "--staged"])
         .assert()
-        .code(1);
+        .code(1)
+        .stderr(predicate::str::contains(
+            "marker listed `other.com` but it does not appear",
+        ));
     let stdout = String::from_utf8(assert.get_output().stdout.clone()).expect("utf8 stdout");
+
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.contains("disallowed host "))
+            .count(),
+        7,
+        "should exclude the suppressed line and both allowlisted URLs: {stdout}"
+    );
 
     // Every line that carries a disallowed host is reported. We
     // assert the *line numbers* match the file body exactly.
@@ -538,90 +482,14 @@ curl https://test.com/foo
         "doc.md:6: disallowed host test.com",    // multi (github.com allowed, test.com flagged)
         "doc.md:9: disallowed host test.com",    // fenced code block
         "doc.md:12: disallowed host test.com",   // reference list
+        // wrong-host marker
+        "doc.md:14: disallowed host test.com",
     ] {
         assert!(
             stdout.contains(needle),
             "expected line `{needle}` in:\n{stdout}"
         );
     }
-}
-
-/// Spec case 32 (positive half): an `.html` file outside the
-/// integrations-fixtures exclusion is scanned normally.
-#[test]
-fn html_file_outside_fixtures_is_scanned() {
-    let temp = tempfile::tempdir().expect("should create tempdir");
-    let repo = common::init_repo(temp.path());
-
-    let nested = temp.path().join("crates/trusted-server-core/src");
-    std::fs::create_dir_all(&nested).expect("nested dir");
-    std::fs::write(
-        nested.join("html_processor.test.html"),
-        "<a href=\"https://test.com\">x</a>\n",
-    )
-    .expect("write html");
-
-    common::stage_all(&repo);
-    common::commit_all(&repo, "seed html");
-
-    ts_in(&temp)
-        .args(["dev", "lint", "domains"])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::contains(
-            "html_processor.test.html:1: disallowed host test.com",
-        ));
-}
-
-/// Spec case 33: proves the `**/fixtures/**` blanket exclusion was
-/// removed. A `.tsx` file under
-/// `crates/integration-tests/fixtures/frameworks/nextjs/app/` IS
-/// scanned, even though it lives under a `fixtures` directory.
-#[test]
-fn integration_test_fixture_tsx_is_scanned() {
-    let temp = tempfile::tempdir().expect("should create tempdir");
-    let repo = common::init_repo(temp.path());
-
-    let nested = temp
-        .path()
-        .join("crates/integration-tests/fixtures/frameworks/nextjs/app");
-    std::fs::create_dir_all(&nested).expect("nested dir");
-    std::fs::write(nested.join("page.tsx"), "fetch(\"https://test.com\");\n")
-        .expect("write page.tsx");
-
-    common::stage_all(&repo);
-    common::commit_all(&repo, "seed nextjs fixture");
-
-    ts_in(&temp)
-        .args(["dev", "lint", "domains"])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::contains(
-            "page.tsx:1: disallowed host test.com",
-        ));
-}
-
-/// Spec case 41: a fenced code block in Markdown that references an
-/// allowlisted `REFERENCE_HOSTS` URL (`https://docs.rs/clap`) is
-/// not flagged.
-#[test]
-fn markdown_fenced_block_with_allowed_reference_passes() {
-    let temp = repo_with_initial_commit();
-    let repo = gix::open(temp.path()).expect("reopen repo");
-    let body = "\
-# Doc
-
-```
-cargo add clap  # see https://docs.rs/clap
-```
-";
-    std::fs::write(temp.path().join("doc.md"), body).expect("write doc.md");
-    common::stage_all(&repo);
-
-    ts_in(&temp)
-        .args(["dev", "lint", "domains", "--staged"])
-        .assert()
-        .code(0);
 }
 
 /// Spec case 45: a bare repo (no working tree) yields exit 2 in
@@ -637,139 +505,62 @@ fn full_repo_in_bare_repo_exits_two() {
         .code(2);
 }
 
-/// Spec case 38: an HTML-comment suppression marker on a Markdown
-/// line suppresses the violation; a wrong-host marker still flags
-/// the real host and emits a stderr "unused marker" warning.
-#[test]
-fn markdown_html_comment_suppression() {
-    let temp = repo_with_initial_commit();
-    let repo = gix::open(temp.path()).expect("reopen repo");
-    let body = "\
-ok: see [docs](https://test.com) <!-- allow-domain: test.com -->
-bad: see [docs](https://test.com) <!-- allow-domain: other.com -->
-";
-    std::fs::write(temp.path().join("doc.md"), body).expect("write doc.md");
-    common::stage_all(&repo);
-
-    ts_in(&temp)
-        .args(["dev", "lint", "domains", "--staged"])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::contains("doc.md:1: disallowed host test.com").not())
-        .stdout(predicate::str::contains(
-            "doc.md:2: disallowed host test.com",
-        ))
-        .stderr(predicate::str::contains(
-            "marker listed `other.com` but it does not appear",
-        ));
-}
-
 // === explicit-path mode ===
-
 #[test]
-fn explicit_path_scans_named_file() {
+fn explicit_path_scope_is_independent_of_spelling_and_working_directory() {
     let temp = tempfile::tempdir().expect("should create tempdir");
-    std::fs::write(
-        temp.path().join("named.rs"),
-        "let bad = \"https://test.com\";\n",
-    )
-    .expect("should write named.rs");
+    for (directory, filename, violation) in
+        [("src", "named.rs", true), ("node_modules", "pkg.js", false)]
+    {
+        let nested = temp.path().join(directory);
+        let path = nested.join(filename);
+        std::fs::create_dir(&nested).expect("should create fixture directory");
+        std::fs::write(&path, "let bad = \"https://test.com\";\n")
+            .expect("should write violating file");
 
-    ts_in(&temp)
-        .args(["dev", "lint", "domains", "named.rs"])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::contains("disallowed host test.com"));
-}
-
-/// Scope exclusions are written as repo-relative paths, so the policy
-/// decision must not depend on which directory the command runs from.
-/// An excluded `node_modules/pkg.js` used to be scanned when named as
-/// `pkg.js` from inside `node_modules`.
-#[test]
-fn explicit_path_scope_is_independent_of_current_directory() {
-    let temp = tempfile::tempdir().expect("should create tempdir");
-    let excluded_dir = temp.path().join("node_modules");
-    std::fs::create_dir(&excluded_dir).expect("should create node_modules");
-    std::fs::write(
-        excluded_dir.join("pkg.js"),
-        "const bad = \"https://test.com\";\n",
-    )
-    .expect("should write pkg.js");
-
-    // Repo-root spelling: excluded.
-    ts_in(&temp)
-        .args(["dev", "lint", "domains", "node_modules/pkg.js"])
-        .assert()
-        .code(0)
-        .stderr(predicate::str::contains("skipping"));
-
-    // Absolute spelling: excluded.
-    let mut absolute = Command::cargo_bin("ts").expect("should locate the ts binary");
-    absolute
-        .current_dir(temp.path())
-        .args([
-            "dev",
-            "lint",
-            "domains",
-            excluded_dir.join("pkg.js").to_str().expect("utf-8 path"),
-        ])
-        .assert()
-        .code(0)
-        .stderr(predicate::str::contains("skipping"));
-
-    // Bare basename from inside the excluded directory: also excluded.
-    let mut nested = Command::cargo_bin("ts").expect("should locate the ts binary");
-    nested
-        .current_dir(&excluded_dir)
-        .args(["dev", "lint", "domains", "pkg.js"])
-        .assert()
-        .code(0)
-        .stderr(predicate::str::contains("skipping"));
-
-    // `..` spelling reaching back into the excluded directory.
-    let mut dotdot = Command::cargo_bin("ts").expect("should locate the ts binary");
-    dotdot
-        .current_dir(&excluded_dir)
-        .args(["dev", "lint", "domains", "../node_modules/pkg.js"])
-        .assert()
-        .code(0)
-        .stderr(predicate::str::contains("skipping"));
-}
-
-/// The mirror of the case above: normalisation must not pull an
-/// in-scope file out of scope. The same file is reported under every
-/// spelling.
-#[test]
-fn explicit_path_in_scope_is_reported_under_every_spelling() {
-    let temp = tempfile::tempdir().expect("should create tempdir");
-    let nested_dir = temp.path().join("src");
-    std::fs::create_dir(&nested_dir).expect("should create src");
-    std::fs::write(
-        nested_dir.join("named.rs"),
-        "let bad = \"https://test.com\";\n",
-    )
-    .expect("should write named.rs");
-
-    for (cwd, spelling) in [
-        (temp.path().to_path_buf(), "src/named.rs".to_string()),
-        (
-            temp.path().to_path_buf(),
-            nested_dir
-                .join("named.rs")
-                .to_str()
-                .expect("utf-8 path")
-                .to_string(),
-        ),
-        (nested_dir.clone(), "named.rs".to_string()),
-        (nested_dir.clone(), "../src/named.rs".to_string()),
-    ] {
-        let mut cmd = Command::cargo_bin("ts").expect("should locate the ts binary");
-        cmd.current_dir(&cwd)
-            .args(["dev", "lint", "domains", &spelling])
-            .assert()
-            .code(1)
-            .stdout(predicate::str::contains("disallowed host test.com"));
+        for (case, cwd, spelling) in [
+            (
+                "root-relative",
+                temp.path(),
+                format!("{directory}/{filename}"),
+            ),
+            (
+                "absolute",
+                temp.path(),
+                path.to_str().expect("should have UTF-8 path").to_owned(),
+            ),
+            ("basename", nested.as_path(), filename.to_owned()),
+            (
+                "parent traversal",
+                nested.as_path(),
+                format!("../{directory}/{filename}"),
+            ),
+        ] {
+            let mut cmd = Command::cargo_bin("ts").expect("should locate the ts binary");
+            let output = cmd
+                .current_dir(cwd)
+                .args(["dev", "lint", "domains", &spelling])
+                .output()
+                .expect("should run CLI");
+            assert_eq!(
+                output.status.code(),
+                Some(i32::from(violation)),
+                "{directory} {case}: should apply scope equally"
+            );
+            if violation {
+                let stdout = String::from_utf8(output.stdout).expect("should write UTF-8 stdout");
+                assert!(
+                    stdout.contains("disallowed host test.com"),
+                    "{directory} {case}: should name violating host"
+                );
+            } else {
+                let stderr = String::from_utf8(output.stderr).expect("should write UTF-8 stderr");
+                assert!(
+                    stderr.contains("skipping"),
+                    "{directory} {case}: should report skipping excluded file"
+                );
+            }
+        }
     }
 }
 
@@ -813,9 +604,23 @@ fn staged_reports_punctuation_and_idna_hosts() {
         concat!(
             "const a = \"https://example.com;unapproved.internal/\";\n",
             "const b = \"//service.xn--0zwm56d/path\";\n",
+            // A match that ran past its own closing quote used to consume the next
+            // URL's scheme, and `captures_iter` cannot revisit consumed input, so the
+            // disallowed host in a list of single-quoted URLs was never examined.
+            "const urls = ['https://github.com','https://unapproved.internal'];\n",
         ),
     )
     .expect("should write bad.js");
+    // The mirror: trailing source punctuation must not be reported as part of a
+    // host, so an allowlisted URL in ordinary source stays clean.
+    std::fs::write(
+        temp.path().join("ok.js"),
+        concat!(
+            "// see [docs](https://github.com) for details\n",
+            "const u = new URL('https://github.com').href;\n",
+        ),
+    )
+    .expect("should write allowed hosts with source punctuation");
     common::stage_all(&repo);
 
     ts_in(&temp)
@@ -826,55 +631,13 @@ fn staged_reports_punctuation_and_idna_hosts() {
             "disallowed host example.com;unapproved.internal",
         ))
         .stdout(predicate::str::contains(
-            "disallowed host service.xn--0zwm56d",
-        ));
-}
-
-/// Regression for a silent false negative in staged mode: a match that
-/// ran past its own closing quote consumed the next URL's scheme, and
-/// `captures_iter` cannot revisit consumed input, so the disallowed host
-/// in a list of single-quoted URLs was never examined and the commit
-/// passed.
-#[test]
-fn staged_reports_every_host_in_consecutive_single_quoted_urls() {
-    let temp = repo_with_initial_commit();
-    let repo = gix::open(temp.path()).expect("should reopen repo");
-    std::fs::write(
-        temp.path().join("bad.js"),
-        "const urls = ['https://github.com','https://unapproved.internal'];\n",
-    )
-    .expect("should write bad.js");
-    common::stage_all(&repo);
-
-    ts_in(&temp)
-        .args(["dev", "lint", "domains", "--staged"])
-        .assert()
-        .code(1)
+            "bad.js:2: disallowed host service.xn--0zwm56d",
+        ))
         .stdout(predicate::str::contains(
-            "disallowed host unapproved.internal",
-        ));
-}
-
-/// The mirror: trailing source punctuation must not be reported as part
-/// of a host, so an allowlisted URL in ordinary source stays clean.
-#[test]
-fn staged_allows_allowlisted_host_with_trailing_punctuation() {
-    let temp = repo_with_initial_commit();
-    let repo = gix::open(temp.path()).expect("should reopen repo");
-    std::fs::write(
-        temp.path().join("ok.js"),
-        concat!(
-            "// see [docs](https://github.com) for details\n",
-            "const u = new URL('https://github.com').href;\n",
-        ),
-    )
-    .expect("should write ok.js");
-    common::stage_all(&repo);
-
-    ts_in(&temp)
-        .args(["dev", "lint", "domains", "--staged"])
-        .assert()
-        .code(0);
+            "bad.js:3: disallowed host unapproved.internal",
+        ))
+        .stdout(predicate::str::contains("3 disallowed host(s) found"))
+        .stdout(predicate::str::contains("ok.js:").not());
 }
 
 #[test]
@@ -884,45 +647,6 @@ fn explicit_missing_path_exits_two() {
         .args(["dev", "lint", "domains", "does-not-exist.rs"])
         .assert()
         .code(2);
-}
-
-// === Markdown ===
-
-#[test]
-fn markdown_disallowed_link_reported() {
-    let temp = repo_with_initial_commit();
-    let repo = gix::open(temp.path()).expect("should reopen repo");
-    std::fs::write(
-        temp.path().join("doc.md"),
-        "See [the tracker](https://test.com) for details.\n",
-    )
-    .expect("should write doc.md");
-    common::stage_all(&repo);
-
-    ts_in(&temp)
-        .args(["dev", "lint", "domains", "--staged"])
-        .assert()
-        .code(1)
-        .stdout(predicate::str::contains(
-            "doc.md:1: disallowed host test.com",
-        ));
-}
-
-#[test]
-fn markdown_allowed_inline_link_passes() {
-    let temp = repo_with_initial_commit();
-    let repo = gix::open(temp.path()).expect("should reopen repo");
-    std::fs::write(
-        temp.path().join("doc.md"),
-        "See [the Fastly docs](https://developer.fastly.com/learning).\n",
-    )
-    .expect("should write doc.md");
-    common::stage_all(&repo);
-
-    ts_in(&temp)
-        .args(["dev", "lint", "domains", "--staged"])
-        .assert()
-        .code(0);
 }
 
 // === Environment cases ===

@@ -279,6 +279,7 @@ provider = "pbs-main"
 | `account_id`                                    | `None`                                                                 | Optional browser-injected account value                                             |
 | `timeout_ms`                                    | `1000`                                                                 | Browser Prebid.js timeout only                                                      |
 | `debug`                                         | `false`                                                                | Browser Prebid.js debug only                                                        |
+| `relay_soft_vendor_exception`                   | `false`                                                                | Testing opt-in for the relay basic-ads soft vendor exception                        |
 | `client_side_bidders`                           | `[]`                                                                   | Native browser adapters that are not folded into `trustedServer`                    |
 | `excluded_gam_ad_unit_path_suffixes`            | `[]`                                                                   | GAM suffixes omitted from Trusted Server refresh auctions                           |
 | `script_patterns`                               | `["/prebid.js", "/prebid.min.js", "/prebidjs.js", "/prebidjs.min.js"]` | Publisher Prebid scripts intercepted to prevent duplicate instances                 |
@@ -541,6 +542,32 @@ rule, and Purpose 4 controls user-provided-data activity rather than
 IdentityLink resolution. Validate a regenerated bundle against a live CMP before
 rolling it out broadly.
 
+The `trustedServer` bidder is a first-party auction relay without its own GVL
+vendor ID. Set `integrations.prebid.relay_soft_vendor_exception = true` to opt
+into a testing exception. With `consentManagement.gdpr` configured, before each
+relay auction the shim adds `trustedServer` to the `basicAds` rule's
+`softVendorExceptions`. Purpose 2 enforcement remains active; unrelated bidders,
+storage, and User ID modules keep their existing rules. Publisher rules and
+existing exceptions are preserved. If the publisher supplies a
+`gvlMapping.trustedServer` identity, that identity's vendor consent is enforced
+instead. The relay forwards the original consent signals; downstream auction
+endpoints remain responsible for enforcing consent for their individual vendors.
+Legacy top-level TCF settings are left unchanged; use the namespaced
+`consentManagement.gdpr` configuration for relay consent handling. When the
+automatic managed-ID collector described below is active, the shim writes these
+rule updates through that collector: they do not count as a publisher taking
+GDPR ownership, and a later publisher GDPR configuration still takes over.
+
+For production, omit `relay_soft_vendor_exception`; it defaults to false. The
+shim then leaves publisher consent rules unchanged. Binaries older than this
+setting reject the key, even when it is set to false, so remove it from the
+stored configuration before rolling back.
+
+Without a publisher-configured relay GVL identity or exception, Prebid's normal
+TCF vendor enforcement can still block relay auctions. Enabling this testing
+option is not a substitute for a production consent policy, and it does not set
+Prebid Server's `test_mode` or mark auction traffic as non-billable.
+
 When managed User IDs are configured and the page exposes a callable
 `window.__tcfapi`, the Trusted Server shim activates Prebid's standard IAB GDPR
 collector by adding only `consentManagement.gdpr.cmpApi = "iab"`. It does not
@@ -711,12 +738,15 @@ Full OpenRTB protocol conversion:
 
 - Converts ad units to OpenRTB `imp` objects
 - Injects publisher domain and page URL
-- Injects EC ID into bid requests for user recognition
 - Supports banner formats (video and native are currently not emitted by the Prebid provider)
 
-### EC ID Injection
+### Edge Cookie forwarding
 
-Automatically injects EC ID into bid requests for user recognition via first-party context.
+Prebid Server requests omit OpenRTB `user.id` by default. Set
+`send_to_bidders = true` under `[ec]` to send an eligible EC when current
+consent permits it. When an EC store is configured, forwarding also requires
+a matching live, consented record. See
+[Sending the EC to bidders](/guide/configuration#sending-the-ec-to-bidders).
 
 ### Request Signing
 
@@ -1282,7 +1312,7 @@ sequenceDiagram
 
 The downstream Prebid Server request includes:
 
-- `user.id` when EC forwarding is allowed
+- `user.id` only when `[ec].send_to_bidders` is enabled and the EC passes the consent and record checks
 - `user.eids` containing the merged, deduplicated EID set
 - only allowlisted consent cookies in `both` and `cookies_only`; no Cookie header in `openrtb_only`
 
@@ -1353,7 +1383,7 @@ The shared OpenRTB driver builds Prebid Server requests:
 - Marks impressions as `secure: 1` (HTTPS-only creatives)
 - Sets `tagid` from the slot ID
 - Adds site metadata with publisher domain, a validated publisher-owned page URL with query and fragment removed, `site.publisher` from the domain, and the browser `Referer` as `site.ref`. Removing query and fragment data from `site.page` can reduce contextual targeting or per-page reporting for sites whose page identity depends on query parameters
-- Injects EC ID in the user object
+- Sends the EC as `user.id` only when `[ec].send_to_bidders` is enabled and the EC passes the consent and record checks
 - Merges current-request browser EIDs with KV-resolved EIDs and forwards the deduplicated result as `user.eids`
 - Forwards user consent string and sets the GDPR flag based on geo and consent presence
 - Translates the `Sec-GPC` header to a US Privacy string (`us_privacy`)

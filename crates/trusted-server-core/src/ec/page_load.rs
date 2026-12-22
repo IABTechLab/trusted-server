@@ -246,76 +246,47 @@ mod tests {
     ];
 
     #[test]
-    fn classify_accepts_top_level_document_navigation() {
-        assert!(
-            NavigationPermit::classify(&request(&DOCUMENT)).is_some(),
-            "should permit navigation"
-        );
-    }
-
-    #[test]
     fn classify_follows_the_shared_navigation_rule() {
-        assert!(
-            NavigationPermit::classify(&request(&[("sec-fetch-dest", "document")])).is_some(),
-            "should permit a document navigation without Sec-Fetch-Mode"
-        );
-        assert!(
-            NavigationPermit::classify(&request(&[("accept", "text/html")])).is_some(),
-            "should fall back to an Accept header naming text/html without Fetch Metadata"
-        );
-        assert!(
-            NavigationPermit::classify(&request(&[])).is_none(),
-            "should reject without fetch metadata or an HTML Accept header"
-        );
-        assert!(
-            NavigationPermit::classify(&request(&[
-                ("sec-fetch-dest", "iframe"),
-                ("sec-fetch-mode", "navigate")
-            ]))
-            .is_none(),
-            "should reject iframe"
-        );
-        assert!(
-            NavigationPermit::classify(&request(&[
-                ("sec-fetch-dest", "image"),
-                ("accept", "text/html")
-            ]))
-            .is_none(),
-            "should prefer Sec-Fetch-Dest over the Accept fallback"
-        );
-    }
-
-    #[test]
-    fn confirm_rejects_redirects() {
-        assert!(
-            NavigationPermit::for_test()
-                .confirm(http::StatusCode::FOUND)
-                .is_none(),
-            "should not write on redirect"
-        );
-        assert!(
-            NavigationPermit::for_test()
-                .confirm(http::StatusCode::NOT_FOUND)
-                .is_some(),
-            "should write on error page"
-        );
-    }
-
-    #[test]
-    fn confirm_keeps_not_modified_and_drops_redirects() {
-        assert!(
-            NavigationPermit::for_test()
-                .confirm(http::StatusCode::NOT_MODIFIED)
-                .is_some(),
-            "should write on 304 Not Modified"
-        );
-        for status in [
-            http::StatusCode::FOUND,
-            http::StatusCode::TEMPORARY_REDIRECT,
+        for (case, headers, allowed) in [
+            ("top-level navigation", DOCUMENT.as_slice(), true),
+            (
+                "document without Fetch-Mode",
+                &[("sec-fetch-dest", "document")][..],
+                true,
+            ),
+            ("HTML Accept fallback", &[("accept", "text/html")], true),
+            ("no headers", &[], false),
+            (
+                "iframe",
+                &[("sec-fetch-dest", "iframe"), ("sec-fetch-mode", "navigate")],
+                false,
+            ),
+            (
+                "image overrides HTML Accept",
+                &[("sec-fetch-dest", "image"), ("accept", "text/html")],
+                false,
+            ),
         ] {
-            assert!(
-                NavigationPermit::for_test().confirm(status).is_none(),
-                "should not write on redirect {status}"
+            assert_eq!(
+                NavigationPermit::classify(&request(headers)).is_some(),
+                allowed,
+                "{case}: should issue permits only for eligible navigation"
+            );
+        }
+    }
+
+    #[test]
+    fn confirm_allows_terminal_responses_but_not_redirects() {
+        for (status, allowed) in [
+            (http::StatusCode::NOT_MODIFIED, true),
+            (http::StatusCode::NOT_FOUND, true),
+            (http::StatusCode::FOUND, false),
+            (http::StatusCode::TEMPORARY_REDIRECT, false),
+        ] {
+            assert_eq!(
+                NavigationPermit::for_test().confirm(status).is_some(),
+                allowed,
+                "{status}: should confirm only responses that permit writes"
             );
         }
     }

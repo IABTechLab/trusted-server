@@ -254,6 +254,13 @@ opted out. Choosing to withhold would mean the reader also reports unresolved
 states and `prebidIdsWithheld` treats them like a refusal. The unresolved tests
 in the plan already isolate that case, so only their expectations would flip.
 
+A narrower option is to keep a previous refusal when the CMP reports the same
+encoded string and governing sections but no usable parsed data. GPP CMP API
+Specification § `PingReturn` says the parsed sections "should be consistent
+with the GPP string, not placeholder values"; it supplies applicability
+separately. This PR leaves that policy decision open as well. A new ready
+reading without a detectable refusal follows the unresolved behavior above.
+
 ## Out of scope
 
 - Client-side bidders: bundling `gppControl_*`, and the identity-mode mirror

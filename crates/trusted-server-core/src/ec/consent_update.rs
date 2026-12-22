@@ -10,7 +10,8 @@ use url::Url;
 
 use super::kv::KvIdentityGraph;
 use crate::error::IntoHttpResponse as _;
-use crate::http_util::{RequestInfo, read_request_body};
+use crate::forwarder::{ForwarderOutcome, forwarder_outcome};
+use crate::http_util::{RequestInfo, RequestOriginSource, read_request_body};
 use crate::platform::RuntimeServices;
 use crate::response_privacy::enforce_terminal_private_cache_privacy;
 
@@ -66,16 +67,89 @@ pub(crate) fn mark_reconciliation_failed(response: &mut Response<EdgeBody>) {
     }
 }
 
-pub(super) fn same_origin(services: &RuntimeServices, req: &Request<EdgeBody>) -> bool {
-    let Some(origin) = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
+/// Why a request failed the same-origin check, as a fixed log tag.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, derive_more::Display)]
+enum OriginRejectionReason {
+    #[display("missing_origin")]
+    MissingOrigin,
+    #[display("invalid_origin")]
+    InvalidOrigin,
+    #[display("non_origin_url")]
+    NonOriginUrl,
+    #[display("unresolved_request_origin")]
+    UnresolvedRequestOrigin,
+    #[display("scheme_mismatch")]
+    SchemeMismatch,
+    #[display("authority_mismatch")]
+    AuthorityMismatch,
+}
+
+/// A same-origin rejection with the server-side facts that explain it.
+///
+/// The received `Origin` is never logged. With `source=host`, the resolved
+/// origin can use the caller's syntax-validated `Host` or URI authority.
+struct OriginRejection {
+    reason: OriginRejectionReason,
+    /// The resolved request origin and the input that supplied it.
+    expected: Option<(Url, RequestOriginSource)>,
+    /// Scheme and authority comparison, present only for a mismatch.
+    comparison: Option<(bool, bool)>,
+    /// Why an authenticated forwarder was accepted or declined.
+    forwarder: ForwarderOutcome,
+}
+
+impl core::fmt::Display for OriginRejection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "reason={}", self.reason)?;
+        match &self.expected {
+            Some((expected, source)) => write!(
+                f,
+                " source={source} expected={}",
+                expected.origin().ascii_serialization()
+            )?,
+            None => f.write_str(" source=- expected=-")?,
+        }
+        match self.comparison {
+            Some((scheme, authority)) => {
+                write!(f, " scheme_match={scheme} authority_match={authority}")?;
+            }
+            None => f.write_str(" scheme_match=- authority_match=-")?,
+        }
+        write!(f, " forwarder={}", self.forwarder)
+    }
+}
+
+/// Resolve the request origin as a URL, with the input that supplied it.
+fn resolved_request_origin(
+    services: &RuntimeServices,
+    req: &Request<EdgeBody>,
+) -> Option<(Url, RequestOriginSource)> {
+    let (info, source) = RequestInfo::from_request_with_source(req, services.client_info()).ok()?;
+    let expected = Url::parse(&format!("{}://{}", info.scheme, info.host)).ok()?;
+    Some((expected, source))
+}
+
+fn check_same_origin(
+    services: &RuntimeServices,
+    req: &Request<EdgeBody>,
+) -> Result<(), OriginRejection> {
+    let expected = resolved_request_origin(services, req);
+    let forwarder = forwarder_outcome(req.extensions());
+    let reject = |reason, comparison| OriginRejection {
+        reason,
+        expected: expected.clone(),
+        comparison,
+        forwarder,
     };
-    let Ok(origin) = Url::parse(origin) else {
-        return false;
+    let Some(origin) = req.headers().get(header::ORIGIN) else {
+        return Err(reject(OriginRejectionReason::MissingOrigin, None));
+    };
+    let Some(origin) = origin
+        .to_str()
+        .ok()
+        .and_then(|origin| Url::parse(origin).ok())
+    else {
+        return Err(reject(OriginRejectionReason::InvalidOrigin, None));
     };
     if !origin.username().is_empty()
         || origin.password().is_some()
@@ -83,17 +157,47 @@ pub(super) fn same_origin(services: &RuntimeServices, req: &Request<EdgeBody>) -
         || origin.query().is_some()
         || origin.fragment().is_some()
     {
-        return false;
+        return Err(reject(OriginRejectionReason::NonOriginUrl, None));
     }
-    let Ok(info) = RequestInfo::from_request(req, services.client_info()) else {
-        return false;
-    };
-    let Ok(expected) = Url::parse(&format!("{}://{}", info.scheme, info.host)) else {
-        return false;
+    let Some((expected_origin, _)) = &expected else {
+        return Err(reject(OriginRejectionReason::UnresolvedRequestOrigin, None));
     };
     // The serving origin may be a reviewed demo origin; use normalized trusted
     // ingress, not a hard-coded publisher origin or a viewer-selected header.
-    origin.origin() == expected.origin()
+    if origin.origin() == expected_origin.origin() {
+        return Ok(());
+    }
+    let scheme_match = origin.scheme() == expected_origin.scheme();
+    // Compare the written authority. A scheme's default port is omitted from
+    // both, so a scheme-only difference keeps the authority match.
+    let authority_match =
+        origin.host() == expected_origin.host() && origin.port() == expected_origin.port();
+    let reason = if scheme_match {
+        OriginRejectionReason::AuthorityMismatch
+    } else {
+        OriginRejectionReason::SchemeMismatch
+    };
+    Err(reject(reason, Some((scheme_match, authority_match))))
+}
+
+/// Returns whether the browser `Origin` equals the request's trusted origin.
+///
+/// A rejection logs one `info` line with the reason, the source and value of
+/// the resolved origin, which parts differed, and why an authenticated
+/// forwarder was accepted or declined. It never logs the received `Origin`,
+/// unauthenticated forwarded fields, cookies, body or credentials.
+pub(super) fn same_origin(services: &RuntimeServices, req: &Request<EdgeBody>) -> bool {
+    match check_same_origin(services, req) {
+        Ok(()) => true,
+        Err(rejection) => {
+            log::info!(
+                target: "trusted_server::same_origin",
+                "same-origin check rejects request path={} {rejection}",
+                req.uri().path()
+            );
+            false
+        }
+    }
 }
 
 /// Reads one bounded CMP snapshot before adapters construct the EC context.
@@ -216,7 +320,10 @@ mod tests {
     use crate::platform::test_support::noop_services;
     use crate::test_support::body_read::body_read_failure_cases;
     use crate::test_support::tests::create_test_settings;
-    use edgezero_core::ingress::{InboundOrigin, OriginSource};
+    use edgezero_core::ingress::{
+        CapturedTarget, HeaderFidelity, InboundOrigin, OriginSource, RequestIngress,
+        TargetUnavailable,
+    };
 
     const GPP: &str = "DBABLA~BVQqAAAAAgA.QA";
     const UNDECODABLE_SECTION_GPP: &str = "DBABLA~not-a-valid-usnat-section";
@@ -250,8 +357,8 @@ mod tests {
         serde_json::json!({ "gppString": GPP, "applicableSections": [7] })
     }
 
-    #[test]
-    fn consent_body_read_failures_preserve_the_shared_status_classification() {
+    #[tokio::test]
+    async fn consent_body_read_failures_preserve_the_shared_status_classification() {
         for case in body_read_failure_cases(MAX_CONSENT_UPDATE_BODY_BYTES) {
             let builder = Request::builder()
                 .method(Method::POST)
@@ -263,9 +370,9 @@ mod tests {
                 InboundOrigin::parse("https", "publisher.example", OriginSource::RuntimeUri)
                     .expect("should establish the fixture runtime origin"),
             ));
-            let response =
-                futures::executor::block_on(prepare_consent_update(&noop_services(), req))
-                    .expect_err("should reject the failing consent body before reconciliation");
+            let response = prepare_consent_update(&noop_services(), req)
+                .await
+                .expect_err("should reject the failing consent body before reconciliation");
             assert_eq!(
                 response.status(),
                 expectation.expected(),
@@ -399,6 +506,202 @@ mod tests {
         }
     }
 
+    fn rejection_log(records: &[crate::test_support::logging::CapturedRecord]) -> &str {
+        let matched: Vec<_> = records
+            .iter()
+            .filter(|record| {
+                record
+                    .message
+                    .starts_with("same-origin check rejects request")
+            })
+            .collect();
+        assert_eq!(
+            matched.len(),
+            1,
+            "should log exactly one rejection line, got {matched:?}"
+        );
+        assert_eq!(
+            matched[0].level,
+            log::Level::Info,
+            "should log the rejection at info"
+        );
+        matched[0].message.as_str()
+    }
+
+    #[tokio::test]
+    async fn rejection_names_the_reason_source_and_resolved_origin() {
+        for (origin, expected_line) in [
+            (
+                None,
+                "same-origin check rejects request path=/_ts/consent reason=missing_origin source=runtime expected=https://publisher.example scheme_match=- authority_match=- forwarder=-",
+            ),
+            (
+                Some("null"),
+                "same-origin check rejects request path=/_ts/consent reason=invalid_origin source=runtime expected=https://publisher.example scheme_match=- authority_match=- forwarder=-",
+            ),
+            (
+                Some("https://publisher.example/path"),
+                "same-origin check rejects request path=/_ts/consent reason=non_origin_url source=runtime expected=https://publisher.example scheme_match=- authority_match=- forwarder=-",
+            ),
+            (
+                Some("http://publisher.example"),
+                "same-origin check rejects request path=/_ts/consent reason=scheme_mismatch source=runtime expected=https://publisher.example scheme_match=false authority_match=true forwarder=-",
+            ),
+            (
+                Some("https://edge.publisher.example"),
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=runtime expected=https://publisher.example scheme_match=true authority_match=false forwarder=-",
+            ),
+            (
+                Some("http://edge.publisher.example"),
+                "same-origin check rejects request path=/_ts/consent reason=scheme_mismatch source=runtime expected=https://publisher.example scheme_match=false authority_match=false forwarder=-",
+            ),
+            (
+                Some("https://publisher.example:8443"),
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=runtime expected=https://publisher.example scheme_match=true authority_match=false forwarder=-",
+            ),
+        ] {
+            let capture = crate::test_support::logging::RecordCapture::start();
+            let response =
+                prepare_consent_update(&noop_services(), request(Method::POST, origin, snapshot()))
+                    .await
+                    .expect_err("should reject the origin");
+            let records = capture.take();
+
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "should keep the 403 for {origin:?}"
+            );
+            assert_eq!(
+                rejection_log(&records),
+                expected_line,
+                "should explain the rejection of {origin:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rejection_reports_an_unresolvable_request_origin() {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/_ts/consent")
+            .header(header::HOST, "bad host!")
+            .header(header::ORIGIN, "https://publisher.example")
+            .body(EdgeBody::from(snapshot().to_string()))
+            .expect("should construct the consent fixture request");
+        let capture = crate::test_support::logging::RecordCapture::start();
+
+        let response = prepare_consent_update(&noop_services(), req)
+            .await
+            .expect_err("should reject an unresolvable request origin");
+        let records = capture.take();
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "should keep 403");
+        assert_eq!(
+            rejection_log(&records),
+            "same-origin check rejects request path=/_ts/consent reason=unresolved_request_origin source=- expected=- scheme_match=- authority_match=- forwarder=-",
+            "should report that no request origin was resolved"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejection_reports_ingress_and_forwarder_sources() {
+        let mut settings = create_test_settings();
+        settings.publisher.domain = "www.publisher.example".to_owned();
+        settings.trusted_forwarder = Some(crate::settings::TrustedForwarderConfig {
+            auth_header: crate::forwarder::FORWARDER_AUTH_HEADER.to_owned(),
+            shared_secret: crate::redacted::Redacted::new(
+                "fictional-forwarder-secret-0123456789".to_owned(),
+            ),
+        });
+        for (credential, expected_line) in [
+            (
+                None,
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://edge.publisher.example scheme_match=true authority_match=false forwarder=no_credential",
+            ),
+            (
+                Some("fictional-wrong-secret-0123456789"),
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://edge.publisher.example scheme_match=true authority_match=false forwarder=bad_credential",
+            ),
+            (
+                Some("fictional-forwarder-secret-0123456789"),
+                "same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=forwarder expected=https://www.publisher.example scheme_match=true authority_match=false forwarder=accepted",
+            ),
+        ] {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/_ts/consent")
+                .header(header::HOST, "edge.publisher.example")
+                .header(header::ORIGIN, "https://cross-site.example")
+                .header("x-forwarded-host", "www.publisher.example")
+                .header("x-forwarded-proto", "https")
+                .body(EdgeBody::from(snapshot().to_string()))
+                .expect("should construct the consent fixture request");
+            if let Some(credential) = credential {
+                req.headers_mut().insert(
+                    crate::forwarder::FORWARDER_AUTH_HEADER,
+                    HeaderValue::from_static(credential),
+                );
+            }
+            req.extensions_mut().insert(RequestIngress::new(
+                CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+                Some(
+                    InboundOrigin::parse(
+                        "https",
+                        "edge.publisher.example",
+                        OriginSource::RuntimeUri,
+                    )
+                    .expect("should establish the fixture ingress origin"),
+                ),
+                HeaderFidelity::default(),
+            ));
+            crate::test_support::tests::with_request_parts(&mut req, |parts| {
+                crate::forwarder::prepare_trusted_forwarder(parts, &settings);
+            });
+            let capture = crate::test_support::logging::RecordCapture::start();
+
+            let response = prepare_consent_update(&noop_services(), req)
+                .await
+                .expect_err("should reject the cross-site origin");
+            let records = capture.take();
+
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "should keep 403");
+            assert_eq!(
+                rejection_log(&records),
+                expected_line,
+                "should name the origin source and why the forwarder was accepted or declined"
+            );
+            assert!(
+                records.iter().all(|record| {
+                    !record.message.contains("cross-site.example")
+                        && !record.message.contains("fictional-forwarder-secret")
+                        && credential.is_none_or(|credential| !record.message.contains(credential))
+                }),
+                "should never log the received Origin or the forwarder credential"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_origins_log_nothing() {
+        let capture = crate::test_support::logging::RecordCapture::start();
+
+        prepare_consent_update(
+            &noop_services(),
+            request(Method::POST, Some("https://publisher.example"), snapshot()),
+        )
+        .await
+        .expect("should accept the same-origin snapshot");
+
+        assert!(
+            capture
+                .take()
+                .iter()
+                .all(|record| !record.message.starts_with("same-origin check")),
+            "should log only rejections"
+        );
+    }
+
     #[tokio::test]
     async fn rejects_unclaimed_methods_locally() {
         for method in [Method::GET, Method::OPTIONS, Method::HEAD] {
@@ -426,26 +729,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_malformed_or_inconsistent_snapshots() {
-        for body in [
-            serde_json::json!({}),
-            serde_json::json!({"gppString": "invalid", "applicableSections": [7]}),
-            serde_json::json!({"gppString": null, "applicableSections": [7]}),
-            serde_json::json!({"gppString": GPP, "applicableSections": [-2]}),
-            serde_json::json!({"gppString": GPP, "applicableSections": [70000]}),
-            serde_json::json!({"gppString": GPP, "applicableSections": [7], "identity": "not-accepted"}),
+    async fn validates_snapshot_payload_and_section_count() {
+        for (case, body, allowed) in [
+            ("empty", serde_json::json!({}), false),
+            (
+                "malformed GPP",
+                serde_json::json!({"gppString": "invalid", "applicableSections": [7]}),
+                false,
+            ),
+            (
+                "sections without GPP",
+                serde_json::json!({"gppString": null, "applicableSections": [7]}),
+                false,
+            ),
+            (
+                "negative section ID",
+                serde_json::json!({"gppString": GPP, "applicableSections": [-2]}),
+                false,
+            ),
+            (
+                "section ID too large",
+                serde_json::json!({"gppString": GPP, "applicableSections": [70000]}),
+                false,
+            ),
+            (
+                "unknown field",
+                serde_json::json!({"gppString": GPP, "applicableSections": [7], "identity": "not-accepted"}),
+                false,
+            ),
+            (
+                "undecodable section",
+                serde_json::json!({"gppString": UNDECODABLE_SECTION_GPP, "applicableSections": [7]}),
+                false,
+            ),
+            (
+                "33 sections",
+                serde_json::json!({"gppString": GPP, "applicableSections": vec![7; 33]}),
+                false,
+            ),
+            (
+                "32 sections",
+                serde_json::json!({"gppString": GPP, "applicableSections": vec![7; 32]}),
+                true,
+            ),
         ] {
-            let response = prepare_consent_update(
+            let result = prepare_consent_update(
                 &noop_services(),
                 request(Method::POST, Some("https://publisher.example"), body),
             )
-            .await
-            .expect_err("should reject the snapshot");
-            assert_eq!(
-                response.status(),
-                StatusCode::BAD_REQUEST,
-                "should reject a malformed or inconsistent snapshot"
-            );
+            .await;
+            if allowed {
+                assert!(result.is_ok(), "{case}: should accept the snapshot");
+            } else {
+                let Err(error) = result else {
+                    panic!("{case}: should reject the snapshot");
+                };
+                assert_eq!(
+                    error.status(),
+                    StatusCode::BAD_REQUEST,
+                    "{case}: should reject the snapshot"
+                );
+            }
         }
     }
 
@@ -708,55 +1052,5 @@ mod tests {
                     .to_str()
                     .is_ok_and(|value| value.starts_with("ts-ec=") && value.contains("Max-Age=0")))
         );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn consent_update_rejects_a_gpp_string_whose_section_does_not_decode() {
-        // Arrange: the EC route rejects this exact snapshot.
-        let body =
-            serde_json::json!({"gppString": UNDECODABLE_SECTION_GPP, "applicableSections": [7]});
-
-        // Act
-        let result = prepare_consent_update(
-            &noop_services(),
-            request(Method::POST, Some("https://publisher.example"), body),
-        )
-        .await;
-
-        // Assert
-        assert_eq!(
-            result
-                .expect_err("should reject an undecodable section")
-                .status(),
-            StatusCode::BAD_REQUEST,
-            "should apply the EC route's every-section rule"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn consent_update_rejects_more_than_32_sections() {
-        // Arrange
-        let too_many = serde_json::json!({"gppString": GPP, "applicableSections": vec![7; 33]});
-        let at_cap = serde_json::json!({"gppString": GPP, "applicableSections": vec![7; 32]});
-
-        // Act
-        let rejected = prepare_consent_update(
-            &noop_services(),
-            request(Method::POST, Some("https://publisher.example"), too_many),
-        )
-        .await;
-        let accepted = prepare_consent_update(
-            &noop_services(),
-            request(Method::POST, Some("https://publisher.example"), at_cap),
-        )
-        .await;
-
-        // Assert
-        assert_eq!(
-            rejected.expect_err("should reject 33 sections").status(),
-            StatusCode::BAD_REQUEST,
-            "should apply the EC route's 32-section cap"
-        );
-        assert!(accepted.is_ok(), "should accept exactly 32 sections");
     }
 }
