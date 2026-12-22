@@ -14,7 +14,7 @@ By submitting a contribution to this repository (including a pull request, issue
 
 If you cannot agree to these terms, please do not submit a contribution and contact support@iabtechlab.com instead.
 
-Licensing of the repository:  Full terms are described in LICENSE
+Licensing of the repository: Full terms are described in LICENSE
 
 **Do not file anything you consider confidential. This repository is public. Rate cards, deal terms, client names and inventory data filed here are public the moment you press submit. Anonymise your examples.**
 
