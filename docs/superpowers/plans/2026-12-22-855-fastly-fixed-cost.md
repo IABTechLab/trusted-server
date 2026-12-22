@@ -27,9 +27,9 @@ out of the public release. Use the pinned Rust, Node, Viceroy and Fastly CLI.
 ## Publisher measurements
 
 - [x] Follow the smoke scripts’ local CLI flow to create local manifests.
-      In `scripts/measure-fastly.mjs` accept paths to built artifacts, serve
+      In the Rust example `measure_fastly` accept paths to built artifacts, serve
       loopback HTML, run pinned Viceroy and reject partial, mixed-instance
-      and failed sequences. Exercise those failures in a Node test.
+      and failed sequences. Exercise those failures in Rust tests.
 - [x] Collect three paired batches per design. Separate inline, template
       bypass, miss, hit and signed auction observations. Assert real delivery
       at the origin, JS route and local bidder. Keep unsupported cases visible.
@@ -141,35 +141,48 @@ to the code section of the baseline resolves to the entry point at
 ### Reproduce the request runs
 
 Use Viceroy 0.23.0. Keep a checkout of the change with its measurement
-script and CLI (`cargo build --locked -p trusted-server-cli --bin ts`).
+tools and CLI. From the repository root run the following.
+
+```bash
+cargo build --locked -p trusted-server-cli --bin ts
+cargo build --locked -p trusted-server-integration-tests --example measure_fastly
+rustc --edition 2024 scripts/instrument-fastly.rs -o target/instrument-fastly
+```
+
 Build each source tree in isolation, repeating the base command above
 with no profile overrides and then with `--features reusable-sandbox`.
 For local comparisons only, hold the embedded version at the baseline SHA
 in both trees to exclude version string differences. Actual releases must
 embed the real revision. The candidate used the JS code in this change.
-The original and candidate used the same lockfile.
+The tables record measurements using the original Node client and the
+candidate sources from the implementation in `bf2ed2417`. Both measured
+versions used the same lockfile. The Rust example uses reqwest and adds
+test dependencies to the lockfile, which contributes to the template build
+digest. Run both sides with the same client for fresh comparisons. Do not
+combine client timings across implementations.
 
 1. Keep the linked files. For the combined measurement run
    `node scripts/release/phase1.mjs strip-fastly "$linked" "$asset"` and
    `node scripts/release/phase1.mjs verify-fastly "$linked" "$asset"`.
    Compare the original baseline with the packaged candidate.
-2. For stage timings, in separate disposable source trees apply
-   `git apply /absolute/path/to/scripts/measure-fastly.patch` before building
-   each version. This local-only patch measures inclusive elapsed nanoseconds
+2. For stage timings, use Git and tar to export each trusted commit with
+   `target/instrument-fastly "$revision" "$out/probed-$revision"`. The destination
+   must be new. Install JS dependencies and build inside each exported directory
+   as above, supplying the version explicitly. Timers measure inclusive nanoseconds
    using the WASI monotonic clock. Never ship these builds. Use the linked
    versions to isolate JS changes. Set `EXPECT_STAGES=1` for these runs only.
-3. From the checkout containing the measurement script run the following for
+3. From the checkout containing the Rust example run the following for
    each artifact, setting `kind=cold` for default and `kind=reuse` for feature-on.
    Alternate baseline/candidate, candidate/baseline, baseline/candidate for each
    mode in three batches. Keep JSON output per run.
 
 ```bash
 for mode in inline esi signed unsigned private bypass; do
-  node scripts/measure-fastly.mjs "$artifact" "$kind" "$mode" 30
+  target/debug/examples/measure_fastly "$artifact" "$kind" "$mode" 30
 done
 ```
 
-Each invocation starts a fresh local server. Requests use Node fetch with
+Each invocation starts a fresh local server. Both clients request
 identity encoding and a 5 ms gap. The fixture measures time to response
 headers and completion, including local transport. The first connection
 can include socket setup. `timings` preserves pairs in request order.

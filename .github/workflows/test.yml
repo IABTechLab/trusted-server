@@ -392,6 +392,13 @@ jobs:
       - name: Format check (parity test crate)
         run: cargo fmt --manifest-path crates/trusted-server-integration-tests/Cargo.toml -- --check
 
+      - name: Check Fastly measurement tools
+        run: |
+          cargo test --locked -p trusted-server-integration-tests --example measure_fastly
+          rustfmt --edition 2024 --check scripts/instrument-fastly.rs
+          rustc --edition 2024 -D warnings scripts/instrument-fastly.rs -o "$RUNNER_TEMP/instrument-fastly"
+          "$RUNNER_TEMP/instrument-fastly" HEAD "$RUNNER_TEMP/probed"
+
       - name: Run cross-adapter parity tests
         run: cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --test parity
 
