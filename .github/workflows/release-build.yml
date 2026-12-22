@@ -254,20 +254,68 @@ jobs:
           set -euo pipefail
           test ! -e "$CARGO_TARGET_DIR"
           cargo build --package trusted-server-release --release --target "$BUILD_TARGET" --locked
+      # The macOS linker derives LC_UUID from the paths of every linked object,
+      # including the toolchain's standard library, and remapping cannot hide
+      # them. The binaries also record the checkout and Cargo home. Build them
+      # at fixed paths that any Mac user can recreate without admin rights, so
+      # a verifier can rebuild identical bytes. The Linux CLI already builds at
+      # fixed paths inside its container.
+      - name: Choose the build root
+        id: root
+        shell: bash
+        env:
+          BUILD_TARGET: ${{ matrix.target }}
+          RUST_VERSION: ${{ steps.tools.outputs.rust }}
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILD_TARGET" == *-apple-darwin ]]; then
+            root=/private/tmp/ts-release
+            if [[ -e "$root" ]]; then
+              echo "::error::Refusing existing $root"
+              exit 1
+            fi
+            mkdir -p "$root/cargo-home" "$root/rustup" "$root/temp"
+            RUSTUP_HOME="$root/rustup" rustup toolchain install "$RUST_VERSION" \
+              --profile minimal --target "$BUILD_TARGET"
+            git clone --quiet --no-checkout "$GITHUB_WORKSPACE" "$root/source"
+            git -C "$root/source" checkout --quiet --detach "$SOURCE_COMMIT"
+            # A verifier needs the same Xcode, linker and SDK.
+            xcodebuild -version
+            ld -v 2>&1 | head -1
+            echo "SDK $(xcrun --show-sdk-version)"
+            {
+              echo "dir=$root/source"
+              echo "cargo-home=$root/cargo-home"
+              echo "rustup-home=$root/rustup"
+              echo "temp=$root/temp"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "dir=$GITHUB_WORKSPACE"
+              echo "cargo-home=${CARGO_HOME:-$HOME/.cargo}"
+              echo "rustup-home=${RUSTUP_HOME:-$HOME/.rustup}"
+              echo "temp=$RUNNER_TEMP"
+            } >> "$GITHUB_OUTPUT"
+          fi
       - name: Build and generate the build inventory in a clean environment
         shell: bash
+        working-directory: ${{ steps.root.outputs.dir }}
         env:
           BUILD_PACKAGE: ${{ matrix.package }}
           BUILD_TARGET: ${{ matrix.target }}
           RELEASE_ASSET: ${{ matrix.asset }}
           SOURCE_COMMIT: ${{ github.sha }}
+          BUILD_CARGO_HOME: ${{ steps.root.outputs.cargo-home }}
+          BUILD_RUSTUP_HOME: ${{ steps.root.outputs.rustup-home }}
+          BUILD_TEMP: ${{ steps.root.outputs.temp }}
           ORDINARY_RELEASE_PRODUCER: ${{ runner.temp }}/release-producer-target/${{ matrix.target }}/release/trusted-server-release
         run: |
           set -euo pipefail
           env -i PATH="$PATH" HOME="$HOME" \
-            CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
-            RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
-            TMPDIR="${TMPDIR:-/tmp}" RUNNER_TEMP="$RUNNER_TEMP" \
+            CARGO_HOME="$BUILD_CARGO_HOME" \
+            RUSTUP_HOME="$BUILD_RUSTUP_HOME" \
+            TMPDIR="${TMPDIR:-/tmp}" RUNNER_TEMP="$BUILD_TEMP" \
             SOURCE_COMMIT="$SOURCE_COMMIT" ORDINARY_RELEASE_PRODUCER="$ORDINARY_RELEASE_PRODUCER" \
             bash scripts/release/phase1-build.sh "$BUILD_PACKAGE" "$BUILD_TARGET" "$RELEASE_ASSET"
       # Only the tag-triggered signing job reads these; a main push is a build
@@ -276,7 +324,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         with:
           name: release-${{ matrix.asset }}
-          path: release-assets/*
+          path: ${{ steps.root.outputs.dir }}/release-assets/*
           if-no-files-found: error
           retention-days: 7
 

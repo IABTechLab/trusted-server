@@ -44,6 +44,31 @@ done
 [[ $(grep -c 'uses: actions/attest@' <<< "$sign") == 2 ]]
 grep -Fq 'actions: read' "$workflow"
 
+# macOS builds run from fixed paths so a verifier can reproduce the bytes, and
+# the build and upload must use that same root. The patterns match workflow
+# text literally, so their $ must not expand.
+# shellcheck disable=SC2016
+check_macos_build_root() {
+  local build_root build_job path
+  build_root=$(run_block 'Choose the build root')
+  grep -Fxq 'if [[ "$BUILD_TARGET" == *-apple-darwin ]]; then' <<< "$build_root" ||
+    fail 'macOS targets must choose the fixed build root'
+  grep -Fxq '  root=/private/tmp/ts-release' <<< "$build_root" ||
+    fail 'macOS builds must use /private/tmp/ts-release'
+  for path in source cargo-home rustup temp; do
+    grep -Fq "\"\$root/$path\"" <<< "$build_root" ||
+      fail "macOS builds must use /private/tmp/ts-release/$path"
+  done
+  build_job=$(sed -n '/^  build:$/,/^  [a-z-]*:$/p' "$workflow")
+  grep -Fxq '        working-directory: ${{ steps.root.outputs.dir }}' <<< "$build_job" ||
+    fail 'The build must run in the chosen root'
+  grep -Fxq '          path: ${{ steps.root.outputs.dir }}/release-assets/*' <<< "$build_job" ||
+    fail 'The upload must read the assets from the chosen root'
+  grep -Fq 'RUSTUP_HOME="$BUILD_RUSTUP_HOME"' <<< "$build_job" ||
+    fail 'The build must use the chosen toolchain home'
+}
+check_macos_build_root
+
 fixture() {
   mkdir release-assets comparison
   printf 'fixture %s' "$ASSET" > "release-assets/$ASSET"
