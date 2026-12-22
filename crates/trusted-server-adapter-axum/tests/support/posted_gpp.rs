@@ -119,12 +119,9 @@ fn run_isolated(case: &str) -> Result<(), String> {
         if start.elapsed() > Duration::from_secs(2) {
             let _ = child.kill();
             child.wait().expect("should reap isolated test");
-            break;
+            return Err(format!("{case} exceeded two seconds"));
         }
         std::thread::sleep(Duration::from_millis(10));
-    }
-    if start.elapsed() > Duration::from_secs(2) {
-        return Err(format!("{case} exceeded two seconds"));
     }
     let output = child.wait_with_output().expect("should read child result");
     if !output.status.success() || !String::from_utf8_lossy(&output.stdout).contains("1 passed") {
@@ -215,6 +212,31 @@ async fn check_snapshot(field: Field, length: usize, consumer: &str) {
             );
         }
     }
+    // On Linux, `ru_maxrss` keeps the parent's peak across `posix_spawn` and
+    // `execve`, so it would count the whole native suite. `VmHWM` belongs to
+    // the memory map that `execve` created and counts only this child.
+    let kib = if cfg!(target_os = "linux") {
+        resident_peak_kib()
+    } else {
+        rusage_peak_kib()
+    };
+    assert!(
+        kib > 0 && kib <= 64 * 1024,
+        "should stay within 64 MiB, used {kib} KiB"
+    );
+}
+
+fn resident_peak_kib() -> libc::c_long {
+    std::fs::read_to_string("/proc/self/status")
+        .expect("should read process status")
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|value| value.trim().strip_suffix("kB"))
+        .and_then(|value| value.trim().parse().ok())
+        .expect("should report peak resident memory")
+}
+
+fn rusage_peak_kib() -> libc::c_long {
     let mut usage = MaybeUninit::uninit();
     // SAFETY: getrusage initializes one rusage on success, checked before reading.
     assert_eq!(
@@ -224,13 +246,6 @@ async fn check_snapshot(field: Field, length: usize, consumer: &str) {
     );
     // SAFETY: the call above succeeded.
     let peak = unsafe { usage.assume_init() }.ru_maxrss;
-    let kib = if cfg!(target_os = "macos") {
-        peak / 1024
-    } else {
-        peak
-    };
-    assert!(
-        kib > 0 && kib <= 64 * 1024,
-        "should stay within 64 MiB, used {kib} KiB"
-    );
+    // macOS, the only other platform this module builds on, reports bytes.
+    peak / 1024
 }
