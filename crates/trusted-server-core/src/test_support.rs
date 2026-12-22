@@ -14,6 +14,8 @@ pub mod publisher_input_cap;
 pub mod record_ec;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod scripted_client;
+#[cfg(any(test, feature = "test-utils"))]
+pub mod telemetry;
 
 #[cfg(any(test, feature = "test-utils"))]
 use std::io::Write as _;

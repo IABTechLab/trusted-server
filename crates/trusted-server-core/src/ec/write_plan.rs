@@ -109,16 +109,28 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
     refile_legacy_sharedid(&mut entry, input.registry);
     let pruned = entry.clone();
 
-    let lookups_apply = input.lookups.is_for(input.ec_id);
+    let for_ec = input.lookups.is_for(input.ec_id);
+    // A row withdrawn and granted consent again since dispatch carries a new
+    // revival marker. IDs return only after that new grant (D9, §5.7), so
+    // results dispatched under the earlier consent, an opt-out included, are
+    // never written to it.
+    let same_grant = input.lookups.dispatched_against(entry.consent.revival);
     let ingested = apply_browser_ingest(&mut entry, input.browser_ingest, input.registry);
-    let written = if lookups_apply {
+    let written = if for_ec && same_grant {
         apply_lookups(&mut entry, input.lookups, input.now)
     } else {
         if !input.lookups.is_empty() {
-            log::info!(
-                "EC write planner: discarding lookups made for another EC ID than '{}'",
-                super::log_id(input.ec_id)
-            );
+            if for_ec {
+                log::info!(
+                    "EC write planner: discarding lookups dispatched before '{}' was withdrawn and revived",
+                    super::log_id(input.ec_id)
+                );
+            } else {
+                log::info!(
+                    "EC write planner: discarding lookups made for another EC ID than '{}'",
+                    super::log_id(input.ec_id)
+                );
+            }
         }
         Vec::new()
     };
@@ -255,8 +267,10 @@ fn apply_lookups(
         // a vendor's server reported leaves a remembered opt-out with an end
         // time the dispatch did not see. Only an opt-out the dispatch saw is
         // one an opt-back-in may forget. An opt-out of its own still applies.
-        let revoked_since = entry.revocations.get(&lookup.provider).copied()
-            != lookups.revocation_at_dispatch(&lookup.provider);
+        let revoked_since = entry
+            .revocations
+            .get(&lookup.provider)
+            .is_some_and(|at| Some(*at) != lookups.revocation_at_dispatch(&lookup.provider));
         let remembered_since = opted_out
             && entry.opt_outs.get(&lookup.provider).copied()
                 != lookups.opt_out_at_dispatch(&lookup.provider);
@@ -466,7 +480,9 @@ mod tests {
     use crate::ec::coordinator::results::{DropCounts, LookupStatus, ProviderLookup, SkipReason};
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue};
     use crate::ec::kv::KvIdentityGraph;
-    use crate::ec::kv_types::{KvEid, KvPartnerId, KvUid, OPT_OUT_MEMORY_SECONDS};
+    use crate::ec::kv_types::{
+        KvEid, KvPartnerId, KvUid, OPT_OUT_MEMORY_SECONDS, REVOCATION_MEMORY_SECONDS,
+    };
     use crate::settings::EcPartner;
 
     const EC_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ABC123";
@@ -1828,6 +1844,67 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn pruned_revocation_does_not_supersede_an_opt_back_in() {
+        // Arrange: dispatch saw the old revocation and the still-live opt-out.
+        let registry = registry(&["ids.example.com"]);
+        let provider = ProviderId::new("example-provider");
+        let mut entry = live_entry();
+        entry.revocations.insert(provider.clone(), 1000);
+        entry.remember_opt_out(&provider, UnixSeconds::new(1000), &[]);
+        let lookups = opt_back_in_dispatched_with(entry.opt_outs[&provider])
+            .dispatched_with(entry.revocations.clone());
+        let now = UnixSeconds::new(1000 + REVOCATION_MEMORY_SECONDS + 1);
+
+        // Act
+        let change = plan_write(&WritePlanInput {
+            now,
+            ..input(&present(&entry).await, None, &[], &lookups, &registry)
+        });
+
+        // Assert
+        let Some(RowChange::Update { entry, .. }) = change else {
+            panic!("should write the opt-back-in despite the expired revocation")
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "c-1",
+            "should store the fresh UID"
+        );
+        assert!(
+            !entry.revocations.contains_key(&provider),
+            "should prune the expired revocation"
+        );
+        assert!(
+            !entry.opted_out(&provider, now),
+            "should forget the opt-out seen at dispatch"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn newer_remembered_opt_out_still_wins_when_a_revocation_is_pruned() {
+        // Arrange: the newer opt-out removed no UIDs, so it left the old revocation alone.
+        let registry = registry(&["ids.example.com"]);
+        let provider = ProviderId::new("example-provider");
+        let mut entry = live_entry();
+        entry.revocations.insert(provider.clone(), 1000);
+        let stale = opt_back_in_dispatched_with(1000 + OPT_OUT_MEMORY_SECONDS)
+            .dispatched_with(entry.revocations.clone());
+        let now = UnixSeconds::new(1000 + REVOCATION_MEMORY_SECONDS + 1);
+        entry.remember_opt_out(&provider, now, &[]);
+
+        // Act
+        let change = plan_write(&WritePlanInput {
+            now,
+            ..input(&present(&entry).await, None, &[], &stale, &registry)
+        });
+
+        // Assert
+        assert!(
+            change.is_none(),
+            "should neither forget the newer opt-out nor store the stale UID"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn opt_back_in_dispatched_before_a_newer_remembered_opt_out_is_discarded() {
         // Arrange: the opt-back-in was dispatched while an opt-out ending at
         // 2500 was remembered. Since then that opt-out was forgotten and the
@@ -1919,5 +1996,43 @@ mod tests {
             entry.repeats_opted_out_uids(&provider, &renewed),
             "should recognise the UID the newer opt-out knew"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn results_dispatched_before_a_withdrawal_and_revive_are_discarded() {
+        // Arrange: the row was withdrawn and revived after the stale dispatch,
+        // which saw no revival marker, and holds a UID from the new grant.
+        let registry = registry(&["ids.example.com"]);
+        let mut entry = provider_entry(&["p-1"]);
+        entry.consent.revival = Some(7);
+        let snapshot = present(&entry).await;
+
+        for (case, lookups, written) in [
+            (
+                "stale found UID",
+                found("ids.example.com", &["late-result"]),
+                false,
+            ),
+            (
+                "stale opt-out",
+                lookup_with_memory(LookupStatus::OptedOut, OptOutMemory::Remember),
+                false,
+            ),
+            (
+                "found UID dispatched against the revived row",
+                found("ids.example.com", &["new-id"]).dispatched_for_revival(Some(7)),
+                true,
+            ),
+        ] {
+            // Act
+            let change = plan_write(&input(&snapshot, None, &[], &lookups, &registry));
+
+            // Assert
+            assert_eq!(
+                change.is_some(),
+                written,
+                "{case}: should write only results dispatched against the revived row"
+            );
+        }
     }
 }
