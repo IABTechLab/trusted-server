@@ -27,6 +27,7 @@ use crate::ec::{EcContext, EidSyncSource, checked_current_timestamp};
 use crate::error::{TrustedServerError, http_error};
 use crate::http_util::is_navigation_request;
 use crate::platform::RuntimeServices;
+use crate::request_timing::{Phase, RequestTimings};
 use crate::response_privacy::{
     apply_identity_response_headers_with_cache_privacy, enforce_set_cookie_cache_privacy,
     enforce_terminal_private_cache_privacy,
@@ -77,13 +78,17 @@ impl IdentityApp {
         services: &RuntimeServices,
         request: &Request,
     ) -> Result<IdentityRequest, Report<TrustedServerError>> {
-        let geo = services
-            .geo()
-            .lookup(services.client_info().client_ip)
-            .unwrap_or_else(|error| {
-                log::warn!("Identity geo lookup fails: {error}");
-                None
-            });
+        let geo = {
+            let _span = RequestTimings::from_extensions(request.extensions())
+                .map(|timings| timings.span(Phase::Geo));
+            services
+                .geo()
+                .lookup(services.client_info().client_ip)
+                .unwrap_or_else(|error| {
+                    log::warn!("Identity geo lookup fails: {error}");
+                    None
+                })
+        };
         let mut context =
             EcContext::read_from_request_with_geo(&self.settings, request, services, geo.as_ref())?;
         let user_agent = request
@@ -111,7 +116,7 @@ impl IdentityApp {
         context.set_device_signals(signals);
         Ok(IdentityRequest {
             context,
-            graph: self.identity_graph(),
+            graph: self.identity_graph_timed(request.extensions()),
             creation_allowed,
             eids_cookie: cookie_value_all_fields(request, COOKIE_TS_EIDS).map(str::to_owned),
             sharedid: SharedIdRequest::for_write_back(&self.sharedid_storage, request)
@@ -180,6 +185,22 @@ impl IdentityApp {
         use_store: bool,
         response: &mut Response,
     ) -> Option<MirrorCookie> {
+        // Deferred finalizers (Fastly) no longer have the request-local graph.
+        let graph = self
+            .identity_graph_timed(response.extensions())
+            .filter(|_| use_store);
+        self.finalize_with_graph(context, eids_cookie, sharedid, graph.as_ref(), response)
+            .await
+    }
+
+    async fn finalize_with_graph(
+        &self,
+        context: &mut EcContext,
+        eids_cookie: Option<&str>,
+        sharedid: &SharedIdRequest,
+        graph: Option<&KvIdentityGraph>,
+        response: &mut Response,
+    ) -> Option<MirrorCookie> {
         apply_identity_response_headers_with_cache_privacy(&self.settings, response);
         let ec_route = response.extensions().get::<EcRouteResponse>().is_some();
         // A document revalidation inherits the cached representation: 304
@@ -204,7 +225,6 @@ impl IdentityApp {
             // nor expiring origin identity cookies may pass this boundary.
             self.filter_ineligible_identity_cookies(response, false);
         }
-        let graph = self.identity_graph().filter(|_| use_store);
         // Navigation time controls record writes and positive mirror rebuilding.
         // Finalization may separately read checked time on a nonnavigation only
         // to expire a carried mirror for known remembered provider opt-outs.
@@ -216,7 +236,7 @@ impl IdentityApp {
         let mirror = ec_finalize_response_with_document(
             &self.settings,
             context,
-            graph.as_ref(),
+            graph,
             &self.partners,
             &FinalizeRequest {
                 eids_cookie,
@@ -440,17 +460,28 @@ impl IdentityRequest {
         self.creation_allowed || ec_consent_withdrawn(self.context.consent())
     }
 
-    /// Commits this request's identity state before releasing the response.
-    pub async fn finalize(mut self, app: &IdentityApp, mut response: Response) -> Response {
-        let use_store = self.store_writes_allowed();
-        app.finalize(
+    /// Finalizes with the graph instrumented when the request was read.
+    ///
+    /// Returns the mirror decision and retains the context for after-response work.
+    pub async fn finalize_response(
+        &mut self,
+        app: &IdentityApp,
+        response: &mut Response,
+    ) -> Option<MirrorCookie> {
+        let graph = self.graph.as_ref().filter(|_| self.store_writes_allowed());
+        app.finalize_with_graph(
             &mut self.context,
             self.eids_cookie.as_deref(),
             &self.sharedid,
-            use_store,
-            &mut response,
+            graph,
+            response,
         )
-        .await;
+        .await
+    }
+
+    /// Commits this request's identity state before releasing the response.
+    pub async fn finalize(mut self, app: &IdentityApp, mut response: Response) -> Response {
+        self.finalize_response(app, &mut response).await;
         response
     }
 }

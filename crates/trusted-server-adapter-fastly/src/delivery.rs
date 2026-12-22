@@ -12,9 +12,11 @@
 use edgezero_adapter_fastly::delivery::{
     DeliveryError, FastlyNoAttemptReason, FastlyRequestDelivery, FastlyResponseCommitState,
 };
-use edgezero_core::response_egress::ResponseEgressBodyKind;
+use edgezero_core::response_egress::{ResponseEgressBodyKind, ResponseEgressReport};
+use edgezero_core::router::RouteMetadata as EdgeRouteMetadata;
 use fastly::Response as FastlyResponse;
 use fastly::http::StatusCode;
+use trusted_server_core::access_telemetry::DeliveryResult;
 
 use crate::sandbox::SandboxCounters;
 
@@ -29,6 +31,36 @@ pub(crate) enum DeliveryAction<S> {
     Done,
 }
 
+/// How a committed application body left the edge, for access telemetry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CommittedDelivery {
+    /// Body bytes `EdgeZero` handed to the client transport.
+    pub(crate) bytes_written: u64,
+    /// The local transport handoff outcome. It does not prove client receipt.
+    pub(crate) result: DeliveryResult,
+    /// The `EdgeZero` route that produced the response, when one matched.
+    pub(crate) route: Option<EdgeRouteMetadata>,
+}
+
+impl CommittedDelivery {
+    /// Classifies a committed application body's terminal report.
+    ///
+    /// A failure after some body bytes went out delivered a truncated
+    /// response, so it is partial rather than an error.
+    fn from_report(report: &ResponseEgressReport, error: Option<DeliveryError>) -> Self {
+        let result = match error {
+            None => DeliveryResult::Complete,
+            Some(_) if report.bytes_written > 0 => DeliveryResult::Partial,
+            Some(_) => DeliveryResult::Error,
+        };
+        Self {
+            bytes_written: report.bytes_written,
+            result,
+            route: report.route.clone(),
+        }
+    }
+}
+
 /// Handles one delivery: logs its outcome, then sends a native 500 or runs `post`.
 ///
 /// `post` runs only after a committed application body, with the routed
@@ -38,13 +70,35 @@ pub(crate) fn handle_delivery<S>(
     counters: &SandboxCounters,
     post: impl FnOnce(S),
 ) {
+    handle_delivery_with_report(delivery, counters, |state, _| post(state));
+}
+
+/// [`handle_delivery`], also handing `post` how the committed body left the edge.
+pub(crate) fn handle_delivery_with_report<S>(
+    delivery: FastlyRequestDelivery<S>,
+    counters: &SandboxCounters,
+    post: impl FnOnce(S, CommittedDelivery),
+) {
+    let committed = match &delivery {
+        FastlyRequestDelivery::Routed { delivery, .. } => Some(CommittedDelivery::from_report(
+            delivery.report(),
+            delivery.error(),
+        )),
+        _ => None,
+    };
     match delivery_action(delivery, counters) {
         DeliveryAction::SendNativeError => {
             FastlyResponse::from_status(StatusCode::INTERNAL_SERVER_ERROR)
                 .with_body_text_plain("Internal Server Error")
                 .send_to_client();
         }
-        DeliveryAction::RunPostDelivery(state) => post(state),
+        DeliveryAction::RunPostDelivery(state) => {
+            // `delivery_action` runs post-delivery work only for a routed
+            // delivery, so its report was captured above.
+            if let Some(committed) = committed {
+                post(state, committed);
+            }
+        }
         DeliveryAction::Done => {}
     }
 }
@@ -260,12 +314,27 @@ pub(crate) mod tests {
         envelope: ResponseEgressEnvelope,
         error: DeliveryError,
     ) -> FastlyResponseDelivery {
+        failed_after_bytes(envelope, error, 0)
+    }
+
+    /// Fails the committed body after the transport has accepted `bytes`.
+    pub(crate) fn failed_after_bytes(
+        envelope: ResponseEgressEnvelope,
+        error: DeliveryError,
+        bytes: u64,
+    ) -> FastlyResponseDelivery {
         let Ok((_prepared, _policy, mut attempt, clock)) =
             envelope.begin(ResponseEgressFramingMode::HostAutomatic)
         else {
             panic!("should begin response egress");
         };
         assert!(attempt.begin_writing(), "should start writing");
+        if bytes != 0 {
+            assert!(
+                attempt.account_bytes(bytes, clock.now()),
+                "should record accepted bytes"
+            );
+        }
         assert!(
             attempt.terminate(error.outcome(), clock.now()),
             "should fail the body"

@@ -2009,7 +2009,7 @@ dependencies = [
 [[package]]
 name = "edgezero-adapter"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.1#05dabecf17dcaddb4a2afb1471faf8811b7adbaa"
+source = "git+https://github.com/IABTechLab/edgezero?rev=c04be698b77ff248d8b33895e21d4e3556605a08#c04be698b77ff248d8b33895e21d4e3556605a08"
 dependencies = [
  "base16ct 1.0.0",
  "edgezero-core",
@@ -2024,7 +2024,7 @@ dependencies = [
 [[package]]
 name = "edgezero-adapter-axum"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.1#05dabecf17dcaddb4a2afb1471faf8811b7adbaa"
+source = "git+https://github.com/IABTechLab/edgezero?rev=c04be698b77ff248d8b33895e21d4e3556605a08#c04be698b77ff248d8b33895e21d4e3556605a08"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2065,7 +2065,7 @@ dependencies = [
 [[package]]
 name = "edgezero-adapter-cloudflare"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.1#05dabecf17dcaddb4a2afb1471faf8811b7adbaa"
+source = "git+https://github.com/IABTechLab/edgezero?rev=c04be698b77ff248d8b33895e21d4e3556605a08#c04be698b77ff248d8b33895e21d4e3556605a08"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2092,7 +2092,7 @@ dependencies = [
 [[package]]
 name = "edgezero-adapter-fastly"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.1#05dabecf17dcaddb4a2afb1471faf8811b7adbaa"
+source = "git+https://github.com/IABTechLab/edgezero?rev=c04be698b77ff248d8b33895e21d4e3556605a08#c04be698b77ff248d8b33895e21d4e3556605a08"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2125,7 +2125,7 @@ dependencies = [
 [[package]]
 name = "edgezero-adapter-spin"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.1#05dabecf17dcaddb4a2afb1471faf8811b7adbaa"
+source = "git+https://github.com/IABTechLab/edgezero?rev=c04be698b77ff248d8b33895e21d4e3556605a08#c04be698b77ff248d8b33895e21d4e3556605a08"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -2152,7 +2152,7 @@ dependencies = [
 [[package]]
 name = "edgezero-cli"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.1#05dabecf17dcaddb4a2afb1471faf8811b7adbaa"
+source = "git+https://github.com/IABTechLab/edgezero?rev=c04be698b77ff248d8b33895e21d4e3556605a08#c04be698b77ff248d8b33895e21d4e3556605a08"
 dependencies = [
  "clap",
  "edgezero-adapter",
@@ -2181,7 +2181,7 @@ dependencies = [
 [[package]]
 name = "edgezero-core"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.1#05dabecf17dcaddb4a2afb1471faf8811b7adbaa"
+source = "git+https://github.com/IABTechLab/edgezero?rev=c04be698b77ff248d8b33895e21d4e3556605a08#c04be698b77ff248d8b33895e21d4e3556605a08"
 dependencies = [
  "adler2",
  "alloc-no-stdlib",
@@ -2226,7 +2226,7 @@ dependencies = [
 [[package]]
 name = "edgezero-macros"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.1#05dabecf17dcaddb4a2afb1471faf8811b7adbaa"
+source = "git+https://github.com/IABTechLab/edgezero?rev=c04be698b77ff248d8b33895e21d4e3556605a08#c04be698b77ff248d8b33895e21d4e3556605a08"
 dependencies = [
  "log",
  "proc-macro2",
@@ -2241,7 +2241,7 @@ dependencies = [
 [[package]]
 name = "edgezero-store-aws"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.1#05dabecf17dcaddb4a2afb1471faf8811b7adbaa"
+source = "git+https://github.com/IABTechLab/edgezero?rev=c04be698b77ff248d8b33895e21d4e3556605a08#c04be698b77ff248d8b33895e21d4e3556605a08"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2264,7 +2264,7 @@ dependencies = [
 [[package]]
 name = "edgezero-store-celld"
 version = "0.1.0"
-source = "git+https://github.com/IABTechLab/edgezero?tag=v1.0.1#05dabecf17dcaddb4a2afb1471faf8811b7adbaa"
+source = "git+https://github.com/IABTechLab/edgezero?rev=c04be698b77ff248d8b33895e21d4e3556605a08#c04be698b77ff248d8b33895e21d4e3556605a08"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -7218,6 +7218,7 @@ dependencies = [
  "fastly",
  "futures",
  "log",
+ "rand 0.8.6",
  "serde",
  "serde_json",
  "tokio",

@@ -1869,6 +1869,32 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn kv_span_accumulates_across_graph_operations() {
+        let timings = crate::request_timing::RequestTimings::new();
+        let graph = KvIdentityGraph::new(crate::platform::TimedKvStore::new(
+            Arc::new(crate::ec::kv_backend::test_support::InMemoryEcKv::new(
+                "test-store",
+            )),
+            timings.clone(),
+        ));
+
+        graph
+            .create("ec-1", &live_entry())
+            .await
+            .expect("should create entry through the timed store");
+        graph
+            .get("ec-1")
+            .await
+            .expect("should read the entry back through the timed store");
+
+        timings.mark_headers_ready();
+        assert!(
+            timings.snapshot().kv_ms.is_some(),
+            "should accumulate Phase::EcKv across both graph operations, not just the last write"
+        );
+    }
+
     #[test]
     fn write_retries_and_cluster_listing_keep_their_limits() {
         assert_eq!(

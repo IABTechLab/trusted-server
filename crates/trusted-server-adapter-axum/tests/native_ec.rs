@@ -1048,6 +1048,38 @@ fn ec_post(cookie: Option<&str>) -> Request {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn server_timing_includes_finalization_writes_on_navigation_and_ec_post() {
+    for request in [request(Method::GET, "/article", None), ec_post(None)] {
+        let store = Store::default();
+        let mut settings = settings();
+        settings.observability.server_timing_enabled = true;
+        let app = router_with_settings(
+            settings,
+            store.clone(),
+            Some(GeoInfo::country_region("AU", None)),
+        );
+
+        let response = call(&app, request).await;
+        let ec = ec_cookie(&response).expect("should issue an EC");
+        assert!(
+            store
+                .lookup(&ec)
+                .await
+                .expect("should read store")
+                .is_some(),
+            "should persist the EC"
+        );
+        let timing = response.headers()["server-timing"]
+            .to_str()
+            .expect("should render timings");
+        assert!(
+            timing.contains("ts-kv;dur="),
+            "should include the finalization write: {timing}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn ec_route_creates_record_and_rejects_cross_origin_before_writes() {
     let store = Store::default();
     let app = allowed_router(store.clone());

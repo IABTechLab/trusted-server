@@ -25,6 +25,7 @@ use crate::error::TrustedServerError;
 use crate::http_util::RuntimeRequestOrigin;
 use crate::platform::test_support::{NoopConfigStore, NoopSecretStore, noop_services};
 use crate::platform::{ClientInfo, GeoInfo, PlatformError, PlatformGeo, RuntimeServices};
+use crate::request_timing::RequestTimings;
 use crate::response_privacy::apply_response_headers_with_cache_privacy;
 use crate::settings::ProxyAssetRoute;
 use crate::test_support::tests::create_test_settings;
@@ -444,6 +445,59 @@ fn add_lookup(context: &mut EcContext) {
             opt_out: OptOutMemory::Unchanged,
         }],
     ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn request_graph_times_geo_and_finalization_without_response_extensions() {
+    let fixture = Fixture::new(false, true);
+    let mut request = Case {
+        ec: None,
+        ..Case::default()
+    }
+    .request();
+    let timings = RequestTimings::new();
+    request.extensions_mut().insert(timings.handle().clone());
+    let mut identity = fixture
+        .app
+        .read_request(&fixture.services, &request)
+        .expect("should read the navigation");
+    assert!(
+        timings.snapshot().geo_ms.is_some(),
+        "should time the request geo lookup"
+    );
+
+    identity.creation_allowed = true;
+    fixture
+        .app
+        .prepare_navigation(&mut identity.context, &request, true)
+        .await;
+    let ec = identity
+        .context
+        .ec_value()
+        .expect("should generate an EC")
+        .to_owned();
+    assert_eq!(
+        timings.snapshot().kv_ms,
+        None,
+        "should isolate the finalization write"
+    );
+    let response = http::Response::builder()
+        .header(header::CONTENT_TYPE, "text/html")
+        .body(Body::empty())
+        .expect("should build an ordinary handler response");
+    let _response = identity.finalize(&fixture.app, response).await;
+    assert!(
+        timings.snapshot().kv_ms.is_some(),
+        "should time the finalization write"
+    );
+    let stored = fixture
+        .app
+        .identity_graph()
+        .expect("should have a record store")
+        .get(&ec)
+        .await
+        .expect("should read the committed EC");
+    assert!(stored.is_some(), "should persist before releasing headers");
 }
 
 #[tokio::test(flavor = "current_thread")]

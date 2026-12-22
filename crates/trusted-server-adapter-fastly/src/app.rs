@@ -106,6 +106,7 @@ use edgezero_core::manifest::ResolvedLoggingConfig;
 use edgezero_core::outbound::ResponseDecoding;
 use edgezero_core::router::{RouterBuilder, RouterService};
 use error_stack::Report;
+use trusted_server_core::access_telemetry::{RouteClass, RouteMetadata, publisher_route_template};
 use trusted_server_core::auction::endpoints::{AuctionIdentity, handle_auction};
 use trusted_server_core::auction::plan::validate_fastly_backend_bound;
 use trusted_server_core::auction::{
@@ -153,6 +154,7 @@ use trusted_server_core::request_signing::{
     handle_deactivate_key, handle_rotate_key, handle_trusted_server_discovery,
     handle_verify_signature,
 };
+use trusted_server_core::request_timing::{Phase, RequestTimings};
 use trusted_server_core::settings::{ProxyAssetRoute, Settings};
 use trusted_server_core::settings_data::{DEFAULT_CONFIG_STORE_ID, get_settings_from_config_store};
 use trusted_server_core::tester_cookie::{handle_clear_tester, handle_set_tester};
@@ -336,7 +338,7 @@ pub(crate) fn open_identity_record_store(
 /// clock is the context's monotonic clock. Geo answers from the request's
 /// [`RequestGeo`], the lookup the entry point ran once.
 ///
-/// With Tinybird enabled, the auction telemetry sink queues NDJSON on the
+/// With Tinybird auction telemetry enabled, the auction sink queues NDJSON on the
 /// request's [`TelemetryQueue`], which the entry point inserts and sends after
 /// delivery. Otherwise the sink is the no-op default.
 ///
@@ -344,7 +346,7 @@ pub(crate) fn open_identity_record_store(
 ///
 /// Returns an internal [`EdgeError`] when the request carries no outbound
 /// client, no [`RequestGeo`], no [`ClientInfo`], or no telemetry queue while
-/// Tinybird is enabled.
+/// Tinybird auction telemetry is enabled.
 fn build_per_request_services(
     state: &AppState,
     ctx: &RequestContext,
@@ -364,7 +366,7 @@ fn build_per_request_services(
         .ok_or_else(|| EdgeError::internal(std::io::Error::other("request has no client info")))?;
 
     let mut services = RuntimeServices::builder();
-    if state.settings.tinybird.enabled {
+    if state.settings.tinybird.enabled && state.settings.tinybird.auction_enabled {
         let queue = ctx
             .extensions()
             .get::<TelemetryQueue>()
@@ -577,6 +579,12 @@ async fn run_pre_route_filters(
     req: &mut Request,
     geo_info: Option<&GeoInfo>,
 ) -> PreRoute {
+    let timings = RequestTimings::from_extensions(req.extensions()).unwrap_or_default();
+    // Unconfigured deployments run no filters, so they record no filter phase.
+    let _span = state
+        .registry
+        .has_request_filters()
+        .then(|| timings.span(Phase::Filter));
     match state
         .registry
         .filter_request(RequestFilterRegistryInput {
@@ -864,9 +872,20 @@ async fn dispatch_fallback(
     // Page-phase identity lookups a publisher navigation dispatches, collected
     // below once the response status is known.
     let mut page_lookups = None;
+    let route_metadata;
     let result = if uses_dynamic_tsjs_fallback(&method, &path) {
+        route_metadata = RouteMetadata {
+            route_class: RouteClass::Tsjs,
+            route_template: TSJS_ROUTE_TEMPLATE.to_owned(),
+        };
         handle_tsjs_dynamic(&req, &state.registry, EdgeCacheHeader::SurrogateControl)
-    } else if state.registry.has_route(&method, &path) {
+    } else if let Some(pattern) = state.registry.matched_route_pattern(&method, &path) {
+        // The registered pattern is an integration-defined literal, so it is
+        // bounded and content-free, unlike the request path.
+        route_metadata = RouteMetadata {
+            route_class: RouteClass::IntegrationProxy,
+            route_template: pattern.to_owned(),
+        };
         // Integration-proxy responses are not bounded by
         // publisher.max_buffered_body_bytes. Publisher fallback below uses the
         // publisher-specific streaming finalizer instead.
@@ -895,8 +914,21 @@ async fn dispatch_fallback(
             .then(|| state.settings.asset_route_for_path(&path))
             .flatten();
         if let Some(asset_route) = matched_asset_route {
-            return dispatch_asset_fallback(state, services, req, asset_route, &effects).await;
+            let mut response =
+                dispatch_asset_fallback(state, services, req, asset_route, &effects).await;
+            response.extensions_mut().insert(RouteMetadata {
+                route_class: RouteClass::Asset,
+                route_template: format!("{}/*", asset_route.prefix.trim_end_matches('/')),
+            });
+            return response;
         }
+        route_metadata = RouteMetadata {
+            route_class: RouteClass::PublisherHtml,
+            route_template: publisher_route_template(
+                &path,
+                &state.settings.observability.route_sections,
+            ),
+        };
 
         // An unrouted path in the Trusted Server namespace is answered locally
         // below and is no page load, so it gets no identity work.
@@ -989,7 +1021,8 @@ async fn dispatch_fallback(
         }
     };
 
-    let response = result.unwrap_or_else(|e| http_error(&e));
+    let mut response = result.unwrap_or_else(|e| http_error(&e));
+    response.extensions_mut().insert(route_metadata);
     if let Some(lookups) = page_lookups
         && !NavigationPermit::is_redirect(response.status())
     {
@@ -1100,6 +1133,31 @@ enum NamedRouteHandler {
     FirstPartySign,
     FirstPartyProxyRebuild,
 }
+
+impl NamedRouteHandler {
+    /// The access-telemetry traffic class of this route's responses.
+    const fn route_class(self) -> RouteClass {
+        match self {
+            Self::BatchSync | Self::Identify | Self::ConsentUpdate => RouteClass::Ec,
+            Self::Auction | Self::PageBids => RouteClass::AuctionApi,
+            Self::TrustedServerDiscovery
+            | Self::VerifySignature
+            | Self::RotateKey
+            | Self::DeactivateKey
+            | Self::AdminCachePurge
+            | Self::LegacyAdminDenied
+            | Self::SetTester
+            | Self::ClearTester
+            | Self::FirstPartyProxy
+            | Self::FirstPartyClick
+            | Self::FirstPartySign
+            | Self::FirstPartyProxyRebuild => RouteClass::Other,
+        }
+    }
+}
+
+/// The access-telemetry route template of the dynamic `tsjs` bundle fallback.
+const TSJS_ROUTE_TEMPLATE: &str = "/static/tsjs=*";
 
 struct NamedRoute {
     path: &'static str,
@@ -1259,10 +1317,24 @@ const NAMED_ROUTES: &[NamedRoute] = &[
 fn named_route_handler(
     state: Arc<AppState>,
     handler: NamedRouteHandler,
+    route_template: &'static str,
 ) -> impl Fn(RequestContext) -> HandlerFuture + Clone + Send + Sync + 'static {
+    let route_class = handler.route_class();
     move |ctx: RequestContext| {
         let state = Arc::clone(&state);
-        Box::pin(execute_named(state, ctx, handler))
+        Box::pin(async move {
+            execute_named(state, ctx, handler)
+                .await
+                .map(|mut response| {
+                    // The table pattern, never the matched path: a path
+                    // parameter can carry an identifier.
+                    response.extensions_mut().insert(RouteMetadata {
+                        route_class,
+                        route_template: route_template.to_owned(),
+                    });
+                    response
+                })
+        })
     }
 }
 
@@ -1431,7 +1503,7 @@ impl TrustedServerApp {
                 router = router.route(
                     route.path,
                     method.clone(),
-                    named_route_handler(Arc::clone(state), route.handler),
+                    named_route_handler(Arc::clone(state), route.handler, route.path),
                 );
             }
 
@@ -1548,10 +1620,11 @@ mod tests {
     use super::{
         App, AppState, AuctionDispatch, EcContext, EdgeCacheHeader, FASTLY_PLATFORM, HandlerFuture,
         NAMED_ROUTES, NamedRouteHandler, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH,
-        PublisherOriginOptions, RuntimeStoreConfig, TrustedServerApp, assemble_app,
-        build_orchestrator_with_plan, build_per_request_services, build_state_from_settings,
-        compile_auction_plan, handle_publisher_request, load_settings_from_config_store,
-        publisher_owner_error, publisher_response_into_streaming_response,
+        PublisherOriginOptions, RouteClass, RouteMetadata, RuntimeStoreConfig, TSJS_ROUTE_TEMPLATE,
+        TrustedServerApp, assemble_app, build_orchestrator_with_plan, build_per_request_services,
+        build_state_from_settings, compile_auction_plan, handle_publisher_request,
+        load_settings_from_config_store, publisher_owner_error,
+        publisher_response_into_streaming_response,
     };
     use base64::Engine as _;
     use bytes::Bytes;
@@ -2649,6 +2722,66 @@ mod tests {
         }
     }
 
+    fn route_metadata(response: &Response) -> &RouteMetadata {
+        response
+            .extensions()
+            .get::<RouteMetadata>()
+            .expect("should carry route metadata")
+    }
+
+    #[test]
+    fn named_route_attaches_its_class_and_table_pattern() {
+        let response = route(&test_router(), empty_request(Method::POST, "/auction"));
+
+        let metadata = route_metadata(&response);
+        assert_eq!(metadata.route_class, RouteClass::AuctionApi);
+        assert_eq!(metadata.route_template, "/auction");
+    }
+
+    #[test]
+    fn tsjs_fallback_attaches_tsjs_route_metadata() {
+        let response = route(
+            &test_router(),
+            empty_request(Method::GET, "/static/tsjs=tsjs-unified.min.js"),
+        );
+
+        let metadata = route_metadata(&response);
+        assert_eq!(metadata.route_class, RouteClass::Tsjs);
+        assert_eq!(metadata.route_template, TSJS_ROUTE_TEMPLATE);
+    }
+
+    #[test]
+    fn integration_proxy_fallback_attaches_the_registered_pattern() {
+        // test_settings() enables the prebid integration, which registers a
+        // proxy route at /integrations/prebid/bundle.js.
+        let response = route(
+            &test_router(),
+            empty_request(Method::GET, "/integrations/prebid/bundle.js"),
+        );
+
+        let metadata = route_metadata(&response);
+        assert_eq!(metadata.route_class, RouteClass::IntegrationProxy);
+        assert_eq!(
+            metadata.route_template, "/integrations/prebid/bundle.js",
+            "should carry the registered route pattern verbatim"
+        );
+    }
+
+    #[test]
+    fn publisher_fallback_attaches_a_bounded_publisher_template() {
+        let response = route(
+            &test_router(),
+            empty_request(Method::GET, "/news/some-article"),
+        );
+
+        let metadata = route_metadata(&response);
+        assert_eq!(metadata.route_class, RouteClass::PublisherHtml);
+        assert_eq!(
+            metadata.route_template, "/other/*",
+            "the default empty section allowlist should collapse publisher paths"
+        );
+    }
+
     #[test]
     fn dynamic_tsjs_fallback_is_get_only() {
         assert!(
@@ -2733,6 +2866,17 @@ mod tests {
                 .find(|route| route.path == path)
                 .map(|route| route.handler)
         };
+        for path in [
+            "/verify-signature",
+            "/_ts/admin/keys/rotate",
+            "/_ts/admin/keys/deactivate",
+        ] {
+            assert_eq!(
+                handler_for(path).map(NamedRouteHandler::route_class),
+                Some(RouteClass::Other),
+                "signing routes should not be counted as identity traffic: {path}"
+            );
+        }
         let methods_for = |path: &str| {
             NAMED_ROUTES
                 .iter()

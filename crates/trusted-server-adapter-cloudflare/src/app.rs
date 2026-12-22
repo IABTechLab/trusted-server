@@ -42,6 +42,7 @@ use trusted_server_core::publisher::{
 use trusted_server_core::request_signing::{
     handle_trusted_server_discovery, handle_verify_signature,
 };
+use trusted_server_core::request_timing::RequestTimingMiddleware;
 use trusted_server_core::settings::Settings;
 use trusted_server_core::trace::{TraceMetadata, TracePreDispatchHook};
 
@@ -617,6 +618,7 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             // any middleware registered ahead of it would observe the
             // shared-secret authentication header.
             .middleware(SanitizeRequestMiddleware::new(Arc::clone(&state.settings)))
+            .middleware(RequestTimingMiddleware::default().with_excluded_paths(&["/health"]))
             .middleware(FinalizeResponseMiddleware::new(Arc::clone(&state.settings)))
             .middleware(AuthMiddleware::new(Arc::clone(&state.settings)));
         // The core identity app registers `GET` on the admin EC and EIDs
@@ -1112,6 +1114,45 @@ mod trace_dispatch_tests {
     fn router(enabled: bool) -> RouterService {
         TrustedServerApp::routes_with_settings(trace_settings(enabled))
             .expect("should build adapter routes")
+    }
+
+    #[tokio::test]
+    async fn ordinary_routes_receive_request_timing_without_exposing_headers() {
+        let state = build_state_with_settings(trace_settings(false)).expect("should build state");
+        let router = router_builder(&state)
+            .get("/timing-probe", |ctx: RequestContext| async move {
+                assert!(
+                    trusted_server_core::request_timing::RequestTimings::from_extensions(
+                        ctx.extensions()
+                    )
+                    .is_some(),
+                    "production middleware should install the request collector"
+                );
+                Ok::<Response, EdgeError>(
+                    edgezero_core::http::response_builder()
+                        .status(StatusCode::NO_CONTENT)
+                        .body(edgezero_core::body::Body::empty())
+                        .expect("should build probe response"),
+                )
+            })
+            .build();
+        let request = edgezero_core::http::request_builder()
+            .uri("https://publisher.example.com/timing-probe")
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build probe request");
+        let response = router
+            .oneshot(request)
+            .await
+            .expect("should dispatch probe");
+        assert_eq!(
+            response.status(),
+            StatusCode::NO_CONTENT,
+            "should reach probe"
+        );
+        assert!(
+            !response.headers().contains_key("server-timing"),
+            "should not publish timing"
+        );
     }
 
     #[tokio::test]

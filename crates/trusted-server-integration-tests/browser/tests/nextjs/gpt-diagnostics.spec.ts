@@ -24,6 +24,35 @@ async function waitForApi(page: Page): Promise<void> {
     );
 }
 
+async function captureClosedShadowRoots(page: Page): Promise<void> {
+    await page.addInitScript(() => {
+        const roots = new WeakMap<Element, ShadowRoot>();
+        const attachShadow = Element.prototype.attachShadow;
+        Object.defineProperty(Element.prototype, "attachShadow", {
+            configurable: true,
+            value(this: Element, init: ShadowRootInit): ShadowRoot {
+                const root = attachShadow.call(this, init);
+                roots.set(this, root);
+                if (this.id === "trusted-server-gpt-diagnostics") {
+                    (window as any).__gptDiagnosticsTestRoot = root;
+                }
+                return root;
+            },
+        });
+        (window as any).__gptDiagnosticsClosedRoots = roots;
+    });
+}
+
+async function diagnosticsText(page: Page): Promise<string> {
+    return page.evaluate((hostId) => {
+        const host = document.getElementById(hostId);
+        const roots = (window as any).__gptDiagnosticsClosedRoots as
+            | WeakMap<Element, ShadowRoot>
+            | undefined;
+        return host && roots ? (roots.get(host)?.textContent ?? "") : "";
+    }, HOST_ID);
+}
+
 async function emit(
     page: Page,
     name: string,
@@ -183,11 +212,46 @@ test.describe("GPT runtime diagnostics", () => {
         await separateContext.close();
     });
 
+    test("badge evidence lets pointer clicks reach the creative underneath", async ({
+        page,
+    }) => {
+        await captureClosedShadowRoots(page);
+        await page.goto(runtimeUrl("/gpt-diagnostics?ts_console=1"));
+        await waitForApi(page);
+        const id = "gpt-diagnostics-slot-primary";
+        await emit(page, "slotRequested", id);
+        const slot = page.locator(`#${id}`);
+        // At the viewport edge the evidence is clamped over the creative.
+        await slot.evaluate((element) => {
+            element.scrollIntoView({ block: "start" });
+            element.addEventListener("click", () => element.setAttribute("data-clicked", "yes"));
+        });
+        const point = await page.waitForFunction((id) => {
+            const root = (window as any).__gptDiagnosticsTestRoot as ShadowRoot;
+            const evidence = root?.querySelector(".tsgd-badge-evidence")?.getBoundingClientRect();
+            const creative = document.getElementById(id)!.getBoundingClientRect();
+            if (!evidence) return null;
+            const left = Math.max(evidence.left, creative.left);
+            const top = Math.max(evidence.top, creative.top);
+            const right = Math.min(evidence.right, creative.right);
+            const bottom = Math.min(evidence.bottom, creative.bottom);
+            if (right <= left || bottom <= top) return null;
+            return { x: (left + right) / 2, y: (top + bottom) / 2 };
+        }, id);
+        const { x, y } = await point.jsonValue();
+        expect(await slot.evaluate((element, { x, y }) =>
+            element.contains(document.elementFromPoint(x, y)), { x, y },
+        )).toBe(true);
+        await page.mouse.click(x, y);
+        await expect(slot).toHaveAttribute("data-clicked", "yes");
+    });
+
     test("captures lifecycle truth, conservative overlap, binding changes, remount, and export", async ({
         page,
     }, testInfo) => {
         const pageErrors: string[] = [];
         const diagnosticNetworkRequests: string[] = [];
+        await captureClosedShadowRoots(page);
         page.on("pageerror", (error) => pageErrors.push(error.message));
         page.on("request", (request) => {
             if (
@@ -224,6 +288,9 @@ test.describe("GPT runtime diagnostics", () => {
             isBackfill: true,
             slotContentChanged: true,
         });
+        await expect
+            .poll(() => diagnosticsText(page))
+            .toContain("Fill 300×250");
         await emit(page, "slotOnload", "gpt-diagnostics-slot-primary");
         await emit(page, "impressionViewable", "gpt-diagnostics-slot-primary");
         await emit(
@@ -271,6 +338,9 @@ test.describe("GPT runtime diagnostics", () => {
                 slot.slotElementId === "gpt-diagnostics-slot-secondary",
         );
         expect(primary.binding).toEqual({ status: "bound" });
+        expect(snapshot.slots.map((slot: any) => slot.runtimeSlotNumber)).toEqual([
+            1, 2,
+        ]);
         expect(
             primary.requests.map((cycle: any) => cycle.requestNumber),
         ).toEqual([1, 2, 3]);
@@ -331,17 +401,113 @@ test.describe("GPT runtime diagnostics", () => {
         await page.evaluate(() => (window as any).tsjs.gptDiagnostics.hide());
         await expect(page.locator(`#${HOST_ID}`)).toHaveCount(0);
         await emit(page, "slotRequested", "gpt-diagnostics-slot-secondary");
+        await emit(
+            page,
+            "slotResponseReceived",
+            "gpt-diagnostics-slot-secondary",
+        );
+        await emit(page, "slotRenderEnded", "gpt-diagnostics-slot-secondary", {
+            isEmpty: false,
+            size: [1, 1],
+        });
         await page.evaluate(() => (window as any).tsjs.gptDiagnostics.show());
         await expect(page.locator(`#${HOST_ID}`)).toHaveCount(1);
         const hiddenPeriodSnapshot = await page.evaluate(() =>
             (window as any).tsjs.gptDiagnostics.snapshot(),
         );
-        expect(
-            hiddenPeriodSnapshot.slots.find(
-                (slot: any) =>
-                    slot.slotElementId === "gpt-diagnostics-slot-secondary",
-            ).requests,
-        ).toHaveLength(2);
+        await page.waitForFunction(() =>
+            Boolean(
+                (window as any).__gptDiagnosticsTestRoot?.querySelector(
+                    ".tsgd-badge-handle:not([hidden])",
+                ),
+            ),
+        );
+        const badgeIdentity = await page.evaluate(() => {
+            const badge = (
+                window as any
+            ).__gptDiagnosticsTestRoot.querySelector(
+                ".tsgd-badge-handle:not([hidden])",
+            ) as HTMLButtonElement;
+            const container = badge.closest<HTMLElement>(".tsgd-badge")!;
+            badge.focus();
+            return {
+                tagName: badge.tagName,
+                text: badge.textContent,
+                ariaLabel: badge.getAttribute("aria-label"),
+                evidence: container.querySelector(".tsgd-badge-evidence")
+                    ?.textContent,
+                runtimeSlotNumber: container.dataset.runtimeSlot,
+                requestNumber: container.dataset.requestNumber,
+            };
+        });
+        expect(badgeIdentity).toMatchObject({
+            tagName: "BUTTON",
+            text: expect.stringMatching(/^Ad #\d+$/),
+            evidence: expect.stringMatching(/^Request #\d+ · /),
+            ariaLabel: expect.stringMatching(/Ad #\d+, Request #\d+/),
+        });
+        await page.keyboard.press("Enter");
+        await page.waitForFunction(
+            ({ runtimeSlotNumber, requestNumber }) => {
+                const root = (window as any)
+                    .__gptDiagnosticsTestRoot as ShadowRoot;
+                const selected = root?.querySelector<HTMLElement>(
+                    `[aria-current="true"][data-runtime-slot="${runtimeSlotNumber}"][data-request-number="${requestNumber}"]`,
+                );
+                return selected !== null && root.activeElement === selected;
+            },
+            {
+                runtimeSlotNumber: badgeIdentity.runtimeSlotNumber,
+                requestNumber: badgeIdentity.requestNumber,
+            },
+        );
+        await page.evaluate(
+            ({ runtimeSlotNumber, requestNumber }) => {
+                const root = (window as any)
+                    .__gptDiagnosticsTestRoot as ShadowRoot;
+                const selected = root.querySelector<HTMLElement>(
+                    `[aria-current="true"][data-runtime-slot="${runtimeSlotNumber}"][data-request-number="${requestNumber}"]`,
+                );
+                const locate = Array.from(
+                    selected
+                        ?.closest(".tsgd-slot")
+                        ?.querySelectorAll("button") ?? [],
+                ).find(
+                    (candidate) =>
+                        candidate.textContent === "Locate on page",
+                );
+                locate?.click();
+            },
+            {
+                runtimeSlotNumber: badgeIdentity.runtimeSlotNumber,
+                requestNumber: badgeIdentity.requestNumber,
+            },
+        );
+        await page.waitForFunction(() =>
+            Boolean(
+                (window as any).__gptDiagnosticsTestRoot?.querySelector(
+                    ".tsgd-highlight",
+                ),
+            ),
+        );
+        const secondaryRequests = hiddenPeriodSnapshot.slots.find(
+            (slot: any) =>
+                slot.slotElementId === "gpt-diagnostics-slot-secondary",
+        ).requests;
+        expect(secondaryRequests).toHaveLength(2);
+        expect(secondaryRequests[1]).toMatchObject({
+            isEmpty: false,
+            size: [1, 1],
+        });
+        await page.evaluate(
+            () =>
+                new Promise<void>((resolve) =>
+                    requestAnimationFrame(() =>
+                        requestAnimationFrame(() => resolve()),
+                    ),
+                ),
+        );
+        expect(await diagnosticsText(page)).not.toContain("1×1");
 
         const downloadPromise = page.waitForEvent("download");
         await page.evaluate(() => (window as any).tsjs.gptDiagnostics.export());
@@ -355,6 +521,16 @@ test.describe("GPT runtime diagnostics", () => {
         const exported = JSON.parse(Buffer.concat(chunks).toString("utf8"));
         expect(exported.version).toBe(1);
         expect(exported.slots).toHaveLength(hiddenPeriodSnapshot.slots.length);
+        const exportedPrimary = exported.slots.find(
+            (slot: any) =>
+                slot.slotElementId === "gpt-diagnostics-slot-primary",
+        );
+        const exportedSecondary = exported.slots.find(
+            (slot: any) =>
+                slot.slotElementId === "gpt-diagnostics-slot-secondary",
+        );
+        expect(exportedPrimary.requests[0].size).toEqual([300, 250]);
+        expect(exportedSecondary.requests[1].size).toEqual([1, 1]);
         expect(exported.callbackIssues).toHaveLength(
             hiddenPeriodSnapshot.callbackIssues.length,
         );

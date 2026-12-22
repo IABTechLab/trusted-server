@@ -31,6 +31,7 @@ use crate::error::TrustedServerError;
 use crate::http_util::{endpoint_turned_off_response, read_request_body};
 use crate::openrtb::{Eid, Uid};
 use crate::platform::RuntimeServices;
+use crate::request_timing::RequestTimings;
 use crate::settings::Settings;
 use crate::trace::{
     TraceAuctionCarry, TraceAuctionSource, TraceAuctionTerminalReason, TraceAuctionTerminalStatus,
@@ -39,7 +40,6 @@ use crate::trace::{
 
 use super::AuctionOrchestrator;
 use super::formats::{convert_to_openrtb_response_with_trace, convert_tsjs_to_auction_request};
-use super::orchestrator::failed_dispatch_responses;
 use super::telemetry::{
     AuctionObservationContext, AuctionSource, AuctionTerminalOutcome, build_auction_events,
     emit_auction_events_best_effort_lazy,
@@ -193,6 +193,11 @@ pub async fn handle_auction(
     // stops a streamed body at the first chunk past the cap, so a client that
     // omits or understates `Content-Length` is still held to it.
     let (parts, body) = req.into_parts();
+    // This route is the auction, so dispatch and collection bracket the
+    // orchestrator run rather than an origin fetch, and the commit mark lands
+    // once the OpenRTB response carrying the targeting has been built. A
+    // defaulted handle records into nothing that is ever read.
+    let timings = RequestTimings::from_extensions(&parts.extensions).unwrap_or_default();
     let body_bytes = match read_request_body(&parts.headers, body, MAX_AUCTION_BODY_SIZE).await {
         Ok(bytes) => bytes,
         Err(report)
@@ -281,6 +286,7 @@ pub async fn handle_auction(
             &auction_request,
             ec_context,
         );
+        timings.set_auction_id(observation.auction_id);
         emit_auction_events_best_effort_lazy(services, || {
             build_auction_events(
                 observation,
@@ -404,25 +410,27 @@ pub async fn handle_auction(
         &auction_request,
         ec_context,
     );
+    timings.set_auction_id(observation.auction_id);
 
-    // Run the auction
-    let result = match orchestrator.run_auction(&auction_request, &context).await {
-        Ok(result) => result,
-        Err(err) => {
-            let elapsed_ms = observation.elapsed_ms();
+    let (result, auction_work_started) = match orchestrator
+        .run_auction_with_timings(&auction_request, &context, &timings)
+        .await
+    {
+        Ok(completed) => completed,
+        Err(failure) => {
             emit_auction_events_best_effort_lazy(services, || {
                 build_auction_events(
                     observation,
                     AuctionTerminalOutcome::ExecutionFailed {
                         request: Some(&auction_request),
-                        provider_responses: failed_dispatch_responses(&err),
+                        provider_responses: &failure.provider_responses,
                         reason: "execution_failed",
-                        elapsed_ms,
+                        elapsed_ms: failure.elapsed_ms,
                     },
                 )
             })
             .await;
-            return Err(err.change_context(TrustedServerError::Auction {
+            return Err(failure.error.change_context(TrustedServerError::Auction {
                 message: "Auction orchestration failed".to_string(),
             }));
         }
@@ -453,6 +461,12 @@ pub async fn handle_auction(
             return Err(error);
         }
     };
+
+    // For this route the response body is the commit, since there is no page
+    // state to write into. A routing-only result cannot commit an auction.
+    if auction_work_started {
+        timings.mark_auction_committed();
+    }
 
     emit_auction_events_best_effort_lazy(services, || {
         build_auction_events(
@@ -852,6 +866,10 @@ pub(crate) fn merge_auction_eids(
 mod tests {
     use super::*;
     use crate::auction::config::AuctionConfig;
+    use crate::auction::orchestrator::timing_test_support::{
+        MEDIATOR_ENDPOINT, MediatorCase, backend_registration_error, delayed_preparation_failure,
+    };
+    use crate::request_timing::{AuctionWaitPlacement, Phase};
 
     use crate::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
     use crate::auction::test_support::{
@@ -881,8 +899,7 @@ mod tests {
     use crate::trace::TracePreDispatchHook;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64;
-    use edgezero_core::error::{BadGatewayReason, EdgeError};
-    use edgezero_core::{FastlyFailureCause, ProviderFailureDetail, ProviderFailurePhase};
+    use edgezero_core::error::EdgeError;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -2049,6 +2066,199 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
     }
 
+    const TIMING_BIDDER: &str = "https://bidder.example.com/auction";
+
+    fn timing_auction_settings(providers: &[(&str, &str, &str)]) -> Settings {
+        use std::fmt::Write as _;
+
+        let mut toml = format!("{}\n[auction]\nenabled = true\n", crate_test_settings_str());
+        for (id, endpoint, routing) in providers {
+            writeln!(toml, "[auction.providers.{id}]\nprotocol = 'openrtb-2.6'\nprofile = 'standard'\nendpoint = '{endpoint}'\nrouting = '{routing}'")
+                .expect("should append provider configuration");
+        }
+        Settings::from_toml(&toml).expect("should parse timing test settings")
+    }
+
+    fn timing_auction_request(timings: &RequestTimings) -> Request<EdgeBody> {
+        let body = json!({ "adUnits": [{
+            "code": "example-slot",
+            "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
+        }] });
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("https://publisher.example.com/auction")
+            .body(EdgeBody::from(body.to_string()))
+            .expect("should build endpoint request");
+        request.extensions_mut().insert(timings.handle().clone());
+        request
+    }
+
+    #[test]
+    fn planned_endpoint_preserves_installed_collector_across_terminal_states() {
+        let provider = [("example", TIMING_BIDDER, "all_eligible")];
+        for (providers, reply, provider_status) in [
+            (
+                provider.as_slice(),
+                Some(ScriptedReply::status(StatusCode::NO_CONTENT)),
+                Some("nobid"),
+            ),
+            (
+                provider.as_slice(),
+                Some(ScriptedReply::error(EdgeError::bad_gateway(
+                    "scripted transport failure",
+                ))),
+                Some("transport_error"),
+            ),
+            (
+                provider.as_slice(),
+                Some(delayed_preparation_failure()),
+                Some("launch_error"),
+            ),
+            ([].as_slice(), None, None),
+        ] {
+            let settings = timing_auction_settings(providers);
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build endpoint orchestrator");
+            let clock = TestClock::new();
+            let bidders = ScriptedHttpClient::new(&clock);
+            if let Some(reply) = reply {
+                bidders.respond_to(http::Method::POST, TIMING_BIDDER, reply);
+            }
+            let sink = Arc::new(RecordingTelemetrySink::default());
+            let services = RuntimeServices {
+                outbound_client: bidders.http_client(),
+                clock: clock.monotonic_clock(),
+                ..services_with_telemetry(Arc::clone(&sink))
+            };
+            let timings = RequestTimings::new();
+            timings.record(Phase::Filter, std::time::Duration::from_millis(11));
+            let response = clock
+                .drive(handle_auction(
+                    &settings,
+                    &orchestrator,
+                    AuctionIdentity::default(),
+                    &mut make_ec_context(Jurisdiction::NonRegulated, None),
+                    &services,
+                    timing_auction_request(&timings),
+                ))
+                .expect("should build a no-bid response, even after transport error");
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(bidders.requests().len(), providers.len());
+
+            let snapshot = timings.snapshot();
+            assert_eq!(
+                snapshot.filter_ms,
+                Some(11),
+                "should preserve the adapter phase"
+            );
+            let auction_id = snapshot
+                .auction_id
+                .expect("should stamp the installed collector")
+                .to_string();
+            let batches = sink.batches.lock().expect("should lock telemetry batches");
+            assert_eq!(batches.len(), 1);
+            let rows = batches[0].rows();
+            let summary = rows
+                .iter()
+                .find(|row| row.event_kind == "summary")
+                .expect("should emit the summary");
+            assert_eq!(summary.auction_id, auction_id);
+            assert_eq!(summary.winning_bid_count, Some(0));
+            assert_eq!(
+                rows.iter()
+                    .find(|row| row.event_kind == "provider_call")
+                    .and_then(|row| row.status.as_deref()),
+                provider_status,
+            );
+            if providers.is_empty() || provider_status == Some("launch_error") {
+                assert!(snapshot.auction_dispatched_ms.is_none());
+                assert!(snapshot.auction_resolved_ms.is_none());
+                assert!(snapshot.auction_committed_ms.is_none());
+                assert!(snapshot.auction_wait_ms.is_none());
+                assert!(snapshot.auction_wait_placement.is_none());
+            } else {
+                let dispatched = snapshot
+                    .auction_dispatched_ms
+                    .expect("should mark dispatch");
+                let resolved = snapshot
+                    .auction_resolved_ms
+                    .expect("should mark resolution");
+                let committed = snapshot
+                    .auction_committed_ms
+                    .expect("should mark commitment");
+                assert!(dispatched <= resolved && resolved <= committed);
+                assert!(snapshot.auction_wait_ms.is_some());
+                assert_eq!(
+                    snapshot.auction_wait_placement,
+                    Some(AuctionWaitPlacement::PreHeader)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_mediator_collection_requires_launch_evidence_and_preserves_not_started() {
+        let settings = timing_auction_settings(&[("skipped", TIMING_BIDDER, "explicit")]);
+        let plan = Arc::new(
+            crate::auction::compile_auction_plan(&settings)
+                .expect("should compile routing-only plan"),
+        );
+        for case in MediatorCase::ALL {
+            let clock = TestClock::new();
+            let client = ScriptedHttpClient::new(&clock);
+            let orchestrator =
+                AuctionOrchestrator::from_plan(Arc::clone(&plan), Some(case.provider(&client)));
+            let timings = RequestTimings::new();
+            let response = handle_auction(
+                &settings,
+                &orchestrator,
+                AuctionIdentity::default(),
+                &mut make_ec_context(Jurisdiction::NonRegulated, None),
+                &build_services_with_outbound_client(&client, &clock),
+                timing_auction_request(&timings),
+            )
+            .await
+            .expect("should build an endpoint response after mediator collection");
+            assert_eq!(response.status(), StatusCode::OK, "{case:?}");
+            let targets: Vec<_> = client
+                .requests()
+                .into_iter()
+                .map(|request| request.uri.to_string())
+                .collect();
+            let expected = if case.reaches_client() {
+                vec![MEDIATOR_ENDPOINT]
+            } else {
+                vec![]
+            };
+            assert_eq!(targets, expected, "{case:?}");
+            let snapshot = timings.snapshot();
+            assert!(
+                snapshot.auction_dispatched_ms.is_none(),
+                "mediator-only {case:?} must not stamp bidder dispatch"
+            );
+            assert_eq!(
+                snapshot.auction_wait_ms.is_some(),
+                case.launched(),
+                "{case:?}"
+            );
+            assert_eq!(
+                snapshot.auction_wait_placement,
+                case.launched().then_some(AuctionWaitPlacement::PreHeader),
+                "{case:?}"
+            );
+            assert_eq!(
+                snapshot.auction_resolved_ms.is_some(),
+                case.launched(),
+                "{case:?}"
+            );
+            assert_eq!(
+                snapshot.auction_committed_ms.is_some(),
+                case.launched(),
+                "{case:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn all_planned_launch_failures_return_bad_gateway_and_attributed_telemetry() {
         // The plan accepts a backslash in the endpoint query, but EdgeZero
@@ -2087,14 +2297,7 @@ routing = "explicit"
         bidders.respond_to(
             http::Method::POST,
             unregistered,
-            ScriptedReply::error(EdgeError::bad_gateway_with_detail(
-                "Fastly failed to register a dynamic backend",
-                BadGatewayReason::Unspecified,
-                ProviderFailureDetail::Fastly {
-                    phase: ProviderFailurePhase::BackendRegistration,
-                    cause: FastlyFailureCause::BackendHostError { status: 1 },
-                },
-            )),
+            ScriptedReply::error(backend_registration_error()),
         );
         let services = RuntimeServices {
             outbound_client: bidders.http_client(),
@@ -2102,19 +2305,8 @@ routing = "explicit"
             ..services_with_telemetry(Arc::clone(&telemetry_sink))
         };
         let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
-        let body = json!({
-            "adUnits": [{
-                "code": "div-gpt-ad-1",
-                "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
-            }]
-        });
-        let request = Request::builder()
-            .method("POST")
-            .uri("https://test-publisher.example/auction")
-            .body(EdgeBody::from(
-                serde_json::to_vec(&body).expect("should serialize launch-failure body"),
-            ))
-            .expect("should build launch-failure request");
+        let timings = RequestTimings::new();
+        let request = timing_auction_request(&timings);
 
         let error = handle_auction(
             &settings,
@@ -2148,6 +2340,22 @@ routing = "explicit"
             "auction_api",
             &["build-failure", "registration-failure"],
         );
+        let snapshot = timings.snapshot();
+        let auction_id = snapshot
+            .auction_id
+            .expect("should stamp the installed collector")
+            .to_string();
+        assert!(
+            batches[0]
+                .rows()
+                .iter()
+                .all(|row| row.auction_id == auction_id)
+        );
+        assert!(snapshot.auction_dispatched_ms.is_none());
+        assert!(snapshot.auction_resolved_ms.is_none());
+        assert!(snapshot.auction_committed_ms.is_none());
+        assert!(snapshot.auction_wait_ms.is_none());
+        assert!(snapshot.auction_wait_placement.is_none());
     }
 
     #[tokio::test]

@@ -45,7 +45,9 @@ use trusted_server_core::settings::Settings;
 use trusted_server_core::platform::{ClientInfo, HttpClient, RuntimeServices};
 use trusted_server_core::trace::{TraceMetadata, TracePreDispatchHook};
 
-use crate::middleware::{AuthMiddleware, FinalizeResponseMiddleware, SanitizeRequestMiddleware};
+use crate::middleware::{
+    AuthMiddleware, FinalizeResponseMiddleware, SanitizeRequestMiddleware, ServerTimingMiddleware,
+};
 use crate::platform::{build_runtime_services, client_ip};
 use crate::startup::NativeStoreSnapshot;
 
@@ -300,7 +302,6 @@ async fn dispatch_ec_route(
     // A client refused creation keeps the graph so bidders receive only an EC
     // with a consented row; its writes are gated separately below.
     let graph = ec.graph.as_ref();
-    let use_store = ec.store_writes_allowed();
     let auction = AuctionDispatch {
         integration_registry: &state.registry,
         orchestrator: &state.orchestrator,
@@ -452,16 +453,7 @@ async fn dispatch_ec_route(
             .await;
     }
     effects.apply_to_response(&mut response);
-    state
-        .identity
-        .finalize(
-            &mut ec.context,
-            ec.eids_cookie.as_deref(),
-            &ec.sharedid,
-            use_store,
-            &mut response,
-        )
-        .await;
+    ec.finalize_response(&state.identity, &mut response).await;
     // Registration failures are logged inside; the response is sent either way.
     let _registered = state.identity.schedule_after_response(
         ec.context,
@@ -952,6 +944,9 @@ pub(crate) fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         // any middleware registered ahead of it would observe the
         // shared-secret authentication header.
         .middleware(SanitizeRequestMiddleware::new(Arc::clone(&state.settings)))
+        // Directly inside sanitization, so the timing boundary covers every
+        // other middleware and freezes on the finalized cache policy.
+        .middleware(ServerTimingMiddleware::new(Arc::clone(&state.settings)))
         .middleware(FinalizeResponseMiddleware::new(Arc::clone(&state.settings)))
         .middleware(AuthMiddleware::new(Arc::clone(&state.settings)));
 
@@ -1033,6 +1028,7 @@ mod trace_dispatch_tests {
     use trusted_server_core::http_util::RequestInfo;
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::settings::{TrustedClientIpConfig, TrustedForwarderConfig};
+    use trusted_server_core::test_support::scripted_client::ScriptedHttpClient;
     use trusted_server_core::trace::TraceTerminalResponse;
 
     #[test]
@@ -1266,6 +1262,43 @@ mod trace_dispatch_tests {
     fn router(enabled: bool) -> RouterService {
         TrustedServerApp::routes_with_settings(trace_settings(enabled))
             .expect("should build adapter routes")
+    }
+
+    #[tokio::test]
+    async fn production_router_appends_server_timing_to_private_responses_only_when_enabled() {
+        for enabled in [false, true] {
+            let mut settings = trace_settings(false);
+            settings.observability.server_timing_enabled = enabled;
+            let router = TrustedServerApp::routes_with_settings_and_outbound_client(
+                settings,
+                ScriptedHttpClient::forbidding().http_client(),
+            )
+            .expect("should build the actual application router");
+            let request = edgezero_core::http::request_builder()
+                .method(Method::POST)
+                .uri("https://publisher.example.com/auction")
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build auction request");
+
+            let response = router
+                .oneshot(request)
+                .await
+                .expect("should route the request");
+
+            assert!(
+                response
+                    .headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.contains("private")),
+                "the turned-off auction endpoint should answer privately"
+            );
+            assert_eq!(
+                response.headers().contains_key("server-timing"),
+                enabled,
+                "should append Server-Timing only when enabled (enabled={enabled})"
+            );
+        }
     }
 
     #[tokio::test]
