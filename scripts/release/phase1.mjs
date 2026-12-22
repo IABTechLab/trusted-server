@@ -180,6 +180,44 @@ export function checkBinary(bytes) {
   }
 }
 
+// Validate section lengths and custom names before walking the original bytes.
+// Keep the original framing, including non-minimal LEB128 encodings.
+function fastlyReleaseBytes(linked) {
+  checkBinary(linked)
+  if (!WebAssembly.validate(linked)) throw Error('Invalid wasm module')
+  let offset = 8
+  function readLength() {
+    let length = 0
+    let shift = 0
+    let byte
+    do {
+      byte = linked[offset++]
+      length += (byte & 127) * 2 ** shift
+      shift += 7
+    } while (byte & 128)
+    return length
+  }
+  const kept = [linked.subarray(0, offset)]
+  while (offset < linked.length) {
+    const start = offset
+    const id = linked[offset++]
+    const size = readLength()
+    const end = offset + size
+    let debug = false
+    if (id === 0) {
+      const length = readLength()
+      debug = linked
+        .toString('utf8', offset, offset + length)
+        .startsWith('.debug_')
+    }
+    if (!debug) kept.push(linked.subarray(start, end))
+    offset = end
+  }
+  const asset = Buffer.concat(kept)
+  if (asset.length === linked.length) throw Error('Missing wasm debug sections')
+  return asset
+}
+
 function namespace(bom, prefix) {
   if (
     bom.bomFormat !== 'CycloneDX' ||
@@ -334,6 +372,13 @@ if (
         throw new Error('Expected regular release binary')
       checkBinary(readFileSync(file))
     }
+  } else if (command === 'strip-fastly' && args.length === 2) {
+    writeFileSync(args[1], fastlyReleaseBytes(readFileSync(args[0])))
+  } else if (command === 'verify-fastly' && args.length === 2) {
+    if (
+      !fastlyReleaseBytes(readFileSync(args[0])).equals(readFileSync(args[1]))
+    )
+      throw Error('Fastly asset differs from preserved bytes')
   } else if (command === 'smoke' && args.length === 2) {
     await smokeRelease(...args)
   } else if (command === 'merge' && args.length === 4) {
@@ -370,7 +415,7 @@ if (
     writeFileSync(file, JSON.stringify(document, null, 2) + '\n')
   } else {
     throw new Error(
-      'Expected check <binary...>, merge <cargo> <npm> <binary> <output>, or validate-spdx <spdx> <binary> <merged-cdx>'
+      'Expected strip-fastly or verify-fastly <original> <asset>, check <binary...>, merge <cargo> <npm> <binary> <output>, or validate-spdx <spdx> <binary> <merged-cdx>'
     )
   }
 }

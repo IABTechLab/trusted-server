@@ -218,6 +218,9 @@ jobs:
           cargo test -p trusted-server-core --lib identity_conformance
           cargo test -p trusted-server-core --lib geo_consent
 
+      - name: Verify all immediate JS module combinations natively
+        run: cargo test --locked -p trusted-server-core --lib tsjs_dynamic_matches_injected_immediate_bundles
+
       - name: Run protected CloudFront Geo tests
         run: cargo test --locked -p trusted-server-adapter-axum --features geo-cloudfront
 

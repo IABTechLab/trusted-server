@@ -22424,6 +22424,143 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
     }
 
+    fn assert_versioned_tsjs(registry: &IntegrationRegistry, src: &str, expected: &str) {
+        let (_, version) = src
+            .split_once("?v=")
+            .expect("should inject a versioned URL");
+        let mut request = build_request(Method::GET, src);
+        request.headers_mut().insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+        let response = handle_tsjs_dynamic(&request, registry, EdgeCacheHeader::SurrogateControl)
+            .expect("should serve injected URL");
+        assert_eq!(response.status(), StatusCode::OK, "should serve {src}");
+        assert!(
+            !response.headers().contains_key(header::CONTENT_ENCODING),
+            "should serve identity bytes"
+        );
+        let body = response.body().as_bytes().expect("should buffer static JS");
+        assert!(
+            body == expected.as_bytes(),
+            "should serve exact bytes for {src}"
+        );
+        assert_eq!(
+            version,
+            hex::encode(sha2::Sha256::digest(body)),
+            "should version {src} by its served bytes"
+        );
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable",
+            "should cache matching version for a year"
+        );
+    }
+
+    #[test]
+    fn tsjs_dynamic_matches_injected_immediate_bundles() {
+        let optional = crate::integrations::registered_builder_ids()
+            .filter(|id| *id != "gpt_diagnostics" && trusted_server_js::module_bundle(id).is_some())
+            .collect::<Vec<_>>();
+        let base = create_test_settings();
+        let full = (1 << optional.len()) - 1;
+        for mask in 0..=full {
+            if cfg!(target_arch = "wasm32") && mask != 0 && mask != full {
+                continue;
+            }
+            let mut settings = base.clone();
+            let mut ids = vec!["creative"];
+            for (index, &id) in optional.iter().enumerate() {
+                if mask & (1 << index) == 0 {
+                    continue;
+                }
+                let config = match id {
+                    "testlight" => {
+                        serde_json::json!({"enabled": true, "endpoint": "https://ads.example/auction"})
+                    }
+                    "permutive" => {
+                        serde_json::json!({"enabled": true, "organization_id": "example", "workspace_id": "example"})
+                    }
+                    "lockr" => serde_json::json!({"enabled": true, "app_id": "example"}),
+                    "google_tag_manager" => {
+                        serde_json::json!({"enabled": true, "container_id": "GTM-ABC123"})
+                    }
+                    _ => serde_json::json!({"enabled": true}),
+                };
+                settings
+                    .integrations
+                    .insert_config(id, &config)
+                    .expect("should configure integration");
+                ids.push(id);
+            }
+            let registry =
+                IntegrationRegistry::new(&settings).expect("should register integrations");
+            assert_eq!(
+                registry.js_module_ids_immediate(),
+                ids,
+                "should preserve registration order"
+            );
+            let config = HtmlProcessorConfig::from_settings(
+                &settings,
+                &registry,
+                "upstream.example",
+                "publisher.example",
+                "https",
+            );
+            let output = crate::html_processor::create_html_processor(config)
+                .process_chunk(b"<html><head></head><body></body></html>", true)
+                .expect("should inject publisher scripts");
+            let html = std::str::from_utf8(&output).expect("should emit UTF-8 HTML");
+            let src = html
+                .split("src=\"")
+                .skip(1)
+                .filter_map(|attr| attr.split_once('"'))
+                .map(|(src, _)| src)
+                .find(|src| src.starts_with("/static/tsjs=tsjs-unified.min.js"))
+                .expect("should inject unified script");
+            let expected = std::iter::once("core")
+                .chain(ids)
+                .map(|id| {
+                    trusted_server_js::module_bundle(id).expect("should include registered module")
+                })
+                .collect::<Vec<_>>()
+                .join(";\n");
+            assert_versioned_tsjs(&registry, src, &expected);
+        }
+    }
+
+    #[test]
+    fn tsjs_dynamic_versions_standalone_modules() {
+        let mut settings = create_test_settings();
+        settings
+            .integrations
+            .insert_config("gpt_diagnostics", &serde_json::json!({"enabled": true}))
+            .expect("should enable diagnostics");
+        let registry = IntegrationRegistry::new(&settings).expect("should register integrations");
+        for (id, src) in [
+            ("prebid", crate::tsjs::tsjs_deferred_script_src("prebid")),
+            (
+                "gpt_diagnostics",
+                crate::tsjs::tsjs_single_module_script_src("gpt_diagnostics"),
+            ),
+        ] {
+            let expected = trusted_server_js::module_bundle(id).expect("should have standalone JS");
+            assert_versioned_tsjs(&registry, &src, expected);
+            let request = build_request(Method::GET, &src);
+            let disabled = handle_tsjs_dynamic(
+                &request,
+                &IntegrationRegistry::empty_for_tests(),
+                EdgeCacheHeader::SurrogateControl,
+            )
+            .expect("should handle disabled module");
+            assert_eq!(
+                disabled.status(),
+                StatusCode::NOT_FOUND,
+                "should reject disabled {id}"
+            );
+        }
+    }
+
     #[test]
     fn tsjs_dynamic_returns_not_found_for_unknown_filename() {
         let settings = create_test_settings();
@@ -22464,6 +22601,13 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         let response = handle_tsjs_dynamic(&req, &registry, EdgeCacheHeader::SMaxageFallback)
             .expect("should handle tsjs request");
         assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            !response.headers()[header::CACHE_CONTROL]
+                .to_str()
+                .expect("should have ASCII cache control")
+                .contains("immutable"),
+            "should avoid immutable caching without a version"
+        );
     }
 
     #[test]

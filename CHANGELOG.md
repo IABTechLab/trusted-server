@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Fastly release builds keep function names and move DWARF debug information to a [separate diagnostic artifact](docs/guide/release-verification.md). All adapters now use build-time hashes for the default JS bundle and the full bundle used in template keys (#855). The served bytes and version URLs stay the same.
 - Auction telemetry no longer sends a `provider_call` row for a bidder that routing skipped because none of its slots were eligible (#1017). Those rows recorded a `nobid` call with 0 ms latency that never happened, in completed, split-phase failed and abandoned auctions. In Tinybird provider stats, requests and no-bids drop, and latency percentiles rise, for bidders that are often skipped.
 - **Breaking (bidder-visible):** After upgrade, publisher navigation auctions, `/_ts/page-bids` and `/auction` omit the Edge Cookie from OpenRTB `user.id` by default (#1790). Set `send_to_bidders = true` under `[ec]` to restore forwarding subject to the existing consent and EC record checks. Deploy supporting runtimes before publishing the opt-in. See [Sending the EC to bidders](docs/guide/configuration.md#sending-the-ec-to-bidders) for rollout and rollback.
 

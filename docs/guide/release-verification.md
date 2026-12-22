@@ -24,6 +24,15 @@ them with the pinned Node and a checksum-verified GitHub CLI 2.102.0.
 | `ts-aarch64-apple-darwin`     | macOS 15 Apple Silicon runner, deployment target 13.0; runtime compatibility qualification remains pending         |
 | `ts-x86_64-apple-darwin`      | macOS 15 Intel runner, deployment target 13.0; runtime compatibility qualification remains pending                 |
 
+The Fastly release omits DWARF debug sections and keeps function names.
+For source locations, download the `fastly-diagnostics` workflow artifact from
+the same tag run within its retention period (up to 90 days). Put the verified
+release Wasm beside `trusted-server-fastly.unstripped.wasm` in a separate
+directory. Run `shasum -a 256 --check SHA256SUMS` there using the diagnostic
+checksums. Resolve code-relative offsets against the unstripped file only when
+both digests match. The diagnostic copy is outside the signed release and
+should never replace the verified deployment artifact.
+
 The build checks 64-bit Mach-O magic, target CPU and minimum macOS 13.0 load
 commands. Actual execution on macOS 13 remains later qualification. The
 executables are not notarized. The Linux build checks for a 64-bit x86-64 ELF

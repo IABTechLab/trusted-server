@@ -1485,6 +1485,11 @@ test('workflows build, sign and publish exactly the release assets and restrict 
     actualBuild,
     /- uses: actions\/upload-artifact@v\d+\n {8}if: startsWith\(github\.ref, 'refs\/tags\/v'\)\n/
   )
+  assert.match(
+    actualBuild,
+    /matrix\.target == 'wasm32-wasip1'.*\n +with:\n +name: fastly-diagnostics\n +path: \$\{\{ runner.temp \}\}\/fastly-diagnostics\//
+  )
+  assert.doesNotMatch(sign, /fastly-diagnostics/)
   // Each job keeps exactly its own permissions.
   const permissions = (job) =>
     job
@@ -1531,8 +1536,25 @@ test('release build keeps locked builds, pinned generators and final integrity c
     assert.ok(index >= 0, `should run: ${command}`)
     return index
   }
-  const copied = step(
-    'cp "$CARGO_TARGET_DIR/$build_target/release/$executable" "release-assets/$release_asset"'
+  const copied = step('  cp "$linked" "release-assets/$release_asset"')
+  const stripped = step(
+    '  node scripts/release/phase1.mjs strip-fastly "$original" "release-assets/$release_asset"'
+  )
+  const verified = step(
+    '  node scripts/release/phase1.mjs verify-fastly "$original" "release-assets/$release_asset"'
+  )
+  assert.match(
+    script,
+    /if \[\[ "\$build_target" == wasm32-wasip1 \]\]; then\n  diagnostics="\$RUNNER_TEMP\/fastly-diagnostics"/
+  )
+  const saved = step('  cp "$linked" "$original"')
+  const recorded = step(
+    '  shasum -a 256 "$original" > "$RUNNER_TEMP/linked.sha256"'
+  )
+  const rechecked = step('  shasum -a 256 --check "$RUNNER_TEMP/linked.sha256"')
+  assert.ok(saved < recorded && recorded < stripped && verified < rechecked)
+  step(
+    `  shasum -a 256 "$original" "release-assets/$release_asset" | sed 's|  .*/|  |' > "$diagnostics/SHA256SUMS"`
   )
   const checked = step(
     'node scripts/release/phase1.mjs check "release-assets/$release_asset"'
@@ -1541,7 +1563,8 @@ test('release build keeps locked builds, pinned generators and final integrity c
     'node scripts/release/phase1.mjs smoke "release-assets/$release_asset" "$build_target"'
   )
   assert.ok(
-    copied < checked &&
+    stripped < checked &&
+      copied < checked &&
       checked < smoked &&
       smoked < commands.findIndex((line) => line.startsWith('tool_root=')),
     'should check and smoke the copied binary before generating inventories'
@@ -1579,6 +1602,7 @@ test('release build keeps locked builds, pinned generators and final integrity c
   )
   // The released bytes must be unchanged since checks ran, and the build must
   // not have rewritten the lockfiles or manifest.
+  assert.ok(completed < verified)
   const tail = commands.filter(Boolean).slice(-2)
   assert.deepEqual(tail, [
     'shasum -a 256 --check "$RUNNER_TEMP/binary.sha256"',
@@ -1988,5 +2012,78 @@ test('publisher step refuses a Node other than the pinned version before publish
       status === 0,
       `${installed}: should run the publisher only on the pinned Node`
     )
+  }
+})
+
+test('Fastly packaging removes only debug sections and scans the original', () => {
+  const root = mkdtempSync(join(tmpdir(), 'phase1-fastly-'))
+  const original = join(root, 'original.wasm')
+  const asset = join(root, 'asset.wasm')
+  const run = (command) =>
+    spawnSync(
+      process.execPath,
+      ['scripts/release/phase1.mjs', command, original, asset],
+      {
+        encoding: 'utf8',
+      }
+    )
+  const header = Buffer.from('0061736d01000000', 'hex')
+  // A single empty function with a padded code section size.
+  const code = Buffer.from('010401600000030201000a84000102000b', 'hex')
+  const custom = (name, data = '') =>
+    Buffer.concat([
+      Buffer.from([0, 1 + name.length + data.length, name.length]),
+      Buffer.from(name + data),
+    ])
+  const debug = custom('.debug_info', 'x'.repeat(96))
+  const names = custom('name', '\x00\x02\x01a')
+  const other = custom('other.debug_info', 'keep')
+  const linked = Buffer.concat([
+    header,
+    debug,
+    code,
+    names,
+    custom('.debug_line'),
+    other,
+  ])
+  try {
+    writeFileSync(original, linked)
+    const packaged = run('strip-fastly')
+    assert.equal(packaged.status, 0, packaged.stderr)
+    assert.deepEqual(
+      readFileSync(asset),
+      Buffer.concat([header, code, names, other])
+    )
+    assert.deepEqual(readFileSync(original), linked)
+    assert.equal(run('verify-fastly').status, 0)
+    const changedCode = Buffer.from(
+      '010401600000030201000a8500010300010b',
+      'hex'
+    )
+    for (const bytes of [
+      Buffer.concat([header, changedCode, names, other]),
+      Buffer.concat([header, code, other]),
+      Buffer.concat([header, code, custom('name', '\x00\x02\x01b'), other]),
+      linked,
+    ]) {
+      writeFileSync(asset, bytes)
+      assert.match(run('verify-fastly').stderr, /preserved bytes/)
+    }
+    for (const bytes of [
+      linked.subarray(0, -1),
+      Buffer.concat([linked, Buffer.from([0, 1, 9])]),
+    ]) {
+      writeFileSync(original, bytes)
+      assert.match(run('strip-fastly').stderr, /Invalid wasm/)
+    }
+    writeFileSync(original, Buffer.concat([header, code, names, other]))
+    assert.match(run('strip-fastly').stderr, /Missing wasm debug sections/)
+    writeFileSync(
+      original,
+      Buffer.concat([linked, custom('.debug_str', sentinels[0])])
+    )
+    assert.match(run('strip-fastly').stderr, /operator configuration/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

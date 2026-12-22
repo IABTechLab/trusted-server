@@ -66,6 +66,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: node scripts/check-ci-node-pin.mjs
 
+      - name: Test Fastly measurement controls
+        if: ${{ !cancelled() }}
+        run: node --test scripts/measure-fastly.test.mjs
+
       - name: Test the response comparison
         if: ${{ !cancelled() }}
         run: node --test scripts/fastly-response-diff.test.mjs

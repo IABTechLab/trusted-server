@@ -30,7 +30,7 @@ export FASTLY_SERVICE_ID=phase1-service-account-canary
 export MACOSX_DEPLOYMENT_TARGET=13.0
 # The workspace release profile keeps line-level debug info, which stays inside
 # Linux executables. Strip it from native release binaries; the symbol table
-# remains for backtraces. The Fastly wasm is unchanged.
+# remains for backtraces. Fastly keeps the linked module for diagnostics.
 if [[ "$build_target" != wasm32-wasip1 ]]; then
   export CARGO_PROFILE_RELEASE_STRIP=debuginfo
 fi
@@ -94,7 +94,17 @@ DOCKERFILE
 else
   cargo build --package "$build_package" --release --target "$build_target" --locked
 fi
-cp "$CARGO_TARGET_DIR/$build_target/release/$executable" "release-assets/$release_asset"
+linked="$CARGO_TARGET_DIR/$build_target/release/$executable"
+if [[ "$build_target" == wasm32-wasip1 ]]; then
+  diagnostics="$RUNNER_TEMP/fastly-diagnostics"
+  mkdir "$diagnostics"
+  original="$diagnostics/trusted-server-fastly.unstripped.wasm"
+  cp "$linked" "$original"
+  shasum -a 256 "$original" > "$RUNNER_TEMP/linked.sha256"
+  node scripts/release/phase1.mjs strip-fastly "$original" "release-assets/$release_asset"
+else
+  cp "$linked" "release-assets/$release_asset"
+fi
 shasum -a 256 "release-assets/$release_asset" > "$RUNNER_TEMP/binary.sha256"
 node scripts/release/phase1.mjs check "release-assets/$release_asset"
 node scripts/release/phase1.mjs smoke "release-assets/$release_asset" "$build_target"
@@ -144,5 +154,10 @@ chmod +x "$tool_root/converter"
 node scripts/release/phase1.mjs validate-spdx \
   "release-assets/$release_asset.spdx.json" "release-assets/$release_asset" \
   "$tool_root/combined.cdx.json"
+if [[ "$build_target" == wasm32-wasip1 ]]; then
+  node scripts/release/phase1.mjs verify-fastly "$original" "release-assets/$release_asset"
+  shasum -a 256 --check "$RUNNER_TEMP/linked.sha256"
+  shasum -a 256 "$original" "release-assets/$release_asset" | sed 's|  .*/|  |' > "$diagnostics/SHA256SUMS"
+fi
 shasum -a 256 --check "$RUNNER_TEMP/binary.sha256"
 git diff --exit-code -- Cargo.lock crates/trusted-server-js/lib/package-lock.json edgezero.toml
