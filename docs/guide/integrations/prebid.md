@@ -148,6 +148,46 @@ and route IDs. The copy runs at load, on visibility changes, before each route
 report and before each `requestBids`. In identity mode it also runs once per
 second while the document is visible.
 
+### GPP US opt-out
+
+TSJS reads the publisher's GPP CMP through one listener, which the EC route
+client also uses when an EC route is configured. A ready reading refuses
+identifiers when a governing US section (IDs 7 to 23) has `SaleOptOut`,
+`SharingOptOut` or `TargetedAdvertisingOptOut` set to opted out, a known-child
+consent entry set to no consent (`KnownChildSensitiveDataConsents`, or
+Tennessee's singular `KnownChildSensitiveDataConsent`), or an asserted GPC
+subsection. Governing sections are the positive `applicableSections` IDs.
+`[-1]` names none. An empty list, `[0]` or `[-1, 0]` checks every US section
+the CMP parsed. TSJS reads the CMP's `parsedSections` because it does not
+decode GPP strings, and decides when the ready reading arrives, so later edits
+to that object do not change the decision.
+
+After a refusal, `/auction` requests still run but carry no `eids`, and TSJS
+deletes the `ts-eids` cookie and stops writing it in both modes. The deletion
+happens when the CMP reports the refusal, not at the next auction.
+
+A later reading without a refusal lifts only the GPP block; `_pbjs_id_optout`
+still withholds EIDs. Otherwise the next auction sends any EIDs Prebid has, and
+TSJS writes the cookie again when that auction's bids come back or, in identity
+mode, on the next capture tick.
+
+If the CMP API disappears after a refusal, TSJS keeps that refusal until a GPP
+CMP reports a new ready reading.
+
+Without a GPP API or before the CMP's first ready reading, TSJS sends EIDs as
+before. Missing or malformed parsed data for a governing US section does not
+withhold EIDs by itself, but a refusal in any other governing section still
+does. The server still applies its own consent checks to everything it
+receives. This does not change what Prebid.js sends to client-side bidders.
+
+One case is not covered. If another script, such as the Sourcepoint
+integration, installed its `window.__gpp` accessor first, and the CMP then
+replaces its API without a page load event and without carrying over existing
+listeners, TSJS keeps the previous reading. It checks for a replacement at the
+next resource `load` or `DOMContentLoaded` event. With an EC route it also
+checks on visibility changes, when the page is restored from the back-forward
+cache, and, in identity mode, once per second while the page is visible.
+
 ## Configuration
 
 Prebid configuration has two independent owners:
@@ -233,6 +273,7 @@ provider = "pbs-main"
 | `account_id`                                    | `None`                                                                 | Optional browser-injected account value                                             |
 | `timeout_ms`                                    | `1000`                                                                 | Browser Prebid.js timeout only                                                      |
 | `debug`                                         | `false`                                                                | Browser Prebid.js debug only                                                        |
+| `relay_soft_vendor_exception`                   | `false`                                                                | Testing opt-in for the relay basic-ads soft vendor exception                        |
 | `client_side_bidders`                           | `[]`                                                                   | Native browser adapters that are not folded into `trustedServer`                    |
 | `excluded_gam_ad_unit_path_suffixes`            | `[]`                                                                   | GAM suffixes omitted from Trusted Server refresh auctions                           |
 | `script_patterns`                               | `["/prebid.js", "/prebid.min.js", "/prebidjs.js", "/prebidjs.min.js"]` | Publisher Prebid scripts intercepted to prevent duplicate instances                 |
@@ -458,6 +499,32 @@ For rollback on a shared store, remove Prebid again before restoring the old
 binary. Once it's healthy, restore its matching config and bundle. Do not push
 the removed build table while the new binary is serving.
 
+The `trustedServer` bidder is a first-party auction relay without its own GVL
+vendor ID. Set `integrations.prebid.relay_soft_vendor_exception = true` to opt
+into a testing exception. With `consentManagement.gdpr` configured, before each
+relay auction the shim adds `trustedServer` to the `basicAds` rule's
+`softVendorExceptions`. Purpose 2 enforcement remains active; unrelated bidders,
+storage, and User ID modules keep their existing rules. Publisher rules and
+existing exceptions are preserved. If the publisher supplies a
+`gvlMapping.trustedServer` identity, that identity's vendor consent is enforced
+instead. The relay forwards the original consent signals; downstream auction
+endpoints remain responsible for enforcing consent for their individual vendors.
+Legacy top-level TCF settings are left unchanged; use the namespaced
+`consentManagement.gdpr` configuration for relay consent handling. When the
+automatic managed-ID collector described below is active, the shim writes these
+rule updates through that collector: they do not count as a publisher taking
+GDPR ownership, and a later publisher GDPR configuration still takes over.
+
+For production, omit `relay_soft_vendor_exception`; it defaults to false. The
+shim then leaves publisher consent rules unchanged. Binaries older than this
+setting reject the key, even when it is set to false, so remove it from the
+stored configuration before rolling back.
+
+Without a publisher-configured relay GVL identity or exception, Prebid's normal
+TCF vendor enforcement can still block relay auctions. Enabling this testing
+option is not a substitute for a production consent policy, and it does not set
+Prebid Server's `test_mode` or mark auction traffic as non-billable.
+
 When managed User IDs are configured and the page exposes a callable
 `window.__tcfapi`, the Trusted Server shim activates Prebid's standard IAB GDPR
 collector by adding only `consentManagement.gdpr.cmpApi = "iab"`. It does not
@@ -628,12 +695,15 @@ Full OpenRTB protocol conversion:
 
 - Converts ad units to OpenRTB `imp` objects
 - Injects publisher domain and page URL
-- Injects EC ID into bid requests for user recognition
 - Supports banner formats (video and native are currently not emitted by the Prebid provider)
 
-### EC ID Injection
+### Edge Cookie forwarding
 
-Automatically injects EC ID into bid requests for user recognition via first-party context.
+Prebid Server requests omit OpenRTB `user.id` by default. Set
+`send_to_bidders = true` under `[ec]` to send an eligible EC when current
+consent permits it. When an EC store is configured, forwarding also requires
+a matching live, consented record. See
+[Sending the EC to bidders](/guide/configuration#sending-the-ec-to-bidders).
 
 ### Request Signing
 
@@ -1079,7 +1149,7 @@ not passed by this implementation.
 
 Trusted Server uses a **hybrid EID forwarding model** for Prebid-routed auctions:
 
-1. **Current-request EIDs from Prebid.js** are read from `pbjs.getUserIdsAsEids()` and the `ortb2.user.ext.eids` Prebid config in the browser and sent in the `/auction` request body.
+1. **Current-request EIDs from Prebid.js** are read from `pbjs.getUserIdsAsEids()` and the `ortb2.user.ext.eids` Prebid config in the browser and sent in the `/auction` request body, unless `_pbjs_id_optout` or a [GPP US opt-out](#gpp-us-opt-out) withholds them.
 2. **Server-side EIDs from the EC/KV identity graph** are resolved on the edge from the current EC ID.
 3. Trusted Server **merges and deduplicates** both sets before calling Prebid Server.
 4. The merged result is forwarded downstream as `user.eids` in the OpenRTB request.
@@ -1099,7 +1169,7 @@ sequenceDiagram
     participant P as Prebid Server
 
     B->>B: User ID modules resolve EIDs
-    B->>T: POST /auction\n(adUnits + current-request eids)
+    B->>T: POST /auction\n(adUnits + current-request eids,\nomitted after a GPP US refusal)
     T->>K: Resolve EC-backed source-domain IDs
     K-->>T: KV-derived EIDs
     T->>T: Merge + dedupe client + KV EIDs
@@ -1122,7 +1192,7 @@ sequenceDiagram
 
 The downstream Prebid Server request includes:
 
-- `user.id` when EC forwarding is allowed
+- `user.id` only when `[ec].send_to_bidders` is enabled and the EC passes the consent and record checks
 - `user.eids` containing the merged, deduplicated EID set
 - only allowlisted consent cookies in `both` and `cookies_only`; no Cookie header in `openrtb_only`
 
@@ -1193,7 +1263,7 @@ The shared OpenRTB driver builds Prebid Server requests:
 - Marks impressions as `secure: 1` (HTTPS-only creatives)
 - Sets `tagid` from the slot ID
 - Adds site metadata with publisher domain, a validated publisher-owned page URL with query and fragment removed, `site.publisher` from the domain, and the browser `Referer` as `site.ref`. Removing query and fragment data from `site.page` can reduce contextual targeting or per-page reporting for sites whose page identity depends on query parameters
-- Injects EC ID in the user object
+- Sends the EC as `user.id` only when `[ec].send_to_bidders` is enabled and the EC passes the consent and record checks
 - Merges current-request browser EIDs with KV-resolved EIDs and forwards the deduplicated result as `user.eids`
 - Forwards user consent string and sets the GDPR flag based on geo and consent presence
 - Translates the `Sec-GPC` header to a US Privacy string (`us_privacy`)
