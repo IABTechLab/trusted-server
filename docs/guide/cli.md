@@ -393,6 +393,10 @@ script or an EID source alone does not select a module.
 | Only unregistered names are configured                       | Not written; the names are listed in a comment |
 | Prebid not initialized, unreadable, or `userIds` not yet set | Not written; a comment and the summary say why |
 
+With several Prebid globals, a problem with one of them, such as an unreadable
+global or an empty list beside another global's names, does not stop the
+selection. The draft and the summary line note it instead.
+
 When `user_id` is not written, `ts prebid client` uses its curated default
 preset. The audit does not enable Prebid, add `managed_user_ids`, or fill the
 required `bidder` list; add the publisher's bidder adapters before running

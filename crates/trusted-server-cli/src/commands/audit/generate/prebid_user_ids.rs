@@ -89,6 +89,11 @@ impl UserIdModuleDetection {
         if !self.unmapped.is_empty() {
             line.push_str(&format!("; unmapped: {}", self.unmapped.join(", ")));
         }
+        // The line is printed with or without a written draft, so it carries
+        // the notes itself rather than pointing at the draft's comments.
+        for note in &self.notes {
+            line.push_str(&format!("; note: {note}"));
+        }
         Some(line)
     }
 }
@@ -130,6 +135,7 @@ pub(super) fn detect_user_id_modules(
     let mut listed_instances = 0_usize;
     let mut retaining_instances = 0_usize;
     let mut unreported = 0_usize;
+    let mut empty_lists = Vec::new();
     let mut problems = Vec::new();
     for instance in instances {
         let global = &instance.global;
@@ -142,6 +148,9 @@ pub(super) fn detect_user_id_modules(
                 listed_instances += 1;
                 if *retain_config {
                     retaining_instances += 1;
+                }
+                if instance_names.is_empty() && *instance_unreported == 0 {
+                    empty_lists.push(global);
                 }
                 unreported += instance_unreported;
                 for name in instance_names {
@@ -208,6 +217,16 @@ pub(super) fn detect_user_id_modules(
             complete: false,
         };
     };
+    // Prebid.js ignores an empty list, so beside another global's names the
+    // empty global may still run modules from an earlier setConfig call.
+    if !names.is_empty() {
+        for global in empty_lists {
+            problems.push(format!(
+                "`{global}` configured an empty userSync.userIds list, which Prebid.js \
+                 ignores, so modules from an earlier setConfig call may still run"
+            ));
+        }
+    }
 
     let complete = matches!(outcome, UserIdModuleOutcome::Selected(_))
         && problems.is_empty()
@@ -446,12 +465,60 @@ mod tests {
                 retain_config,
             )]));
 
-            assert!(
-                matches!(detection.outcome, UserIdModuleOutcome::Inconclusive(_)),
+            assert_eq!(
+                detection.outcome,
+                UserIdModuleOutcome::Inconclusive(
+                    "the page configured an empty userSync.userIds list; Prebid.js ignores an \
+                     empty list, so modules configured by an earlier setConfig call keep running"
+                        .to_string()
+                ),
                 "Prebid.js ignores an empty list even with retainConfig {retain_config}, so \
                  earlier modules may still run"
             );
+            assert!(
+                detection.notes.is_empty(),
+                "should report the empty list once"
+            );
         }
+    }
+
+    #[test]
+    fn an_empty_list_beside_a_named_list_keeps_the_selection_incomplete() {
+        let detection = detect(&read(vec![
+            listed_with_retention("pbjs", &[], 0, false),
+            listed_with_retention("otherPbjs", &["uid2"], 0, false),
+        ]));
+
+        assert_eq!(
+            detection.outcome,
+            UserIdModuleOutcome::Selected(vec!["uid2IdSystem".to_string()]),
+            "should still write the named global's module"
+        );
+        assert!(
+            !detection.complete,
+            "an ignored empty list may leave earlier modules running"
+        );
+        assert_eq!(
+            detection.notes,
+            [
+                "`pbjs` configured an empty userSync.userIds list, which Prebid.js ignores, so \
+                 modules from an earlier setConfig call may still run"
+            ],
+            "should note the empty global"
+        );
+
+        let draft = apply_to_draft(&publisher_draft(), &detection).expect("should fill the draft");
+
+        assert!(
+            draft
+                .contains("# Modules configured only by an earlier setConfig call are not listed."),
+            "should not claim that earlier modules were replaced"
+        );
+        assert!(
+            draft.contains("# ts audit: `pbjs` configured an empty userSync.userIds list"),
+            "should explain the empty global in the draft"
+        );
+        assert_draft_loads(&draft);
     }
 
     #[test]
@@ -660,12 +727,21 @@ mod tests {
     #[test]
     fn summary_reports_stems_unmapped_names_and_inconclusive_reasons() {
         let selected = detect(&read(vec![listed("pbjs", &["sharedId", "exampleId"], 0)]));
+        let selected_with_note = detect(&read(vec![
+            listed("pbjs", &["sharedId"], 0),
+            instance("otherPbjs", PrebidUserIdConfig::Unreadable),
+        ]));
         let inconclusive = detect(&read(vec![instance("pbjs", PrebidUserIdConfig::Absent)]));
         let absent = detect_user_id_modules(&read(Vec::new()), false, &registry());
 
         assert_eq!(
             selected.summary().as_deref(),
             Some("sharedIdSystem; unmapped: exampleId")
+        );
+        assert_eq!(
+            selected_with_note.summary().as_deref(),
+            Some("sharedIdSystem; note: `otherPbjs.getConfig('userSync')` threw"),
+            "should show why the selection may be incomplete without the draft"
         );
         assert!(
             inconclusive

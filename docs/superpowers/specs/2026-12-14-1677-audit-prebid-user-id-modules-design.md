@@ -130,9 +130,11 @@ empty list is still reported distinctly from an unreadable configuration. A
 non-empty mapped list is written even though earlier calls might have
 configured more modules, because the usual page calls `setConfig` once. The
 draft comment says earlier modules are replaced when every global was read
-and set `retainConfig: false`, noting that unmapped names may still run
-unbundled, and otherwise says that modules configured only by an
-earlier call are not listed.
+and set `retainConfig: false` on a non-empty list, noting that unmapped names
+may still run unbundled, and otherwise says that modules configured only by an
+earlier call are not listed. A global with an empty list beside another
+global's names gets its own note, because Prebid.js ignored that list and the
+global may still run modules from an earlier call.
 
 ### Draft output
 
@@ -149,7 +151,8 @@ fails a test instead of silently dropping the selection.
 
 The command summary prints a `Prebid User ID modules:` line with the stems,
 or the inconclusive reason, including an explicitly empty list, plus unmapped
-names. It prints nothing when the read succeeded and found no Prebid global
+names and the per-global notes. The line carries the notes itself because it
+is also printed when `--no-config` skips the draft. It prints nothing when the read succeeded and found no Prebid global
 and no Prebid script evidence.
 
 ## Configuration
@@ -204,8 +207,8 @@ deserialize with `NotCollected`.
 
 - Unit tests for selection: names and aliases (`sharedId`, `pubCommonId`), a
   case variant, unknown names, empty lists with and without retention,
-  completeness, unnamed entries, multiple globals, every unreadable state, and
-  a page without Prebid.
+  completeness, an empty list beside a named list, unnamed entries, multiple
+  globals, every unreadable state, and a page without Prebid.
 - Draft tests: the anchor exists once; written and inconclusive drafts,
   including an empty list,
   parse and pass deploy validation; a page-controlled name containing a
@@ -258,3 +261,7 @@ deserialize with `NotCollected`.
   spec, guide and draft comments agree with the code. Softened the
   `retainConfig: false` draft comment, because Prebid.js also keeps earlier
   modules when every entry of the new list is invalid.
+
+- PR review fixes: an empty list beside another global's names no longer marks
+  the selection complete and is noted for that global, and the summary line now
+  carries the per-global notes, so it stays complete under `--no-config`.
