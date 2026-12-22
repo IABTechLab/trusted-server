@@ -86,8 +86,8 @@ enum OriginRejectionReason {
 
 /// A same-origin rejection with the server-side facts that explain it.
 ///
-/// It holds only values the server resolved from trusted inputs. The received
-/// `Origin` stays out, so a caller cannot choose what the log line says.
+/// The received `Origin` is never logged. With `source=host`, the resolved
+/// origin can use the caller's syntax-validated `Host` or URI authority.
 struct OriginRejection {
     reason: OriginRejectionReason,
     /// The resolved request origin and the input that supplied it.
@@ -507,28 +507,25 @@ mod tests {
     }
 
     fn rejection_log(records: &[crate::test_support::logging::CapturedRecord]) -> &str {
-        let lines: Vec<&str> = records
+        let matched: Vec<_> = records
             .iter()
             .filter(|record| {
                 record
                     .message
                     .starts_with("same-origin check rejects request")
             })
-            .map(|record| record.message.as_str())
             .collect();
         assert_eq!(
-            lines.len(),
+            matched.len(),
             1,
-            "should log exactly one rejection line, got {lines:?}"
+            "should log exactly one rejection line, got {matched:?}"
         );
-        assert!(
-            records.iter().any(|record| record.level == log::Level::Info
-                && record
-                    .message
-                    .starts_with("same-origin check rejects request")),
+        assert_eq!(
+            matched[0].level,
+            log::Level::Info,
             "should log the rejection at info"
         );
-        lines[0]
+        matched[0].message.as_str()
     }
 
     #[tokio::test]

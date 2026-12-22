@@ -355,15 +355,16 @@ cookie_domain = ".example.com"  # Leading dot for subdomains
 
 **Log Message:**
 
-```
+```text
 same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://ts.example.com scheme_match=true authority_match=false forwarder=no_credential
 ```
 
 **Cause:** `POST /_ts/consent` or `POST /_ts/api/v1/ec` failed the
 same-origin check. The `Origin` header was missing, unparseable or more than
 an origin, Trusted Server could not resolve the request origin, or the two
-differed. The response is an empty `403` with no `Set-Cookie`. The line logs at `info` with target
-`trusted_server::same_origin`.
+differed. The response is an empty `403` with no `Set-Cookie`. Each rejected
+request, including an expected cross-site rejection, logs one `info` line
+with target `trusted_server::same_origin`.
 
 | Field             | Meaning                                                                                                                                                                                                                                 |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -374,9 +375,9 @@ differed. The response is an empty `403` with no `Set-Cookie`. The line logs at 
 | `authority_match` | Whether the `Origin` host and written port matched, for a mismatch. A scheme's default port counts as no port.                                                                                                                          |
 | `forwarder`       | Why `[trusted_forwarder]` accepted or declined the forwarding: `accepted`, `no_credential`, `bad_credential`, `missing_field`, `repeated_field`, `invalid_field` or `outside_publisher_domain`. `-` when the section is not configured. |
 
-The line never includes the received `Origin`, unauthenticated forwarded
-values, cookies, the
-body or credentials.
+With `source=host`, `expected` can reflect the syntax-validated `Host` or
+URI authority. The line never includes the received `Origin`, unauthenticated
+forwarded values, cookies, the body or credentials.
 
 **Solution:** A cross-site caller is expected to fail this check. When the
 browser's own page fails it with `source=ingress` and a Compute domain as
@@ -774,7 +775,7 @@ Warning: viceroy version mismatch
 **Solution:**
 
 ```bash
-cargo install viceroy --version 0.22.0 --locked --force
+cargo install viceroy --version 0.23.0 --locked --force
 ```
 
 ---
@@ -812,7 +813,7 @@ The auction call below needs `[auction].enabled = true`. Otherwise
 
 ```bash
 # Start local server
-fastly compute serve
+fastly compute serve -C crates/trusted-server-adapter-fastly
 
 # Test the auction endpoint
 curl -X POST http://localhost:7676/auction \
@@ -829,7 +830,7 @@ curl -X POST http://localhost:7676/auction \
 ts config validate
 
 # Then check startup logs when exercising the runtime
-fastly compute serve 2>&1 | grep -i "settings"
+fastly compute serve -C crates/trusted-server-adapter-fastly 2>&1 | grep -i "settings"
 ```
 
 ---

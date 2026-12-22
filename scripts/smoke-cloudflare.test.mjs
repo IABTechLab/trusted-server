@@ -24,6 +24,10 @@ function fixture(t, version = '4.83.0', pin = 'wrangler 4.83.0\n') {
     join(repository, 'crates/trusted-server-adapter-cloudflare/build'),
     { recursive: true }
   )
+  mkdirSync(join(repository, 'crates/trusted-server-adapter-spin'), {
+    recursive: true,
+  })
+  writeFileSync(join(repository, 'crates/trusted-server-adapter-spin/spin.toml'), '')
   mkdirSync(bin)
   for (const file of ['smoke-cloudflare.sh', 'smoke-common.sh']) {
     copyFileSync(join(root, 'scripts', file), join(repository, 'scripts', file))

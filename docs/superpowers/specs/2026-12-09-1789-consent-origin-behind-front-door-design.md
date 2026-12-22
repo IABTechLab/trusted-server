@@ -1,7 +1,7 @@
 # Same-origin consent updates behind a fronting service (#1789)
 
-Base: `a3a48f909`. Its tree is identical to the deployed source `9553e828d`
-(`v1.0.0`), so every code reference below describes the deployed behavior.
+The code references below describe the behavior of the deployed release
+used for the baseline.
 
 ## Summary
 
@@ -60,9 +60,8 @@ front-door documentation.
 
 ### From the deployment (private evidence, summarized neutrally)
 
-- The browser loaded the public page host directly. A tester cookie on that
-  host selected Trusted Server. No dev proxy, host override or browser proxy
-  was involved.
+- The browser loaded the public page host directly, without a dev proxy,
+  host override or browser proxy.
 - The active Compute service's domain list holds a dedicated Trusted Server
   hostname and its `edgecompute.app` alias. It does not hold the page host.
   Both public names resolve to Fastly addresses.
@@ -72,8 +71,7 @@ front-door documentation.
   `Origin: https://<page host>`, `Sec-Fetch-Site: same-origin` and the edge
   cookie. The first carried a null GPP snapshot, the second a ready US
   National opt-out in section 7. Both got an empty `403` with no
-  `Set-Cookie`. Both carried `X-TS-Version: v1.0.0` and the deployed Fastly
-  service version header.
+  `Set-Cookie`. The version headers confirmed the deployed release.
 - The retained header digest omitted `Cache-Control`. This spec makes no
   claim about it.
 
@@ -85,9 +83,8 @@ origin before it reads the body. With body `{}`, a rejected origin returns
 snapshot. Both answers come back before any EC, KV or cookie work. The
 existing core tests already cover both branches.
 
-The probe ran in Chrome with the tester cookie and no edge cookie, against
-the deployed `v1.0.0` service. Every response below carried `X-TS-Version:
-v1.0.0` and the deployed Fastly version header.
+The probe ran in a browser without an edge cookie. Version headers
+confirmed that the deployed release answered all three probes.
 
 | Probe | Page that sent it             | Request target           | Status |
 | ----- | ----------------------------- | ------------------------ | ------ |
@@ -103,10 +100,6 @@ fronting service.
 The resolved request origin for traffic on the public route is therefore
 exactly `https://<dedicated host>`. The scheme is `https`. Safari's two
 `403`s match probe A.
-
-The probe also showed a Basic Auth challenge on the public route before
-probe B completed. Saved credentials satisfied it. Whether the fronting
-service or a Trusted Server `[[handlers]]` entry issued it was not captured.
 
 ## Cause (confirmed by the origin probe)
 
@@ -140,10 +133,9 @@ origin can only happen when the resolved origin equals that origin exactly.
 - Whether a successful withdrawal would also persist the tombstone. A later
   document request carried no edge cookie, but nothing linked its removal to
   a specific response.
-- The source of the Basic Auth challenge on the public route.
 
 The local fixtures and the rollout checks close the second item. Reading the
-fronting service's configuration closes the first and third.
+fronting service's configuration closes the first.
 
 ## Out of scope
 
@@ -157,10 +149,8 @@ fronting service's configuration closes the first and third.
 Neither has a direct dependency on the origin check. This change leaves both
 alone.
 
-The Basic Auth challenge is also out of scope. If a Trusted Server
-`[[handlers]]` entry covers `/_ts/consent`, readers without credentials would
-get `401` there once the tester gate is removed. That needs its own check
-before general rollout.
+Request authentication is also out of scope. Before rollout, confirm that
+neither routing nor an auth handler intercepts readers' consent requests.
 
 ## Options evaluated
 
@@ -175,7 +165,7 @@ cutover, not a fix for this endpoint.
 
 The fronting service sends the page's authority and scheme in
 `X-Forwarded-Host` and `X-Forwarded-Proto`, plus a shared credential.
-Trusted Server enables `[trusted_forwarder]`. The deployed `v1.0.0` binary
+Trusted Server enables `[trusted_forwarder]`. The deployed binary
 already supports this section, and `publisher.domain` already equals the
 page host, so the publisher-domain bound accepts it. No code change is
 needed for the correction itself.
@@ -301,10 +291,10 @@ same-origin check rejects request path=/_ts/consent reason=authority_mismatch so
   `invalid_field` or `outside_publisher_domain`, and `-` without the
   section. Every failure otherwise logs the same `source=ingress` line as a
   front door that sends nothing.
-- `expected` comes from validated server-side sources only. The line never
-  includes the received `Origin`, unauthenticated forwarded values, cookies,
-  body, forwarder
-  credential or client IP.
+- `expected` is the resolved origin. With `source=host`, it can reflect a
+  syntax-validated `Host` or URI authority. The line never includes the
+  received `Origin`, unauthenticated forwarded values, cookies, body,
+  forwarder credential or client IP.
 - `path` comes from the matched fixed route, either `/_ts/consent` or
   `/_ts/api/v1/ec`.
 
@@ -402,8 +392,8 @@ cd docs && npm run format
 
 ### Origin probe procedure
 
-The probe needs no deploy and changes no state. Run it in a browser with the
-tester cookie and without an edge cookie. Use the DevTools console. Send
+The probe needs no deploy and changes no state. Run it with authorized
+access in a browser without an edge cookie. Use the DevTools console. Send
 `POST /_ts/consent` with body `{}` from a page on each origin, and read the
 status and `X-TS-Version` in the Network panel. Cross-origin responses are
 hidden from scripts by CORS. A `400` means the sending page's origin equals

@@ -11,13 +11,11 @@ when the guard rejects.
 Origin resolution gains a crate-private source tag that only the diagnostic
 reads. The correction itself is deployment configuration.
 
-**Base:** `a3a48f909`, tree-identical to deployed `9553e828d`.
-
 **Cause status:** Confirmed on 2026-12-09 by the origin probe in the spec,
 with no deploy. On the public route the resolved origin is the dedicated
 Trusted Server hostname over HTTPS. Results: page-host probe `403`,
 dedicated-host probe through the public route `400`, direct dedicated-host
-probe `400`, all from `v1.0.0`. Captures are in private notes.
+probe `400`, all from the deployed release. Captures are in private notes.
 
 ## Stop points
 
@@ -239,9 +237,8 @@ Steps:
       `expected`.
 - [ ] Read the fronting service's configuration, read-only. Record whether
       it already sends `X-Forwarded-*` headers, how the Trusted Server
-      backend is selected, and where the Basic Auth challenge on the public
-      route comes from. Check whether any Trusted Server `[[handlers]]`
-      entry covers `/_ts/consent`.
+      backend is selected, and whether routing or a Trusted Server
+      `[[handlers]]` entry can intercept `/_ts/consent`.
 - [ ] Store the forwarder secret in the Compute secret store and the
       fronting service's write-only dictionary. Confirm that its header name
       does not collide with any `[trusted_client_ip]` names in the active
