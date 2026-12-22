@@ -9,14 +9,19 @@ use validator::Validate;
 const LEGACY_PROVIDER_LIST_MESSAGE: &str = "Configuration field `auction.providers` uses the removed list schema; migrate to `[auction.providers.<id>]` map entries as described in the CHANGELOG.md breaking migration";
 
 pub use crate::auction::plan::{
-    BidderId, BidderRouteConfig, NotificationConfig, ProviderConfig, ProviderId, RoutingMode,
+    BidderId, BidderRouteConfig, MtlsSlot, NotificationConfig, ProviderConfig, ProviderId,
+    RoutingMode,
 };
 
 /// Auction orchestration configuration.
 #[derive(Debug, Clone, Deserialize, Serialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct AuctionConfig {
-    /// Enable the auction orchestrator
+    /// Enable the auction orchestrator.
+    ///
+    /// While this is `false`, `POST /auction` answers the turned-off `404`
+    /// ([`crate::http_util::endpoint_turned_off_response`]) and the Prebid
+    /// integration tells the browser shim the auction is off.
     #[serde(default)]
     pub enabled: bool,
 
@@ -36,8 +41,19 @@ pub struct AuctionConfig {
     )]
     pub sanitize_creatives: bool,
 
-    /// Rewrite winning-bid creative HTML to first-party endpoints (applied
-    /// after sanitization when [`Self::sanitize_creatives`] is enabled).
+    /// Rewrite winning-bid creative asset URLs (images, scripts, styles,
+    /// media, iframes, CSS `url()`) to first-party `/first-party/proxy`
+    /// endpoints, applied after sanitization when
+    /// [`Self::sanitize_creatives`] is enabled.
+    ///
+    /// Bidder `<base>` `href` removal (a `target` is kept) and, on
+    /// `POST /auction`, creative TSJS injection run whenever this or click
+    /// rewriting ([`Self::rewrites_auction_clicks`]) is on.
+    ///
+    /// It is also the switch for `/first-party/proxy` and `/first-party/sign`,
+    /// which answer the turned-off `404` while it is `false`, and for the
+    /// creative pass that proxy finalization runs on HTML and CSS from proxy
+    /// callers that do not stream.
     ///
     /// The default stays omitted from serialized config blobs to avoid adding
     /// this field when it has no effect. Any rollback across schema versions
@@ -48,6 +64,21 @@ pub struct AuctionConfig {
         skip_serializing_if = "is_default_rewrite_creatives"
     )]
     pub rewrite_creatives: bool,
+
+    /// Wrap creative click-through links (`<a href>`, `<area href>`) in signed
+    /// `/first-party/click` redirects.
+    ///
+    /// Unset keeps each path's existing behavior: auction creatives follow
+    /// [`Self::rewrite_creatives`], and HTML fetched through
+    /// `/first-party/proxy` keeps wrapping. An explicit value applies to every
+    /// path where rewriting runs; proxied HTML is rewritten only while
+    /// [`Self::rewrite_creatives`] is on. [`Self::rewrites_auction_clicks`]
+    /// also turns `/first-party/click` and `/first-party/proxy-rebuild` on or
+    /// off. Unset is omitted from serialized config blobs, so older binaries
+    /// keep loading them; any explicit value is serialized and rejected by
+    /// binaries that predate this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite_clicks: Option<bool>,
 
     /// Operator-defined bidder-provider instances, keyed by provider ID.
     #[serde(default, deserialize_with = "deserialize_provider_map")]
@@ -79,6 +110,16 @@ pub struct AuctionConfig {
     /// deduplicated and serialized in sorted order so config hashes are stable.
     #[serde(default = "default_allowed_context_keys")]
     pub allowed_context_keys: BTreeSet<String>,
+
+    /// Client identity slot that providers with `mtls = true` present: `blue` (the default)
+    /// or `green`.
+    ///
+    /// Each slot is its own client identity with its own certificate, hosts and private-key
+    /// entries. Rotate by provisioning the idle slot, waiting for those entries to propagate,
+    /// then switching this field. The default stays omitted from serialized config blobs;
+    /// `green` is serialized and rejected by binaries that predate this field.
+    #[serde(default, skip_serializing_if = "MtlsSlot::is_default")]
+    pub mtls_slot: MtlsSlot,
 }
 
 impl Default for AuctionConfig {
@@ -87,12 +128,14 @@ impl Default for AuctionConfig {
             enabled: false,
             sanitize_creatives: default_sanitize_creatives(),
             rewrite_creatives: default_rewrite_creatives(),
+            rewrite_clicks: None,
             providers: BTreeMap::new(),
             bidders: BTreeMap::new(),
             mediator: None,
             timeout_ms: default_timeout(),
             creative_store: default_creative_store(),
             allowed_context_keys: BTreeSet::new(),
+            mtls_slot: MtlsSlot::default(),
         }
     }
 }
@@ -160,6 +203,26 @@ fn default_allowed_context_keys() -> BTreeSet<String> {
 }
 
 impl AuctionConfig {
+    /// Whether auction creatives (`POST /auction` and inline SSAT/page-bids)
+    /// wrap click-through links.
+    ///
+    /// Unset [`Self::rewrite_clicks`] follows [`Self::rewrite_creatives`].
+    #[must_use]
+    pub fn rewrites_auction_clicks(&self) -> bool {
+        self.rewrite_clicks.unwrap_or(self.rewrite_creatives)
+    }
+
+    /// Whether HTML fetched through `/first-party/proxy` wraps click-through
+    /// links.
+    ///
+    /// Unset [`Self::rewrite_clicks`] keeps wrapping, as before the setting
+    /// existed. It applies only while proxy finalization runs the creative pass,
+    /// which needs [`Self::rewrite_creatives`].
+    #[must_use]
+    pub fn rewrites_proxied_clicks(&self) -> bool {
+        self.rewrite_clicks.unwrap_or(true)
+    }
+
     #[cfg(test)]
     pub(crate) fn legacy_provider_map(names: &[&str]) -> BTreeMap<ProviderId, ProviderConfig> {
         names
@@ -169,6 +232,8 @@ impl AuctionConfig {
                 (
                     id,
                     ProviderConfig {
+                        allow_insecure_http: false,
+                        mtls: false,
                         protocol: "openrtb-2.6".to_string(),
                         profile: "standard".to_string(),
                         endpoint: format!("https://{name}.example/openrtb2/auction"),
@@ -227,59 +292,98 @@ mod tests {
             !config.sanitize_creatives,
             "creative sanitization is opt-in: it strips executable markup with its content"
         );
-    }
 
-    #[test]
-    fn default_rewrite_creatives_is_not_serialized() {
-        let serialized =
-            serde_json::to_value(AuctionConfig::default()).expect("should serialize defaults");
-
-        assert!(
-            serialized.get("rewrite_creatives").is_none(),
-            "should omit the default rewrite setting"
-        );
-    }
-
-    #[test]
-    fn disabled_rewrite_creatives_is_serialized() {
-        let config = AuctionConfig {
-            rewrite_creatives: false,
-            ..AuctionConfig::default()
-        };
-        let serialized = serde_json::to_value(config).expect("should serialize disabled rewriting");
-
+        let defaults = AuctionConfig::default();
         assert_eq!(
-            serialized.get("rewrite_creatives"),
-            Some(&serde_json::Value::Bool(false)),
-            "should preserve an explicit rewrite opt-out"
+            defaults.rewrite_clicks, None,
+            "should leave click policy unset by default"
         );
+        let serialized =
+            serde_json::to_value(defaults).expect("should serialize creative defaults");
+        for field in ["rewrite_creatives", "rewrite_clicks", "sanitize_creatives"] {
+            assert!(
+                serialized.get(field).is_none(),
+                "{field}: should omit the default"
+            );
+        }
     }
 
     #[test]
-    fn default_sanitize_creatives_is_not_serialized() {
-        let serialized =
-            serde_json::to_value(AuctionConfig::default()).expect("should serialize defaults");
-
-        assert!(
-            serialized.get("sanitize_creatives").is_none(),
-            "should omit the default sanitize setting"
-        );
+    fn nondefault_creative_processing_options_are_serialized() {
+        for (field, value, config) in [
+            (
+                "rewrite_creatives",
+                false,
+                AuctionConfig {
+                    rewrite_creatives: false,
+                    ..AuctionConfig::default()
+                },
+            ),
+            (
+                "rewrite_clicks",
+                true,
+                AuctionConfig {
+                    rewrite_clicks: Some(true),
+                    ..AuctionConfig::default()
+                },
+            ),
+            (
+                "rewrite_clicks",
+                false,
+                AuctionConfig {
+                    rewrite_clicks: Some(false),
+                    ..AuctionConfig::default()
+                },
+            ),
+            (
+                "sanitize_creatives",
+                true,
+                AuctionConfig {
+                    sanitize_creatives: true,
+                    ..AuctionConfig::default()
+                },
+            ),
+        ] {
+            let serialized =
+                serde_json::to_value(config).expect("should serialize explicit setting");
+            assert_eq!(
+                serialized.get(field),
+                Some(&serde_json::Value::Bool(value)),
+                "{field} = {value}: should preserve the explicit value"
+            );
+        }
     }
 
     #[test]
-    fn enabled_sanitize_creatives_is_serialized() {
-        let config = AuctionConfig {
-            sanitize_creatives: true,
-            ..AuctionConfig::default()
-        };
-        let serialized =
-            serde_json::to_value(config).expect("should serialize enabled sanitization");
+    fn click_rewriting_resolves_per_entry_point() {
+        // (rewrite_creatives, rewrite_clicks, auction clicks, proxied clicks)
+        let cases = [
+            (true, None, true, true),
+            (false, None, false, true),
+            (true, Some(false), false, false),
+            (false, Some(true), true, true),
+            (true, Some(true), true, true),
+            (false, Some(false), false, false),
+        ];
 
-        assert_eq!(
-            serialized.get("sanitize_creatives"),
-            Some(&serde_json::Value::Bool(true)),
-            "should preserve an explicit sanitize opt-in"
-        );
+        for (rewrite_creatives, rewrite_clicks, auction, proxied) in cases {
+            let config = AuctionConfig {
+                rewrite_creatives,
+                rewrite_clicks,
+                ..AuctionConfig::default()
+            };
+
+            assert_eq!(
+                config.rewrites_auction_clicks(),
+                auction,
+                "auction clicks for rewrite_creatives={rewrite_creatives} rewrite_clicks={rewrite_clicks:?}"
+            );
+            assert_eq!(
+                config.rewrites_proxied_clicks(),
+                proxied,
+                "proxied clicks for rewrite_creatives={rewrite_creatives} rewrite_clicks={rewrite_clicks:?}"
+            );
+        }
     }
 
     #[test]

@@ -1,5 +1,7 @@
 # Trusted Server CLI
 
+Prebuilt release binaries must pass the [release verification procedure](/guide/release-verification) before execution or deployment. That guide lists the Linux/macOS baselines and the manual Fastly route that preserves verified wasm bytes.
+
 The Trusted Server CLI binary is `ts`. It is a host-target operator tool for
 configuration, page audits, and EdgeZero-backed lifecycle commands.
 
@@ -23,6 +25,8 @@ commands are shown explicitly.
 | `ts auth logout`                 | Linux + macOS | Sign out (`wrangler logout` / `fastly profile delete` / `spin cloud logout`)                     | `ts auth logout --adapter <ADAPTER>`                                                                           |
 | `ts auth status`                 | Linux + macOS | Show the current session (`wrangler whoami` / `fastly profile list` / `spin cloud info`)         | `ts auth status --adapter <ADAPTER>`                                                                           |
 | `ts build`                       | Linux + macOS | Build the project for a target adapter                                                           | `ts build --adapter <ADAPTER> [ADAPTER_ARGS]...`                                                               |
+| `ts cache`                       | Linux + macOS | Shared template cache commands                                                                   | `ts cache <COMMAND>`                                                                                           |
+| `ts cache purge`                 | Linux + macOS | Purge cached templates and tagged origin responses through a deployed service's admin endpoint   | `ts cache purge [OPTIONS] --service <SERVICE>`                                                                 |
 | `ts config`                      | Linux + macOS | Trusted Server app-config commands                                                               | `ts config <COMMAND>`                                                                                          |
 | `ts config ad-templates`         | Linux + macOS | Diagnose server-side ad-template configuration and path matching                                 | `ts config ad-templates <COMMAND>`                                                                             |
 | `ts config ad-templates check`   | Linux + macOS | Assert that a page path or URL matches the expected slot set                                     | `ts config ad-templates check [OPTIONS] <--expected-slot <ID>\|--expect-no-slots> <PATH_OR_URL>`               |
@@ -42,7 +46,13 @@ commands are shown explicitly.
 | `ts dev proxy ca path`           | macOS only    | Print the per-machine CA certificate path                                                        | `ts dev proxy ca path`                                                                                         |
 | `ts dev proxy ca regenerate`     | macOS only    | Regenerate the per-machine CA (invalidates prior trust)                                          | `ts dev proxy ca regenerate`                                                                                   |
 | `ts dev proxy ca uninstall`      | macOS only    | Remove the CA from the OS trust store                                                            | `ts dev proxy ca uninstall`                                                                                    |
+| `ts ec`                          | Linux + macOS | Edge Cookie identity diagnostics through a deployed service's admin routes                       | `ts ec <COMMAND>`                                                                                              |
+| `ts ec eids`                     | Linux + macOS | Preview which configured partners would match `ts-eids` and SharedID cookie values               | `ts ec eids [OPTIONS] --service <SERVICE> <--ts-eids <TS_EIDS>\|--shared-id <SHARED_ID>>`                      |
+| `ts ec show`                     | Linux + macOS | Show the identity-graph record stored for an EC ID and its auction EID preview                   | `ts ec show [OPTIONS] --service <SERVICE> <EC_ID>`                                                             |
 | `ts healthcheck`                 | Linux + macOS | Probe a deployed version until it reports healthy                                                | `ts healthcheck [OPTIONS] --adapter <ADAPTER> --domain <DOMAIN> --service-id <SERVICE_ID> --version <VERSION>` |
+| `ts keys`                        | Linux + macOS | Request-signing key rotation through a deployed service's admin routes                           | `ts keys <COMMAND>`                                                                                            |
+| `ts keys deactivate`             | Linux + macOS | Deactivate a request-signing key, optionally deleting it from storage                            | `ts keys deactivate [OPTIONS] --service <SERVICE> --kid <KID>`                                                 |
+| `ts keys rotate`                 | Linux + macOS | Generate a new request-signing key and make it the current key                                   | `ts keys rotate [OPTIONS] --service <SERVICE>`                                                                 |
 | `ts prebid`                      | Linux + macOS | Trusted Server Prebid commands                                                                   | `ts prebid <COMMAND>`                                                                                          |
 | `ts prebid client`               | Linux + macOS | Generate a local external Prebid client bundle and update config metadata                        | `ts prebid client [OPTIONS]`                                                                                   |
 | `ts prebid server`               | Linux + macOS | Configure and operate a self-hosted Prebid Server deployment                                     | `ts prebid server [OPTIONS] <COMMAND>`                                                                         |
@@ -56,6 +66,13 @@ commands are shown explicitly.
 | `ts serve`                       | Linux + macOS | Serve the project locally through a target adapter                                               | `ts serve --adapter <ADAPTER>`                                                                                 |
 
 ## Install from source
+
+`cargo install-cli` builds `ts` from source. The resulting local binary is not
+covered by the release attestation. Operators who need an attested CLI should
+download the matching `ts-<target>` release asset, verify it with the documented
+`gh attestation verify` and `gh release verify-asset` commands in the
+[release verification guide](/guide/release-verification), and install that
+verified file.
 
 From the repository root, install the `ts` binary with the workspace Cargo alias:
 
@@ -91,6 +108,18 @@ ts provision --adapter fastly
 ts config push --adapter fastly
 ts serve --adapter fastly
 ```
+
+For Axum, follow [Getting started, Option B](./getting-started#option-b-—-axum-server):
+`ts config push --adapter axum --local` writes the local config map beneath the
+manifest's `.edgezero` directory. Export `EDGEZERO__ADAPTER__CONFIG_DIR` pointing
+there, a writable `EDGEZERO__ADAPTER__DATA_DIR`, and the referenced
+`EDGEZERO__SECRETS__*` values before `ts serve --adapter axum` in the same shell.
+Serve inherits those inputs and runs the manifest's serve command (the repository
+uses `cargo run -p trusted-server-adapter-axum`). It does not publish config,
+load `.env` files, or generate secrets. Restart after changing config or secrets.
+Pair push’s `--manifest` with serve’s `EDGEZERO_MANIFEST` when selecting a custom
+manifest; derive the prepared config directory from that same manifest. The
+quickstart pins both selectors to the repository manifest.
 
 ## Configuration commands
 
@@ -219,9 +248,14 @@ adapter flags directly need the `--` added. Trusted Server declares Config, KV,
 and Secret Stores, so EdgeZero treats every Fastly deploy as managed and
 requires a verified application release root via `--application-release`; a
 bare `ts deploy --adapter fastly` without a release is accepted only for
-store-free applications. The CLI loads `edgezero.toml` from the working
-directory unless `EDGEZERO_MANIFEST` names another file, and it rejects a
-manifest outside the release root, so select the release's own manifest.
+store-free applications.
+
+`ts build`, `ts serve`, and `ts deploy` find the manifest in this order: the
+file `EDGEZERO_MANIFEST` names, the nearest `edgezero.toml` in the working
+directory or one of its parents, and then the nearest `edgezero.toml` under
+the workspace root. Two manifests equally near the working directory are an
+error. A managed deploy rejects a manifest outside the release root, so set
+`EDGEZERO_MANIFEST` to the release's own manifest.
 
 Managed deployment also requires a nonempty `FASTLY_API_TOKEN` in the process
 environment; signing in with `ts auth login` or a Fastly CLI profile alone
@@ -342,6 +376,61 @@ register routes or rewrite HTML until you set
 runtime-injected scripts; JS Asset Proxy only rewrites matching script `src` URLs
 present in HTML processed by Trusted Server.
 
+When the page runs Prebid.js, the audit reads `userSync.userIds` from each
+initialized Prebid global after the page settles and maps the configured entry
+names to module stems through the checked-in `user_id_modules.json` registry.
+For example, `sharedId` and its `pubCommonId` alias both become
+`sharedIdSystem`. The draft writes the sorted, deduplicated stems to
+`user_id` under `[integrations.prebid.bundle.modules]` for `ts prebid client`,
+and the summary prints a `Prebid User ID modules` line. Only entry names are
+read; ID values, `params`, and `storage` settings stay in the page. A vendor
+script or an EID source alone does not select a module.
+
+| Page state                                                   | Draft `user_id`                                |
+| ------------------------------------------------------------ | ---------------------------------------------- |
+| At least one configured name is in the registry              | Mapped stems; other names listed in a comment  |
+| `userSync.userIds` is an empty list                          | Not written; reported as an empty list         |
+| Only unregistered names are configured                       | Not written; the names are listed in a comment |
+| Prebid not initialized, unreadable, or `userIds` not yet set | Not written; a comment and the summary say why |
+
+With several Prebid globals, a problem with one of them, such as an unreadable
+global or an empty list beside another global's names, does not stop the
+selection. The draft and the summary line note it instead.
+
+When `user_id` is not written, `ts prebid client` uses its curated default
+preset. The audit does not enable Prebid, add `managed_user_ids`, or fill the
+required `bidder` list; add the publisher's bidder adapters before running
+`ts prebid client`. The audit reads only the main frame, and configuration set
+only after a later user action is not observed. The audit never writes
+`user_id = []`: Prebid.js ignores an empty list and keeps modules from earlier
+`setConfig` calls running. A non-empty list also keeps earlier modules unless
+it sets `retainConfig: false`, and the audit sees only the latest call, so check
+the written list against the publisher's setup.
+
+While `[integrations.prebid]` is enabled, an entry whose URL matches Prebid
+`script_patterns` cannot be `"enabled"`; keep it `"disabled"` so Prebid
+intercepts the script, or set it to `"blocked"`.
+
+The audit also extracts the public lockr app ID from rendered page metadata:
+
+```html
+<meta name="lockr-signin-app_id" content="example-app-id" />
+```
+
+It trims the `content` value and records the first nonempty ID as `lockr_app_id`
+in `js-assets.toml`, alongside the metadata source evidence. If the page contains
+distinct nonempty IDs, the artifact includes a warning but retains the first ID.
+The draft config fills the template's `[integrations.lockr].app_id` but explicitly
+sets `enabled = false`. Missing or empty IDs are not populated; detected lockr
+remains on the manual-review path.
+
+Finding an ID does not verify SDK/API behavior on another serving domain. If
+Trusted Server serves a hostname that is not registered with lockr, set
+`origin_override` to the publisher's authorized, registered origin. Enable lockr
+on a staging service and complete the
+[Lockr verification checks](/guide/integrations/lockr#verification) before enabling
+it in production. The checks require the integration's routes to be enabled.
+
 If a config already exists, avoid overwriting it:
 
 ```bash
@@ -369,7 +458,8 @@ generation. New automation should use `ts audit generate <url>`.
 
 `ts audit ad-templates generate <url>` discovers the publisher's ad slots and
 rewrites the `[creative_opportunities]` slot array in `trusted-server.toml` in
-place, preserving every other section and comment.
+place, preserving every other section and comment. It shows the change and asks
+before writing; see [Confirming the write](#confirming-the-write).
 
 ```bash
 ts audit ad-templates generate https://publisher.example/
@@ -386,7 +476,7 @@ not its catalogue:
 3. Load those pages, recording each slot's div, sizes, and GAM ad-unit path.
 4. Reconcile every slot across the pages it appeared on.
 5. Infer a `{section}` ad-unit template if the evidence proves one.
-6. Verify the result loads, then write it.
+6. Verify the result loads, show the change, and write it once confirmed.
 
 ### What it writes
 
@@ -443,6 +533,55 @@ origin, userinfo, query, or fragment, and there is no flag to suppress it. A
 `--dry-run` that changes nothing says so on stderr too, leaving stdout an empty
 diff.
 
+### Confirming the write
+
+A run that would change the config never writes it silently. After the crawl
+and the load check, the command prints the target path and the same
+managed-field diff that `--dry-run` prints, then asks:
+
+```text
+Apply these changes to trusted-server.toml? [y/N]
+```
+
+Only `y` or `yes` (any case) applies the change. Anything else — an empty line,
+`n`, or end of input — leaves the file untouched and exits with an error, so a
+chained step such as `&& ts config push` does not run against a config that was
+not regenerated. With `--replace`, a warning that unobserved slots and
+hand-written slot fields will be discarded appears before the question. The
+preview, warning, and prompt all go to stderr, so stdout carries only the final
+`Wrote ...` line. Page-supplied text in the preview is shown with control and
+bidirectional-override characters escaped, so they cannot reorder or hide lines
+of the diff you are approving. When the candidate uses a `{section}`
+template, the preview warns before the question that a template-aware binary
+must be deployed before the config is pushed. The note saying the config now
+uses a template is printed only once such a config is written, previewed with
+`--dry-run`, or already in place.
+
+| Situation                                       | Result                                                                                   |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Managed fields unchanged                        | Says so on stderr; no prompt, and the file is not rewritten.                             |
+| `--dry-run`                                     | Prints the diff on stdout; never prompts or writes.                                      |
+| stdin and stderr are terminals                  | Previews the diff and asks; the default answer is no, and a decline exits with an error. |
+| stdin or stderr is not a terminal, no `--yes`   | Previews the diff on stderr, then fails without writing.                                 |
+| `--yes`                                         | Previews the diff on stderr and writes without asking.                                   |
+| The file changed during the crawl or the prompt | Refuses to overwrite it; re-run against the current file.                                |
+
+`--yes` is the opt-in for automation and cannot be combined with `--dry-run`.
+A useful pattern is to review a `--dry-run` first, then apply it:
+
+```bash
+ts audit ad-templates generate https://publisher.example/ --dry-run
+ts audit ad-templates generate https://publisher.example/ --yes
+```
+
+The second run crawls again, so its result can differ from the preview when the
+live site changes in between; its own stderr preview shows what was written.
+
+Unlike the prompt's preview, the `--dry-run` diff on stdout is printed verbatim
+so it stays usable as a diff, and page-supplied control or bidirectional
+characters are not escaped. Review it through a viewer that shows them, such as
+`cat -v`, or rely on the escaped preview at the prompt.
+
 ### Bounding and steering the crawl
 
 ```bash
@@ -462,6 +601,9 @@ ts audit ad-templates generate https://publisher.example/ \
 
 # Preview without writing.
 ts audit ad-templates generate https://publisher.example/ --dry-run
+
+# Apply without the confirmation prompt (CI, scripts).
+ts audit ad-templates generate https://publisher.example/ --yes
 ```
 
 Re-running merges into the existing slots: a slot seen again keeps its
@@ -475,7 +617,8 @@ targeting, or provider settings, a stderr note names the split because the new
 slot does not inherit them. A prefix that does claim several
 discovered divs is named in a stderr note, because the runtime resolves a
 prefix to at most one element. `--replace` discards existing slots instead,
-which also discards any template you wrote by hand.
+which also discards any template you wrote by hand; the confirmation prompt
+warns about this before asking.
 
 `--scroll` performs the same deterministic stepped scroll on every page and
 device profile after the initial settle, then waits for the page to settle again

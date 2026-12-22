@@ -6,6 +6,11 @@
 
 use core::error::Error;
 use derive_more::Display;
+use edgezero_core::body::Body;
+use edgezero_core::error::EdgeError;
+use edgezero_core::http::{HeaderValue, Response, header};
+use edgezero_core::response::IntoResponse as _;
+use error_stack::Report;
 use http::StatusCode;
 
 /// The main error type for trusted server operations.
@@ -30,9 +35,6 @@ pub enum TrustedServerError {
     #[display("Auction error: {message}")]
     Auction { message: String },
 
-    /// GAM (Google Ad Manager) integration error.
-    #[display("GAM error: {message}")]
-    Gam { message: String },
     /// GDPR consent handling error.
     ///
     /// **Note:** Unlike [`BadRequest`](Self::BadRequest), the detail `message`
@@ -48,6 +50,11 @@ pub enum TrustedServerError {
     /// Request payload exceeded maximum allowed size.
     #[display("Request payload too large: {message}")]
     RequestTooLarge { message: String },
+
+    /// The request body was not read before the inbound read deadline,
+    /// resulting in a 408 Request Timeout.
+    #[display("Request timeout: {message}")]
+    RequestTimeout { message: String },
 
     /// HTTP header value creation failed.
     #[display("Invalid HTTP header value: {message}")]
@@ -118,7 +125,6 @@ impl IntoHttpResponse for TrustedServerError {
             Self::Auction { .. } => StatusCode::BAD_GATEWAY,
             Self::BadRequest { .. } => StatusCode::BAD_REQUEST,
             Self::Configuration { .. } | Self::Settings { .. } => StatusCode::INTERNAL_SERVER_ERROR,
-            Self::Gam { .. } => StatusCode::BAD_GATEWAY,
             Self::GdprConsent { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidHeaderValue { .. } => StatusCode::BAD_REQUEST,
             Self::InvalidUtf8 { .. } => StatusCode::INTERNAL_SERVER_ERROR,
@@ -127,6 +133,7 @@ impl IntoHttpResponse for TrustedServerError {
             Self::Integration { .. } => StatusCode::BAD_GATEWAY,
             Self::Proxy { .. } => StatusCode::BAD_GATEWAY,
             Self::RequestTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::RequestTimeout { .. } => StatusCode::REQUEST_TIMEOUT,
             Self::Forbidden { .. } => StatusCode::FORBIDDEN,
             Self::AllowlistViolation { .. } => StatusCode::FORBIDDEN,
             Self::EdgeCookie { .. } => StatusCode::INTERNAL_SERVER_ERROR,
@@ -142,173 +149,156 @@ impl IntoHttpResponse for TrustedServerError {
             // Consent strings may contain user data; return category only.
             Self::GdprConsent { .. } => "GDPR consent error".to_string(),
             Self::InvalidHeaderValue { .. } => "Invalid header value".to_string(),
+            // The client sent the body too slowly; the detail stays in the logs.
+            Self::RequestTimeout { .. } => "Request timeout".to_string(),
+            // The client sent too large a body; the limit stays in the logs.
+            Self::RequestTooLarge { .. } => "Request payload too large".to_string(),
             // Server/integration errors (5xx/502/503) — generic message only.
-            // Full details are already logged via log::error! in to_error_response.
+            // Full details are already logged by http_error.
             _ => "An internal error occurred".to_string(),
         }
     }
 }
 
+/// Maps a failed application startup to the [`EdgeError`] that `EdgeZero` answers with.
+///
+/// The constructor follows the [`IntoHttpResponse::status_code`] of the report's
+/// current context, the same error the old startup routers answered with:
+///
+/// - 500 maps to [`EdgeError::internal`].
+/// - 503 maps to [`EdgeError::service_unavailable`].
+/// - 502 maps to [`EdgeError::bad_gateway`].
+/// - 400 maps to [`EdgeError::bad_request`].
+/// - Any other status maps to [`EdgeError::internal`].
+///
+/// The message is the error's [`IntoHttpResponse::user_message`], so no
+/// internal detail reaches the client. This function does not log. Callers log
+/// the full report at error level before returning the result.
+///
+/// # Examples
+///
+/// ```
+/// use edgezero_core::http::StatusCode;
+/// use error_stack::Report;
+/// use trusted_server_core::error::{TrustedServerError, startup_error};
+///
+/// let report = Report::new(TrustedServerError::KvStore {
+///     store_name: "example-store".to_owned(),
+///     message: "unavailable".to_owned(),
+/// });
+/// assert_eq!(startup_error(&report).status(), StatusCode::SERVICE_UNAVAILABLE);
+/// ```
+#[must_use]
+pub fn startup_error(report: &Report<TrustedServerError>) -> EdgeError {
+    let error = report.current_context();
+    let message = error.user_message();
+    match error.status_code() {
+        StatusCode::SERVICE_UNAVAILABLE => EdgeError::service_unavailable(message),
+        StatusCode::BAD_GATEWAY => EdgeError::bad_gateway(message),
+        StatusCode::BAD_REQUEST => EdgeError::bad_request(message),
+        _ => EdgeError::internal(std::io::Error::other(message)),
+    }
+}
+
+/// Renders a handler's [`EdgeError`] as `EdgeZero`'s error response.
+///
+/// Each adapter's finalize middleware calls this when a handler returns `Err`,
+/// so the error response still gets the finalize headers, such as
+/// `x-ts-version`. The error is logged once, with its status and kind only: at
+/// warn for a client error and at error otherwise. Its message can hold
+/// provider text or a URL, so it is never logged.
+///
+/// # Errors
+///
+/// Returns the [`EdgeError`] `EdgeZero` reports when the error cannot be
+/// rendered as a response.
+///
+/// # Examples
+///
+/// ```
+/// use edgezero_core::error::EdgeError;
+/// use edgezero_core::http::StatusCode;
+/// use trusted_server_core::error::handler_error_response;
+///
+/// let response = handler_error_response(EdgeError::bad_gateway("example upstream failure"))
+///     .expect("should render the error");
+/// assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+/// ```
+pub fn handler_error_response(error: EdgeError) -> Result<Response, EdgeError> {
+    let status = error.status();
+    if status.is_client_error() {
+        log::warn!("Request handler failed with {status} ({})", error.kind());
+    } else {
+        log::error!("Request handler failed with {status} ({})", error.kind());
+    }
+    error.into_response()
+}
+
+/// Renders a failed request's [`Report`] as the plain-text error response.
+///
+/// The response answers with the [`IntoHttpResponse::status_code`] of the
+/// report's current context and its client-safe
+/// [`IntoHttpResponse::user_message`]. The whole report is logged once: at
+/// warn when the status is a client error, because the client caused it, and
+/// at error otherwise.
+///
+/// # Examples
+///
+/// ```
+/// use edgezero_core::http::StatusCode;
+/// use error_stack::Report;
+/// use trusted_server_core::error::{TrustedServerError, http_error};
+///
+/// let report = Report::new(TrustedServerError::RequestTooLarge {
+///     message: "example body over the limit".to_owned(),
+/// });
+/// assert_eq!(http_error(&report).status(), StatusCode::PAYLOAD_TOO_LARGE);
+/// ```
+#[must_use]
+pub fn http_error(report: &Report<TrustedServerError>) -> Response {
+    let error = report.current_context();
+    let status = error.status_code();
+    if status.is_client_error() {
+        log::warn!("Error occurred: {report:?}");
+    } else {
+        log::error!("Error occurred: {report:?}");
+    }
+
+    let mut response = Response::new(Body::from(format!("{}\n", error.user_message())));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::logging::LogCapture;
 
     #[test]
-    fn status_code_returns_expected_http_status_for_each_variant() {
-        let cases = [
-            (
-                TrustedServerError::BadRequest {
-                    message: String::from("missing field"),
-                },
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                TrustedServerError::Configuration {
-                    message: String::from("missing setting"),
-                },
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ),
-            (
-                TrustedServerError::Auction {
-                    message: String::from("bid timeout"),
-                },
-                StatusCode::BAD_GATEWAY,
-            ),
-            (
-                TrustedServerError::Gam {
-                    message: String::from("request failed"),
-                },
-                StatusCode::BAD_GATEWAY,
-            ),
-            (
-                TrustedServerError::GdprConsent {
-                    message: String::from("missing consent string"),
-                },
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                TrustedServerError::InvalidUtf8 {
-                    message: String::from("invalid byte sequence"),
-                },
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ),
-            (
-                TrustedServerError::RequestTooLarge {
-                    message: String::from("body too large"),
-                },
-                StatusCode::PAYLOAD_TOO_LARGE,
-            ),
-            (
-                TrustedServerError::InvalidHeaderValue {
-                    message: String::from("non-ascii header"),
-                },
-                StatusCode::BAD_REQUEST,
-            ),
-            (
-                TrustedServerError::KvStore {
-                    store_name: String::from("sessions"),
-                    message: String::from("timeout"),
-                },
-                StatusCode::SERVICE_UNAVAILABLE,
-            ),
-            (
-                TrustedServerError::Prebid {
-                    message: String::from("adapter error"),
-                },
-                StatusCode::BAD_GATEWAY,
-            ),
-            (
-                TrustedServerError::Integration {
-                    integration: String::from("example-integration"),
-                    message: String::from("request failed"),
-                },
-                StatusCode::BAD_GATEWAY,
-            ),
-            (
-                TrustedServerError::Proxy {
-                    message: String::from("upstream failed"),
-                },
-                StatusCode::BAD_GATEWAY,
-            ),
-            (
-                TrustedServerError::Forbidden {
-                    message: String::from("missing permission"),
-                },
-                StatusCode::FORBIDDEN,
-            ),
-            (
-                TrustedServerError::AllowlistViolation {
-                    host: String::from("example.com"),
-                },
-                StatusCode::FORBIDDEN,
-            ),
-            (
-                TrustedServerError::Settings {
-                    message: String::from("parse failed"),
-                },
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ),
-            (
-                TrustedServerError::EdgeCookie {
-                    message: String::from("generation failed"),
-                },
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ),
-            (
-                TrustedServerError::PartnerNotFound {
-                    partner_id: String::from("example-partner"),
-                },
-                StatusCode::NOT_FOUND,
-            ),
-            (
-                TrustedServerError::InsecureDefault {
-                    field: String::from("example.secret"),
-                },
-                StatusCode::INTERNAL_SERVER_ERROR,
-            ),
-        ];
+    fn handler_error_response_logs_a_client_error_once_at_warn_without_its_message() {
+        let capture = LogCapture::start();
 
-        // `mapped_status` is an exhaustive match with no `_` arm, so adding a
-        // new `TrustedServerError` variant fails to compile here until its
-        // status is declared — the per-variant coverage can't silently go
-        // stale. Cross-checking it against the independent `cases` literals
-        // above guards both encodings against drift.
-        fn mapped_status(error: &TrustedServerError) -> StatusCode {
-            match error {
-                TrustedServerError::BadRequest { .. } => StatusCode::BAD_REQUEST,
-                TrustedServerError::Configuration { .. } | TrustedServerError::Settings { .. } => {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                }
-                TrustedServerError::Auction { .. } => StatusCode::BAD_GATEWAY,
-                TrustedServerError::Gam { .. } => StatusCode::BAD_GATEWAY,
-                TrustedServerError::GdprConsent { .. } => StatusCode::BAD_REQUEST,
-                TrustedServerError::InvalidUtf8 { .. } => StatusCode::INTERNAL_SERVER_ERROR,
-                TrustedServerError::RequestTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-                TrustedServerError::InvalidHeaderValue { .. } => StatusCode::BAD_REQUEST,
-                TrustedServerError::KvStore { .. } => StatusCode::SERVICE_UNAVAILABLE,
-                TrustedServerError::Prebid { .. } => StatusCode::BAD_GATEWAY,
-                TrustedServerError::Integration { .. } => StatusCode::BAD_GATEWAY,
-                TrustedServerError::Proxy { .. } => StatusCode::BAD_GATEWAY,
-                TrustedServerError::Forbidden { .. } => StatusCode::FORBIDDEN,
-                TrustedServerError::AllowlistViolation { .. } => StatusCode::FORBIDDEN,
-                TrustedServerError::EdgeCookie { .. } => StatusCode::INTERNAL_SERVER_ERROR,
-                TrustedServerError::PartnerNotFound { .. } => StatusCode::NOT_FOUND,
-                TrustedServerError::InsecureDefault { .. } => StatusCode::INTERNAL_SERVER_ERROR,
-            }
-        }
+        let response = handler_error_response(EdgeError::bad_request("example secret detail"))
+            .expect("should render the handler error");
 
-        for (error, expected_status) in cases {
-            assert_eq!(
-                error.status_code(),
-                expected_status,
-                "should map {error:?} to {expected_status}",
-            );
-            assert_eq!(
-                mapped_status(&error),
-                expected_status,
-                "exhaustive mapping should agree with the table for {error:?}",
-            );
-        }
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "should answer with the error status"
+        );
+        let records = capture.take_all();
+        assert!(
+            matches!(
+                records.as_slice(),
+                [record] if record.level == log::Level::Warn
+                    && record.message == "Request handler failed with 400 Bad Request (bad_request)"
+            ),
+            "should log the client error once, at warn, with only its status and kind"
+        );
     }
 
     #[test]
@@ -329,9 +319,6 @@ mod tests {
             },
             TrustedServerError::Auction {
                 message: "bid timeout".into(),
-            },
-            TrustedServerError::Gam {
-                message: "api key invalid".into(),
             },
             TrustedServerError::Prebid {
                 message: "adapter error".into(),
@@ -398,32 +385,56 @@ mod tests {
             message: "non-ascii".into(),
         };
         assert_eq!(error.user_message(), "Invalid header value");
+
+        let error = TrustedServerError::RequestTimeout {
+            message: "read deadline passed after 30s".into(),
+        };
+        assert_eq!(
+            error.user_message(),
+            "Request timeout",
+            "should keep the timeout detail out of the client message"
+        );
+
+        let error = TrustedServerError::RequestTooLarge {
+            message: "body exceeds the 65536-byte limit".into(),
+        };
+        assert_eq!(
+            error.user_message(),
+            "Request payload too large",
+            "should name the 413 cause and keep the limit out of the client message"
+        );
     }
 
     #[test]
-    fn status_code_maps_each_error_variant_to_expected_http_response() {
-        // Compile-time guard: adding a TrustedServerError variant without
-        // updating this test will fail to compile.
-        let _guard: fn(&TrustedServerError) = |error| match error {
-            TrustedServerError::BadRequest { .. }
-            | TrustedServerError::Configuration { .. }
-            | TrustedServerError::Auction { .. }
-            | TrustedServerError::Gam { .. }
-            | TrustedServerError::GdprConsent { .. }
-            | TrustedServerError::InvalidUtf8 { .. }
-            | TrustedServerError::InvalidHeaderValue { .. }
-            | TrustedServerError::KvStore { .. }
-            | TrustedServerError::Prebid { .. }
-            | TrustedServerError::Integration { .. }
-            | TrustedServerError::Proxy { .. }
-            | TrustedServerError::Forbidden { .. }
-            | TrustedServerError::AllowlistViolation { .. }
-            | TrustedServerError::Settings { .. }
-            | TrustedServerError::EdgeCookie { .. }
-            | TrustedServerError::PartnerNotFound { .. }
-            | TrustedServerError::RequestTooLarge { .. }
-            | TrustedServerError::InsecureDefault { .. } => (),
-        };
+    fn error_variants_map_to_their_http_status_codes() {
+        // `mapped_status` is an exhaustive match with no `_` arm, so adding a
+        // new `TrustedServerError` variant fails to compile here until its
+        // status is declared — the per-variant coverage can't silently go
+        // stale. Cross-checking it against the independent `cases` literals
+        // below guards both encodings against drift.
+        fn mapped_status(error: &TrustedServerError) -> StatusCode {
+            match error {
+                TrustedServerError::BadRequest { .. } => StatusCode::BAD_REQUEST,
+                TrustedServerError::Configuration { .. } | TrustedServerError::Settings { .. } => {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
+                TrustedServerError::Auction { .. } => StatusCode::BAD_GATEWAY,
+                TrustedServerError::GdprConsent { .. } => StatusCode::BAD_REQUEST,
+                TrustedServerError::InvalidUtf8 { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+                TrustedServerError::RequestTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+                TrustedServerError::RequestTimeout { .. } => StatusCode::REQUEST_TIMEOUT,
+                TrustedServerError::InvalidHeaderValue { .. } => StatusCode::BAD_REQUEST,
+                TrustedServerError::KvStore { .. } => StatusCode::SERVICE_UNAVAILABLE,
+                TrustedServerError::Prebid { .. } => StatusCode::BAD_GATEWAY,
+                TrustedServerError::Integration { .. } => StatusCode::BAD_GATEWAY,
+                TrustedServerError::Proxy { .. } => StatusCode::BAD_GATEWAY,
+                TrustedServerError::Forbidden { .. } => StatusCode::FORBIDDEN,
+                TrustedServerError::AllowlistViolation { .. } => StatusCode::FORBIDDEN,
+                TrustedServerError::EdgeCookie { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+                TrustedServerError::PartnerNotFound { .. } => StatusCode::NOT_FOUND,
+                TrustedServerError::InsecureDefault { .. } => StatusCode::INTERNAL_SERVER_ERROR,
+            }
+        }
 
         let cases = [
             (
@@ -506,12 +517,6 @@ mod tests {
                 StatusCode::BAD_GATEWAY,
             ),
             (
-                TrustedServerError::Gam {
-                    message: "gam failed".to_string(),
-                },
-                StatusCode::BAD_GATEWAY,
-            ),
-            (
                 TrustedServerError::Prebid {
                     message: "prebid failed".to_string(),
                 },
@@ -536,6 +541,12 @@ mod tests {
                 },
                 StatusCode::PAYLOAD_TOO_LARGE,
             ),
+            (
+                TrustedServerError::RequestTimeout {
+                    message: "body read deadline passed".to_string(),
+                },
+                StatusCode::REQUEST_TIMEOUT,
+            ),
         ];
 
         for (error, expected) in cases {
@@ -544,6 +555,131 @@ mod tests {
                 expected,
                 "should map {error:?} to expected HTTP status"
             );
+            assert_eq!(
+                mapped_status(&error),
+                expected,
+                "{error:?}: exhaustive mapping should agree with the table"
+            );
         }
+    }
+
+    #[test]
+    fn startup_error_maps_status_and_exposes_only_safe_details() {
+        let cases = [
+            (
+                "configuration",
+                TrustedServerError::Configuration {
+                    message: "fictional missing setting".into(),
+                },
+                "internal",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                Some("fictional missing setting"),
+            ),
+            (
+                "store outage",
+                TrustedServerError::KvStore {
+                    store_name: "example-store".into(),
+                    message: "fictional store outage".into(),
+                },
+                "service_unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("An internal error occurred"),
+                None,
+            ),
+            (
+                "upstream failure",
+                TrustedServerError::Proxy {
+                    message: "fictional upstream failure".into(),
+                },
+                "bad_gateway",
+                StatusCode::BAD_GATEWAY,
+                Some("An internal error occurred"),
+                None,
+            ),
+            (
+                "bad input",
+                TrustedServerError::BadRequest {
+                    message: "fictional startup input".into(),
+                },
+                "bad_request",
+                StatusCode::BAD_REQUEST,
+                Some("Bad request: fictional startup input"),
+                None,
+            ),
+            (
+                "forbidden fallback",
+                TrustedServerError::Forbidden {
+                    message: "fictional denial".into(),
+                },
+                "internal",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                None,
+            ),
+            (
+                "missing partner fallback",
+                TrustedServerError::PartnerNotFound {
+                    partner_id: "example-partner".into(),
+                },
+                "internal",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                None,
+            ),
+            (
+                "too large fallback",
+                TrustedServerError::RequestTooLarge {
+                    message: "fictional size".into(),
+                },
+                "internal",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                None,
+            ),
+        ];
+        for (label, error, kind, status, message, hidden_detail) in cases {
+            let edge_error = startup_error(&Report::new(error));
+            assert_eq!(
+                edge_error.kind(),
+                kind,
+                "{label}: should use the expected startup error constructor"
+            );
+            assert_eq!(
+                edge_error.status(),
+                status,
+                "{label}: should have the expected startup status"
+            );
+            if let Some(message) = message {
+                assert_eq!(
+                    edge_error.message(),
+                    message,
+                    "{label}: should expose only the safe message"
+                );
+            }
+            if let Some(hidden_detail) = hidden_detail {
+                assert!(
+                    !edge_error.message().contains(hidden_detail),
+                    "{label}: should hide the configuration detail"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn startup_error_follows_the_current_context() {
+        let report = Report::new(TrustedServerError::Configuration {
+            message: "fictional inner failure".to_string(),
+        })
+        .change_context(TrustedServerError::KvStore {
+            store_name: "example-store".to_string(),
+            message: "fictional outer failure".to_string(),
+        });
+
+        assert_eq!(
+            startup_error(&report).status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "should map the outermost context, as the startup routers did"
+        );
     }
 }

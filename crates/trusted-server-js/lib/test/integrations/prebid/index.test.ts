@@ -170,6 +170,7 @@ interface InjectedPrebidTestConfig {
   accountId?: string;
   timeout?: number;
   debug?: boolean;
+  auctionEnabled?: boolean;
   serverSideBidders?: string[];
   clientSideBidders?: string[];
   excludedGamAdUnitPathSuffixes?: unknown;
@@ -213,6 +214,11 @@ type RequestBidsArg = Parameters<ReturnType<typeof installPrebidNpm>['requestBid
 
 /** The bid adapter spec object registered via `pbjs.registerBidAdapter`. */
 interface TestAdapterSpec {
+  onTimeout?: (bids: Array<Record<string, unknown>>) => void;
+  onBidderError?: (value: {
+    error: unknown;
+    bidderRequest: { bids: Array<Record<string, unknown>> };
+  }) => void;
   code: string;
   supportedMediaTypes: string[];
   isBidRequestValid: (bid: Record<string, unknown>) => boolean;
@@ -360,10 +366,15 @@ import {
   reservePublisherFirstImpressionFallback,
 } from '../../../src/core/first_impression';
 import { log } from '../../../src/core/log';
+import type { GppApi, GppWindow } from '../../../src/shared/gpp_capture';
+import { cmp, ready, usnat } from '../../helpers/gpp_cmp';
 import type { TsjsApi } from '../../../src/core/types';
 import { GptDiagnosticsObserver } from '../../../src/integrations/gpt_diagnostics/observer';
 import { GptDiagnosticsStore } from '../../../src/integrations/gpt_diagnostics/store';
 import envelope from '../../fixtures/aps-renderer-v1.json';
+import { installTraceRuntime } from '../../../src/trace/runtime';
+import { gptTransport } from '../../trace/gpt-fixtures';
+import { SLOT_TOKEN } from '../../trace/fixtures';
 
 // installPrebidNpm is a per-page no-op once the sentinel is set (the module
 // self-init above already set it), so every test starts from a clean page.
@@ -590,6 +601,16 @@ describe('prebid/installPrebidNpm', () => {
     delete mockPbjs['__tsManagedUserIdsSetConfigInstalled'];
     delete mockPbjs.bidderSettings;
   });
+
+  // Publishers and identity SDKs can set EIDs through
+  // `pbjs.setConfig({ ortb2: { user: { ext: { eids } } } })` instead of the
+  // User ID Module. Prebid exposes that global first-party data via
+  // `getConfig('ortb2')`.
+  function configureOrtb2Eids(eids: unknown): void {
+    mockGetConfig.mockImplementation((key?: string) =>
+      key === 'ortb2' ? { user: { ext: { eids } } } : undefined
+    );
+  }
 
   afterEach(() => {
     delete mockPbjs.bidderSettings;
@@ -2416,6 +2437,38 @@ describe('prebid/installPrebidNpm', () => {
       expect(payload.eids).toBeUndefined();
     });
 
+    function bidRequestsFor(bidder: string): Array<Record<string, unknown>> {
+      return [
+        {
+          adUnitCode: 'div-gpt-1',
+          bidder,
+          mediaTypes: { banner: { sizes: [[300, 250]] } },
+          params: {},
+        },
+      ];
+    }
+
+    it('buildRequests builds no request while the auction is off', () => {
+      testWindow.__tsjs_prebid = { auctionEnabled: false, serverSideBidders: [] };
+      const spec = getAdapterSpec();
+
+      // A publisher alias of trustedServer runs this same spec under its own code.
+      expect(spec.buildRequests(bidRequestsFor('trustedServer'))).toEqual([]);
+      expect(spec.buildRequests(bidRequestsFor('exampleAlias'))).toEqual([]);
+      expect(mockGetUserIdsAsEids).not.toHaveBeenCalled();
+    });
+
+    it('buildRequests still posts to /auction when auctionEnabled is absent', () => {
+      testWindow.__tsjs_prebid = { serverSideBidders: [] };
+      const spec = getAdapterSpec();
+
+      const result = spec.buildRequests(bidRequestsFor('exampleAlias'));
+
+      expect(Array.isArray(result)).toBe(false);
+      expect(result.method).toBe('POST');
+      expect(result.url).toMatch(/\/auction$/);
+    });
+
     it('buildRequests includes current Prebid EIDs in the /auction payload', () => {
       const spec = getAdapterSpec();
       mockGetUserIdsAsEids.mockReturnValue([
@@ -2541,6 +2594,210 @@ describe('prebid/installPrebidNpm', () => {
 
       const logged = spies.flatMap((spy) => spy.mock.calls).flat();
       expect(logged.some((value) => JSON.stringify(value).includes(sentinel))).toBe(false);
+    });
+
+    it('buildRequests appends EIDs configured in ortb2.user.ext.eids after User ID Module EIDs', () => {
+      const spec = getAdapterSpec();
+      mockGetUserIdsAsEids.mockReturnValue([
+        { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+      ]);
+      configureOrtb2Eids([
+        { source: 'liveramp.com', uids: [{ id: 'envelope_abc', atype: 3 }] },
+        { source: 'uidapi.com', uids: [{ id: 'uid2_token', atype: 3 }] },
+      ]);
+
+      const result = spec.buildRequests([
+        {
+          adUnitCode: 'div-gpt-1',
+          bidder: 'trustedServer',
+          mediaTypes: { banner: { sizes: [[300, 250]] } },
+          params: {},
+        },
+      ]);
+
+      expect(JSON.parse(result.data).eids).toEqual([
+        { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+        { source: 'liveramp.com', uids: [{ id: 'envelope_abc', atype: 3 }] },
+        { source: 'uidapi.com', uids: [{ id: 'uid2_token', atype: 3 }] },
+      ]);
+    });
+
+    it('buildRequests merges uids for a source present in both the User ID Module and ortb2', () => {
+      const spec = getAdapterSpec();
+      mockGetUserIdsAsEids.mockReturnValue([
+        { source: 'criteo.com', uids: [{ id: 'criteo_module', atype: 1 }] },
+      ]);
+      configureOrtb2Eids([
+        {
+          source: 'criteo.com',
+          uids: [
+            { id: 'criteo_module', atype: 3 },
+            { id: 'criteo_configured', atype: 3 },
+          ],
+        },
+      ]);
+
+      const result = spec.buildRequests([
+        {
+          adUnitCode: 'div-gpt-1',
+          bidder: 'trustedServer',
+          mediaTypes: { banner: { sizes: [[300, 250]] } },
+          params: {},
+        },
+      ]);
+
+      expect(JSON.parse(result.data).eids).toEqual([
+        {
+          source: 'criteo.com',
+          uids: [
+            { id: 'criteo_module', atype: 1 },
+            { id: 'criteo_configured', atype: 3 },
+          ],
+        },
+      ]);
+    });
+
+    it('buildRequests collapses an EID repeated within ortb2.user.ext.eids', () => {
+      const spec = getAdapterSpec();
+      configureOrtb2Eids([
+        { source: 'id5-sync.com', uids: [{ id: 'ID5_abc', atype: 1 }] },
+        { source: 'id5-sync.com', uids: [{ id: 'ID5_abc', atype: 1 }] },
+      ]);
+
+      const result = spec.buildRequests([
+        {
+          adUnitCode: 'div-gpt-1',
+          bidder: 'trustedServer',
+          mediaTypes: { banner: { sizes: [[300, 250]] } },
+          params: {},
+        },
+      ]);
+
+      expect(JSON.parse(result.data).eids).toEqual([
+        { source: 'id5-sync.com', uids: [{ id: 'ID5_abc', atype: 1 }] },
+      ]);
+    });
+
+    it.each(['cookie', 'localStorage'])(
+      'honors an empty Prebid opt-out in %s throughout the auction',
+      (storage) => {
+        configureOrtb2Eids([{ source: 'partner.example.com', uids: [{ id: 'configured' }] }]);
+        mockRequestBids.mockImplementation((opts?: { bidsBackHandler?: () => void }) => {
+          opts?.bidsBackHandler?.();
+        });
+        const pbjs = installPrebidNpm();
+        const spec = mockRegisterBidAdapter.mock.calls[0][2] as TestAdapterSpec;
+        delete (mockPbjs as { getUserIdsAsEids?: unknown }).getUserIdsAsEids;
+        try {
+          if (storage === 'cookie') document.cookie = '_pbjs_id_optout=; Path=/';
+          else localStorage.setItem('_pbjs_id_optout', '');
+          document.cookie = 'ts-eids=stale; Path=/';
+          expect(JSON.parse(spec.buildRequests([]).data).eids).toBeUndefined();
+          expect(document.cookie).not.toMatch(/(?:^|; )ts-eids=/);
+          pbjs.requestBids({
+            adUnits: [{ bids: [{ bidder: 'example', params: {} }] }],
+          } as unknown as RequestBidsArg);
+          expect(document.cookie).not.toMatch(/(?:^|; )ts-eids=/);
+        } finally {
+          document.cookie = '_pbjs_id_optout=; Path=/; Max-Age=0';
+          localStorage.removeItem('_pbjs_id_optout');
+          mockPbjs.getUserIdsAsEids = mockGetUserIdsAsEids;
+        }
+      }
+    );
+
+    it('builds an ID-free auction when cookie expiry is blocked', () => {
+      const spec = getAdapterSpec();
+      configureOrtb2Eids([{ source: 'partner.example.com', uids: [{ id: 'configured' }] }]);
+      localStorage.setItem('_pbjs_id_optout', '');
+      const setter = vi.spyOn(document, 'cookie', 'set').mockImplementation(() => {
+        throw new DOMException('Cookie access denied', 'SecurityError');
+      });
+      try {
+        expect(JSON.parse(spec.buildRequests([]).data).eids).toBeUndefined();
+        expect(setter).toHaveBeenCalled();
+      } finally {
+        setter.mockRestore();
+        localStorage.removeItem('_pbjs_id_optout');
+      }
+    });
+
+    it('buildRequests includes ortb2 EIDs when the User ID Module is not installed', () => {
+      const spec = getAdapterSpec();
+      configureOrtb2Eids([{ source: 'liveramp.com', uids: [{ id: 'envelope_abc', atype: 3 }] }]);
+      delete (mockPbjs as { getUserIdsAsEids?: unknown }).getUserIdsAsEids;
+
+      try {
+        const result = spec.buildRequests([
+          {
+            adUnitCode: 'div-gpt-1',
+            bidder: 'trustedServer',
+            mediaTypes: { banner: { sizes: [[300, 250]] } },
+            params: {},
+          },
+        ]);
+
+        expect(JSON.parse(result.data).eids).toEqual([
+          { source: 'liveramp.com', uids: [{ id: 'envelope_abc', atype: 3 }] },
+        ]);
+      } finally {
+        mockPbjs.getUserIdsAsEids = mockGetUserIdsAsEids;
+      }
+    });
+
+    it('buildRequests ignores malformed ortb2.user.ext.eids entries', () => {
+      const spec = getAdapterSpec();
+      mockGetUserIdsAsEids.mockReturnValue([
+        { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+      ]);
+      configureOrtb2Eids([
+        null,
+        'not-an-eid',
+        { source: '', uids: [{ id: 'no-source' }] },
+        { source: 'empty-uids.example', uids: [] },
+        { source: 'bad-uid.example', uids: [{ id: 42 }] },
+        { source: 'liveramp.com', uids: [{ id: 'envelope_abc', atype: 3 }] },
+      ]);
+
+      const result = spec.buildRequests([
+        {
+          adUnitCode: 'div-gpt-1',
+          bidder: 'trustedServer',
+          mediaTypes: { banner: { sizes: [[300, 250]] } },
+          params: {},
+        },
+      ]);
+
+      expect(JSON.parse(result.data).eids).toEqual([
+        { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+        { source: 'liveramp.com', uids: [{ id: 'envelope_abc', atype: 3 }] },
+      ]);
+    });
+
+    it('buildRequests keeps User ID Module EIDs when reading the ortb2 config throws', () => {
+      const spec = getAdapterSpec();
+      mockGetUserIdsAsEids.mockReturnValue([
+        { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+      ]);
+      mockGetConfig.mockImplementation((key?: string) => {
+        if (key === 'ortb2') {
+          throw new Error('config unavailable');
+        }
+        return undefined;
+      });
+
+      const result = spec.buildRequests([
+        {
+          adUnitCode: 'div-gpt-1',
+          bidder: 'trustedServer',
+          mediaTypes: { banner: { sizes: [[300, 250]] } },
+          params: {},
+        },
+      ]);
+
+      expect(JSON.parse(result.data).eids).toEqual([
+        { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+      ]);
     });
 
     it('buildRequests clears stale ts-eids cookie when current Prebid EIDs are absent', () => {
@@ -2739,6 +2996,192 @@ describe('prebid/installPrebidNpm', () => {
     });
   });
 
+  describe('GPP US refusal', () => {
+    const gppWindow = window as GppWindow;
+    const syntheticEid = {
+      source: 'sharedid.org',
+      uids: [{ id: 'synthetic-shared-id', atype: 1 }],
+    };
+    const bidRequest = {
+      adUnitCode: 'div-gpt-1',
+      bidder: 'trustedServer',
+      mediaTypes: { banner: { sizes: [[300, 250]] } },
+      params: {},
+    };
+    const refused = {
+      usnat: usnat({ SaleOptOut: 1, SharingOptOut: 1, TargetedAdvertisingOptOut: 1 }),
+    };
+    const gppReading = (
+      parsedSections: Record<string, unknown>,
+      applicableSections = [7],
+      gppString = 'synthetic-gpp'
+    ) => ({ ...ready(gppString, applicableSections), parsedSections });
+
+    function hasEidsCookie(): boolean {
+      return document.cookie.split('; ').some((part) => part.startsWith('ts-eids='));
+    }
+
+    function install(): { pbjs: ReturnType<typeof installPrebidNpm>; spec: TestAdapterSpec } {
+      const pbjs = installPrebidNpm();
+      return { pbjs, spec: mockRegisterBidAdapter.mock.calls[0][2] as TestAdapterSpec };
+    }
+
+    function build(spec: TestAdapterSpec) {
+      const request = spec.buildRequests([bidRequest]);
+      return { request, payload: JSON.parse(request.data as unknown as string) };
+    }
+
+    beforeEach(() => {
+      delete gppWindow.__gpp;
+      mockGetUserIdsAsEids.mockReturnValue([syntheticEid]);
+    });
+
+    afterEach(() => {
+      delete gppWindow.__gpp;
+      document.cookie = 'ts-eids=; Path=/; Max-Age=0';
+    });
+
+    it('runs the auction without EIDs and drops ts-eids after an applicable refusal', () => {
+      document.cookie = 'ts-eids=synthetic-stale; Path=/';
+      gppWindow.__gpp = cmp(gppReading(refused)).api;
+      const { spec } = install();
+
+      const { request, payload } = build(spec);
+
+      expect(request.method).toBe('POST');
+      expect(request.url).toBe('/auction');
+      expect(payload.adUnits.map((unit: { code: string }) => unit.code)).toEqual(['div-gpt-1']);
+      expect(payload).not.toHaveProperty('eids');
+      expect(hasEidsCookie()).toBe(false);
+    });
+
+    it('sends EIDs when the applicable section has no refusal', () => {
+      gppWindow.__gpp = cmp(gppReading({ usnat: usnat() })).api;
+      const { spec } = install();
+
+      expect(build(spec).payload.eids).toEqual([syntheticEid]);
+    });
+
+    it('follows a refusal saved on the page before the next auction', () => {
+      mockRequestBids.mockImplementation((opts?: { bidsBackHandler?: () => void }) => {
+        opts?.bidsBackHandler?.();
+      });
+      const vendor = cmp(gppReading({ usnat: usnat() }));
+      gppWindow.__gpp = vendor.api;
+      const { pbjs, spec } = install();
+      expect(build(spec).payload.eids).toEqual([syntheticEid]);
+      pbjs.requestBids({ adUnits: [] } as unknown as RequestBidsArg);
+      expect(hasEidsCookie()).toBe(true);
+
+      vendor.change(gppReading(refused, [7], 'synthetic-gpp-refused'));
+      expect(hasEidsCookie(), 'the refusal withdraws ts-eids before any auction').toBe(false);
+
+      expect(build(spec).payload).not.toHaveProperty('eids');
+      pbjs.requestBids({ adUnits: [] } as unknown as RequestBidsArg);
+      expect(hasEidsCookie(), 'bidsBackHandler does not rewrite ts-eids').toBe(false);
+    });
+
+    it('sends EIDs and rewrites ts-eids after a later reading without a refusal', () => {
+      mockRequestBids.mockImplementation((opts?: { bidsBackHandler?: () => void }) => {
+        opts?.bidsBackHandler?.();
+      });
+      const vendor = cmp(gppReading(refused));
+      gppWindow.__gpp = vendor.api;
+      const { pbjs, spec } = install();
+      expect(build(spec).payload).not.toHaveProperty('eids');
+
+      vendor.change(gppReading({ usnat: usnat() }, [7], 'synthetic-gpp-allowed'));
+
+      expect(build(spec).payload.eids).toEqual([syntheticEid]);
+      pbjs.requestBids({ adUnits: [] } as unknown as RequestBidsArg);
+      expect(hasEidsCookie()).toBe(true);
+    });
+
+    it('keeps a ready refusal while the CMP edits its parsed sections', () => {
+      const parsedSections = { usnat: usnat({ SaleOptOut: 1 }) };
+      const vendor = cmp({ ...ready('synthetic-gpp'), parsedSections });
+      gppWindow.__gpp = vendor.api;
+      const { spec } = install();
+      expect(build(spec).payload).not.toHaveProperty('eids');
+
+      // A draft in the CMP UI reuses the handed-over object before it is ready.
+      (parsedSections.usnat[0] as Record<string, unknown>).SaleOptOut = 2;
+      vendor.change({ ...ready('synthetic-gpp'), signalStatus: 'not ready', parsedSections });
+
+      expect(build(spec).payload).not.toHaveProperty('eids');
+    });
+
+    it('installs and builds when a third-party __gpp accessor throws from the start', () => {
+      Object.defineProperty(gppWindow, '__gpp', {
+        configurable: true,
+        get() {
+          throw new Error('synthetic unreadable accessor');
+        },
+      });
+
+      const { spec } = install();
+
+      expect(spec).toBeDefined();
+      expect(build(spec).payload.eids).toEqual([syntheticEid]);
+    });
+
+    it('keeps the last reading when a third-party __gpp accessor throws', () => {
+      gppWindow.__gpp = cmp(gppReading(refused)).api;
+      const { spec } = install();
+      Object.defineProperty(gppWindow, '__gpp', {
+        configurable: true,
+        get() {
+          throw new Error('synthetic unreadable accessor');
+        },
+      });
+
+      const { request, payload } = build(spec);
+
+      expect(request.url).toBe('/auction');
+      expect(payload).not.toHaveProperty('eids');
+    });
+
+    it('decides a synchronous first refusal before the CMP edits its parsed sections', () => {
+      document.cookie = 'ts-eids=synthetic-stale; Path=/';
+      const parsedSections = { usnat: usnat({ SaleOptOut: 1 }) };
+      const vendor = cmp({ ...ready('synthetic-gpp'), parsedSections });
+      gppWindow.__gpp = ((command, callback, parameter) => {
+        const result = vendor.api(command, callback, parameter);
+        // The CMP reuses the handed-over object for a draft once ping returns.
+        if (command === 'ping') (parsedSections.usnat[0] as Record<string, unknown>).SaleOptOut = 2;
+        return result;
+      }) as GppApi;
+      const { spec } = install();
+
+      expect(build(spec).payload).not.toHaveProperty('eids');
+      expect(hasEidsCookie()).toBe(false);
+    });
+
+    it('refuses through an applicable state section', () => {
+      gppWindow.__gpp = cmp(gppReading({ usca: { SaleOptOut: 2, SharingOptOut: 1 } }, [8])).api;
+      const { spec } = install();
+
+      expect(build(spec).payload).not.toHaveProperty('eids');
+    });
+
+    it.each([
+      ['a refusal in a section that does not apply', () => cmp(gppReading(refused, [8])).api],
+      ['[-1]', () => cmp(gppReading(refused, [-1])).api],
+      ['a CMP without parsed sections', () => cmp(ready('synthetic-gpp', [7])).api],
+      [
+        'a CMP that is not ready',
+        () => cmp({ ...gppReading(refused), signalStatus: 'not ready' }).api,
+      ],
+      ['no GPP API', () => undefined],
+    ])('keeps sending EIDs with %s', (_name, api) => {
+      const value = api();
+      if (value) gppWindow.__gpp = value;
+      const { spec } = install();
+
+      expect(build(spec).payload.eids).toEqual([syntheticEid]);
+    });
+  });
+
   describe('requestBids shim', () => {
     beforeEach(() => {
       testWindow.__tsjs_prebid = {
@@ -2772,6 +3215,158 @@ describe('prebid/installPrebidNpm', () => {
 
       selected.remove();
       unselected.remove();
+    });
+
+    it('limits a global request to a single adUnitCodes string, as Prebid does', () => {
+      const selectedUnit: TestAdUnit = {
+        code: 'div-selected',
+        bids: [{ bidder: 'appnexus', params: { placementId: 1 } }],
+      };
+      const otherUnit: TestAdUnit = {
+        code: 'div-other',
+        bids: [{ bidder: 'rubicon', params: { accountId: 2 } }],
+      };
+      mockPbjs.adUnits = [selectedUnit, otherUnit];
+      const pbjs = installPrebidNpm();
+
+      pbjs.requestBids({ adUnitCodes: 'div-selected' } as unknown as RequestBidsArg);
+
+      expect(selectedUnit.bids?.map((bid) => bid.bidder)).toEqual(['trustedServer']);
+      expect(otherUnit.bids).toEqual([{ bidder: 'rubicon', params: { accountId: 2 } }]);
+    });
+
+    it('limits explicit adUnits to opts.adUnitCodes, as Prebid does', () => {
+      const selectedUnit: TestAdUnit = {
+        code: 'div-selected',
+        bids: [{ bidder: 'appnexus', params: { placementId: 1 } }],
+      };
+      const otherUnit: TestAdUnit = {
+        code: 'div-other',
+        bids: [{ bidder: 'rubicon', params: { accountId: 2 } }],
+      };
+      const pbjs = installPrebidNpm();
+
+      pbjs.requestBids({
+        adUnits: [selectedUnit, otherUnit],
+        adUnitCodes: ['div-selected'],
+      } as unknown as RequestBidsArg);
+
+      expect(selectedUnit.bids?.map((bid) => bid.bidder)).toEqual(['trustedServer']);
+      expect(otherUnit.bids).toEqual([{ bidder: 'rubicon', params: { accountId: 2 } }]);
+    });
+
+    it('adds no trustedServer bid when the auction is off', () => {
+      testWindow.__tsjs_prebid = { auctionEnabled: false, serverSideBidders: [] };
+      const pbjs = installPrebidNpm();
+      const unit = {
+        code: 'div-auction-off',
+        bids: [{ bidder: 'exampleBidder', params: { placementId: 1 } }],
+      };
+
+      pbjs.requestBids({ adUnits: [unit] } as unknown as RequestBidsArg);
+
+      expect(unit.bids).toEqual([{ bidder: 'exampleBidder', params: { placementId: 1 } }]);
+      expect(mockRequestBids).toHaveBeenCalled();
+    });
+
+    it('drops a publisher-configured trustedServer bid when the auction is off', () => {
+      testWindow.__tsjs_prebid = { auctionEnabled: false, serverSideBidders: [] };
+      const pbjs = installPrebidNpm();
+      const unit = {
+        code: 'div-auction-off',
+        bids: [
+          { bidder: 'trustedServer', params: {} },
+          { bidder: 'exampleBidder', params: {} },
+        ],
+      };
+
+      pbjs.requestBids({ adUnits: [unit] } as unknown as RequestBidsArg);
+
+      expect(unit.bids).toEqual([{ bidder: 'exampleBidder', params: {} }]);
+    });
+
+    it('leaves an empty bid list when the only bid was trustedServer and the auction is off', () => {
+      testWindow.__tsjs_prebid = { auctionEnabled: false, serverSideBidders: [] };
+      const pbjs = installPrebidNpm();
+      const unit = {
+        code: 'div-auction-off',
+        bids: [{ bidder: 'trustedServer', params: {} }],
+      };
+
+      expect(() =>
+        pbjs.requestBids({ adUnits: [unit] } as unknown as RequestBidsArg)
+      ).not.toThrow();
+
+      expect(unit.bids).toEqual([]);
+      expect(mockRequestBids).toHaveBeenCalled();
+    });
+
+    it.each([
+      { serverSideBidders: ['appnexus'] },
+      { auctionEnabled: true, serverSideBidders: ['appnexus'] },
+    ])('keeps adding the trustedServer bid when auctionEnabled is absent or true: %j', (config) => {
+      testWindow.__tsjs_prebid = config;
+      const pbjs = installPrebidNpm();
+      const unit = {
+        code: 'div-auction-on',
+        bids: [{ bidder: 'appnexus', params: { placementId: 1 } }],
+      };
+
+      pbjs.requestBids({ adUnits: [unit] } as unknown as RequestBidsArg);
+
+      expect(unit.bids.map((bid) => bid.bidder)).toEqual(['trustedServer']);
+    });
+
+    describe('treats an empty adUnitCodes list as every global ad unit', () => {
+      it('with the auction on', () => {
+        testWindow.__tsjs_prebid = { serverSideBidders: ['appnexus'] };
+        const globalUnit: TestAdUnit = {
+          code: 'div-global',
+          bids: [{ bidder: 'appnexus', params: { placementId: 1 } }],
+        };
+        mockPbjs.adUnits = [globalUnit];
+        const pbjs = installPrebidNpm();
+
+        pbjs.requestBids({ adUnitCodes: [] } as unknown as RequestBidsArg);
+
+        expect(globalUnit.bids?.map((bid) => bid.bidder)).toEqual(['trustedServer']);
+      });
+
+      it('with the auction off', () => {
+        testWindow.__tsjs_prebid = { auctionEnabled: false, serverSideBidders: [] };
+        const globalUnit: TestAdUnit = {
+          code: 'div-global',
+          bids: [
+            { bidder: 'trustedServer', params: {} },
+            { bidder: 'exampleBidder', params: {} },
+          ],
+        };
+        mockPbjs.adUnits = [globalUnit];
+        const pbjs = installPrebidNpm();
+
+        pbjs.requestBids({ adUnitCodes: [] } as unknown as RequestBidsArg);
+
+        expect(globalUnit.bids).toEqual([{ bidder: 'exampleBidder', params: {} }]);
+      });
+    });
+
+    it('drops the trustedServer bid from adUnitCodes-selected global units when the auction is off', () => {
+      testWindow.__tsjs_prebid = { auctionEnabled: false, serverSideBidders: [] };
+      const selectedUnit: TestAdUnit = {
+        code: 'div-selected',
+        bids: [{ bidder: 'trustedServer', params: {} }],
+      };
+      const otherUnit: TestAdUnit = {
+        code: 'div-other',
+        bids: [{ bidder: 'trustedServer', params: {} }],
+      };
+      mockPbjs.adUnits = [selectedUnit, otherUnit];
+      const pbjs = installPrebidNpm();
+
+      pbjs.requestBids({ adUnitCodes: ['div-selected'] } as unknown as RequestBidsArg);
+
+      expect(selectedUnit.bids).toEqual([]);
+      expect(otherUnit.bids).toEqual([{ bidder: 'trustedServer', params: {} }]);
     });
 
     it('preserves publisher ts adserverTargeting while adding trustedServer settings', () => {
@@ -3157,6 +3752,26 @@ describe('prebid/installPrebidNpm', () => {
       expect(hasTsBidder).toBe(true);
     });
 
+    it('keeps auction capture callback-driven and refreshes an unchanged cookie', () => {
+      const timer = vi.spyOn(globalThis, 'setInterval');
+      mockGetUserIdsAsEids.mockReturnValue([
+        { source: 'native.example', uids: [{ id: 'auction-native', atype: 1 }] },
+      ]);
+      mockRequestBids.mockImplementation((opts?: { bidsBackHandler?: () => void }) => {
+        opts?.bidsBackHandler?.();
+      });
+      const pbjs = installPrebidNpm();
+      expect(timer).not.toHaveBeenCalled();
+      const request = () => pbjs.requestBids({ adUnits: [] } as unknown as RequestBidsArg);
+      request();
+      const value = document.cookie;
+      const write = vi.spyOn(document, 'cookie', 'set');
+      request();
+      expect(document.cookie).toBe(value);
+      expect(write).toHaveBeenCalledWith(expect.stringContaining('ts-eids='));
+      expect(write).toHaveBeenCalledWith(expect.stringContaining('Max-Age=86400'));
+    });
+
     it('syncs a structured ts-eids cookie after bidsBackHandler', () => {
       mockRequestBids.mockImplementation((opts?: { bidsBackHandler?: () => void }) => {
         opts?.bidsBackHandler?.();
@@ -3187,6 +3802,51 @@ describe('prebid/installPrebidNpm', () => {
           ],
         },
       ]);
+    });
+
+    it('syncs EIDs configured in ortb2.user.ext.eids to the ts-eids cookie', () => {
+      mockRequestBids.mockImplementation((opts?: { bidsBackHandler?: () => void }) => {
+        opts?.bidsBackHandler?.();
+      });
+      mockGetUserIdsAsEids.mockReturnValue([
+        { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+      ]);
+      configureOrtb2Eids([{ source: 'liveramp.com', uids: [{ id: 'envelope_abc', atype: 3 }] }]);
+
+      const pbjs = installPrebidNpm();
+      pbjs.requestBids({
+        adUnits: [{ bids: [{ bidder: 'appnexus', params: {} }] }],
+      } as unknown as RequestBidsArg);
+
+      const cookieValue = document.cookie.match(/(?:^|; )ts-eids=([^;]+)/)?.[1];
+      expect(cookieValue).toBeDefined();
+      expect(JSON.parse(atob(cookieValue!))).toEqual([
+        { source: 'sharedid.org', uids: [{ id: 'shared_123', atype: 1 }] },
+        { source: 'liveramp.com', uids: [{ id: 'envelope_abc', atype: 3 }] },
+      ]);
+    });
+
+    it('syncs ortb2 EIDs to the ts-eids cookie when the User ID Module is not installed', () => {
+      mockRequestBids.mockImplementation((opts?: { bidsBackHandler?: () => void }) => {
+        opts?.bidsBackHandler?.();
+      });
+      configureOrtb2Eids([{ source: 'liveramp.com', uids: [{ id: 'envelope_abc', atype: 3 }] }]);
+      delete (mockPbjs as { getUserIdsAsEids?: unknown }).getUserIdsAsEids;
+
+      try {
+        const pbjs = installPrebidNpm();
+        pbjs.requestBids({
+          adUnits: [{ bids: [{ bidder: 'appnexus', params: {} }] }],
+        } as unknown as RequestBidsArg);
+
+        const cookieValue = document.cookie.match(/(?:^|; )ts-eids=([^;]+)/)?.[1];
+        expect(cookieValue).toBeDefined();
+        expect(JSON.parse(atob(cookieValue!))).toEqual([
+          { source: 'liveramp.com', uids: [{ id: 'envelope_abc', atype: 3 }] },
+        ]);
+      } finally {
+        mockPbjs.getUserIdsAsEids = mockGetUserIdsAsEids;
+      }
     });
 
     it('preserves an opaque LiveRamp envelope in the ts-eids cookie', () => {
@@ -3660,6 +4320,89 @@ describe('prebid/installRefreshHandler', () => {
     );
 
     delete testWindow.__tsjs_prebid;
+    mockPbjs.adUnits = [];
+  });
+
+  /**
+   * Runs one GPT refresh with the auction off and returns the ad units that
+   * reached Prebid. The shim is installed so refresh units pass through it.
+   */
+  function refreshWithAuctionOff(originalBids: TestBid[]): TestAdUnit[] {
+    testWindow.__tsjs_prebid = {
+      auctionEnabled: false,
+      serverSideBidders: [],
+      clientSideBidders: ['rubicon'],
+    };
+    mockPbjs.adUnits = [{ code: 'div-ad-homepage-header', bids: originalBids }];
+    const gptSlot = {
+      getSlotElementId: vi.fn(() => 'div-ad-homepage-header'),
+      getTargeting: vi.fn(() => []),
+    };
+    const pubads = {
+      refresh: vi.fn(),
+      getSlots: vi.fn(() => [gptSlot]),
+    };
+    testWindow.googletag = {
+      cmd: { push: (fn: () => void) => fn() },
+      pubads: () => pubads,
+    };
+    testWindow.tsjs = {
+      adSlots: [
+        {
+          id: 'homepage_header_ad',
+          gam_unit_path: '/123/homepage',
+          div_id: 'div-ad-homepage-header',
+          formats: [[728, 90]],
+          targeting: { zone: 'homepage' },
+        },
+      ],
+    };
+
+    installPrebidNpm();
+    installRefreshHandler(750);
+    pubads.refresh();
+
+    expect(mockRequestBids).toHaveBeenCalledTimes(1);
+    return (mockRequestBids.mock.calls[0][0] as { adUnits: TestAdUnit[] }).adUnits;
+  }
+
+  it('refresh auctions with the auction off request no trustedServer bid', () => {
+    const refreshAdUnits = refreshWithAuctionOff([
+      { bidder: 'trustedServer', params: {} },
+      { bidder: 'rubicon', params: { accountId: 1, siteId: 2, zoneId: 3 } },
+    ]);
+
+    expect(refreshAdUnits).toEqual([
+      expect.objectContaining({
+        code: 'div-ad-homepage-header',
+        bids: [{ bidder: 'rubicon', params: { accountId: 1, siteId: 2, zoneId: 3 } }],
+      }),
+    ]);
+
+    mockPbjs.adUnits = [];
+  });
+
+  it('refresh auctions with the auction off keep an alias bid as browser demand but build no request for it', () => {
+    const refreshAdUnits = refreshWithAuctionOff([
+      { bidder: 'trustedServer', params: {} },
+      { bidder: 'rubicon', params: { accountId: 1, siteId: 2, zoneId: 3 } },
+      { bidder: 'exampleAlias', params: {} },
+    ]);
+
+    expect(refreshAdUnits).toEqual([
+      expect.objectContaining({
+        code: 'div-ad-homepage-header',
+        bids: [
+          { bidder: 'rubicon', params: { accountId: 1, siteId: 2, zoneId: 3 } },
+          { bidder: 'exampleAlias', params: {} },
+        ],
+      }),
+    ]);
+
+    const spec = mockRegisterBidAdapter.mock.calls[0][2] as TestAdapterSpec;
+    const aliasBid = refreshAdUnits[0].bids?.find((bid) => bid.bidder === 'exampleAlias');
+    expect(spec.buildRequests([{ adUnitCode: 'div-ad-homepage-header', ...aliasBid }])).toEqual([]);
+
     mockPbjs.adUnits = [];
   });
 
@@ -8088,4 +8831,363 @@ describe('prebid self-init user ID module timing', () => {
     window.dispatchEvent(new Event('load'));
     expect(userSyncCallCount()).toBe(1);
   });
+});
+
+describe('Prebid registered trace transport hooks', () => {
+  function setup(...flags: unknown[]) {
+    const flag = flags.length ? flags[0] : true;
+    window.tsjs = {} as TsjsApi;
+    window.__tsjs_trace_active = flag as boolean;
+    if (flag === true) installTraceRuntime(window.tsjs);
+    installPrebidNpm();
+    return mockRegisterBidAdapter.mock.calls[
+      mockRegisterBidAdapter.mock.calls.length - 1
+    ]![2] as TestAdapterSpec;
+  }
+  function original(id: string, code = 'example-unit', bidderRequestId = 'example-request') {
+    return {
+      bidId: id,
+      bidderRequestId,
+      adUnitCode: code,
+      bidder: 'trustedServer',
+      mediaTypes: { banner: { sizes: [[300, 250]] } },
+      params: {},
+    };
+  }
+  function result() {
+    return {
+      body: {
+        ext: {
+          trusted_server: {
+            trace_auction: {
+              ...gptTransport(),
+              evidence: { ...gptTransport().evidence!, source: 'auction_api' },
+            },
+          },
+        },
+      },
+    };
+  }
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mockRegisterBidAdapter.mockClear();
+    mockGetConfig.mockReturnValue(3000);
+    vi.spyOn(window.crypto, 'randomUUID').mockReturnValue('12345678-1234-4abc-8def-123456789abc');
+  });
+  afterEach(() => {
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }));
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    delete window.tsjs;
+    delete window.__tsjs_trace_active;
+  });
+  it.each([undefined, false, 'true', 1])(
+    'adds no hooks, listeners, tokens or timers for gate %s',
+    (flag) => {
+      const listen = vi.spyOn(window, 'addEventListener');
+      const uuid = window.crypto.randomUUID;
+      const spec = setup(flag);
+      expect(spec).not.toHaveProperty('onTimeout');
+      expect(spec).not.toHaveProperty('onBidderError');
+      const request = spec.buildRequests([original('first')]);
+      expect(JSON.parse(request.data as unknown as string).adUnits[0]).not.toHaveProperty('ext');
+      expect(uuid).not.toHaveBeenCalled();
+      expect(listen.mock.calls.filter(([name]) => name === 'pagehide')).toHaveLength(0);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  );
+  it('uses final grouped units and consumes API transport before ordinary bid parsing exactly once', () => {
+    const spec = setup();
+    const input = [original('first'), original('second')];
+    const request = spec.buildRequests(input);
+    const payload = JSON.parse(request.data as unknown as string);
+    expect(payload.adUnits).toHaveLength(1);
+    expect(payload.adUnits[0].ext.trusted_server.trace_slot_ref).toBe(SLOT_TOKEN);
+    expect(input[0]).not.toHaveProperty('ext');
+    const received = result();
+    Object.defineProperty(received.body, 'seatbid', {
+      get() {
+        expect(window.tsjs!.traceEvidence!.captureStatus()).toBe('complete');
+        return [];
+      },
+    });
+    expect(spec.interpretResponse(received, request)).toEqual([]);
+    spec.interpretResponse(received, request);
+    spec.onTimeout!([original('first')]);
+    spec.onBidderError!({ error: new Error('private'), bidderRequest: { bids: input } });
+    expect(window.tsjs!.traceEvidence!.snapshot().value?.serverAuctions).toHaveLength(1);
+    expect(window.tsjs!.traceEvidence!.snapshot().value?.slotCorrelations).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it('isolates concurrent request IDs and consumes timeout/error only once before callbacks', () => {
+    const spec = setup();
+    const first = spec.buildRequests([original('first')]);
+    const second = spec.buildRequests([original('second')]);
+    const collector = window.tsjs!.traceEvidence!;
+    expect(first).toBeDefined();
+    spec.onTimeout!([original('first')]);
+    spec.onBidderError!({
+      error: {
+        get message() {
+          throw Error('private');
+        },
+      },
+      bidderRequest: { bids: [original('first')] },
+    });
+    spec.interpretResponse(result(), second);
+    expect(collector.captureStatus()).toBe('partial');
+    expect(collector.snapshot().value?.serverAuctions).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it('retains ordinary payload on throwing token generator and still observes independent evidence', () => {
+    const spec = setup();
+    vi.mocked(window.crypto.randomUUID).mockImplementation(() => {
+      throw Error('private');
+    });
+    const request = spec.buildRequests([original('first')]);
+    expect(JSON.parse(request.data as unknown as string).adUnits[0]).not.toHaveProperty('ext');
+    spec.interpretResponse(result(), request);
+    expect(window.tsjs!.traceEvidence!.captureStatus()).toBe('complete');
+  });
+  it('keeps missing optional evidence unobserved and malformed evidence bounded without changing bids', () => {
+    const spec = setup();
+    const absent = spec.buildRequests([original('first')]);
+    expect(spec.interpretResponse({ body: {} }, absent)).toEqual([]);
+    expect(window.tsjs!.traceEvidence!.captureStatus()).toBe('not_observed');
+    const malformed = spec.buildRequests([original('second')]);
+    expect(
+      spec.interpretResponse(
+        { body: { ext: { trusted_server: { trace_auction: null } } } },
+        malformed
+      )
+    ).toEqual([]);
+    expect(window.tsjs!.traceEvidence!.snapshot().value?.issues).toEqual([
+      'evidence_validation_failed',
+    ]);
+  });
+  it('clears BFCache markers, permits resumed requests, and destroys nonpersisted page timers', () => {
+    const spec = setup();
+    spec.buildRequests([original('first')]);
+    expect(vi.getTimerCount()).toBe(1);
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    expect(vi.getTimerCount()).toBe(0);
+    spec.onTimeout!([original('first')]);
+    expect(window.tsjs!.traceEvidence!.captureStatus()).toBe('not_observed');
+    const resumed = spec.buildRequests([original('second')]);
+    expect(vi.getTimerCount()).toBe(1);
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }));
+    expect(vi.getTimerCount()).toBe(0);
+    spec.interpretResponse(result(), resumed);
+    spec.buildRequests([original('third')]);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(window.tsjs!.traceEvidence!.captureStatus()).toBe('not_observed');
+  });
+  it('uses distinct final unit refs while retaining all original bid IDs for one request', () => {
+    const spec = setup();
+    vi.mocked(window.crypto.randomUUID)
+      .mockReturnValueOnce('12345678-1234-4abc-8def-123456789abc')
+      .mockReturnValueOnce('22345678-1234-4abc-8def-123456789abc');
+    const request = spec.buildRequests([
+      original('first', 'unit-a'),
+      original('second', 'unit-a'),
+      original('third', 'unit-b'),
+    ]);
+    const payload = JSON.parse(request.data as unknown as string);
+    expect(
+      payload.adUnits.map(
+        (unit: { ext: { trusted_server: { trace_slot_ref: string } } }) =>
+          unit.ext.trusted_server.trace_slot_ref
+      )
+    ).toEqual([SLOT_TOKEN, 'ts-slot-22345678-1234-4abc-8def-123456789abc']);
+    spec.onTimeout!([original('second')]);
+    expect(window.tsjs!.traceEvidence!.captureStatus()).toBe('unavailable');
+    spec.interpretResponse(result(), request);
+    expect(window.tsjs!.traceEvidence!.snapshot().value?.serverAuctions).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it('swallows throwing diagnostic callbacks while returning ordinary auction bids unchanged', () => {
+    window.tsjs = {} as TsjsApi;
+    window.__tsjs_trace_active = true;
+    const collector = installTraceRuntime(window.tsjs)!;
+    window.tsjs.traceEvidence = {
+      ...collector,
+      recordTransport: () => {
+        throw Error('private-transport');
+      },
+      recordTransportFailure: () => {
+        throw Error('private-failure');
+      },
+    };
+    installPrebidNpm();
+    const spec = mockRegisterBidAdapter.mock.calls[
+      mockRegisterBidAdapter.mock.calls.length - 1
+    ]![2] as TestAdapterSpec;
+    const request = spec.buildRequests([original('first')]);
+    const received = result();
+    Object.assign(received.body, {
+      seatbid: [
+        {
+          seat: 'example-bidder',
+          bid: [
+            { impid: 'example-unit', adm: '<div>Example creative</div>', price: 1, w: 300, h: 250 },
+          ],
+        },
+      ],
+    });
+    expect(spec.interpretResponse(received, request)).toHaveLength(1);
+    spec.buildRequests([original('second')]);
+    expect(() => spec.onTimeout!([original('second')])).not.toThrow();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it('retires colliding live IDs while ordinary bid delivery and earlier capture remain intact', () => {
+    const spec = setup();
+    const collector = window.tsjs!.traceEvidence!;
+    collector.recordTransport(result().body.ext.trusted_server.trace_auction);
+    const first = spec.buildRequests([original('shared')]);
+    const collision = spec.buildRequests([original('shared')]);
+    expect(vi.getTimerCount()).toBe(2);
+    spec.onTimeout!([original('shared')]);
+    spec.onBidderError!({ error: Error('private'), bidderRequest: { bids: [original('shared')] } });
+    const received = result();
+    Object.assign(received.body, {
+      seatbid: [
+        {
+          seat: 'example-bidder',
+          bid: [{ impid: 'example-unit', adm: '<div>Example</div>', price: 1, w: 300, h: 250 }],
+        },
+      ],
+    });
+    expect(spec.interpretResponse(received, first)).toHaveLength(1);
+    expect(spec.interpretResponse(received, collision)).toHaveLength(1);
+    expect(collector.captureStatus()).toBe('complete');
+    expect(collector.snapshot().value?.serverAuctions).toHaveLength(3);
+  });
+  it('keeps ordinary bid parsing when the optional request trace handle getter throws', () => {
+    const spec = setup();
+    const request = spec.buildRequests([original('first')]);
+    Object.defineProperty(request, 'tracePending', {
+      get: () => {
+        throw Error('private-handle');
+      },
+    });
+    const received = result();
+    Object.assign(received.body, {
+      seatbid: [
+        {
+          seat: 'example-bidder',
+          bid: [{ impid: 'example-unit', adm: '<div>Example</div>', price: 1, w: 300, h: 250 }],
+        },
+      ],
+    });
+    expect(() => spec.interpretResponse(received, request)).not.toThrow();
+    expect(spec.interpretResponse(received, request)).toHaveLength(1);
+    expect(window.tsjs!.traceEvidence!.captureStatus()).toBe('not_observed');
+  });
+  it('declines trace setup if its lifecycle listener cannot install while registering the ordinary adapter', () => {
+    const listen = window.addEventListener.bind(window);
+    vi.spyOn(window, 'addEventListener').mockImplementation((type, listener, options) => {
+      if (type === 'pagehide') throw Error('private-listener');
+      listen(type, listener, options);
+    });
+    let spec!: TestAdapterSpec;
+    expect(() => {
+      spec = setup();
+    }).not.toThrow();
+    expect(spec).not.toHaveProperty('onTimeout');
+    expect(spec).not.toHaveProperty('onBidderError');
+    const request = spec.buildRequests([original('first')]);
+    expect(JSON.parse(request.data as unknown as string).adUnits[0]).not.toHaveProperty('ext');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it('retains valid capped server evidence from a 65-unit request without changing ordinary bids', () => {
+    const spec = setup();
+    let generated = 0;
+    vi.mocked(window.crypto.randomUUID).mockImplementation(
+      () =>
+        `${(++generated).toString(16).padStart(8, '0')}-1234-4abc-8def-123456789abc` as ReturnType<
+          Crypto['randomUUID']
+        >
+    );
+    const requests = Array.from({ length: 65 }, (_, index) =>
+      original(`bid-${index}`, `unit-${index}`)
+    );
+    const request = spec.buildRequests(requests);
+    const payload = JSON.parse(request.data as unknown as string);
+    const envelope = gptTransport();
+    envelope.evidence.source = 'auction_api';
+    envelope.evidence.truncation.omitted_slots = 1;
+    envelope.evidence.slots = payload.adUnits
+      .slice(0, 64)
+      .map((unit: { ext: { trusted_server: { trace_slot_ref: string } } }, index: number) => ({
+        ...envelope.evidence.slots[0]!,
+        slot_number: index + 1,
+        slot_ref: unit.ext.trusted_server.trace_slot_ref,
+      }));
+    const received = {
+      body: {
+        ext: { trusted_server: { trace_auction: envelope } },
+        seatbid: [
+          {
+            seat: 'example-bidder',
+            bid: [{ impid: 'unit-64', adm: '<div>Example</div>', price: 1, w: 300, h: 250 }],
+          },
+        ],
+      },
+    };
+    expect(payload.adUnits).toHaveLength(65);
+    expect(spec.interpretResponse(received, request)).toHaveLength(1);
+    const capture = window.tsjs!.traceEvidence!.snapshot().value!;
+    expect(capture.serverAuctions).toHaveLength(1);
+    expect(capture.serverAuctions[0]!.slots).toHaveLength(64);
+    expect(capture.serverAuctions[0]!.truncation.omitted_slots).toBe(1);
+    expect(capture.slotCorrelations).toEqual([]);
+    expect(window.tsjs!.traceEvidence!.captureStatus()).toBe('complete');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it('keeps over-cap exact response capture and never attributes unseen colliding timeout IDs', () => {
+    const spec = setup();
+    const first = spec.buildRequests([original('bid-2048')]);
+    const large = spec.buildRequests(
+      Array.from({ length: 2049 }, (_, index) => original(`bid-${index}`))
+    );
+    const later = spec.buildRequests([original('bid-2047')]);
+    spec.onTimeout!([original('bid-2048'), original('bid-2047')]);
+    spec.onBidderError!({
+      error: Error('private'),
+      bidderRequest: { bids: [original('bid-2048')] },
+    });
+    const collector = window.tsjs!.traceEvidence!;
+    expect(collector.captureStatus()).toBe('not_observed');
+    expect(collector.snapshot().value?.issues).toEqual(['correlation_unavailable']);
+    for (const request of [first, large, later])
+      expect(spec.interpretResponse(result(), request)).toEqual([]);
+    expect(collector.captureStatus()).toBe('complete');
+    expect(collector.snapshot().value?.serverAuctions).toHaveLength(3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it('does not add a second lifecycle listener on repeated shim installation', () => {
+    const listen = vi.spyOn(window, 'addEventListener');
+    setup();
+    installPrebidNpm();
+    expect(listen.mock.calls.filter(([name]) => name === 'pagehide')).toHaveLength(1);
+  });
+  it.each(['timeout', 'error'])(
+    'ignores a retired %s hook when a newer request reuses the original bid ID',
+    (mode) => {
+      const spec = setup();
+      const old = original('reused', 'example-unit', 'request-old');
+      const first = spec.buildRequests([old]);
+      spec.interpretResponse(result(), first);
+      const next = spec.buildRequests([original('reused', 'example-unit', 'request-new')]);
+      if (mode === 'timeout') spec.onTimeout!([old]);
+      else spec.onBidderError!({ error: Error('private'), bidderRequest: { bids: [old] } });
+      expect(vi.getTimerCount()).toBe(1);
+      expect(window.tsjs!.traceEvidence!.snapshot().value?.issues).toEqual([
+        'correlation_unavailable',
+      ]);
+      spec.interpretResponse(result(), next);
+      expect(window.tsjs!.traceEvidence!.snapshot().value?.serverAuctions).toHaveLength(2);
+      expect(vi.getTimerCount()).toBe(0);
+    }
+  );
 });

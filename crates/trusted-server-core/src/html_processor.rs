@@ -16,6 +16,7 @@ use lol_html::{
 
 use crate::integrations::datadome::{DATADOME_INTEGRATION_ID, DataDomeClientTagSuppressed};
 use crate::integrations::gpt_diagnostics::GptDiagnosticsRequestDecision;
+use crate::integrations::sourcepoint::{ConsentSyncAvailable, SOURCEPOINT_INTEGRATION_ID};
 use crate::integrations::{
     AttributeRewriteOutcome, IntegrationAttributeContext, IntegrationDocumentState,
     IntegrationHtmlContext, IntegrationRegistry, IntegrationScriptContext, ScriptRewriteAction,
@@ -98,12 +99,27 @@ pub enum BodyCloseInjection {
     Marker(String),
 }
 
+/// Exposes `window.tsjs.privacy.gpcHonored = true` to the page.
+///
+/// Emitted only for a reader whose `Sec-GPC: 1` was honored as a sale/sharing opt-out
+/// (11 CCR §7025(c)(6)), so publishers can display that the signal was processed. It
+/// merges into any existing `tsjs` and `tsjs.privacy` objects; the core bundle keeps
+/// properties set before it loads.
+pub(crate) const GPC_HONORED_SCRIPT: &str = "<script>(function(){\
+var t=window.tsjs=window.tsjs||{};\
+(t.privacy=t.privacy||{}).gpcHonored=true;\
+})();</script>";
+
 /// Configuration for HTML processing
 #[derive(Clone)]
 pub struct HtmlProcessorConfig {
     pub origin_host: String,
     pub request_host: String,
     pub request_scheme: String,
+    /// Effective configured browser-facing origin, independent of the request origin.
+    ///
+    /// Use [`Self::from_settings`] to resolve the normalized setting or domain fallback.
+    pub public_origin: String,
     pub integrations: IntegrationRegistry,
     /// Pre-computed `<script>(window.tsjs=window.tsjs||{}).adSlots=...;</script>`.
     /// Injected at `<head>` open. `None` when no slots matched.
@@ -117,6 +133,15 @@ pub struct HtmlProcessorConfig {
     pub max_buffered_body_bytes: usize,
     /// Request-scoped conditional diagnostics delivery decision.
     pub gpt_diagnostics: Option<GptDiagnosticsRequestDecision>,
+    /// Request-only trace bootstrap, excluded from shared templates and ESI.
+    ///
+    /// The publisher supplies script-safe bytes only for an eligible document.
+    pub trace_bootstrap: Option<String>,
+    /// Whether this reader's `Sec-GPC: 1` was honored as a sale/sharing opt-out.
+    ///
+    /// Request-scoped like [`Self::trace_bootstrap`]: the publisher clears it for a
+    /// shared template, which receives the value through its per-reader seam instead.
+    pub gpc_honored: bool,
     /// What the `</body>` seam injects. Decided by the caller rather than inferred
     /// from [`Self::ad_slots_script`].
     pub body_close: BodyCloseInjection,
@@ -143,11 +168,14 @@ impl HtmlProcessorConfig {
             origin_host: origin_host.to_owned(),
             request_host: request_host.to_owned(),
             request_scheme: request_scheme.to_owned(),
+            public_origin: settings.publisher.effective_public_origin(),
             integrations: integrations.clone(),
             ad_slots_script: None,
             ad_bids_state: std::sync::Arc::new(std::sync::Mutex::new(None)),
             max_buffered_body_bytes: settings.publisher.max_buffered_body_bytes,
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             body_close: BodyCloseInjection::None,
             suppress_datadome_client_side_tag: false,
             csp_nonce_observed: None,
@@ -187,6 +215,20 @@ impl HtmlProcessorConfig {
     #[must_use]
     pub fn with_gpt_diagnostics(mut self, decision: Option<GptDiagnosticsRequestDecision>) -> Self {
         self.gpt_diagnostics = decision;
+        self
+    }
+
+    /// Attach the already gated, request-only trace bootstrap.
+    #[must_use]
+    pub(crate) fn with_trace_bootstrap(mut self, bootstrap: Option<String>) -> Self {
+        self.trace_bootstrap = bootstrap;
+        self
+    }
+
+    /// Attach the already gated, request-only GPC-honored decision.
+    #[must_use]
+    pub(crate) fn with_gpc_honored(mut self, gpc_honored: bool) -> Self {
+        self.gpc_honored = gpc_honored;
         self
     }
 
@@ -235,6 +277,9 @@ pub(crate) fn create_html_processor_with_document_state(
 
     if config.suppress_datadome_client_side_tag {
         document_state.get_or_insert_with(DATADOME_INTEGRATION_ID, || DataDomeClientTagSuppressed);
+    }
+    if config.integrations.identity_graph_available() {
+        document_state.get_or_insert_with(SOURCEPOINT_INTEGRATION_ID, || ConsentSyncAvailable);
     }
 
     // Simplified URL patterns structure - stores only core data and generates variants on-demand
@@ -308,6 +353,8 @@ pub(crate) fn create_html_processor_with_document_state(
     let body_close = config.body_close.clone();
     let ad_bids_state = config.ad_bids_state.clone();
     let gpt_diagnostics = config.gpt_diagnostics.clone();
+    let trace_bootstrap = config.trace_bootstrap.clone();
+    let gpc_honored = config.gpc_honored;
 
     // No source-comment neutralization here: rewriting a publisher comment that happens
     // to match the reserved marker would change publisher content bytes. Collisions are
@@ -338,6 +385,8 @@ pub(crate) fn create_html_processor_with_document_state(
             let document_state = document_state.clone();
             let ad_slots_script = ad_slots_script.clone();
             let gpt_diagnostics = gpt_diagnostics.clone();
+            let trace_bootstrap = trace_bootstrap.clone();
+            let public_origin = config.public_origin.clone();
             move |el| {
                 if !injected_tsjs.get() {
                     let mut snippet = String::new();
@@ -362,12 +411,19 @@ pub(crate) fn create_html_processor_with_document_state(
                     {
                         snippet.push_str(&bootstrap);
                     }
+                    if let Some(bootstrap) = &trace_bootstrap {
+                        snippet.push_str(bootstrap);
+                    }
+                    if gpc_honored {
+                        snippet.push_str(GPC_HONORED_SCRIPT);
+                    }
                     // Main bundle: core + non-deferred integrations (synchronous).
                     let immediate_ids = integrations.js_module_ids_immediate();
                     let script_attributes = integrations.tsjs_script_tag_attributes();
-                    snippet.push_str(&tsjs::tsjs_script_tag_with_attributes(
-                        &immediate_ids,
+                    snippet.push_str(&tsjs::tsjs_script_tag_with_public_origin(
+                        &tsjs::tsjs_script_src(&immediate_ids),
                         &script_attributes,
+                        &public_origin,
                     ));
                     // Active diagnostics loads synchronously after core so its
                     // GPT listeners precede publisher scripts in the origin head.
@@ -809,6 +865,7 @@ mod tests {
 
     fn create_test_config() -> HtmlProcessorConfig {
         HtmlProcessorConfig {
+            public_origin: "https://publisher.example.com".to_string(),
             csp_nonce_observed: None,
             body_close: BodyCloseInjection::None,
             origin_host: "origin.example.com".to_owned(),
@@ -819,6 +876,8 @@ mod tests {
             ad_bids_state: std::sync::Arc::new(std::sync::Mutex::new(None)),
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
@@ -1259,27 +1318,58 @@ mod tests {
     }
 
     #[test]
-    fn test_html_processor_config_from_settings() {
-        let settings = create_test_settings();
-        let registry = IntegrationRegistry::with_plan(
-            &settings,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings)
-                    .expect("should compile auction plan"),
-            ),
-        )
-        .expect("should create registry");
-        let config = HtmlProcessorConfig::from_settings(
-            &settings,
-            &registry,
-            "origin.test-publisher.com",
-            "proxy.example.com",
-            "https",
-        );
+    fn lockr_static_sdk_rewriting_preserves_page_origin_with_external_base() {
+        for rewrite_sdk in [true, false] {
+            let mut settings = create_test_settings();
+            settings
+                .integrations
+                .insert_config(
+                    "lockr",
+                    &json!({
+                        "enabled": true,
+                        "app_id": "example-lockr-app",
+                        "rewrite_sdk": rewrite_sdk,
+                    }),
+                )
+                .expect("should configure Lockr integration");
+            let registry = IntegrationRegistry::new(&settings)
+                .expect("should create integration registry with Lockr");
+            let config = HtmlProcessorConfig::from_settings(
+                &settings,
+                &registry,
+                "origin.example.com",
+                "publisher.example:8080",
+                "http",
+            );
+            let mut processor = create_html_processor(config);
+            let output = processor
+                .process_chunk(
+                    br#"<html><head>
+                        <base href="https://external-base.example/assets/">
+                        <link rel="preload" as="script" href="https://aim.loc.kr/identity-lockr-trust-server.js">
+                        <script src="https://aim.loc.kr/identity-lockr-trust-server.js"></script>
+                    </head><body></body></html>"#,
+                    true,
+                )
+                .expect("should process Lockr HTML with external base");
+            let html = String::from_utf8(output).expect("should produce UTF-8 HTML");
+            let expected = if rewrite_sdk {
+                "http://publisher.example:8080/integrations/lockr/sdk"
+            } else {
+                "https://aim.loc.kr/identity-lockr-trust-server.js"
+            };
 
-        assert_eq!(config.origin_host, "origin.test-publisher.com");
-        assert_eq!(config.request_host, "proxy.example.com");
-        assert_eq!(config.request_scheme, "https");
+            for attribute in ["src", "href"] {
+                assert!(
+                    html.contains(&format!("{attribute}=\"{expected}\"")),
+                    "should rewrite SDK scripts and preloads only when enabled"
+                );
+            }
+            assert!(
+                html.contains(r#"href="https://external-base.example/assets/""#),
+                "should preserve the publisher's external base URL"
+            );
+        }
     }
 
     #[test]
@@ -1336,6 +1426,38 @@ mod tests {
             1,
             "should leave exactly one publisher-originated DataDome tag"
         );
+    }
+
+    #[test]
+    fn sourcepoint_consent_sync_follows_the_deployment_identity_graph() {
+        let mut settings = create_test_settings();
+        settings
+            .integrations
+            .insert_config("sourcepoint", &json!({ "enabled": true }))
+            .expect("should configure Sourcepoint integration");
+        let registry = IntegrationRegistry::new(&settings)
+            .expect("should create integration registry with Sourcepoint");
+
+        for (available, expected) in [(false, "false"), (true, "true")] {
+            let registry = registry.clone().with_identity_graph_available(available);
+            let config = HtmlProcessorConfig::from_settings(
+                &settings,
+                &registry,
+                "origin.example.com",
+                "test.example.com",
+                "https",
+            );
+            let mut processor = create_html_processor(config);
+            let output = processor
+                .process_chunk(b"<html><head></head><body>content</body></html>", true)
+                .expect("should process HTML");
+            let html = String::from_utf8(output).expect("should produce UTF-8 HTML");
+
+            assert!(
+                html.contains(&format!("\"syncConsent\":{expected}")),
+                "should advertise consent sync as {expected} when the identity graph availability is {available}: {html}"
+            );
+        }
     }
 
     #[test]
@@ -1744,6 +1866,7 @@ mod tests {
     #[test]
     fn injects_ad_slots_at_head_open() {
         let config = HtmlProcessorConfig {
+            public_origin: "https://publisher.example.com".to_string(),
             csp_nonce_observed: None,
             body_close: BodyCloseInjection::None,
             origin_host: "origin.example.com".to_string(),
@@ -1757,6 +1880,8 @@ mod tests {
             ad_bids_state: std::sync::Arc::new(std::sync::Mutex::new(None)),
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut processor = create_html_processor(config);
@@ -1779,6 +1904,58 @@ mod tests {
             !html.contains("__ts_request_id"),
             "must NOT inject request_id"
         );
+    }
+
+    #[test]
+    fn publisher_runtime_stamps_normalized_configured_origin_without_changing_bundle() {
+        for (configured, expected) in [
+            (
+                Some("HTTPS://ADS.PUBLISHER.EXAMPLE:443"),
+                "https://ads.publisher.example",
+            ),
+            (
+                Some("https://ads.publisher.example:8443"),
+                "https://ads.publisher.example:8443",
+            ),
+            (None, "https://publisher.example.com"),
+        ] {
+            let mut settings = create_test_settings();
+            settings.publisher.domain = "publisher.example.com".to_string();
+            settings.publisher.public_origin = configured.map(str::to_owned);
+            settings
+                .publisher
+                .normalize()
+                .expect("should normalize publisher settings");
+            let integrations = IntegrationRegistry::empty_for_tests();
+            let config = HtmlProcessorConfig::from_settings(
+                &settings,
+                &integrations,
+                "upstream.example.com",
+                "www.publisher.example.com",
+                "https",
+            );
+            assert_eq!(
+                config.public_origin, expected,
+                "should resolve the configured origin once"
+            );
+            let mut processor = create_html_processor(config);
+            let output = processor
+                .process_chunk(b"<head></head><body></body>", true)
+                .expect("should process publisher HTML");
+            let output = String::from_utf8(output).expect("should return UTF-8");
+            let src = tsjs::tsjs_script_src(&integrations.js_module_ids_immediate());
+            assert!(
+                output.contains(&format!("src=\"{src}\"")),
+                "should preserve the root-relative source and exact module hash"
+            );
+            assert_eq!(
+                output
+                    .matches(&format!("data-ts-public-origin=\"{expected}\""))
+                    .count(),
+                1,
+                "should stamp the effective setting rather than request or upstream origin"
+            );
+        }
     }
 
     #[test]
@@ -1822,6 +1999,7 @@ mod tests {
         let bids_script = r#"<script>(window.tsjs=window.tsjs||{}).bids=JSON.parse("{\"atf\":{\"hb_pb\":\"1.00\"}}");</script>"#;
         let state = std::sync::Arc::new(std::sync::Mutex::new(Some(bids_script.to_string())));
         let config = HtmlProcessorConfig {
+            public_origin: "https://publisher.example.com".to_string(),
             csp_nonce_observed: None,
             body_close: BodyCloseInjection::InlineBids,
             origin_host: "origin.example.com".to_string(),
@@ -1834,6 +2012,8 @@ mod tests {
             ad_bids_state: state,
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut processor = create_html_processor(config);
@@ -1861,6 +2041,7 @@ mod tests {
         let bids_script = r#"<script>(window.tsjs=window.tsjs||{}).bids=JSON.parse("{\"atf\":{\"hb_pb\":\"1.00\"}}");</script>"#;
         let state = std::sync::Arc::new(std::sync::Mutex::new(Some(bids_script.to_string())));
         let config = HtmlProcessorConfig {
+            public_origin: "https://publisher.example.com".to_string(),
             csp_nonce_observed: None,
             body_close: BodyCloseInjection::InlineBids,
             origin_host: "origin.example.com".to_string(),
@@ -1873,6 +2054,8 @@ mod tests {
             ad_bids_state: state,
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut processor = create_html_processor(config);
@@ -1901,6 +2084,7 @@ mod tests {
 
         let request_host = "proxy.test-publisher.example.com";
         let config = HtmlProcessorConfig {
+            public_origin: "https://publisher.example.com".to_string(),
             csp_nonce_observed: None,
             body_close: BodyCloseInjection::None,
             origin_host: "origin.test-publisher.example.com".to_string(),
@@ -1911,6 +2095,8 @@ mod tests {
             ad_bids_state: std::sync::Arc::new(std::sync::Mutex::new(None)),
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut processor = create_html_processor(config);
@@ -1955,6 +2141,7 @@ mod tests {
         // (state is None) — e.g. auction timed out with zero bids. Fallback to {}.
         let state = std::sync::Arc::new(std::sync::Mutex::new(None));
         let config = HtmlProcessorConfig {
+            public_origin: "https://publisher.example.com".to_string(),
             csp_nonce_observed: None,
             body_close: BodyCloseInjection::InlineBids,
             origin_host: "origin.example.com".to_string(),
@@ -1967,6 +2154,8 @@ mod tests {
             ad_bids_state: state,
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut processor = create_html_processor(config);
@@ -1987,6 +2176,7 @@ mod tests {
         // unmodified (spec §8: "Existing client-side Prebid/GPT flow runs unmodified").
         let state = std::sync::Arc::new(std::sync::Mutex::new(None));
         let config = HtmlProcessorConfig {
+            public_origin: "https://publisher.example.com".to_string(),
             csp_nonce_observed: None,
             body_close: BodyCloseInjection::None,
             origin_host: "origin.example.com".to_string(),
@@ -1997,6 +2187,8 @@ mod tests {
             ad_bids_state: state,
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut processor = create_html_processor(config);
@@ -2012,6 +2204,7 @@ mod tests {
 
     fn marker_mode_config(marker: &str, observer: Option<Arc<AtomicBool>>) -> HtmlProcessorConfig {
         HtmlProcessorConfig {
+            public_origin: "https://publisher.example.com".to_string(),
             csp_nonce_observed: observer,
             body_close: BodyCloseInjection::Marker(marker.to_string()),
             origin_host: "origin.example.com".to_string(),
@@ -2022,6 +2215,8 @@ mod tests {
             ad_bids_state: std::sync::Arc::new(std::sync::Mutex::new(None)),
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
@@ -2273,6 +2468,7 @@ mod tests {
     fn bodyless_marker_mode_emits_an_owned_terminal_seam_even_after_source_bytes() {
         const MARKER: &str = "<!--reserved-template-cache-seam-->";
         let config = HtmlProcessorConfig {
+            public_origin: "https://publisher.example.com".to_string(),
             csp_nonce_observed: None,
             body_close: BodyCloseInjection::Marker(MARKER.to_string()),
             origin_host: "origin.example.com".to_string(),
@@ -2283,6 +2479,8 @@ mod tests {
             ad_bids_state: std::sync::Arc::new(std::sync::Mutex::new(None)),
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let source =

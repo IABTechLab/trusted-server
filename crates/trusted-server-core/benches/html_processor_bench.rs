@@ -7,6 +7,7 @@ use trusted_server_core::streaming_processor::StreamProcessor as _;
 
 fn make_config() -> HtmlProcessorConfig {
     HtmlProcessorConfig {
+        public_origin: "https://publisher.example.com".to_string(),
         csp_nonce_observed: None,
         origin_host: "origin.bench.example.com".to_string(),
         request_host: "proxy.bench.example.com".to_string(),
@@ -16,6 +17,8 @@ fn make_config() -> HtmlProcessorConfig {
         ad_bids_state: std::sync::Arc::new(std::sync::Mutex::new(None)),
         max_buffered_body_bytes: 16 * 1024 * 1024,
         gpt_diagnostics: None,
+        trace_bootstrap: None,
+        gpc_honored: false,
         // The benchmark measures URL rewriting, not ad injection, and
         // `ad_slots_script` is `None` here — matching the previous behaviour,
         // which inferred no body-close work from that.

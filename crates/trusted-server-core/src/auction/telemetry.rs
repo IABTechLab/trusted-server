@@ -11,7 +11,7 @@ use serde::Serialize;
 use uuid::Uuid;
 use web_time::Instant;
 
-use crate::auction::orchestrator::OrchestrationResult;
+use crate::auction::orchestrator::{OrchestrationResult, is_routing_placeholder};
 use crate::auction::types::{AuctionRequest, AuctionResponse, Bid, BidStatus, MediaType};
 use crate::ec::EcContext;
 use crate::error::TrustedServerError;
@@ -19,7 +19,9 @@ use crate::platform::RuntimeServices;
 
 const MAX_PAGE_PATH_BYTES: usize = 256;
 const DYNAMIC_SEGMENT_REPLACEMENT: &str = ":id";
-#[cfg(test)]
+/// Provider-call status for a provider whose request failed to launch.
+const PROVIDER_STATUS_LAUNCH_ERROR: &str = "launch_error";
+#[cfg(any(test, feature = "test-utils"))]
 const TEST_USER_AGENT: &str =
     "FictionalBrowser/123.4 (FictionalOS 10.2; FictionalDevice) ExampleRenderer/567.8";
 
@@ -123,9 +125,9 @@ pub struct AuctionObservationContext {
     pub slot_count: u16,
     /// Whether this request's origin response *would be* eligible to share.
     ///
-    /// Records a predicate, not a cache hit. Ad-serving requests still bypass the
-    /// platform cache unless `origin_readthrough_enabled` is set, so this measures
-    /// the gate's potential reach before enablement as well as its eligibility afterwards.
+    /// Records a predicate, not a cache hit. Origin readthrough is unavailable until
+    /// `EdgeZero` surrogate keys (EZ-11) restore it, so this measures the reach it
+    /// would have.
     ///
     /// `None` on sources that do not make the decision, which is not the same as
     /// `Some(false)` — a dashboard that reads absence as "not shareable" will be wrong for
@@ -202,10 +204,10 @@ impl AuctionObservationContext {
         }
     }
 
-    /// Record whether this request's origin response would be eligible for readthrough.
+    /// Record whether this request's origin response would be shareable between readers.
     ///
-    /// A predicate about the request, recorded whether or not `origin_readthrough_enabled`
-    /// is set — not an outcome of the gate.
+    /// A predicate about the request, not a cache outcome: origin readthrough is
+    /// unavailable.
     pub fn set_origin_cache_shareable(&mut self, shareable: bool) {
         self.origin_cache_shareable = Some(shareable);
     }
@@ -221,8 +223,12 @@ impl AuctionObservationContext {
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    #[cfg(test)]
-    fn for_test(auction_source: AuctionSource, page_path: &str, slot_count: u16) -> Self {
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn for_test(
+        auction_source: AuctionSource,
+        page_path: &str,
+        slot_count: u16,
+    ) -> Self {
         Self {
             auction_id: Uuid::new_v4(),
             auction_source,
@@ -366,7 +372,7 @@ pub struct AuctionEventRow {
     pub ad_domain: Option<String>,
     /// Creative/ad ID.
     pub ad_id: Option<String>,
-    /// `0` or `1`; absent when this source does not make the readthrough decision.
+    /// `0` or `1`; absent when this source does not judge shareability.
     ///
     /// Absent is not the same as `0` — see
     /// [`AuctionObservationContext::origin_cache_shareable`].
@@ -374,6 +380,24 @@ pub struct AuctionEventRow {
 }
 
 impl AuctionEventRow {
+    /// Serialize this row as one NDJSON line, trailing newline included.
+    ///
+    /// [`AuctionEventBatch::to_ndjson`] joins these lines, so a sink that packs
+    /// rows itself produces the same bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the row cannot be serialized.
+    pub fn to_ndjson_line(&self) -> Result<String, Report<TrustedServerError>> {
+        let mut line = serde_json::to_string(self).map_err(|err| {
+            Report::new(TrustedServerError::Proxy {
+                message: format!("failed to serialize auction telemetry row: {err}"),
+            })
+        })?;
+        line.push('\n');
+        Ok(line)
+    }
+
     fn base(observation: &AuctionObservationContext, event_kind: &str, event_ts: &str) -> Self {
         Self {
             event_ts: event_ts.to_owned(),
@@ -418,13 +442,32 @@ impl AuctionEventRow {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AuctionEventBatch {
     rows: Vec<AuctionEventRow>,
+    synchronous_launch_failure: bool,
 }
 
 impl AuctionEventBatch {
     /// Create a batch from rows.
+    ///
+    /// The batch is never a synchronous launch failure: only
+    /// [`build_auction_events`] marks one.
     #[must_use]
     pub fn new(rows: Vec<AuctionEventRow>) -> Self {
-        Self { rows }
+        Self {
+            rows,
+            synchronous_launch_failure: false,
+        }
+    }
+
+    /// Return whether this batch records a synchronous auction in which every
+    /// called bidder failed to launch.
+    ///
+    /// When true, the first row is the auction's summary and every other row
+    /// is a bidder launch failure. A sink may split such a batch across
+    /// requests to keep the summary when the batch exceeds its body limit.
+    /// Split-phase dispatch failures and every other outcome return false.
+    #[must_use]
+    pub fn is_synchronous_launch_failure(&self) -> bool {
+        self.synchronous_launch_failure
     }
 
     /// Return rows in this batch.
@@ -453,13 +496,7 @@ impl AuctionEventBatch {
     pub fn to_ndjson(&self, max_body_bytes: usize) -> Result<String, Report<TrustedServerError>> {
         let mut body = String::new();
         for row in &self.rows {
-            let line = serde_json::to_string(row).map_err(|err| {
-                Report::new(TrustedServerError::Proxy {
-                    message: format!("failed to serialize auction telemetry row: {err}"),
-                })
-            })?;
-            body.push_str(&line);
-            body.push('\n');
+            body.push_str(&row.to_ndjson_line()?);
             if body.len() > max_body_bytes {
                 return Err(Report::new(TrustedServerError::Proxy {
                     message: format!(
@@ -553,6 +590,7 @@ pub fn build_auction_events(
 ) -> AuctionEventBatch {
     let event_ts = current_event_timestamp();
     let mut rows = Vec::new();
+    let mut synchronous_launch_failure = false;
 
     match terminal {
         AuctionTerminalOutcome::Completed {
@@ -616,6 +654,12 @@ pub fn build_auction_events(
                 provider_responses,
                 "bidder",
             );
+            let mut called = provider_responses
+                .iter()
+                .filter(|response| !is_routing_placeholder(response))
+                .peekable();
+            synchronous_launch_failure = called.peek().is_some()
+                && called.all(|response| provider_status(response) == PROVIDER_STATUS_LAUNCH_ERROR);
         }
         AuctionTerminalOutcome::DispatchFailed {
             request: _,
@@ -686,7 +730,10 @@ pub fn build_auction_events(
         }
     }
 
-    AuctionEventBatch::new(rows)
+    AuctionEventBatch {
+        rows,
+        synchronous_launch_failure,
+    }
 }
 
 fn push_summary(
@@ -714,7 +761,11 @@ fn push_provider_rows(
     responses: &[AuctionResponse],
     role: &str,
 ) {
-    for response in responses {
+    // A provider that routing skipped was never called, so it has no call to record.
+    for response in responses
+        .iter()
+        .filter(|response| !is_routing_placeholder(response))
+    {
         push_provider_row(rows, observation, event_ts, response, role);
     }
 }
@@ -745,6 +796,21 @@ fn push_bid_rows(
     delivered_winner_slots: Option<&HashSet<String>>,
 ) {
     let mut matched_wins = HashSet::new();
+    // Local ranking clones the selected bid, so its winner has an exact provider
+    // match. Mediation may rewrite the ID or price; only those slots fall back to
+    // the looser provider association.
+    let exact_winner_slots = result
+        .winning_bids
+        .iter()
+        .filter(|(_, winning)| {
+            result
+                .provider_responses
+                .iter()
+                .flat_map(|response| &response.bids)
+                .any(|bid| is_exact_winning_bid(bid, winning))
+        })
+        .map(|(slot_id, _)| slot_id.as_str())
+        .collect::<HashSet<_>>();
 
     for response in &result.provider_responses {
         for bid in &response.bids {
@@ -755,6 +821,8 @@ fn push_bid_rows(
                     delivered_winner_slots.is_none_or(|slots| slots.contains(*slot_id))
                         && !matched_wins.contains(*slot_id)
                         && bid_matches_winning_bid(bid, winning)
+                        && (is_exact_winning_bid(bid, winning)
+                            || !exact_winner_slots.contains(slot_id.as_str()))
                 })
                 .map(|(slot_id, winning)| (slot_id.clone(), winning));
             let (is_win, price) = if let Some((slot_id, winning)) = matched_slot {
@@ -843,6 +911,12 @@ fn bid_matches_winning_bid(candidate: &Bid, winning: &Bid) -> bool {
     }
 }
 
+fn is_exact_winning_bid(candidate: &Bid, winning: &Bid) -> bool {
+    bid_matches_winning_bid(candidate, winning)
+        && candidate.bid_id == winning.bid_id
+        && candidate.price == winning.price
+}
+
 fn media_type_for_slot<'a>(request: &'a AuctionRequest, slot_id: &str) -> Option<&'a str> {
     request
         .slots
@@ -865,7 +939,7 @@ fn provider_status(response: &AuctionResponse) -> &'static str {
             .get("error_type")
             .and_then(serde_json::Value::as_str)
         {
-            Some("launch_failed") => "launch_error",
+            Some("launch_failed") => PROVIDER_STATUS_LAUNCH_ERROR,
             Some("parse_response") => "parse_error",
             Some("transport") => "transport_error",
             Some("timeout") => "timeout",
@@ -984,6 +1058,9 @@ mod tests {
 
     use serde_json::json;
 
+    use crate::auction::orchestrator::{
+        provider_launch_failed_response, provider_skipped_response,
+    };
     use crate::auction::types::{AdFormat, AdSlot, DeviceInfo, PublisherInfo, UserInfo};
 
     use super::*;
@@ -1104,15 +1181,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn emit_lazy_skips_builder_when_sink_is_disabled() {
+    #[tokio::test]
+    async fn emit_lazy_skips_builder_when_sink_is_disabled() {
         let services = crate::platform::test_support::noop_services();
         let builder_called = Cell::new(false);
 
-        futures::executor::block_on(emit_auction_events_best_effort_lazy(&services, || {
+        emit_auction_events_best_effort_lazy(&services, || {
             builder_called.set(true);
             AuctionEventBatch::default()
-        }));
+        })
+        .await;
 
         assert!(
             !builder_called.get(),
@@ -1452,11 +1530,199 @@ mod tests {
     }
 
     #[test]
+    fn local_winner_rows_identify_the_selected_bid() {
+        for (lower_id, higher_id) in [
+            (None, None),
+            (Some("lower"), Some("higher")),
+            (Some("shared"), Some("shared")),
+        ] {
+            for ad_id in [None, Some("shared-ad")] {
+                for separate_providers in [false, true] {
+                    let request = test_request("local-auction");
+                    let mut lower = bid("slot-1", "example-bidder", ad_id, Some(1.5));
+                    lower.bid_id = lower_id.map(String::from);
+                    let mut higher = bid("slot-1", "example-bidder", ad_id, Some(2.0));
+                    higher.bid_id = higher_id.map(String::from);
+                    let winner = higher.clone();
+                    let provider_responses = if separate_providers {
+                        vec![
+                            AuctionResponse::success("provider-a", vec![lower], 1),
+                            AuctionResponse::success("provider-b", vec![higher], 2),
+                        ]
+                    } else {
+                        vec![AuctionResponse::success(
+                            "provider-a",
+                            vec![lower, higher],
+                            2,
+                        )]
+                    };
+                    let result = OrchestrationResult {
+                        provider_responses,
+                        mediator_response: None,
+                        winning_bids: HashMap::from([("slot-1".to_owned(), winner)]),
+                        total_time_ms: 2,
+                        metadata: HashMap::new(),
+                    };
+                    let events = build_auction_events(
+                        AuctionObservationContext::for_test(
+                            AuctionSource::AuctionApi,
+                            "/auction",
+                            1,
+                        ),
+                        AuctionTerminalOutcome::Completed {
+                            request: &request,
+                            result: &result,
+                            delivered_winner_slots: None,
+                        },
+                    );
+                    let rows = events
+                        .rows()
+                        .iter()
+                        .filter(|row| row.event_kind == "bid")
+                        .map(|row| (row.provider.as_deref(), row.price_cpm, row.is_win))
+                        .collect::<Vec<_>>();
+                    let winning_provider = if separate_providers {
+                        "provider-b"
+                    } else {
+                        "provider-a"
+                    };
+                    assert_eq!(
+                        rows,
+                        vec![
+                            (Some("provider-a"), Some(1.5), Some(0)),
+                            (Some(winning_provider), Some(2.0), Some(1)),
+                        ],
+                        "should attribute the win and CPM to the selected bid even with absent or reused IDs"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn local_winner_is_attributed_when_failed_mediator_response_is_kept() {
+        let request = test_request("failed-mediation");
+        let lower = bid("slot-1", "example-bidder", None, Some(1.5));
+        let higher = bid("slot-1", "example-bidder", None, Some(2.0));
+        let result = OrchestrationResult {
+            provider_responses: vec![AuctionResponse::success(
+                "provider-a",
+                vec![lower, higher.clone()],
+                2,
+            )],
+            mediator_response: Some(AuctionResponse::error("adserver_mock", 3)),
+            winning_bids: HashMap::from([("slot-1".to_owned(), higher)]),
+            total_time_ms: 5,
+            metadata: HashMap::new(),
+        };
+        let events = build_auction_events(
+            AuctionObservationContext::for_test(AuctionSource::AuctionApi, "/auction", 1),
+            AuctionTerminalOutcome::Completed {
+                request: &request,
+                result: &result,
+                delivered_winner_slots: None,
+            },
+        );
+        let rows = events
+            .rows()
+            .iter()
+            .filter(|row| row.event_kind == "bid")
+            .map(|row| (row.price_cpm, row.is_win))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            vec![(Some(1.5), Some(0)), (Some(2.0), Some(1))],
+            "should attribute the local winner even when a failed mediator response is kept"
+        );
+    }
+
+    #[test]
+    fn mediated_winner_keeping_provider_identity_marks_that_bid() {
+        let request = test_request("identity-preserving-mediation");
+        let mut lower = bid("slot-1", "example-bidder", None, Some(1.5));
+        lower.bid_id = Some("lower".to_owned());
+        let mut higher = bid("slot-1", "example-bidder", None, Some(2.0));
+        higher.bid_id = Some("higher".to_owned());
+        let result = OrchestrationResult {
+            provider_responses: vec![AuctionResponse::success(
+                "provider-a",
+                vec![lower, higher.clone()],
+                2,
+            )],
+            mediator_response: Some(AuctionResponse::success(
+                "adserver_mock",
+                vec![higher.clone()],
+                3,
+            )),
+            winning_bids: HashMap::from([("slot-1".to_owned(), higher)]),
+            total_time_ms: 5,
+            metadata: HashMap::new(),
+        };
+        let events = build_auction_events(
+            AuctionObservationContext::for_test(AuctionSource::AuctionApi, "/auction", 1),
+            AuctionTerminalOutcome::Completed {
+                request: &request,
+                result: &result,
+                delivered_winner_slots: None,
+            },
+        );
+        let rows = events
+            .rows()
+            .iter()
+            .filter(|row| row.event_kind == "bid")
+            .map(|row| (row.price_cpm, row.is_win))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            vec![(Some(1.5), Some(0)), (Some(2.0), Some(1))],
+            "should mark the provider bid whose ID and price the mediator kept"
+        );
+    }
+
+    #[test]
+    fn local_tied_bids_keep_the_first_provider_as_the_only_winner() {
+        let request = test_request("tied-auction");
+        let first = bid("slot-1", "example-bidder", None, Some(2.0));
+        let second = first.clone();
+        let result = OrchestrationResult {
+            winning_bids: HashMap::from([("slot-1".to_owned(), first.clone())]),
+            provider_responses: vec![
+                AuctionResponse::success("provider-a", vec![first], 1),
+                AuctionResponse::success("provider-b", vec![second], 2),
+            ],
+            mediator_response: None,
+            total_time_ms: 2,
+            metadata: HashMap::new(),
+        };
+        let events = build_auction_events(
+            AuctionObservationContext::for_test(AuctionSource::AuctionApi, "/auction", 1),
+            AuctionTerminalOutcome::Completed {
+                request: &request,
+                result: &result,
+                delivered_winner_slots: None,
+            },
+        );
+        let winning_providers = events
+            .rows()
+            .iter()
+            .filter(|row| row.event_kind == "bid" && row.is_win == Some(1))
+            .map(|row| row.provider.as_deref())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            winning_providers,
+            vec![Some("provider-a")],
+            "should preserve local ranking's first-provider tie decision without duplicate wins"
+        );
+    }
+
+    #[test]
     fn mediated_win_marks_original_bid_once() {
         let request = test_request("req");
-        let original_bid = bid("slot-1", "kargo", Some("ad-1"), None);
+        let mut original_bid = bid("slot-1", "example-bidder", Some("ad-1"), None);
+        original_bid.bid_id = Some("original-bid".to_owned());
         let provider_success = AuctionResponse::success("prebid", vec![original_bid], 42);
-        let mediator_bid = bid("slot-1", "kargo", Some("ad-1"), Some(2.0));
+        let mut mediator_bid = bid("slot-1", "example-bidder", Some("ad-1"), Some(2.0));
+        mediator_bid.bid_id = Some("mediated-bid".to_owned());
         let mediator_response =
             AuctionResponse::success("adserver_mock", vec![mediator_bid.clone()], 15);
         let result = OrchestrationResult {
@@ -1532,6 +1798,168 @@ mod tests {
         assert!(
             !body.contains("ts-ec-derived-id") && !body.contains("ec-value-that-must-not-leak"),
             "should not serialize internal auction request IDs or EC values"
+        );
+    }
+
+    #[test]
+    fn only_synchronous_launch_failures_are_marked_for_splitting() {
+        let request = test_request("ts-ec-derived-id");
+        let skipped = provider_skipped_response("skipped");
+        let launch_failures = vec![
+            provider_launch_failed_response("first", 0),
+            skipped.clone(),
+            provider_launch_failed_response("second", 0),
+        ];
+        let with_called_bidder = vec![
+            provider_launch_failed_response("first", 0),
+            AuctionResponse::no_bid("called", 10),
+        ];
+        fn execution_failed(provider_responses: &[AuctionResponse]) -> AuctionTerminalOutcome<'_> {
+            AuctionTerminalOutcome::ExecutionFailed {
+                request: None,
+                provider_responses,
+                reason: "execution_failed",
+                elapsed_ms: 0,
+            }
+        }
+        for (case, outcome, expected) in [
+            (
+                "every called bidder failed to launch",
+                execution_failed(&launch_failures),
+                true,
+            ),
+            (
+                "a called bidder answered",
+                execution_failed(&with_called_bidder),
+                false,
+            ),
+            ("no bidder", execution_failed(&[]), false),
+            (
+                "only skipped bidders",
+                execution_failed(std::slice::from_ref(&skipped)),
+                false,
+            ),
+            (
+                "split-phase dispatch failure",
+                AuctionTerminalOutcome::DispatchFailed {
+                    request: &request,
+                    provider_responses: &launch_failures,
+                    reason: "dispatch_failed",
+                    elapsed_ms: 0,
+                },
+                false,
+            ),
+        ] {
+            let batch = build_auction_events(test_observation(), outcome);
+
+            assert_eq!(
+                batch.is_synchronous_launch_failure(),
+                expected,
+                "{case}: should mark only synchronous launch failures"
+            );
+        }
+        assert!(
+            !AuctionEventBatch::new(Vec::new()).is_synchronous_launch_failure(),
+            "should never mark a hand-built batch"
+        );
+    }
+
+    #[test]
+    fn routing_skipped_bidders_get_no_provider_row() {
+        let request = test_request("ts-ec-derived-id");
+        let responses = vec![
+            provider_skipped_response("skipped"),
+            AuctionResponse::no_bid("called", 10),
+        ];
+        let result = OrchestrationResult {
+            provider_responses: responses.clone(),
+            mediator_response: None,
+            winning_bids: HashMap::new(),
+            total_time_ms: 10,
+            metadata: HashMap::new(),
+        };
+        for (case, outcome) in [
+            (
+                "completed",
+                AuctionTerminalOutcome::Completed {
+                    request: &request,
+                    result: &result,
+                    delivered_winner_slots: None,
+                },
+            ),
+            (
+                "execution failure",
+                AuctionTerminalOutcome::ExecutionFailed {
+                    request: None,
+                    provider_responses: &responses,
+                    reason: "execution_failed",
+                    elapsed_ms: 10,
+                },
+            ),
+            (
+                "split-phase dispatch failure",
+                AuctionTerminalOutcome::DispatchFailed {
+                    request: &request,
+                    provider_responses: &responses,
+                    reason: "dispatch_failed",
+                    elapsed_ms: 10,
+                },
+            ),
+            (
+                "abandoned",
+                AuctionTerminalOutcome::Abandoned {
+                    request: &request,
+                    provider_responses: &responses,
+                    abandoned_providers: &[],
+                    reason: "abandoned",
+                    elapsed_ms: 10,
+                },
+            ),
+        ] {
+            let batch = build_auction_events(test_observation(), outcome);
+
+            let providers = batch
+                .rows()
+                .iter()
+                .filter(|row| row.event_kind == "provider_call")
+                .filter_map(|row| row.provider.as_deref())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                providers,
+                ["called"],
+                "{case}: should record only the bidder that was called"
+            );
+        }
+    }
+
+    #[test]
+    fn ndjson_body_joins_the_row_lines() {
+        let responses = vec![
+            provider_launch_failed_response("first", 0),
+            provider_launch_failed_response("second", 0),
+        ];
+        let batch = build_auction_events(
+            test_observation(),
+            AuctionTerminalOutcome::ExecutionFailed {
+                request: None,
+                provider_responses: &responses,
+                reason: "execution_failed",
+                elapsed_ms: 0,
+            },
+        );
+
+        let lines = batch
+            .rows()
+            .iter()
+            .map(|row| row.to_ndjson_line().expect("should encode the row"))
+            .collect::<String>();
+
+        assert_eq!(
+            batch
+                .to_ndjson(usize::MAX)
+                .expect("should encode the batch"),
+            lines,
+            "should encode rows identically in the batch body and alone"
         );
     }
 }

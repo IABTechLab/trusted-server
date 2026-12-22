@@ -302,6 +302,82 @@ mod tests {
     }
 
     #[test]
+    fn received_request_check_matches_only_the_signed_host_path_and_query() {
+        let url = Url::parse("https://assets.example.com:8443/photos/cat%20one.jpg?v=2&b=a%2Fb")
+            .expect("should parse URL");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::HOST,
+            HeaderValue::from_static("assets.example.com:8443"),
+        );
+        let credentials = S3Credentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
+            secret_access_key: Redacted::new(
+                "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
+            ),
+            session_token: None,
+        };
+        sign_headers(
+            &Method::HEAD,
+            &url,
+            &mut headers,
+            "us-east-1",
+            &credentials,
+            DateTime::parse_from_rfc3339("2026-11-09T12:00:00Z")
+                .expect("should parse fixture date")
+                .with_timezone(&Utc)
+                .into(),
+        )
+        .expect("should sign request");
+        let signed = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .expect("should set authorization header");
+        let amz_date = headers
+            .get("x-amz-date")
+            .and_then(|value| value.to_str().ok())
+            .expect("should set x-amz-date");
+        let recompute = |host: &str, target: &str| {
+            crate::test_support::s3_sigv4_authorization(
+                &Method::HEAD,
+                host,
+                target,
+                amz_date,
+                "us-east-1",
+                "AKIAIOSFODNN7EXAMPLE",
+                "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            )
+            .expect("should recompute the authorization")
+        };
+
+        assert_eq!(
+            recompute(
+                "assets.example.com:8443",
+                "/photos/cat%20one.jpg?v=2&b=a%2Fb"
+            ),
+            signed,
+            "should reproduce the signature for the signed host, path, and query"
+        );
+        for (host, target) in [
+            ("assets.example.com", "/photos/cat%20one.jpg?v=2&b=a%2Fb"),
+            (
+                "assets.example.com:8443",
+                "/photos/cat%20two.jpg?v=2&b=a%2Fb",
+            ),
+            (
+                "assets.example.com:8443",
+                "/photos/cat%20one.jpg?v=3&b=a%2Fb",
+            ),
+        ] {
+            assert_ne!(
+                recompute(host, target),
+                signed,
+                "should not reproduce the signature for {host}{target}"
+            );
+        }
+    }
+
+    #[test]
     fn credentials_debug_redacts_secret_material() {
         let credentials = S3Credentials {
             access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
@@ -330,46 +406,39 @@ mod tests {
     }
 
     #[test]
-    fn canonical_uri_preserves_existing_percent_encoded_path() {
-        let url = Url::parse("https://bucket.s3.us-east-1.amazonaws.com/foo%20bar/%e2%9c%93.jpg")
-            .expect("should parse URL");
-
-        assert_eq!(canonical_uri(&url), "/foo%20bar/%E2%9C%93.jpg");
-    }
-
-    #[test]
     fn canonical_uri_encodes_raw_path_bytes_without_double_encoding() {
-        let url = Url::parse("https://bucket.s3.us-east-1.amazonaws.com/image*name%20raw.jpg")
-            .expect("should parse URL");
-
-        assert_eq!(canonical_uri(&url), "/image%2Aname%20raw.jpg");
+        for (input, expected) in [
+            ("/foo%20bar/%e2%9c%93.jpg", "/foo%20bar/%E2%9C%93.jpg"),
+            ("/image*name%20raw.jpg", "/image%2Aname%20raw.jpg"),
+        ] {
+            let url = Url::parse(&format!("https://bucket.example.com{input}"))
+                .expect("should parse fixture URL");
+            assert_eq!(
+                canonical_uri(&url),
+                expected,
+                "{input}: should use the exact path encoding"
+            );
+        }
     }
 
     #[test]
     fn canonical_query_sorts_and_encodes() {
-        let url = Url::parse("https://bucket.s3.us-east-1.amazonaws.com/object?z=two&a=sp ace")
-            .expect("should parse URL");
-        assert_eq!(canonical_query(&url), "a=sp%20ace&z=two");
-    }
-
-    #[test]
-    fn canonical_query_empty_query_is_empty() {
-        let url = Url::parse("https://bucket.s3.us-east-1.amazonaws.com/object?")
-            .expect("should parse URL");
-
-        assert_eq!(canonical_query(&url), "");
-    }
-
-    #[test]
-    fn canonical_query_preserves_plus_and_existing_escapes() {
-        let url = Url::parse(
-            "https://bucket.s3.us-east-1.amazonaws.com/object?v=a+b&space=a%20b&slash=a/b&encoded=a%2bb&empty",
-        )
-        .expect("should parse URL");
-
-        assert_eq!(
-            canonical_query(&url),
-            "empty=&encoded=a%2Bb&slash=a%2Fb&space=a%20b&v=a%2Bb"
-        );
+        for (label, query, expected) in [
+            ("sorting and spaces", "z=two&a=sp ace", "a=sp%20ace&z=two"),
+            ("empty query", "", ""),
+            (
+                "escaped and unescaped characters",
+                "v=a+b&space=a%20b&slash=a/b&encoded=a%2bb&empty",
+                "empty=&encoded=a%2Bb&slash=a%2Fb&space=a%20b&v=a%2Bb",
+            ),
+        ] {
+            let url = Url::parse(&format!("https://bucket.example.com/object?{query}"))
+                .expect("should parse fixture URL");
+            assert_eq!(
+                canonical_query(&url),
+                expected,
+                "{label}: should use the exact query encoding"
+            );
+        }
     }
 }

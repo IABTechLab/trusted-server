@@ -146,75 +146,57 @@ mod tests {
     }
 
     #[test]
-    fn accepts_complete_non_empty_set() {
-        let found = found(&[("prebid", 30), ("core", 10), ("gpt", 20)]);
-
-        let result = check_bundle_set(&expected(), &found);
-
-        assert!(result.is_ok(), "should accept a complete set: {result:?}");
-    }
-
-    #[test]
-    fn rejects_set_missing_one_bundle() {
-        let found = found(&[("core", 10), ("prebid", 30)]);
-
-        let err = check_bundle_set(&expected(), &found).expect_err("should reject missing bundle");
-
+    fn validates_the_bundle_set() {
+        let expected = expected();
+        let complete = found(&[("prebid", 30), ("core", 10), ("gpt", 20)]);
+        let result = check_bundle_set(&expected, &complete);
         assert!(
-            err.contains(r#"missing bundles: ["gpt"]"#),
-            "should name the missing bundle: {err}"
+            result.is_ok(),
+            "complete: should accept the set: {result:?}"
         );
-    }
 
-    #[test]
-    fn rejects_set_missing_core() {
-        let found = found(&[("gpt", 20), ("prebid", 30)]);
+        for (case, entries, diagnostics) in [
+            (
+                "missing integration",
+                &[("core", 10), ("prebid", 30)][..],
+                &[r#"missing bundles: ["gpt"]"#][..],
+            ),
+            (
+                "missing core",
+                &[("gpt", 20), ("prebid", 30)],
+                &[r#"missing bundles: ["core"]"#],
+            ),
+            (
+                "empty integration",
+                &[("core", 10), ("gpt", 0), ("prebid", 30)],
+                &[r#"empty bundles: ["gpt"]"#],
+            ),
+            (
+                "unexpected integration",
+                &[("core", 10), ("gpt", 20), ("prebid", 30), ("removed", 5)],
+                &[r#"unexpected bundles: ["removed"]"#],
+            ),
+            (
+                "simultaneous problems",
+                &[("core", 0), ("extra", 1)],
+                &[
+                    r#"missing bundles: ["gpt", "prebid"]"#,
+                    r#"empty bundles: ["core"]"#,
+                    r#"unexpected bundles: ["extra"]"#,
+                ],
+            ),
+        ] {
+            let Err(error) = check_bundle_set(&expected, &found(entries)) else {
+                panic!("{case}: should reject the set");
+            };
 
-        let err = check_bundle_set(&expected(), &found).expect_err("should reject missing core");
-
-        assert!(
-            err.contains(r#"missing bundles: ["core"]"#),
-            "should name core as missing: {err}"
-        );
-    }
-
-    #[test]
-    fn rejects_set_with_one_empty_bundle() {
-        let found = found(&[("core", 10), ("gpt", 0), ("prebid", 30)]);
-
-        let err = check_bundle_set(&expected(), &found).expect_err("should reject empty bundle");
-
-        assert!(
-            err.contains(r#"empty bundles: ["gpt"]"#),
-            "should name the empty bundle: {err}"
-        );
-    }
-
-    #[test]
-    fn rejects_set_with_unexpected_bundle() {
-        let found = found(&[("core", 10), ("gpt", 20), ("prebid", 30), ("removed", 5)]);
-
-        let err =
-            check_bundle_set(&expected(), &found).expect_err("should reject unexpected bundle");
-
-        assert!(
-            err.contains(r#"unexpected bundles: ["removed"]"#),
-            "should name the unexpected bundle: {err}"
-        );
-    }
-
-    #[test]
-    fn reports_every_problem_at_once() {
-        let found = found(&[("core", 0), ("extra", 1)]);
-
-        let err = check_bundle_set(&expected(), &found).expect_err("should reject bad set");
-
-        assert!(
-            err.contains(r#"missing bundles: ["gpt", "prebid"]"#)
-                && err.contains(r#"empty bundles: ["core"]"#)
-                && err.contains(r#"unexpected bundles: ["extra"]"#),
-            "should list missing, empty and unexpected bundles together: {err}"
-        );
+            for diagnostic in diagnostics {
+                assert!(
+                    error.contains(diagnostic),
+                    "{case}: should report {diagnostic}: {error}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! config store ID, the template build digest, and the deployed git version
 //! (`TRUSTED_SERVER__GIT_VERSION`).
 
+// Build inputs are outside the serving runtime environment policy.
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #![allow(
     clippy::print_stdout,
     reason = "Cargo build scripts communicate rebuild inputs on stdout"
@@ -17,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use edgezero_core::manifest::ManifestLoader;
-use git_version::{Candidates, is_usable, resolve_git_version};
+use git_version::{Candidates, is_usable, resolve_build_source, resolve_git_version};
 use sha2::{Digest as _, Sha256};
 
 /// Crate-relative build inputs that are both watched and hashed besides `src/`.
@@ -146,6 +148,20 @@ fn main() {
 
     let out_dir =
         PathBuf::from(env::var_os("OUT_DIR").expect("should set the build output directory"));
+    // Bake the manifest the way EdgeZero's `app!` does, for adapters that implement
+    // `Hooks::manifest` by hand.
+    let manifest_json = match serde_json::to_string(manifest.manifest()) {
+        Ok(json) => json,
+        Err(error) => {
+            println!(
+                "cargo::error=should serialize EdgeZero manifest at {}: {error}",
+                manifest_path.display()
+            );
+            std::process::exit(1);
+        }
+    };
+    fs::write(out_dir.join("edgezero-manifest.json"), manifest_json)
+        .expect("should write the baked EdgeZero manifest");
     let digest = template_build_digest(&crate_dir);
     fs::write(
         out_dir.join("template_build_digest.rs"),
@@ -160,24 +176,30 @@ fn main() {
 fn emit_git_version() {
     println!("cargo:rerun-if-env-changed={OVERRIDE_ENV}");
 
-    let override_value = std::env::var(OVERRIDE_ENV).ok();
-    let resolved = match override_value.as_deref() {
-        Some(value) if is_usable(value) => resolve_git_version(&Candidates {
-            override_value: Some(value),
-            exact_tag: None,
-            branch: None,
-            commit: None,
-        }),
-        Some(value) => {
-            if !value.trim().is_empty() {
-                println!(
-                    "cargo:warning={OVERRIDE_ENV}={value:?} is not visible ASCII; \
-                     falling back to local git for x-ts-version"
-                );
-            }
-            resolve_from_local_git()
+    println!("cargo:rerun-if-env-changed=TRUSTED_SERVER__RELEASE_BUILD");
+    let control = env::var_os("TRUSTED_SERVER__RELEASE_BUILD");
+    let source = env::var_os(OVERRIDE_ENV);
+    if control.is_none()
+        && let Some(value) = source.as_deref()
+        && value
+            .to_str()
+            .is_none_or(|value| !is_usable(value) && !value.trim().is_empty())
+    {
+        println!(
+            "cargo:warning={OVERRIDE_ENV}={value:?} is not visible ASCII; \
+             falling back to local git for x-ts-version"
+        );
+    }
+    let resolved = match resolve_build_source(
+        control.as_deref(),
+        source.as_deref(),
+        resolve_from_local_git,
+    ) {
+        Ok(source) => source,
+        Err(message) => {
+            println!("cargo::error={message}");
+            std::process::exit(1);
         }
-        None => resolve_from_local_git(),
     };
 
     // Always emitted, even when empty, so the raw pipeline value never reaches

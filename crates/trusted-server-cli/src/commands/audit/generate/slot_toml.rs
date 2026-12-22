@@ -12,7 +12,7 @@ use trusted_server_core::creative_opportunities::{
 
 #[cfg(test)]
 use crate::commands::audit::generate::gpt_slots;
-use crate::error::{CliResult, cli_error, report_error};
+use crate::error::{CliResult, cli_error, report_error, toml_error_location};
 
 /// A slot ready to render — the union of discovered and existing fields, without
 /// the core type's `pub(crate)` compiled-pattern cache.
@@ -627,7 +627,8 @@ pub(super) fn splice_creative_slots(
 ) -> CliResult<String> {
     let mut document = existing.parse::<DocumentMut>().map_err(|error| {
         report_error(format!(
-            "failed to parse target config before updating slots: {error}"
+            "failed to parse target config{} before updating slots",
+            toml_error_location(existing, error.span())
         ))
     })?;
     let had_section = document.get("creative_opportunities").is_some();
@@ -700,8 +701,12 @@ pub(super) fn splice_creative_slots(
 /// Verifies that the structural update changed only generator-managed fields.
 fn ensure_only_managed_fields_changed(before: &str, after: &str) -> CliResult<()> {
     fn unmanaged(document: &str) -> CliResult<toml::Value> {
-        let mut value = toml::from_str::<toml::Value>(document)
-            .map_err(|error| report_error(format!("failed to validate updated config: {error}")))?;
+        let mut value = toml::from_str::<toml::Value>(document).map_err(|error| {
+            report_error(format!(
+                "failed to validate updated config{}",
+                toml_error_location(document, error.span())
+            ))
+        })?;
         if let Some(root) = value.as_table_mut() {
             let remove_empty = if let Some(creative) = root
                 .get_mut("creative_opportunities")
@@ -2405,20 +2410,22 @@ slot_id = "sidebar"
 
     #[test]
     fn toml_string_escapes_quotes_backslashes_and_controls() {
-        assert_eq!(toml_string("a\"b\\c"), "\"a\\\"b\\\\c\"");
-        assert_eq!(toml_string("line\nbreak\t!"), "\"line\\nbreak\\t!\"");
-    }
+        for (case, input, expected) in [
+            ("quote and backslash", "a\"b\\c", "\"a\\\"b\\\\c\""),
+            ("newline and tab", "line\nbreak\t!", "\"line\\nbreak\\t!\""),
+            ("DEL", "a\u{7f}b", "\"a\\u007Fb\""),
+        ] {
+            let escaped = toml_string(input);
+            assert_eq!(escaped, expected, "{case}: should use the expected escapes");
 
-    #[test]
-    fn toml_string_escapes_del_control_char() {
-        assert_eq!(toml_string("a\u{7f}b"), "\"a\\u007Fb\"");
-        let doc = format!("value = {}", toml_string("a\u{7f}b"));
-        let value = toml::from_str::<toml::Value>(&doc).expect("DEL escapes to valid TOML");
-        assert_eq!(
-            value["value"].as_str(),
-            Some("a\u{7f}b"),
-            "escaped DEL round-trips as data"
-        );
+            let value = toml::from_str::<toml::Value>(&format!("value = {escaped}"))
+                .unwrap_or_else(|error| panic!("{case}: should escape to valid TOML: {error}"));
+            assert_eq!(
+                value["value"].as_str(),
+                Some(input),
+                "{case}: should round-trip as data"
+            );
+        }
     }
 
     #[test]
@@ -2465,5 +2472,33 @@ slot_id = "sidebar"
         );
 
         toml::from_str::<toml::Value>(&doc).expect("exotic targeting key renders as valid TOML");
+    }
+
+    #[test]
+    fn config_parse_errors_report_location_without_echoing_source() {
+        let source = "[publisher]\norigin_url = \"https://origin-private.example.com/internal\n";
+
+        for (case, result) in [
+            (
+                "managed fields validation",
+                ensure_only_managed_fields_changed(source, source),
+            ),
+            (
+                "slot splicing",
+                splice_creative_slots(source, &network_keys("222"), &header_rendered()).map(|_| ()),
+            ),
+        ] {
+            let Err(error) = result else {
+                panic!("{case}: should reject invalid TOML");
+            };
+            assert!(
+                !error.contains("origin-private.example.com"),
+                "{case}: should not echo config source text: {error}"
+            );
+            assert!(
+                error.contains("at line 2, column "),
+                "{case}: should report the error location: {error}"
+            );
+        }
     }
 }

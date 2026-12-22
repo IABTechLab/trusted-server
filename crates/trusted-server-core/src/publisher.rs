@@ -1,52 +1,56 @@
 //! Publisher response handler.
 //!
-//! Publisher fallback has three delivery modes that must remain explicit at
-//! the API boundary:
-//! - pass-through for non-processable `2xx` content
+//! Publisher fallback has two delivery modes that must remain explicit at the
+//! API boundary:
+//! - unmodified delivery for non-processable content, unsupported encodings,
+//!   and `204/205`
 //! - streamed processing for stream-safe processable responses
-//! - buffered responses for unsupported encodings or `204/205`
+//!
+//! The opt-in shared-template modes add a third: assembling a cached template.
 //!
 //! Unsupported `Content-Encoding` values must bypass rewriting entirely. The
 //! streaming processor treats unknown encodings as identity, so publisher code
 //! must gate them out before the body enters the rewrite pipeline.
 //!
 //! **Note on platform coupling:** The handler boundaries use portable HTTP
-//! types: [`handle_publisher_request`] and [`stream_publisher_body`] take and
-//! return `http::Request`/`http::Response` over `EdgeBody`, and platform I/O is
-//! reached through `RuntimeServices` rather than `fastly::*` directly. The
-//! streaming processor itself is generic: `process_response_streaming` writes
-//! into any [`Write`] (a `Vec<u8>` for buffered routes, a streaming writer for
-//! the streaming route). It is not a content-rewriting concern.
+//! types: [`handle_publisher_request`] and [`stream_publisher_body_async`] take
+//! and return `http::Request`/`http::Response` over `EdgeBody`, and platform
+//! I/O is reached through `RuntimeServices` rather than `fastly::*` directly.
+//! The chunk pipeline itself is generic: it writes into any [`Write`] (a
+//! bounded `Vec<u8>` on the buffered adapters) or yields the lazy body stream
+//! Fastly delivers. It is not a content-rewriting concern.
 
 mod html_finalization;
 
 use std::borrow::Cow;
 use std::io::Write;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use brotli::Decompressor;
-use brotli::enc::BrotliEncoderParams;
-use brotli::enc::writer::CompressorWriter;
+use chrono::{DateTime, Utc};
 use cookie::CookieJar;
-use edgezero_core::body::Body as EdgeBody;
+use edgezero_core::body::{Body as EdgeBody, BodyStream};
+use edgezero_core::error::EdgeError;
+use edgezero_core::outbound::{
+    OutboundCachePolicy, OutboundRequest, OutboundResponse, OutboundScopeOwner, ResponseDecoding,
+};
 use error_stack::{Report, ResultExt};
-use flate2::read::ZlibDecoder;
-use flate2::write::{GzEncoder, ZlibEncoder};
 use futures::StreamExt as _;
 use http::{HeaderValue, Method, Request, Response, StatusCode, Uri, header};
 use sha2::Digest as _;
 use web_time::Instant;
 
 use crate::auction::endpoints::{
-    merge_auction_eids, resolve_auction_eids, resolve_client_auction_eids,
+    bidder_ec_id, filter_client_eids_by_provider_policy, merge_auction_eids, resolve_auction_eids,
+    resolve_client_auction_eids,
 };
 use crate::auction::formats::sanitize_publisher_page_url;
 use crate::auction::orchestrator::{
     AuctionOrchestrator, DispatchAuctionOutcome, DispatchedAuction, ERROR_TYPE_ALL,
     ERROR_TYPE_HTTP_STATUS, ERROR_TYPE_LAUNCH_FAILED, ERROR_TYPE_PARSE_RESPONSE,
-    ERROR_TYPE_TIMEOUT, ERROR_TYPE_TRANSPORT,
+    ERROR_TYPE_TIMEOUT, ERROR_TYPE_TRANSPORT, failed_dispatch_responses,
 };
 use crate::auction::telemetry::{
     AuctionObservationContext, AuctionSource, AuctionTerminalOutcome, build_auction_events,
@@ -60,15 +64,16 @@ use crate::cache_policy::{
     CachePolicy, EdgeCacheHeader, cache_control_headers_are_private_or_no_store,
 };
 use crate::consent::{consent_allows_server_side_auction, gate_eids_by_consent};
-use crate::constants::{COOKIE_SHAREDID, COOKIE_TS_EIDS, HEADER_X_COMPRESS_HINT};
-use crate::cookies::handle_request_cookies;
+use crate::constants::{COOKIE_TS_EIDS, COOKIE_TS_EIDS_MIRROR, HEADER_X_COMPRESS_HINT};
 use crate::cookies::template_cache_policy::{TemplateCookieDecision, evaluate_cookie_policy};
+use crate::cookies::{handle_request_cookies, strip_cookie_by_name};
 use crate::creative_opportunities::{
     AdStackGateInput, AssemblyMode, CreativeOpportunitiesConfig, RuntimeAdStackExpected,
     evaluate_ad_stack_gate,
 };
 use crate::ec::kv::KvIdentityGraph;
 use crate::ec::registry::PartnerRegistry;
+use crate::ec::sharedid::{sharedid_opted_out, strip_opted_out_sharedid_eids};
 use crate::ec::{EcContext, EidSyncSource};
 use crate::error::TrustedServerError;
 use crate::html_processor::{
@@ -76,12 +81,14 @@ use crate::html_processor::{
 };
 use crate::http_util::{RequestInfo, is_navigation_request, serve_static_with_etag};
 use crate::integrations::{IntegrationDocumentState, IntegrationRegistry};
+use crate::outbound::{
+    OutboundRequestSource, PUBLISHER_UPLOAD_BYTES, STREAMED_TIMEOUT, outbound_error, streamed,
+};
 use crate::platform::{
-    GeoInfo, PlatformBackendSpec, PlatformHttpRequest, RuntimeServices,
-    TEMPLATE_CACHE_PURGE_ALL_SURROGATE_KEY, VarySpec, contains_publisher_esi_directive,
-    reader_url_surrogate_key,
+    ClientInfo, GeoInfo, RuntimeServices, VarySpec, contains_publisher_esi_directive,
 };
 use crate::price_bucket::{PriceGranularity, price_bucket};
+use crate::reserved_path::reaches_reserved_path;
 use crate::response_header_rewrite::{OriginHeaderRewrite, rewrite_origin_urls_in_headers};
 use crate::response_privacy::{
     apply_inactive_ad_stack_browser_cache_policy, cache_control_forbids_shared_storage,
@@ -93,16 +100,18 @@ use crate::settings::{
     AuctionDebugCommentFormat, AuctionDebugCommentOptions, AuctionDebugCommentVerbosity, Settings,
 };
 use crate::streaming_processor::{
-    BodyStreamDecoder, BodyStreamEncoder, Compression, GzipDecodeReader, PipelineConfig,
-    STREAM_CHUNK_SIZE, StreamProcessor, StreamingPipeline,
+    BodyStreamDecoder, BodyStreamEncoder, Compression, StreamProcessor,
 };
 use crate::streaming_replacer::create_url_replacer;
+use crate::trace::{
+    TraceAuctionCarry, TraceAuctionSource, TraceAuctionTerminalReason, TraceAuctionTerminalStatus,
+    TraceCaptureGate, project_request_context,
+};
 use html_finalization::HtmlEofDriver;
 
 include!(concat!(env!("OUT_DIR"), "/template_build_digest.rs"));
 
 const SUPPORTED_ENCODING_VALUES: [&str; 3] = ["gzip", "deflate", "br"];
-const DEFAULT_PUBLISHER_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(15);
 const HEADER_X_TS_TEMPLATE_CACHE: &str = "x-ts-template-cache";
 const HEADER_X_TS_ASSEMBLY: &str = "x-ts-assembly";
 
@@ -169,34 +178,39 @@ fn set_assembly_response_state(response: &mut Response<EdgeBody>, state: Assembl
     );
 }
 
-fn body_as_reader(
-    body: EdgeBody,
-) -> Result<std::io::Cursor<bytes::Bytes>, Report<TrustedServerError>> {
-    let bytes = body.into_bytes().ok_or_else(|| {
-        Report::new(TrustedServerError::Proxy {
-            message: "streaming body cannot be processed by sync publisher pipeline".to_string(),
-        })
-    })?;
-    Ok(std::io::Cursor::new(bytes))
-}
+/// Carries a publisher origin body read error inside a processing report.
+///
+/// [`publisher_stream_error`] takes the error back out, so a response stream
+/// ends with the origin's own [`EdgeError`] and keeps its status class.
+struct OriginBodyError(Option<EdgeError>);
 
 struct BodyChunkSource {
-    body: Option<EdgeBody>,
-    chunk_size: usize,
+    // The origin body's stream, which keeps any outbound scope owner alive
+    // until it ends.
+    body: Option<BodyStream>,
     max_bytes: usize,
     bytes_seen: usize,
-    once_offset: usize,
 }
 
 impl BodyChunkSource {
-    fn new(body: EdgeBody, chunk_size: usize) -> Self {
-        Self {
-            body: Some(body),
-            chunk_size,
+    /// Takes the publisher origin body's stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrustedServerError::Proxy`] for a buffered body. Every
+    /// publisher origin fetch streams its response, and the finalizers drop the
+    /// empty body of a bodiless response before it reaches this source.
+    fn new(body: EdgeBody) -> Result<Self, Report<TrustedServerError>> {
+        let stream = body.into_stream().map_err(|_buffered| {
+            Report::new(TrustedServerError::Proxy {
+                message: "publisher origin body is not a stream".to_owned(),
+            })
+        })?;
+        Ok(Self {
+            body: Some(stream),
             max_bytes: usize::MAX,
             bytes_seen: 0,
-            once_offset: 0,
-        }
+        })
     }
 
     fn with_max_bytes(mut self, max_bytes: usize) -> Self {
@@ -210,21 +224,12 @@ impl BodyChunkSource {
         // silently reporting end-of-stream on the next call.
         let pulled = match &mut self.body {
             None => Ok(None),
-            Some(EdgeBody::Once(bytes)) => {
-                let end = (self.once_offset + self.chunk_size).min(bytes.len());
-                if self.once_offset >= end {
-                    Ok(None)
-                } else {
-                    let chunk = bytes.slice(self.once_offset..end);
-                    self.once_offset = end;
-                    Ok(Some(chunk))
-                }
-            }
-            Some(EdgeBody::Stream(stream)) => match stream.next().await {
+            Some(stream) => match stream.next().await {
                 Some(Ok(chunk)) => Ok(Some(chunk)),
                 Some(Err(err)) => Err(Report::new(TrustedServerError::Proxy {
                     message: format!("Failed to read publisher origin body stream: {err}"),
-                })),
+                })
+                .attach_opaque(OriginBodyError(Some(err)))),
                 None => Ok(None),
             },
         };
@@ -282,10 +287,19 @@ fn process_and_encode_chunk<P: StreamProcessor>(
     Ok(Some(bytes::Bytes::from(encoded)))
 }
 
+/// Turn a publisher stream failure into the error that ends the response body.
+///
+/// An origin body read error passes through unchanged. Any other processing
+/// failure becomes an internal error that carries the report text.
 // By-value signature so `map_err(publisher_stream_error)` works directly.
-#[allow(clippy::needless_pass_by_value)]
-fn publisher_stream_error(err: Report<TrustedServerError>) -> std::io::Error {
-    std::io::Error::other(format!("{err:?}"))
+fn publisher_stream_error(mut err: Report<TrustedServerError>) -> EdgeError {
+    if let Some(origin) = err
+        .downcast_mut::<OriginBodyError>()
+        .and_then(|carried| carried.0.take())
+    {
+        return origin;
+    }
+    EdgeError::internal(std::io::Error::other(format!("{err:?}")))
 }
 
 fn not_found_response() -> Response<EdgeBody> {
@@ -629,27 +643,6 @@ fn parse_single_module_filename(filename: &str) -> Option<&'static str> {
         .find(|&id| id == stem)
 }
 
-/// Parameters for processing response streaming.
-struct ProcessResponseParams<'a> {
-    content_encoding: &'a str,
-    origin_host: &'a str,
-    origin_url: &'a str,
-    request_host: &'a str,
-    request_scheme: &'a str,
-    settings: &'a Settings,
-    content_type: &'a str,
-    integration_registry: &'a IntegrationRegistry,
-    ad_slots_script: Option<&'a str>,
-    ad_bids_state: &'a Arc<Mutex<Option<String>>>,
-    suppress_datadome_client_side_tag: bool,
-    gpt_diagnostics:
-        Option<&'a crate::integrations::gpt_diagnostics::GptDiagnosticsRequestDecision>,
-    /// See [`HtmlStreamProcessorParams::shared_template_authorized`].
-    shared_template_authorized: bool,
-    /// See [`HtmlStreamProcessorParams::csp_nonce_observed`].
-    csp_nonce_observed: Option<&'a Arc<AtomicBool>>,
-}
-
 struct PublisherBodyProcessor {
     inner: Box<dyn StreamProcessor>,
 }
@@ -686,6 +679,8 @@ impl PublisherBodyProcessor {
                 ad_bids_state: Arc::clone(params.ad_bids_state.script_cell()),
                 suppress_datadome_client_side_tag: params.suppress_datadome_client_side_tag,
                 gpt_diagnostics: params.gpt_diagnostics.clone(),
+                trace_bootstrap: params.trace_bootstrap.clone(),
+                gpc_honored: params.gpc_honored,
                 shared_template_authorized: params.template_cache_key.is_some(),
                 csp_nonce_observed: params.csp_nonce_observed.clone(),
                 deferred_inline_marker: inline_seam_token
@@ -719,92 +714,6 @@ impl StreamProcessor for PublisherBodyProcessor {
     fn process_chunk(&mut self, chunk: &[u8], is_last: bool) -> Result<Vec<u8>, std::io::Error> {
         self.inner.process_chunk(chunk, is_last)
     }
-}
-
-/// Process response body through the streaming pipeline.
-///
-/// Selects the appropriate processor based on content type (HTML rewriter,
-/// RSC Flight rewriter, or URL replacer) and pipes chunks from `body`
-/// through it into `output`. The caller decides what `output` is — a
-/// `Vec<u8>` for buffered responses, or a `StreamingBody` for streaming.
-///
-/// # Errors
-///
-/// Returns an error if processor creation or chunk processing fails.
-fn process_response_streaming<W: Write>(
-    body: EdgeBody,
-    output: &mut W,
-    params: &ProcessResponseParams,
-    output_compression: Compression,
-) -> Result<(), Report<TrustedServerError>> {
-    let is_html = is_html_content_type(params.content_type);
-    let is_rsc_flight =
-        content_type_contains_ascii_case_insensitive(params.content_type, "text/x-component");
-    log::debug!(
-        "process_response_streaming: content_type={}, content_encoding={}, is_html={}, is_rsc_flight={}",
-        params.content_type,
-        params.content_encoding,
-        is_html,
-        is_rsc_flight
-    );
-
-    let compression = Compression::from_content_encoding(params.content_encoding);
-    let config = PipelineConfig {
-        input_compression: compression,
-        output_compression,
-        chunk_size: 8192,
-    };
-    // Bound how much decoded gzip output may sit in the heap at once, using the
-    // same ceiling the buffered writer enforces on the rewritten output: a gzip
-    // bomb is then rejected mid-decode instead of materializing its full
-    // expansion first. The bound is per-step, so a large honest body still
-    // streams through and only the buffered writer judges the total — otherwise
-    // gzip would reject bodies the identity, deflate and brotli paths accept.
-    let max_pending_decoded_bytes = params.settings.publisher.max_buffered_body_bytes;
-
-    if is_html {
-        let processor = create_html_stream_processor(HtmlStreamProcessorParams {
-            origin_host: params.origin_host,
-            request_host: params.request_host,
-            request_scheme: params.request_scheme,
-            settings: params.settings,
-            integration_registry: params.integration_registry,
-            ad_slots_script: params.ad_slots_script.map(str::to_string),
-            ad_bids_state: params.ad_bids_state.clone(),
-            suppress_datadome_client_side_tag: params.suppress_datadome_client_side_tag,
-            gpt_diagnostics: params.gpt_diagnostics.cloned(),
-            shared_template_authorized: params.shared_template_authorized,
-            csp_nonce_observed: params.csp_nonce_observed.cloned(),
-            deferred_inline_marker: None,
-        })?;
-        StreamingPipeline::new(config, processor)
-            .with_max_pending_decoded_bytes(max_pending_decoded_bytes)
-            .process(body_as_reader(body)?, output)?;
-    } else if is_rsc_flight {
-        // RSC Flight responses are length-prefixed (T rows). A naive string replacement will
-        // corrupt the stream by changing byte lengths without updating the prefixes.
-        let processor = RscFlightUrlRewriter::new(
-            params.origin_host,
-            params.origin_url,
-            params.request_host,
-            params.request_scheme,
-        );
-        StreamingPipeline::new(config, processor)
-            .with_max_pending_decoded_bytes(max_pending_decoded_bytes)
-            .process(body_as_reader(body)?, output)?;
-    } else {
-        let replacer = create_url_replacer(
-            params.origin_host,
-            params.origin_url,
-            params.request_host,
-            params.request_scheme,
-        );
-        StreamingPipeline::new(config, replacer)
-            .with_max_pending_decoded_bytes(max_pending_decoded_bytes)
-            .process(body_as_reader(body)?, output)?;
-    }
-
-    Ok(())
 }
 
 async fn process_response_streaming_async<W: Write>(
@@ -847,7 +756,7 @@ async fn process_response_streaming_async<W: Write>(
         &mut processor,
         input_compression,
         output_compression,
-        settings.publisher.max_buffered_body_bytes,
+        params.max_input_bytes(settings),
     )
     .await
 }
@@ -894,7 +803,7 @@ async fn process_body_chunks_async<W: Write, P: StreamProcessor>(
 ) -> Result<(), Report<TrustedServerError>> {
     let mut decoder = BodyStreamDecoder::new(input_compression, max_body_bytes);
     let mut encoder = BodyStreamEncoder::new(output_compression);
-    let mut source = BodyChunkSource::new(body, STREAM_CHUNK_SIZE).with_max_bytes(max_body_bytes);
+    let mut source = BodyChunkSource::new(body)?.with_max_bytes(max_body_bytes);
 
     while let Some(segments) =
         passthrough_step(&mut source, &mut decoder, &mut encoder, processor).await?
@@ -972,6 +881,7 @@ fn passthrough_finish_segments<P: StreamProcessor>(
 /// error paths that can still await (see [`abandon_hold_auction`]).
 struct DispatchedAuctionGuard {
     dispatched: Option<DispatchedAuction>,
+    trace: Option<crate::trace::TraceAuctionCarry>,
     /// Stays `true` from dispatch until collection (or telemetry-emitting
     /// abandonment) reaches a terminal result. [`Self::take`] removes the
     /// dispatched auction to hand it to the async collector but deliberately
@@ -983,8 +893,10 @@ struct DispatchedAuctionGuard {
 
 impl DispatchedAuctionGuard {
     fn new(dispatched: DispatchedAuction) -> Self {
+        let trace = dispatched.trace_carry();
         Self {
             dispatched: Some(dispatched),
+            trace,
             armed: true,
         }
     }
@@ -1006,6 +918,12 @@ impl DispatchedAuctionGuard {
 impl Drop for DispatchedAuctionGuard {
     fn drop(&mut self) {
         if self.armed {
+            if let Some(trace) = &self.trace {
+                trace.finish(
+                    crate::trace::TraceAuctionTerminalStatus::Abandoned,
+                    Some(crate::trace::TraceAuctionTerminalReason::Unknown),
+                );
+            }
             log::warn!(
                 "Dispatched server-side auction dropped without collection; SSP bid responses discarded (publisher body stream aborted or never polled)"
             );
@@ -1073,7 +991,7 @@ struct HoldStepSegments {
 /// Process one decoded chunk, then scan its output for the parser marker.
 ///
 /// Returns the ready prefix for the caller to emit — written to a client stream
-/// by [`body_close_hold_loop_stream`], yielded from the lazy body by
+/// by [`body_close_hold_loop`], yielded from the lazy body by
 /// [`publisher_response_into_streaming_response`]. Both async hold paths share
 /// this function so their behavior cannot drift apart.
 ///
@@ -1181,7 +1099,7 @@ async fn hold_collect_close_tail(
 /// [`hold_finish_ready_segments`] followed by [`hold_finish_tail_segments`]. On
 /// read or decode failure the pending auction is
 /// abandoned before the error is returned. Shared by the write-sink driver
-/// ([`body_close_hold_loop_stream`]) and the lazy publisher body stream so
+/// ([`body_close_hold_loop`]) and the lazy publisher body stream so
 /// the two hold paths cannot drift apart.
 async fn hold_step_next_chunk<P: StreamProcessor>(
     source: &mut BodyChunkSource,
@@ -1343,6 +1261,9 @@ struct HtmlStreamProcessorParams<'a> {
     ad_bids_state: Arc<Mutex<Option<String>>>,
     suppress_datadome_client_side_tag: bool,
     gpt_diagnostics: Option<crate::integrations::gpt_diagnostics::GptDiagnosticsRequestDecision>,
+    trace_bootstrap: Option<String>,
+    /// Whether this reader's GPC signal was honored. Request-only, like `trace_bootstrap`.
+    gpc_honored: bool,
     /// Whether a shared template was authorized for this response.
     ///
     /// Carried rather than re-derived so both seams see the same answer. See
@@ -1535,11 +1456,15 @@ fn create_html_stream_processor_with_document_state(
     );
 
     let assembly_mode = effective_assembly_mode(params.settings, params.shared_template_authorized);
+    // A deliverable skipped trace auction needs the request-only body seam even
+    // when ordinary ad-stack policy withheld every slot definition.
+    let request_body_seam = params.ad_slots_script.is_some()
+        || (matches!(assembly_mode, AssemblyMode::Inline) && params.trace_bootstrap.is_some());
     let body_close = match (assembly_mode, params.deferred_inline_marker) {
         (AssemblyMode::Inline, Some(marker)) if params.ad_slots_script.is_some() => {
             BodyCloseInjection::DeferredInlineMarker(marker)
         }
-        _ => body_close_injection(assembly_mode, params.ad_slots_script.is_some()),
+        _ => body_close_injection(assembly_mode, request_body_seam),
     };
 
     let gpt_diagnostics = template_gpt_diagnostics(assembly_mode, params.gpt_diagnostics);
@@ -1554,6 +1479,15 @@ fn create_html_stream_processor_with_document_state(
     let config = config
         .with_ad_state(params.ad_slots_script, params.ad_bids_state)
         .with_gpt_diagnostics(gpt_diagnostics)
+        .with_trace_bootstrap(match assembly_mode {
+            AssemblyMode::Inline => params.trace_bootstrap,
+            AssemblyMode::Esi => None,
+        })
+        // A shared template receives the decision through its per-reader seam instead.
+        .with_gpc_honored(match assembly_mode {
+            AssemblyMode::Inline => params.gpc_honored,
+            AssemblyMode::Esi => false,
+        })
         .with_body_close(body_close)
         .with_csp_nonce_observer(csp_nonce_observed)
         .with_datadome_client_tag_suppression(params.suppress_datadome_client_side_tag);
@@ -1567,14 +1501,16 @@ fn create_html_stream_processor_with_document_state(
     Ok(processor)
 }
 
-/// Result of publisher request handling, indicating whether the response body
-/// should be streamed or has already been buffered.
+/// Result of publisher request handling: how the finalizer delivers the response.
 pub enum PublisherResponse {
-    /// Response returned unmodified, ready to send via `send_to_client()`.
+    /// Response returned without rewriting, with its body attached.
     ///
-    /// On streaming adapters the unmodified body may still be a live
-    /// [`EdgeBody::Stream`] (the origin fetch requested streaming before the
-    /// response was classified); it passes through to the client untouched.
+    /// Carries non-processable content, unsupported encodings, `204/205`, and
+    /// range-associated HTML as the origin sent them, and Trusted Server's own
+    /// unprocessed answers such as the 502 for an unexpected origin `304`. The
+    /// streaming finalizer passes the origin stream through, and the buffered
+    /// finalizer collects it under the adapter's input cap. Both drop the body
+    /// of a bodiless response.
     Buffered(Response<EdgeBody>),
     /// Response headers are ready for a streaming response. Covers processable
     /// content on any status (2xx or non-2xx — e.g., branded 404/500 HTML and
@@ -1593,7 +1529,7 @@ pub enum PublisherResponse {
         response: Response<EdgeBody>,
         /// Origin body to be piped through the streaming pipeline.
         body: EdgeBody,
-        /// Parameters for [`process_response_streaming`].
+        /// Parameters for the processing pipeline.
         params: Box<OwnedProcessResponseParams>,
     },
     /// A shared template read from template cache, to be assembled on the way out.
@@ -1617,20 +1553,6 @@ pub enum PublisherResponse {
         /// Auction and injection state, same as [`Self::Stream`].
         params: Box<OwnedProcessResponseParams>,
     },
-    /// Non-processable 2xx response (images, fonts, video). The adapter must
-    /// reattach the body via setting the body before returning.
-    /// `finalize_response()` and `send_to_client()` are applied at the outer
-    /// response-dispatch level, not in this arm.
-    ///
-    /// `Content-Length` is preserved — the body is unmodified. Streaming
-    /// adapters reattach the origin body directly so non-processable 2xx bodies
-    /// can pass through without materializing in WASM memory.
-    PassThrough {
-        /// Response with all headers set but body not yet written.
-        response: Response<EdgeBody>,
-        /// Origin body to stream directly to the client.
-        body: EdgeBody,
-    },
 }
 
 /// Routing decision for a proxied response.
@@ -1641,7 +1563,8 @@ pub enum PublisherResponse {
 /// exercise the classifier directly so the gate formula lives in one place.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ResponseRoute {
-    /// `2xx` non-processable content (images, fonts, video), not `204/205`.
+    /// `2xx` non-processable content (images, fonts, video), not `204/205`,
+    /// returned unmodified via [`PublisherResponse::Buffered`].
     PassThrough,
     /// Processable content with supported encoding.
     Stream,
@@ -1718,8 +1641,8 @@ fn apply_publisher_asset_cache_policy(
     Ok(())
 }
 
-/// Owned version of [`ProcessResponseParams`] for returning from
-/// [`handle_publisher_request`] without lifetime issues.
+/// Processing parameters returned from [`handle_publisher_request`] with a
+/// [`PublisherResponse::Stream`] or [`PublisherResponse::AssembleTemplate`].
 pub struct OwnedProcessResponseParams {
     /// Where to store the transformed template, or [`None`] to store nothing.
     ///
@@ -1745,6 +1668,8 @@ pub struct OwnedProcessResponseParams {
     pub(crate) response_status: StatusCode,
     /// Whether status or headers identify a range-associated representation.
     pub(crate) range_associated: bool,
+    /// The adapter's cap on origin input, from [`PublisherOriginOptions::input_cap`].
+    pub(crate) input_cap: Option<u64>,
     pub(crate) ad_slots_script: Option<String>,
     pub(crate) ad_bids_state: AdBidsState,
     /// Observation context for the in-flight auction.
@@ -1762,6 +1687,13 @@ pub struct OwnedProcessResponseParams {
     /// Request-scoped conditional diagnostics delivery decision.
     pub(crate) gpt_diagnostics:
         Option<crate::integrations::gpt_diagnostics::GptDiagnosticsRequestDecision>,
+    /// Request-only trace bootstrap, excluded from shared templates and ESI.
+    pub(crate) trace_bootstrap: Option<String>,
+    /// Whether this reader's `Sec-GPC: 1` was honored as a sale/sharing opt-out.
+    ///
+    /// Delivered at the head of an inline document and through the per-reader seam of a
+    /// shared template, never inside the stored template.
+    pub(crate) gpc_honored: bool,
     /// Set by the transform when the document carries a response-bound CSP nonce.
     ///
     /// `None` wherever no transform runs. Recorded by the HTML parser rather than
@@ -1771,6 +1703,17 @@ pub struct OwnedProcessResponseParams {
 }
 
 impl OwnedProcessResponseParams {
+    /// Cumulative cap on the raw and decoded origin bytes the rewrite reads.
+    ///
+    /// It is the adapter's input cap where the adapter collects the response
+    /// before egress, and `max_buffered_body_bytes` otherwise.
+    fn max_input_bytes(&self, settings: &Settings) -> usize {
+        self.input_cap
+            .map_or(settings.publisher.max_buffered_body_bytes, |cap| {
+                usize::try_from(cap).unwrap_or(usize::MAX)
+            })
+    }
+
     fn is_range_associated(&self) -> bool {
         self.range_associated || self.response_status == StatusCode::PARTIAL_CONTENT
     }
@@ -1793,11 +1736,15 @@ enum TemplateStoreOutcome {
 /// Buffers a [`PublisherResponse`] into a single [`Response`], collecting the
 /// dispatched server-side auction before buffering.
 ///
-/// Handles all three variants: returns [`PublisherResponse::Buffered`] unchanged,
-/// pipes [`PublisherResponse::Stream`] through the streaming pipeline into
-/// memory, and reattaches [`PublisherResponse::PassThrough`] bodies directly.
+/// Handles every variant: pipes [`PublisherResponse::Stream`] through the
+/// streaming pipeline into memory and keeps the raw
+/// [`PublisherResponse::Buffered`] body. With an `input_cap`, raw bodies are
+/// collected under it, and the processed pipeline decodes at most `input_cap`
+/// origin bytes, so every classification is bounded and fails before egress.
+/// Without one, which is Fastly's template-cache miss, raw bodies keep
+/// streaming.
 ///
-/// The buffered size is capped by `settings.publisher.max_buffered_body_bytes`
+/// The processed output is capped by `settings.publisher.max_buffered_body_bytes`
 /// (16 MiB by default), so processable origin responses cannot grow the buffer
 /// without bound and exhaust the Wasm heap.
 ///
@@ -1805,8 +1752,8 @@ enum TemplateStoreOutcome {
 /// statuses (204, 304) carry no body but may advertise the `GET` representation's
 /// length, so they skip the buffer and length rewrite.
 ///
-/// Buffered adapters (Axum, Cloudflare, Spin, and non-streaming fallbacks) call
-/// this: it drives
+/// Axum, Cloudflare, and Spin call this for every publisher response, and
+/// Fastly calls it on a template-cache miss. It drives
 /// [`stream_publisher_body_async`], which awaits
 /// [`AuctionOrchestrator::collect_dispatched_auction`], writes the winning bids
 /// into `ad_bids_state`, and injects them before `</body>`.
@@ -1814,7 +1761,8 @@ enum TemplateStoreOutcome {
 /// # Errors
 ///
 /// Returns an error if the streaming pipeline fails to process the response
-/// body, if the processed body exceeds the configured buffer cap, or if async
+/// body, if the processed body exceeds the configured buffer cap, if a raw
+/// body is over `input_cap` or its source fails, or if async
 /// HTML completion lacks operator permission or has inconsistent factory/session
 /// capabilities.
 ///
@@ -1829,6 +1777,7 @@ pub async fn buffer_publisher_response_async(
     integration_registry: &IntegrationRegistry,
     orchestrator: &AuctionOrchestrator,
     services: &RuntimeServices,
+    input_cap: Option<u64>,
 ) -> Result<Response<EdgeBody>, Report<crate::error::TrustedServerError>> {
     if let Err(error) = integration_registry.ensure_async_html_finish_allowed(settings) {
         if let PublisherResponse::Stream { params, .. } = &mut publisher_response {
@@ -1838,12 +1787,14 @@ pub async fn buffer_publisher_response_async(
     }
     match publisher_response {
         PublisherResponse::Buffered(mut response) => {
-            // A buffered-unmodified response can carry an origin body (a stream
-            // on streaming-capable adapters). A bodiless response (HEAD, 204,
+            // A buffered-unmodified response can carry an origin body, which
+            // arrives as a stream. A bodiless response (HEAD, 204,
             // 205, 304) must stay bodiless, so drop the body and correct its
-            // framing (204/205 Content-Length; HEAD/304 preserved), matching
+            // framing (205 `Content-Length: 0`; HEAD/304 preserved), matching
             // the streaming finalizer.
-            if !response_carries_body(method, response.status()) {
+            if response_carries_body(method, response.status()) {
+                collect_raw_body(&mut response, input_cap).await?;
+            } else {
                 make_response_bodiless(&mut response);
             }
             Ok(response)
@@ -1883,6 +1834,7 @@ pub async fn buffer_publisher_response_async(
             {
                 abandon_response_auction(&mut params, services, "partial_response").await;
                 *response.body_mut() = body;
+                collect_raw_body(&mut response, input_cap).await?;
                 return Ok(response);
             }
             if is_html_content_type(&params.content_type)
@@ -1905,9 +1857,8 @@ pub async fn buffer_publisher_response_async(
             // `process_response_streaming_async`; inline transforms retain the origin
             // coding. This avoids recompressing and immediately decoding a full document.
             let bytes = output.into_inner();
-            // The origin readthrough cache holds raw origin bytes; the template cache
-            // stores processed reader-neutral HTML. Caching the final per-user
-            // assembled response is forbidden.
+            // The template cache stores processed reader-neutral HTML. Caching the
+            // final per-user assembled response is forbidden.
             // Store first, assemble second — never the reverse. The stored bytes are
             // shared between visitors; the assembled ones carry this visitor's bids.
             // Swapping these two lines would leak an assembled response into the cache.
@@ -2062,11 +2013,35 @@ pub async fn buffer_publisher_response_async(
             *response.body_mut() = EdgeBody::from(assembled);
             Ok(response)
         }
-        PublisherResponse::PassThrough { mut response, body } => {
-            *response.body_mut() = body;
-            Ok(response)
-        }
     }
+}
+
+/// Collects a raw origin body under the adapter's input cap, so it fails before egress.
+///
+/// Without a cap the body is left as it is.
+///
+/// # Errors
+///
+/// Returns the publisher's 502 when the body is over `input_cap` or its source fails.
+async fn collect_raw_body(
+    response: &mut Response<EdgeBody>,
+    input_cap: Option<u64>,
+) -> Result<(), Report<TrustedServerError>> {
+    let Some(cap) = input_cap else {
+        return Ok(());
+    };
+    let body = std::mem::replace(response.body_mut(), EdgeBody::empty());
+    let bytes = body
+        .into_bytes_bounded(usize::try_from(cap).unwrap_or(usize::MAX))
+        .await
+        .map_err(|error| {
+            Report::new(TrustedServerError::Proxy {
+                message: "publisher origin body could not be collected under its cap".to_owned(),
+            })
+            .attach_opaque(error)
+        })?;
+    *response.body_mut() = EdgeBody::from(bytes);
+    Ok(())
 }
 
 /// Splices this visitor's slots and bids into the seam, if the mode assembles.
@@ -2187,12 +2162,20 @@ fn response_carries_a_seam_marker(was_authorized: bool, settings: &Settings) -> 
 /// Shared by the miss path and by **both** hit finalizers. They previously each spelled
 /// the decision out, and the two hit paths spelled it `unwrap_or("[]")` — so the gate
 /// held on a cache miss and was ignored on every cache hit.
+///
+/// The GPC-honored script is independent of the ad stack: a reader whose opt-out was
+/// honored may well be one the ad stack skipped, and a shared template never carries
+/// the value itself.
 fn seam_script_for(params: &OwnedProcessResponseParams) -> String {
-    params
+    let mut seam = params
         .seam_ad_slots
         .as_deref()
         .map(|slots| params.ad_bids_state.build_seam_script(slots))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if params.gpc_honored {
+        seam.push_str(crate::html_processor::GPC_HONORED_SCRIPT);
+    }
+    seam
 }
 
 /// Builds the injection state a cached template needs on the way out.
@@ -2210,6 +2193,7 @@ fn build_template_assembly_params(
     OwnedProcessResponseParams {
         response_status: StatusCode::OK,
         range_associated: false,
+        input_cap: None,
         csp_nonce_observed: None,
         // Already stored; storing again on a hit would be pointless work.
         template_cache_key: None,
@@ -2229,6 +2213,8 @@ fn build_template_assembly_params(
         dispatched_auction: None,
         price_granularity,
         gpt_diagnostics: None,
+        trace_bootstrap: None,
+        gpc_honored: false,
         suppress_datadome_client_side_tag: false,
     }
 }
@@ -2454,8 +2440,8 @@ async fn store_template_if_authorized(
 /// bodies where possible.
 ///
 /// Buffered adapters should keep using [`buffer_publisher_response_async`].
-/// Fastly uses this helper before the entry point commits headers, allowing the
-/// response body to be pulled lazily by `stream_to_client()`.
+/// Fastly uses this helper before `EdgeZero`'s delivery commits headers,
+/// allowing the response body to be pulled lazily as it streams to the client.
 ///
 /// # Errors
 ///
@@ -2509,6 +2495,7 @@ pub async fn publisher_response_into_streaming_response(
             integration_registry,
             &orchestrator,
             &services,
+            None,
         ))
         .await;
     }
@@ -2517,10 +2504,9 @@ pub async fn publisher_response_into_streaming_response(
         PublisherResponse::Buffered(mut response) => {
             // Fastly requests the origin body as a stream before the response is
             // classified, so a buffered-unmodified response can still hold an
-            // `EdgeBody::Stream`. A bodiless response (HEAD, 204, 205, 304) must
-            // stay bodiless — `send_edgezero_response` streams any
-            // `EdgeBody::Stream` to the client — so drop the body and correct
-            // its framing (204/205 Content-Length; HEAD/304 preserved).
+            // `EdgeBody::Stream`. Delivery streams any `EdgeBody::Stream` to the
+            // client, so a bodiless response (HEAD, 204, 205, 304) drops its body
+            // and corrects its framing (205 `Content-Length: 0`; HEAD/304 preserved).
             if !response_carries_body(method, response.status()) {
                 make_response_bodiless(&mut response);
             }
@@ -2557,7 +2543,7 @@ pub async fn publisher_response_into_streaming_response(
             // eagerly instead measured ~100x worse TTFB than doing nothing.
             let stream = async_stream::try_stream! {
                 let (head, tail) = split_template_at_seam(&template)
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    .map_err(|e| EdgeError::internal(std::io::Error::other(e.to_string())))?;
                 let mut encoder = BodyStreamEncoder::new(compression);
                 let encoded_head = encoder
                     .encode_chunk(head.to_vec())
@@ -2608,13 +2594,7 @@ pub async fn publisher_response_into_streaming_response(
                     yield bytes::Bytes::from(trailer);
                 }
             };
-            *response.body_mut() = EdgeBody::from_stream::<_, std::io::Error>(stream);
-            Ok(response)
-        }
-        PublisherResponse::PassThrough { mut response, body } => {
-            if response_carries_body(method, response.status()) {
-                *response.body_mut() = body;
-            }
+            *response.body_mut() = EdgeBody::from_stream(stream);
             Ok(response)
         }
         PublisherResponse::Stream {
@@ -2701,7 +2681,7 @@ pub async fn publisher_response_into_streaming_response(
                         }
                     }
                 };
-                *response.body_mut() = EdgeBody::from_stream::<_, std::io::Error>(stream);
+                *response.body_mut() = EdgeBody::from_stream(stream);
                 return Ok(response);
             }
 
@@ -2734,12 +2714,13 @@ pub async fn publisher_response_into_streaming_response(
                 };
                 (DispatchedAuctionGuard::new(dispatched), telemetry)
             });
+            let max_body_bytes = params.max_input_bytes(&settings);
             let stream = async_stream::try_stream! {
                 let compression = Compression::from_content_encoding(&params.content_encoding);
-                let max_body_bytes = settings.publisher.max_buffered_body_bytes;
                 let mut decoder = BodyStreamDecoder::new(compression, max_body_bytes);
                 let mut encoder = BodyStreamEncoder::new(compression);
-                let mut source = BodyChunkSource::new(body, STREAM_CHUNK_SIZE)
+                let mut source = BodyChunkSource::new(body)
+                    .map_err(publisher_stream_error)?
                     .with_max_bytes(max_body_bytes);
 
                 // HTML rides the parser-confirmed seam so bids land before `</body>`;
@@ -2875,7 +2856,7 @@ pub async fn publisher_response_into_streaming_response(
                     }
                 }
             };
-            *response.body_mut() = EdgeBody::from_stream::<_, std::io::Error>(stream);
+            *response.body_mut() = EdgeBody::from_stream(stream);
             Ok(response)
         }
     }
@@ -2899,10 +2880,15 @@ fn is_html_document_request(req: &Request<EdgeBody>) -> bool {
 
 /// Removes request headers that can produce a bodyless or partial origin response.
 fn strip_conditional_and_range_headers(req: &mut Request<EdgeBody>) {
-    req.headers_mut().remove(header::IF_NONE_MATCH);
-    req.headers_mut().remove(header::IF_MODIFIED_SINCE);
+    strip_cache_validators(req);
     req.headers_mut().remove(header::RANGE);
     req.headers_mut().remove(header::IF_RANGE);
+}
+
+/// Removes the request validators that can produce a bodyless `304` origin response.
+fn strip_cache_validators(req: &mut Request<EdgeBody>) {
+    req.headers_mut().remove(header::IF_NONE_MATCH);
+    req.headers_mut().remove(header::IF_MODIFIED_SINCE);
 }
 
 /// Returns `true` when a buffered publisher response should carry a body and a
@@ -2942,43 +2928,22 @@ fn apply_datadome_client_tag_cache_privacy(
 
 /// Drop a bodiless response's body and correct its framing headers.
 ///
-/// The response keeps no body, and its `Content-Length` is corrected where the
-/// origin's value would be invalid for the now-empty message:
-/// - **204 No Content**: RFC 9110 §8.6 forbids `Content-Length`; remove it.
-/// - **205 Reset Content**: the reset response carries nothing, so a nonzero
-///   origin length is wrong (RFC 9110 §15.4.6); normalize it to `0`.
-/// - **HEAD and 304 Not Modified**: `Content-Length` legitimately advertises
-///   the `GET` representation length, so it is preserved untouched.
+/// The response keeps no body and never keeps `Trailer`: response egress
+/// refuses to send a response that declares one. A 205 Reset Content carries
+/// nothing, so a nonzero origin length is wrong (RFC 9110 §15.4.6) and egress
+/// would refuse it; its `Content-Length` is normalized to `0`. `HEAD` and 304
+/// Not Modified keep theirs: it advertises the `GET` representation length.
 ///
-/// The normalized 204/205 responses also drop chunked-framing metadata the
-/// adapters would otherwise copy verbatim: RFC 9112 §6.1 forbids
-/// `Transfer-Encoding` on a 204, and keeping it on a 205 alongside the
-/// `Content-Length: 0` inserted above would advertise two conflicting framings.
-/// `Trailer` describes fields that only a chunked body can carry, so it goes
-/// with it. `HEAD` and 304 keep both for the same reason they keep
-/// `Content-Length`: the fields describe the `GET` representation, not this
-/// message.
+/// `EdgeZero` already strips `Transfer-Encoding` from every upstream head and
+/// `Content-Length` from a 204, so neither needs correcting here.
 fn make_response_bodiless(response: &mut Response<EdgeBody>) {
     *response.body_mut() = EdgeBody::empty();
-    match response.status() {
-        StatusCode::NO_CONTENT => {
-            response.headers_mut().remove(header::CONTENT_LENGTH);
-            remove_chunked_framing_headers(response.headers_mut());
-        }
-        StatusCode::RESET_CONTENT => {
-            response
-                .headers_mut()
-                .insert(header::CONTENT_LENGTH, HeaderValue::from(0_u64));
-            remove_chunked_framing_headers(response.headers_mut());
-        }
-        _ => {}
+    response.headers_mut().remove(header::TRAILER);
+    if response.status() == StatusCode::RESET_CONTENT {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(0_u64));
     }
-}
-
-/// Remove the framing fields that only apply to a message with a chunked body.
-fn remove_chunked_framing_headers(headers: &mut header::HeaderMap) {
-    headers.remove(header::TRANSFER_ENCODING);
-    headers.remove(header::TRAILER);
 }
 
 /// A [`Write`] sink that buffers into a `Vec<u8>` but fails once the configured
@@ -3024,79 +2989,6 @@ impl Write for BoundedWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-}
-
-/// Stream the publisher response body through the processing pipeline.
-///
-/// Called by the adapter after `stream_to_client()` has committed the response
-/// headers. Runs synchronously against an already-materialised body; the async
-/// I/O happened upstream in [`handle_publisher_request`]. Writes processed
-/// chunks directly to `output`.
-///
-/// This helper performs synchronous transformations only. Registered HTML
-/// finalizers require [`stream_publisher_body_async`],
-/// [`buffer_publisher_response_async`], or
-/// [`publisher_response_into_streaming_response`]. Adapters use those async
-/// entry points when terminal integrations are enabled.
-///
-/// Callers with a pending auction must use an async entry point so it can be
-/// collected or abandoned. This helper borrows `params` and leaves auction
-/// ownership with the caller, including when range-associated HTML bypasses
-/// processing.
-///
-/// # Errors
-///
-/// Returns an error if processing fails mid-stream. Since headers are already
-/// committed, the caller should log the error and drop the `StreamingBody`
-/// (client sees a truncated response).
-pub fn stream_publisher_body<W: Write>(
-    body: EdgeBody,
-    output: &mut W,
-    params: &OwnedProcessResponseParams,
-    settings: &Settings,
-    integration_registry: &IntegrationRegistry,
-) -> Result<(), Report<TrustedServerError>> {
-    if params.is_range_associated()
-        && is_html_content_type(&params.content_type)
-        && integration_registry.has_async_html_finish()
-    {
-        let mut input = body_as_reader(body)?;
-        std::io::copy(&mut input, output).change_context(TrustedServerError::Proxy {
-            message: "Failed to copy range-associated HTML".to_string(),
-        })?;
-        return output.flush().change_context(TrustedServerError::Proxy {
-            message: "Failed to flush range-associated HTML".to_string(),
-        });
-    }
-    if is_html_content_type(&params.content_type) && integration_registry.has_async_html_finish() {
-        return Err(Report::new(TrustedServerError::Configuration {
-            message: "Registered HTML processors require an asynchronous publisher entry point"
-                .to_string(),
-        }));
-    }
-    let borrowed = ProcessResponseParams {
-        content_encoding: &params.content_encoding,
-        origin_host: &params.origin_host,
-        origin_url: &params.origin_url,
-        request_host: &params.request_host,
-        request_scheme: &params.request_scheme,
-        settings,
-        content_type: &params.content_type,
-        integration_registry,
-        ad_slots_script: params.ad_slots_script.as_deref(),
-        ad_bids_state: params.ad_bids_state.script_cell(),
-        suppress_datadome_client_side_tag: params.suppress_datadome_client_side_tag,
-        gpt_diagnostics: params.gpt_diagnostics.as_ref(),
-        shared_template_authorized: params.template_cache_key.is_some(),
-        csp_nonce_observed: params.csp_nonce_observed.as_ref(),
-    };
-    let input_compression = Compression::from_content_encoding(&params.content_encoding);
-    let output_compression = if params.template_cache_key.is_some() {
-        Compression::None
-    } else {
-        input_compression
-    };
-    process_response_streaming(body, output, &borrowed, output_compression)
 }
 
 async fn abandon_response_auction(
@@ -3210,13 +3102,14 @@ async fn stream_html_eof<W: Write>(
 /// For non-HTML content types the auction is collected before any body bytes
 /// are written (no `</body>` to inject). Opted-in HTML always uses the ordered
 /// EOF driver, including when no auction was dispatched. Other responses without
-/// `params.dispatched_auction` use the synchronous [`stream_publisher_body`] path.
+/// `params.dispatched_auction` run the no-hold chunk pipeline.
 ///
 /// # Errors
 ///
 /// Returns an error for missing async HTML operator permission or inconsistent
-/// factory/session capabilities, or if processing fails mid-stream. If headers
-/// are already committed, the caller logs the error and drops the body.
+/// factory/session capabilities, if `body` is not a stream, or if processing
+/// fails mid-stream. If headers are already committed, the caller logs the
+/// error and drops the body.
 pub async fn stream_publisher_body_async<W: Write>(
     body: EdgeBody,
     output: &mut W,
@@ -3235,7 +3128,7 @@ pub async fn stream_publisher_body_async<W: Write>(
         && integration_registry.has_async_html_finish()
     {
         abandon_response_auction(params, services, "partial_response").await;
-        let mut source = BodyChunkSource::new(body, STREAM_CHUNK_SIZE);
+        let mut source = BodyChunkSource::new(body)?;
         while let Some(bytes) = source.next_chunk().await? {
             output
                 .write_all(&bytes)
@@ -3260,19 +3153,14 @@ pub async fn stream_publisher_body_async<W: Write>(
         .await;
     }
     let Some(dispatched) = params.dispatched_auction.take() else {
-        if body.is_stream() {
-            return process_response_streaming_async(
-                body,
-                output,
-                params,
-                settings,
-                integration_registry,
-            )
-            .await;
-        }
-
-        // No auction and already-buffered body — keep the existing sync pipeline.
-        return stream_publisher_body(body, output, params, settings, integration_registry);
+        return process_response_streaming_async(
+            body,
+            output,
+            params,
+            settings,
+            integration_registry,
+        )
+        .await;
     };
     let telemetry = AuctionTelemetryCarry {
         observation: params.auction_observation.take(),
@@ -3293,17 +3181,14 @@ pub async fn stream_publisher_body_async<W: Write>(
             settings,
         )
         .await;
-        if body.is_stream() {
-            return process_response_streaming_async(
-                body,
-                output,
-                params,
-                settings,
-                integration_registry,
-            )
-            .await;
-        }
-        return stream_publisher_body(body, output, params, settings, integration_registry);
+        return process_response_streaming_async(
+            body,
+            output,
+            params,
+            settings,
+            integration_registry,
+        )
+        .await;
     }
 
     // HTML: let lol_html mark the structural body end for the auction seam.
@@ -3323,6 +3208,8 @@ pub async fn stream_publisher_body_async<W: Write>(
         ad_bids_state: Arc::clone(params.ad_bids_state.script_cell()),
         suppress_datadome_client_side_tag: params.suppress_datadome_client_side_tag,
         gpt_diagnostics: params.gpt_diagnostics.clone(),
+        trace_bootstrap: params.trace_bootstrap.clone(),
+        gpc_honored: params.gpc_honored,
         shared_template_authorized: params.template_cache_key.is_some(),
         csp_nonce_observed: params.csp_nonce_observed.clone(),
         deferred_inline_marker: inline_seam_token
@@ -3348,11 +3235,10 @@ pub async fn stream_publisher_body_async<W: Write>(
     } else {
         input_compression
     };
-    stream_html_with_auction_hold(
+    body_close_hold_loop(
         body,
         output,
         &mut processor,
-        inline_seam_token,
         input_compression,
         output_compression,
         AuctionCollectCtx {
@@ -3366,7 +3252,9 @@ pub async fn stream_publisher_body_async<W: Write>(
                 settings,
                 request_origin: request_origin(&params.request_scheme, &params.request_host),
             },
+            max_input_bytes: params.max_input_bytes(settings),
         },
+        inline_seam_token,
     )
     .await
 }
@@ -3392,6 +3280,24 @@ fn request_head_snapshot(req: &Request<EdgeBody>) -> Request<EdgeBody> {
     *snapshot.uri_mut() = req.uri().clone();
     *snapshot.version_mut() = req.version();
     *snapshot.headers_mut() = req.headers().clone();
+    if let Some(prepared) = req
+        .extensions()
+        .get::<crate::forwarder::ForwarderPreparation>()
+    {
+        snapshot.extensions_mut().insert(prepared.clone());
+    }
+    if let Some(origin) = req
+        .extensions()
+        .get::<crate::http_util::RuntimeRequestOrigin>()
+    {
+        snapshot.extensions_mut().insert(origin.clone());
+    }
+    if let Some(ingress) = req
+        .extensions()
+        .get::<edgezero_core::ingress::RequestIngress>()
+    {
+        snapshot.extensions_mut().insert(ingress.clone());
+    }
     snapshot
 }
 
@@ -3399,57 +3305,62 @@ fn request_head_snapshot(req: &Request<EdgeBody>) -> Request<EdgeBody> {
 struct EcSnapshotPreloadInput {
     is_navigation: bool,
     is_get: bool,
+    has_navigation_permit: bool,
     has_ec_id: bool,
     has_kv: bool,
-    marker_valid: bool,
     auction_needs_row: bool,
-    eid_cookie_may_need_persistence: bool,
     privacy_needs_row: bool,
+    snapshot_already_read: bool,
 }
 
 fn should_preload_ec_snapshot(input: &EcSnapshotPreloadInput) -> bool {
+    // An earlier step of this request already settled the row snapshot
+    // (identity-provider dispatch, or EC generation's authoritative miss), so
+    // a read adds nothing.
+    if input.snapshot_already_read {
+        return false;
+    }
     let eligible = input.is_navigation && input.is_get && input.has_ec_id && input.has_kv;
-    let marker_can_skip = input.marker_valid
-        && !input.auction_needs_row
-        && !input.eid_cookie_may_need_persistence
-        && !input.privacy_needs_row;
-    eligible && !marker_can_skip
+    // Without a permit (no Fetch Metadata, or a prefetch) the navigation
+    // cannot write and pull sync does not run, so only the auction's stored
+    // EIDs and a withdrawal still need the row.
+    if !input.has_navigation_permit {
+        return eligible && (input.auction_needs_row || input.privacy_needs_row);
+    }
+    eligible
 }
 
-/// Rewrites a downstream request into an outbound publisher-origin request.
+/// Writes the resolved client IP into the configured publisher-origin header.
 ///
-/// Restricts advertised encodings to those the rewrite pipeline can handle,
-/// strips the internal `fastly-ssl` scheme signal so it never leaks to the
-/// backend, and retargets the URI and `Host` header at the origin.
-fn rewrite_origin_request(
+/// Every client-supplied copy is removed first, so the origin only sees the
+/// address Trusted Server resolved. Without a resolved address the header is
+/// omitted rather than left holding a client-chosen value.
+fn set_origin_client_ip_header(
     req: &mut Request<EdgeBody>,
-    target_uri: Uri,
-    origin_host_header: &str,
-) -> Result<(), Report<TrustedServerError>> {
-    restrict_accept_encoding(req);
-    // Layering wart: `fastly-ssl` is a vendor-specific header name. Core only
-    // knows it because the Fastly adapter re-injects it from trusted TLS
-    // metadata and `detect_scheme` (see `http_util`) still reads it as a
-    // fallback scheme signal. The neutral signal (`ClientInfo::tls_protocol`)
-    // is already the primary path, so this strip — and the whole `fastly-ssl`
-    // coupling in core — should move behind a platform-neutral header in a
-    // separate change. Until then we strip it here so the edge signal never
-    // reaches publisher backends.
-    req.headers_mut().remove("fastly-ssl");
-    *req.uri_mut() = target_uri;
-    req.headers_mut().insert(
-        header::HOST,
-        HeaderValue::from_str(origin_host_header).change_context(TrustedServerError::Proxy {
-            message: "invalid publisher origin host header".to_string(),
-        })?,
-    );
-    Ok(())
+    header_name: Option<&str>,
+    client_ip: Option<IpAddr>,
+) {
+    let Some(header_name) = header_name else {
+        return;
+    };
+    // Settings validation rejects invalid names, so this only guards a blob
+    // that skipped validation.
+    let Ok(header_name) = header::HeaderName::from_bytes(header_name.as_bytes()) else {
+        log::warn!("Skips invalid publisher.origin_client_ip_header `{header_name}`");
+        return;
+    };
+    req.headers_mut().remove(&header_name);
+    if let Some(client_ip) = client_ip {
+        let value = HeaderValue::from_str(&client_ip.to_string())
+            .expect("should format an IP address as a header value");
+        req.headers_mut().insert(header_name, value);
+    }
 }
 
 /// Build a minimal [`AuctionContext`] for the collect phase.
 ///
 /// See [`AuctionContext::request`]: the orchestrator's collect path runs
-/// after `send_async` has already consumed the real client request, so this
+/// after the origin request has consumed the real client request, so this
 /// context carries a synthetic placeholder. The orchestrator itself
 /// instantiates a fresh placeholder when it actually invokes a mediator —
 /// this argument is plumbing for the (presently unused) case where the
@@ -3469,7 +3380,6 @@ fn make_collect_context<'a>(
         settings,
         request: placeholder,
         timeout_ms: 0,
-        transport_timeout_ms: 0,
         provider_responses: None,
         services,
     }
@@ -3560,6 +3470,10 @@ pub(crate) struct AdBidsState {
     bids: Arc<Mutex<serde_json::Map<String, serde_json::Value>>>,
     /// Optional per-request diagnostics emitted before either bids-script shape.
     debug_prefix: Arc<Mutex<String>>,
+    /// Optional trace carry belongs to this request, outside the ordinary bid map.
+    trace: Option<TraceAuctionCarry>,
+    /// Withheld ad-slot injection permits only trace observation at the body seam.
+    trace_only: bool,
 }
 
 #[cfg(test)]
@@ -3582,7 +3496,11 @@ impl AdBidsState {
     /// Record one auction result, rendering the script from the same map that is
     /// stored, so the two representations cannot drift.
     fn set(&self, bid_map: serde_json::Map<String, serde_json::Value>) {
-        let bids_script = build_bids_script(&bid_map);
+        let bids_script = if self.trace_only {
+            build_trace_only_script(self.trace())
+        } else {
+            build_bids_script_with_trace(&bid_map, self.trace())
+        };
         *self.script.lock().expect("should lock bid script") = Some(bids_script);
         *self.bids.lock().expect("should lock bid map") = bid_map;
     }
@@ -3595,9 +3513,26 @@ impl AdBidsState {
         self.bids.lock().expect("should lock bid map").clone()
     }
 
+    fn trace(&self) -> Option<&TraceAuctionCarry> {
+        self.trace.as_ref()
+    }
+
+    fn attach_trace(&mut self, trace: TraceAuctionCarry) {
+        self.trace = Some(trace);
+        self.set(self.bids());
+    }
+
+    fn withhold_ad_initialization(&mut self) {
+        self.trace_only = true;
+        self.set(self.bids());
+    }
+
     /// Build the shared-template seam, retaining the same debug prefix as inline.
     fn build_seam_script(&self, slots_json: &str) -> String {
-        let seam = build_seam_script(slots_json, &self.bids());
+        let seam = match self.trace() {
+            Some(trace) => build_seam_script_with_trace(slots_json, &self.bids(), Some(trace)),
+            None => build_seam_script(slots_json, &self.bids()),
+        };
         let prefix = self
             .debug_prefix
             .lock()
@@ -3664,6 +3599,9 @@ pub(crate) fn write_bids_to_state(
         auction_id,
     );
     let delivered_winner_slots = bid_map.keys().cloned().collect();
+    if let Some(trace) = ad_bids_state.trace() {
+        trace.observe_delivery(winning_bids, &delivered_winner_slots);
+    }
     ad_bids_state.set(bid_map);
     delivered_winner_slots
 }
@@ -3953,6 +3891,8 @@ struct AuctionCollectCtx<'a> {
     dispatched: DispatchedAuction,
     telemetry: AuctionTelemetryCarry,
     deps: AuctionCollectDeps<'a>,
+    /// Cumulative cap on the raw and decoded origin bytes the hold reads.
+    max_input_bytes: usize,
 }
 
 /// Borrowed dependencies of the auction collect step.
@@ -3970,132 +3910,34 @@ struct AuctionCollectDeps<'a> {
     request_origin: String,
 }
 
-/// Run the inline seam loop for HTML bodies, collecting the auction after the
-/// parser emits its request-specific structural marker.
-async fn stream_html_with_auction_hold<W: Write, P: StreamProcessor>(
-    body: EdgeBody,
-    output: &mut W,
-    processor: &mut P,
-    inline_seam_token: Option<Vec<u8>>,
-    input_compression: Compression,
-    output_compression: Compression,
-    ctx: AuctionCollectCtx<'_>,
-) -> Result<(), Report<TrustedServerError>> {
-    if body.is_stream() {
-        let max_body_bytes = ctx.deps.settings.publisher.max_buffered_body_bytes;
-        return body_close_hold_loop_stream(
-            body,
-            output,
-            processor,
-            input_compression,
-            output_compression,
-            ctx,
-            max_body_bytes,
-            inline_seam_token,
-        )
-        .await;
-    }
-
-    // Bound the gzip decode budget to the same ceiling the buffered writer
-    // enforces, matching the streaming arm above and the no-hold buffered path.
-    let max_body_bytes = ctx.deps.settings.publisher.max_buffered_body_bytes;
-    let body = body_as_reader(body)?;
-    if output_compression == Compression::None {
-        return match input_compression {
-            Compression::None => {
-                body_close_hold_loop(body, output, processor, ctx, inline_seam_token).await
-            }
-            Compression::Gzip => {
-                let decoder = GzipDecodeReader::new(body, max_body_bytes);
-                body_close_hold_loop(decoder, output, processor, ctx, inline_seam_token).await
-            }
-            Compression::Deflate => {
-                let decoder = ZlibDecoder::new(body);
-                body_close_hold_loop(decoder, output, processor, ctx, inline_seam_token).await
-            }
-            Compression::Brotli => {
-                let decoder = Decompressor::new(body, STREAM_CHUNK_SIZE);
-                body_close_hold_loop(decoder, output, processor, ctx, inline_seam_token).await
-            }
-        };
-    }
-
-    debug_assert_eq!(input_compression, output_compression);
-    match input_compression {
-        Compression::None => {
-            body_close_hold_loop(body, output, processor, ctx, inline_seam_token).await
-        }
-        Compression::Gzip => {
-            // `GzipDecodeReader` decodes concatenated gzip members (RFC 1952)
-            // and bounds decoded output, unlike `flate2::read::GzDecoder`, which
-            // silently drops every member after the first — dropping trailing
-            // markup (potentially including `</body>`) on buffered adapters.
-            let decoder = GzipDecodeReader::new(body, max_body_bytes);
-            let mut encoder = GzEncoder::new(&mut *output, flate2::Compression::default());
-            body_close_hold_loop(decoder, &mut encoder, processor, ctx, inline_seam_token).await?;
-            encoder.finish().change_context(TrustedServerError::Proxy {
-                message: "Failed to finalize gzip encoder".to_string(),
-            })?;
-            Ok(())
-        }
-        Compression::Deflate => {
-            let decoder = ZlibDecoder::new(body);
-            let mut encoder = ZlibEncoder::new(&mut *output, flate2::Compression::default());
-            body_close_hold_loop(decoder, &mut encoder, processor, ctx, inline_seam_token).await?;
-            encoder.finish().change_context(TrustedServerError::Proxy {
-                message: "Failed to finalize deflate encoder".to_string(),
-            })?;
-            Ok(())
-        }
-        Compression::Brotli => {
-            let decoder = Decompressor::new(body, STREAM_CHUNK_SIZE);
-            let params = BrotliEncoderParams {
-                quality: 4,
-                lgwin: 22,
-                ..Default::default()
-            };
-            let mut encoder =
-                CompressorWriter::with_params(&mut *output, STREAM_CHUNK_SIZE, &params);
-            body_close_hold_loop(decoder, &mut encoder, processor, ctx, inline_seam_token).await?;
-            let _ = encoder.into_inner();
-            Ok(())
-        }
-    }
-}
-
-/// Async-pull variant of [`body_close_hold_loop`] for live origin streams.
+/// Run the inline seam loop for an HTML origin stream, collecting the auction
+/// after the parser emits its request-specific structural marker.
 ///
 /// Shares [`hold_step_next_chunk`] and the finish stages with the
 /// lazy streaming body built by [`publisher_response_into_streaming_response`],
 /// so the two async hold paths cannot drift apart.
 ///
-/// No production caller reaches this today: it is only entered through
-/// [`buffer_publisher_response_async`], and the buffered adapters (Axum,
-/// Cloudflare, Spin) never produce `Body::Stream` because the publisher fetch
-/// is gated on `supports_streaming_responses()`. It is groundwork for those
-/// adapters' streaming cutover; Fastly uses the lazy stream instead.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "stream state remains explicit across the shared adapter driver"
-)]
-async fn body_close_hold_loop_stream<W: Write, P: StreamProcessor>(
+/// It is entered through [`buffer_publisher_response_async`], which Axum,
+/// Cloudflare, Spin, and Fastly's template-cache miss use: the publisher origin
+/// body is always a stream. Fastly's ordinary path uses the lazy stream instead.
+async fn body_close_hold_loop<W: Write, P: StreamProcessor>(
     body: EdgeBody,
     writer: &mut W,
     processor: &mut P,
     input_compression: Compression,
     output_compression: Compression,
     ctx: AuctionCollectCtx<'_>,
-    max_body_bytes: usize,
     inline_seam_token: Option<Vec<u8>>,
 ) -> Result<(), Report<TrustedServerError>> {
     let AuctionCollectCtx {
         dispatched,
         telemetry,
         deps: collect_refs,
+        max_input_bytes,
     } = ctx;
-    let mut decoder = BodyStreamDecoder::new(input_compression, max_body_bytes);
+    let mut decoder = BodyStreamDecoder::new(input_compression, max_input_bytes);
     let mut encoder = BodyStreamEncoder::new(output_compression);
-    let mut source = BodyChunkSource::new(body, STREAM_CHUNK_SIZE).with_max_bytes(max_body_bytes);
+    let mut source = BodyChunkSource::new(body)?.with_max_bytes(max_input_bytes);
     let mut state = AuctionHoldState::new(
         DispatchedAuctionGuard::new(dispatched),
         telemetry,
@@ -4301,236 +4143,18 @@ fn inline_bids_script(ad_bids_state: &AdBidsState) -> String {
         .unwrap_or_else(build_empty_bids_script)
 }
 
-/// Core parser-confirmed inline-seam loop for reader-backed bodies.
-async fn body_close_hold_loop<R: std::io::Read, W: Write, P: StreamProcessor>(
-    mut reader: R,
-    writer: &mut W,
-    processor: &mut P,
-    ctx: AuctionCollectCtx<'_>,
-    inline_seam_token: Option<Vec<u8>>,
-) -> Result<(), Report<TrustedServerError>> {
-    let AuctionCollectCtx {
-        dispatched,
-        mut telemetry,
-        deps,
-    } = ctx;
-    let mut buffer = vec![0u8; STREAM_CHUNK_SIZE];
-    let mut hold = inline_seam_token.map(InlineBodyCloseSeam::new);
-    let mut dispatched = Some(dispatched);
-
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => {
-                let final_out = match processor.process_chunk(&[], true).change_context(
-                    TrustedServerError::Proxy {
-                        message: "Failed to finalize processor".to_string(),
-                    },
-                ) {
-                    Ok(output) => output,
-                    Err(err) => {
-                        abandon_reader_auction(
-                            &mut dispatched,
-                            &mut telemetry,
-                            deps.services,
-                            "stream_process_error",
-                        )
-                        .await;
-                        return Err(err);
-                    }
-                };
-                let ready = match hold.as_mut() {
-                    Some(seam) => seam.push(&final_out),
-                    None => final_out,
-                };
-                if let Err(err) =
-                    writer
-                        .write_all(&ready)
-                        .change_context(TrustedServerError::Proxy {
-                            message: "Failed to write finalized output".to_string(),
-                        })
-                {
-                    abandon_reader_auction(
-                        &mut dispatched,
-                        &mut telemetry,
-                        deps.services,
-                        "stream_write_error",
-                    )
-                    .await;
-                    return Err(err);
-                }
-
-                if hold.as_ref().is_some_and(InlineBodyCloseSeam::found) {
-                    if let Err(err) = writer.flush().change_context(TrustedServerError::Proxy {
-                        message: "Failed to flush output before auction collection".to_string(),
-                    }) {
-                        abandon_reader_auction(
-                            &mut dispatched,
-                            &mut telemetry,
-                            deps.services,
-                            "stream_write_error",
-                        )
-                        .await;
-                        return Err(err);
-                    }
-                    let dispatched = dispatched
-                        .take()
-                        .expect("should have dispatched auction to collect");
-                    collect_stream_auction(dispatched, telemetry.take(), &deps).await;
-                    writer
-                        .write_all(inline_bids_script(deps.ad_bids_state).as_bytes())
-                        .change_context(TrustedServerError::Proxy {
-                            message: "Failed to write inline bids".to_string(),
-                        })?;
-                    writer
-                        .write_all(&hold.take().expect("should have inline body seam").finish())
-                        .change_context(TrustedServerError::Proxy {
-                            message: "Failed to write held body tail".to_string(),
-                        })?;
-                } else {
-                    if let Some(seam) = hold.take()
-                        && let Err(err) = writer.write_all(&seam.finish()).change_context(
-                            TrustedServerError::Proxy {
-                                message: "Failed to write terminal HTML output".to_string(),
-                            },
-                        )
-                    {
-                        abandon_reader_auction(
-                            &mut dispatched,
-                            &mut telemetry,
-                            deps.services,
-                            "stream_write_error",
-                        )
-                        .await;
-                        return Err(err);
-                    }
-                    if let Err(err) = writer.flush().change_context(TrustedServerError::Proxy {
-                        message: "Failed to flush output before auction collection".to_string(),
-                    }) {
-                        abandon_reader_auction(
-                            &mut dispatched,
-                            &mut telemetry,
-                            deps.services,
-                            "stream_write_error",
-                        )
-                        .await;
-                        return Err(err);
-                    }
-                    if let Some(pending) = dispatched.take() {
-                        collect_stream_auction(pending, telemetry.take(), &deps).await;
-                    }
-                }
-                break;
-            }
-            Ok(n) => {
-                let processed = match processor.process_chunk(&buffer[..n], false).change_context(
-                    TrustedServerError::Proxy {
-                        message: "Failed to process chunk".to_string(),
-                    },
-                ) {
-                    Ok(processed) => processed,
-                    Err(err) => {
-                        if let Some(pending) = dispatched.take() {
-                            emit_abandoned_auction(
-                                deps.services,
-                                telemetry.observation.take(),
-                                pending,
-                                "stream_process_error",
-                            )
-                            .await;
-                        }
-                        return Err(err);
-                    }
-                };
-                let ready = match hold.as_mut() {
-                    Some(seam) => seam.push(&processed),
-                    None => processed,
-                };
-                if let Err(err) =
-                    writer
-                        .write_all(&ready)
-                        .change_context(TrustedServerError::Proxy {
-                            message: "Failed to write processed chunk".to_string(),
-                        })
-                {
-                    abandon_reader_auction(
-                        &mut dispatched,
-                        &mut telemetry,
-                        deps.services,
-                        "stream_write_error",
-                    )
-                    .await;
-                    return Err(err);
-                }
-
-                if hold.as_ref().is_some_and(InlineBodyCloseSeam::found) {
-                    if let Err(err) = writer.flush().change_context(TrustedServerError::Proxy {
-                        message: "Failed to flush output before auction collection".to_string(),
-                    }) {
-                        abandon_reader_auction(
-                            &mut dispatched,
-                            &mut telemetry,
-                            deps.services,
-                            "stream_write_error",
-                        )
-                        .await;
-                        return Err(err);
-                    }
-                    let pending = dispatched
-                        .take()
-                        .expect("should have dispatched auction to collect");
-                    collect_stream_auction(pending, telemetry.take(), &deps).await;
-                    writer
-                        .write_all(inline_bids_script(deps.ad_bids_state).as_bytes())
-                        .change_context(TrustedServerError::Proxy {
-                            message: "Failed to write inline bids".to_string(),
-                        })?;
-                    writer
-                        .write_all(&hold.take().expect("should have inline body seam").finish())
-                        .change_context(TrustedServerError::Proxy {
-                            message: "Failed to write held body tail".to_string(),
-                        })?;
-                }
-            }
-            Err(e) => {
-                if let Some(dispatched) = dispatched.take() {
-                    emit_abandoned_auction(
-                        deps.services,
-                        telemetry.observation.take(),
-                        dispatched,
-                        "stream_read_error",
-                    )
-                    .await;
-                }
-                return Err(Report::new(TrustedServerError::Proxy {
-                    message: format!("Failed to read origin body: {e}"),
-                }));
-            }
-        }
-    }
-
-    writer.flush().change_context(TrustedServerError::Proxy {
-        message: "Failed to flush output".to_string(),
-    })?;
-    Ok(())
-}
-
-async fn abandon_reader_auction(
-    dispatched: &mut Option<DispatchedAuction>,
-    telemetry: &mut AuctionTelemetryCarry,
-    services: &RuntimeServices,
-    reason: &'static str,
-) {
-    if let Some(pending) = dispatched.take() {
-        emit_abandoned_auction(services, telemetry.observation.take(), pending, reason).await;
-    }
-}
-
 async fn emit_abandoned_auction(
     services: &RuntimeServices,
     observation: Option<AuctionObservationContext>,
     dispatched: DispatchedAuction,
     reason: &'static str,
 ) {
+    if let Some(trace) = dispatched.trace_carry() {
+        trace.finish(
+            crate::trace::TraceAuctionTerminalStatus::Abandoned,
+            Some(crate::trace::TraceAuctionTerminalReason::Unknown),
+        );
+    }
     let Some(observation) = observation else {
         return;
     };
@@ -4561,18 +4185,25 @@ async fn collect_non_html_auction(
     services: &RuntimeServices,
     settings: &Settings,
 ) {
-    let auction_id = telemetry
-        .auction_request
-        .as_ref()
-        .and_then(|_| diagnostics_auction_id(settings));
+    let auction_id = params
+        .ad_bids_state
+        .trace()
+        .map(|trace| trace.token().to_string())
+        .or_else(|| {
+            telemetry
+                .auction_request
+                .as_ref()
+                .and_then(|_| diagnostics_auction_id(settings))
+        });
     let placeholder = mediator_placeholder_request();
-    let result = orchestrator
-        .collect_dispatched_auction(
-            dispatched,
-            services,
-            &make_collect_context(settings, services, &placeholder),
-        )
-        .await;
+    // Auction collection nests deadline and trace futures. Keep its future off
+    // the WASI call stack.
+    let result = Box::pin(orchestrator.collect_dispatched_auction(
+        dispatched,
+        services,
+        &make_collect_context(settings, services, &placeholder),
+    ))
+    .await;
     let delivered_winner_slots = write_bids_to_state(
         &result.winning_bids,
         params.price_granularity,
@@ -4599,7 +4230,7 @@ async fn collect_non_html_auction(
     }
 }
 
-// Private orchestration helper called only from `body_close_hold_loop`.
+// Private orchestration helper for the held body tail and template assembly.
 // `dispatched` and `telemetry` are moved per collect, so they stay by value
 // while the rest of the context is borrowed.
 async fn collect_stream_auction(
@@ -4615,16 +4246,22 @@ async fn collect_stream_auction(
         settings,
         request_origin,
     } = deps;
-    let auction_id = telemetry
-        .auction_request
-        .as_ref()
-        .and_then(|_| diagnostics_auction_id(settings));
+    let auction_id = ad_bids_state
+        .trace()
+        .map(|trace| trace.token().to_string())
+        .or_else(|| {
+            telemetry
+                .auction_request
+                .as_ref()
+                .and_then(|_| diagnostics_auction_id(settings))
+        });
     log::info!("body_close_hold_loop: collecting dispatched auction before held body tail");
     let placeholder = mediator_placeholder_request();
     let collect_ctx = make_collect_context(settings, services, &placeholder);
-    let result = orchestrator
-        .collect_dispatched_auction(dispatched, services, &collect_ctx)
-        .await;
+    // Auction collection nests deadline and trace futures. Keep its future off
+    // the WASI call stack.
+    let result =
+        Box::pin(orchestrator.collect_dispatched_auction(dispatched, services, &collect_ctx)).await;
     log::info!(
         "body_close_hold_loop: collect complete - {} winning bid(s)",
         result.winning_bids.len()
@@ -4682,11 +4319,12 @@ pub struct AuctionDispatch<'a> {
 /// Request-side conditions that decide whether this request's origin response may be
 /// shared between readers.
 ///
-/// Necessary for both the origin readthrough cache and the template cache, which is why it
-/// is one type rather than two parallel expressions that must be kept in step. Keeping the
-/// template-only conditions out of it is deliberate: the assembly mode and the reader's
-/// encoding support say whether *this pipeline* can assemble a shared template, not whether
-/// the origin's bytes may be shared at all.
+/// Necessary for the template cache, and recorded as the `origin_cache_shareable`
+/// telemetry. Origin readthrough is unavailable until `EdgeZero` surrogate keys (EZ-11)
+/// restore it; the telemetry measures the reach it would have. One type keeps the two
+/// from drifting apart. Keeping the template-only conditions out of it is deliberate:
+/// the assembly mode and the reader's encoding support say whether *this pipeline* can
+/// assemble a shared template, not whether the origin's bytes may be shared at all.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SharedRequestInputs {
     /// The method admits a shared representation. Only `GET` does.
@@ -4695,8 +4333,9 @@ pub(crate) struct SharedRequestInputs {
     pub(crate) host_present: bool,
     /// The request carried an `Authorization` value that did not pass edge auth unchanged.
     pub(crate) authorization_disqualifies: bool,
-    /// Cookie policy refuses this cache's key. Readthrough additionally refuses
-    /// configured cookie dimensions that only the template key can represent.
+    /// Cookie policy refuses this cache's key. The shareability telemetry additionally
+    /// counts configured cookie dimensions, which only the template key can represent, as
+    /// not shareable.
     pub(crate) cookie_disqualifies: bool,
     /// Request cache semantics, diagnostics, or an integration require a fresh origin
     /// response for this reader specifically.
@@ -4710,53 +4349,6 @@ pub(crate) fn origin_response_is_shareable(inputs: SharedRequestInputs) -> bool 
         && !inputs.authorization_disqualifies
         && !inputs.cookie_disqualifies
         && !inputs.request_requires_origin
-}
-
-/// Apply the origin fetch's cache intent.
-///
-/// Both publisher-origin fetch paths call this rather than deciding for themselves. They
-/// are alternatives for the same fetch — one inside the EC-preload fan-out, one in the
-/// branch taken when that did not fire — so a condition written twice could drift and make
-/// readthrough eligibility depend on whether EC preload happened, which is not a property
-/// of the origin response at all.
-fn apply_origin_cache_intent(
-    request: PlatformHttpRequest,
-    readthrough_enabled: bool,
-    origin_response_is_shareable: bool,
-    should_run_ad_stack: bool,
-    request_is_document: bool,
-    reader_url: &str,
-) -> PlatformHttpRequest {
-    // With the opt-in disabled, preserve the existing policy: ad-serving requests
-    // bypass and other publisher requests use the platform default. Enabling the flag
-    // replaces that policy with request shareability, both widening eligible ad traffic
-    // and tightening non-ad *document* traffic that carries disqualifying reader state.
-    //
-    // Documents only. Subresources keep the platform default, because the readthrough
-    // gate answers a question about pages: whether the origin's HTML may be shared
-    // between readers. Judging them on it would bypass the edge cache for every
-    // cookie-bearing or conditional asset request — browsers send first-party cookies on
-    // subresources, so that is most repeat-visitor asset traffic — and would tag every
-    // cached asset with `ts-template`, turning the template rollback lever into an
-    // origin-wide asset flush.
-    let readthrough_applies = readthrough_enabled && request_is_document;
-    let bypass = if readthrough_applies {
-        !origin_response_is_shareable
-    } else {
-        should_run_ad_stack
-    };
-    if bypass {
-        request.with_cache_bypass()
-    } else if readthrough_applies {
-        // The same reader-facing key and all-scope key used by the purge endpoint.
-        // Fastly accepts multiple space-separated surrogate keys without changing TTL.
-        request.with_shared_cache(format!(
-            "{TEMPLATE_CACHE_PURGE_ALL_SURROGATE_KEY} {}",
-            reader_url_surrogate_key(reader_url),
-        ))
-    } else {
-        request
-    }
 }
 
 /// Whether this request may additionally use a shared *template*.
@@ -4781,20 +4373,222 @@ pub(crate) fn request_can_use_shared_template(
         && !reader_requires_origin
 }
 
-/// Proxies requests to the publisher's origin server.
+/// Maps a failed [`OutboundScopeOwner::attach`] onto the publisher site's error.
 ///
-/// Returns a [`PublisherResponse`] indicating how the response should be sent:
-/// - [`PublisherResponse::PassThrough`] — non-processable `2xx` content
-/// - [`PublisherResponse::Stream`] — processable content with supported
-///   encodings and no full-document buffering requirement
-/// - [`PublisherResponse::Buffered`] — unsupported encodings, non-`2xx`
-///   unprocessable content, `204/205`, or HTML that requires full-document
-///   post-processing
+/// Each adapter attaches the owner [`handle_publisher_request`] returns to the
+/// final response exactly once. The attach fails only when the response body
+/// already owns an outbound scope or the owner was closed, both of which mean
+/// the response cannot carry its auction and origin work to egress.
+pub fn publisher_owner_error(error: EdgeError) -> Report<TrustedServerError> {
+    Report::new(TrustedServerError::Proxy {
+        message: "publisher response could not own its outbound work".to_owned(),
+    })
+    .attach_opaque(error)
+}
+
+/// How [`handle_publisher_request`] fetches the publisher origin on one adapter.
+#[derive(Debug, Clone, Copy)]
+pub struct PublisherOriginOptions {
+    /// Shared-cache header family the publisher asset cache policy writes.
+    pub edge_header: EdgeCacheHeader,
+    /// Cap on the origin body the adapter reads before it commits the response.
+    ///
+    /// `Some` on adapters that collect the whole response before egress (Axum,
+    /// Cloudflare, Spin). The origin request then fails any body over the cap,
+    /// raw bodies are collected under it, and processed HTML is decoded under
+    /// it. `None` on Fastly, which streams the response.
+    pub input_cap: Option<u64>,
+    /// Whether the origin body arrives in the coding the origin sent.
+    ///
+    /// [`ResponseDecoding::Original`] keeps the origin coding, so processed HTML
+    /// is re-encoded with it and raw bodies relay their encoded bytes.
+    /// [`ResponseDecoding::Decode`] hands Trusted Server identity bytes, bounded
+    /// at `input_cap` once decoded.
+    pub response_decoding: ResponseDecoding,
+}
+
+/// Returns the [`PublisherOriginOptions::input_cap`] for an adapter whose runtime allows
+/// `platform_cap` bytes: the smaller of that and the publisher's `max_buffered_body_bytes`.
+///
+/// # Examples
+///
+/// ```
+/// use trusted_server_core::publisher::publisher_input_cap;
+/// use trusted_server_core::settings::Settings;
+///
+/// let mut settings = Settings::default();
+/// settings.publisher.max_buffered_body_bytes = 4096;
+/// assert_eq!(publisher_input_cap(&settings, 1024), 1024);
+/// assert_eq!(publisher_input_cap(&settings, u64::MAX), 4096);
+/// ```
+#[must_use]
+pub fn publisher_input_cap(settings: &Settings, platform_cap: u64) -> u64 {
+    u64::try_from(settings.publisher.max_buffered_body_bytes)
+        .unwrap_or(u64::MAX)
+        .min(platform_cap)
+}
+
+/// Whether `override_authority` names a different authority than `origin`.
+///
+/// Hosts compare case-insensitively and a default port counts as absent, so
+/// `Example.COM` and `example.com:443` both equal `https://example.com`. An
+/// override that does not parse as an authority counts as different, and the
+/// request builder then rejects it.
+fn host_override_differs(override_authority: &str, origin: &url::Url) -> bool {
+    let Ok(authority) = override_authority.parse::<http::uri::Authority>() else {
+        return true;
+    };
+    let default_port = match origin.scheme() {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    };
+    let override_port = authority.port_u16().or(default_port);
+    let host_matches = origin
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case(authority.host()));
+    !(host_matches && override_port == origin.port_or_known_default())
+}
+
+/// Builds the publisher origin request from the reader's request.
+///
+/// The request keeps the inbound body and its read deadline and uploads at most
+/// [`PUBLISHER_UPLOAD_BYTES`]. It streams the response, in its original coding
+/// with [`ResponseDecoding::Original`] or decoded with
+/// [`ResponseDecoding::Decode`], and caps the encoded response at `input_cap`.
+/// Where the adapter collects the response, Trusted Server bounds the decoded
+/// bytes at `input_cap` too.
 ///
 /// # Errors
 ///
-/// Returns a [`TrustedServerError`] if the request host is malformed, the proxy
-/// request fails, or the origin backend is unreachable.
+/// Returns [`TrustedServerError::BadRequest`] when the forward is malformed,
+/// for example a malformed `Connection` field or an origin URL with userinfo.
+fn publisher_origin_request(
+    req: Request<EdgeBody>,
+    target: Uri,
+    host_authority_override: Option<&str>,
+    cache_policy: OutboundCachePolicy,
+    origin: PublisherOriginOptions,
+) -> Result<OutboundRequest, Report<TrustedServerError>> {
+    let forward_error = |error| {
+        outbound_error(
+            error,
+            TrustedServerError::Proxy {
+                message: "publisher origin request could not be built".to_owned(),
+            },
+            OutboundRequestSource::ClientForward,
+        )
+    };
+    let mut request = streamed(
+        OutboundRequest::from_request(req, target).map_err(forward_error)?,
+        STREAMED_TIMEOUT,
+    )
+    .cache_policy(cache_policy)
+    .max_request_body_bytes(PUBLISHER_UPLOAD_BYTES)
+    .response_decoding(origin.response_decoding);
+    if let Some(cap) = origin.input_cap {
+        request = request.max_encoded_response_bytes(cap);
+    }
+    if let Some(authority) = host_authority_override {
+        request = request
+            .host_authority_override(authority)
+            .map_err(forward_error)?;
+    }
+    Ok(request)
+}
+
+/// Maps a failed publisher origin fetch onto the publisher site's error.
+fn origin_fetch_error(error: EdgeError) -> Report<TrustedServerError> {
+    outbound_error(
+        error,
+        TrustedServerError::Proxy {
+            message: "Failed to proxy request to origin".to_owned(),
+        },
+        OutboundRequestSource::ClientForward,
+    )
+}
+
+/// Path of the namespace Trusted Server owns on every publisher host.
+const TRUSTED_SERVER_NAMESPACE: &[u8] = b"/_ts";
+
+/// Returns whether `path` is [`TRUSTED_SERVER_NAMESPACE`] itself or lies
+/// beneath it, in any form a later hop may act on.
+///
+/// The forms judged are the path as sent, its bounded percent-decodings and
+/// each with dot segments resolved and repeated slashes merged, so
+/// `/%5Fts/x`, `/_ts%252Fx`, `/x/../_ts/x` and `//_ts/x` all match. Publisher
+/// paths that only look similar, such as `/_tsx`, `/_ts-foo`, and
+/// `/articles/_ts/x`, do not.
+///
+/// Adapters use it to keep an unrouted namespace path, which
+/// [`handle_publisher_request`] answers locally, out of page-load work.
+///
+/// # Examples
+///
+/// ```
+/// use trusted_server_core::publisher::reaches_trusted_server_namespace;
+///
+/// assert!(reaches_trusted_server_namespace("/_ts/unknown"));
+/// assert!(reaches_trusted_server_namespace("/%5Fts/unknown"));
+/// assert!(reaches_trusted_server_namespace("/x/../_ts/unknown"));
+/// assert!(!reaches_trusted_server_namespace("/articles/_ts/x"));
+/// ```
+#[must_use]
+pub fn reaches_trusted_server_namespace(path: &str) -> bool {
+    reaches_reserved_path(path, is_trusted_server_namespace)
+}
+
+/// Returns whether `path`, as given, is [`TRUSTED_SERVER_NAMESPACE`] itself or
+/// lies beneath it.
+fn is_trusted_server_namespace(path: &[u8]) -> bool {
+    path.strip_prefix(TRUSTED_SERVER_NAMESPACE)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+}
+
+/// Builds the local `404` for a `/_ts/` path that no route handles.
+fn unrouted_namespace_response() -> Response<EdgeBody> {
+    let body = serde_json::json!({ "error": "not found" }).to_string();
+    let mut response = Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(EdgeBody::from(body))
+        .expect("should build the unrouted namespace response");
+    enforce_terminal_private_cache_privacy(&mut response);
+    response
+}
+
+/// Proxies requests to the publisher's origin server.
+///
+/// Trusted Server owns the `/_ts/` namespace: a request for a `/_ts/` path
+/// that no route handles is answered locally on every adapter and never
+/// reaches the publisher origin. Such a path, matched on its percent-decoded
+/// form, returns the local `404` without dispatching an auction, reading the
+/// template cache, or contacting the origin. Adapters check
+/// [`reaches_trusted_server_namespace`] before this call too, so such a path
+/// also skips navigation identity work: no EC is prepared and no identity
+/// provider is called.
+///
+/// Returns a [`PublisherResponse`] indicating how the response should be sent:
+/// - [`PublisherResponse::Stream`]: processable content with supported
+///   encodings and no full-document buffering requirement
+/// - [`PublisherResponse::Buffered`]: non-processable content, unsupported
+///   encodings, `204/205`, or range-associated processable content,
+///   unmodified, and the local `404` for an unrouted `/_ts/` path
+///
+/// The response travels with the [`OutboundScopeOwner`] of its outbound work:
+/// the dispatched auction batch and the origin body. The owner is created
+/// before anything is dispatched, and both the auction and the origin call
+/// are constructed inside [`OutboundScopeOwner::run`], so head finishing binds
+/// the origin body to the shared response-body scope. The adapter attaches the
+/// owner to its final response exactly once, with
+/// [`OutboundScopeOwner::attach`]. Dropping the owner cancels the work.
+///
+/// # Errors
+///
+/// Returns a [`TrustedServerError`] if the request host is malformed, the
+/// forward is malformed (400), the upload is over its cap (413), the upload
+/// misses the inbound read deadline (408), or the origin fetch fails (502).
 pub async fn handle_publisher_request(
     settings: &Settings,
     services: &RuntimeServices,
@@ -4802,8 +4596,15 @@ pub async fn handle_publisher_request(
     ec_context: &mut EcContext,
     auction: AuctionDispatch<'_>,
     mut req: Request<EdgeBody>,
-    edge_header: EdgeCacheHeader,
-) -> Result<PublisherResponse, Report<TrustedServerError>> {
+    origin: PublisherOriginOptions,
+) -> Result<(PublisherResponse, OutboundScopeOwner), Report<TrustedServerError>> {
+    let owner = OutboundScopeOwner::response_body();
+    if reaches_trusted_server_namespace(req.uri().path()) {
+        return Ok((
+            PublisherResponse::Buffered(unrouted_namespace_response()),
+            owner,
+        ));
+    }
     auction
         .integration_registry
         .ensure_async_html_finish_allowed(settings)?;
@@ -4814,6 +4615,7 @@ pub async fn handle_publisher_request(
     // idempotent call as a direct-handler safety net and for focused tests.
     let gpt_diagnostics =
         crate::integrations::gpt_diagnostics::prepare_request(settings, &mut req)?;
+    let trace_gate = req.extensions().get::<TraceCaptureGate>().copied();
 
     // Prebid.js requests are not intercepted here anymore. The HTML processor removes
     // publisher-supplied Prebid scripts; the unified TSJS bundle includes Prebid.js when enabled.
@@ -4853,6 +4655,8 @@ pub async fn handle_publisher_request(
     );
 
     let consent_context = ec_context.consent().clone();
+    // Request-scoped: exposed to this reader only, never stored in a shared template.
+    let gpc_honored = crate::consent::gpc_honored(&consent_context, &settings.consent);
     // The active EC ID drives the internal snapshot preload and finalization —
     // including consent-withdrawal tombstoning — so it must NOT be filtered by
     // consent. The auction/EID identity is the consent-filtered view: under an
@@ -4864,9 +4668,7 @@ pub async fn handle_publisher_request(
     let ec_id_owned = active_ec_id_owned.clone().filter(|_| ec_allowed);
     let ec_id = ec_id_owned.as_deref();
     let cookie_jar = handle_request_cookies(&req)?;
-    if let Some(registry) = auction.registry {
-        ec_context.validate_pull_sync_marker(settings, registry);
-    }
+    let sharedid_opted_out = sharedid_opted_out(&req);
     let geo = ec_context.geo_info().cloned();
 
     let parsed_origin = url::Url::parse(&settings.publisher.origin_url).change_context(
@@ -4875,41 +4677,40 @@ pub async fn handle_publisher_request(
         },
     )?;
     let origin_scheme = parsed_origin.scheme().to_string();
-    let origin_host_without_port = parsed_origin.host_str().ok_or_else(|| {
-        Report::new(TrustedServerError::Proxy {
+    if parsed_origin.host_str().is_none() {
+        return Err(Report::new(TrustedServerError::Proxy {
             message: "Missing host in origin_url".to_string(),
-        })
-    })?;
-    let backend_name = services
-        .backend()
-        .ensure(&PlatformBackendSpec {
-            scheme: origin_scheme.clone(),
-            host: origin_host_without_port.to_string(),
-            port: parsed_origin.port(),
-            host_header_override: settings.publisher.origin_host_header_override.clone(),
-            certificate_check: settings.proxy.certificate_check,
-            first_byte_timeout: DEFAULT_PUBLISHER_FIRST_BYTE_TIMEOUT,
-            between_bytes_timeout: DEFAULT_PUBLISHER_FIRST_BYTE_TIMEOUT,
-            discriminator: None,
-        })
-        .change_context(TrustedServerError::Proxy {
-            message: "backend registration failed".to_string(),
-        })?;
+        }));
+    }
     let origin_host = settings.publisher.origin_host();
-    let origin_host_header = settings.publisher.origin_host_header();
+    // Only an override that names another authority changes what the origin
+    // receives. An equivalent one would change nothing but Fastly's backend
+    // identity, so it sets none.
+    let host_authority_override = settings
+        .publisher
+        .origin_host_header_override
+        .as_deref()
+        .filter(|authority| host_override_differs(authority, &parsed_origin));
+    // The authority the origin receives as `Host`, so an equivalent override reads
+    // as no host change to the header rewrite and the template identity.
+    let origin_host_header =
+        host_authority_override.map_or_else(|| origin_host.clone(), str::to_owned);
     let origin_path_and_query = req
         .uri()
         .path_and_query()
         .map(http::uri::PathAndQuery::as_str)
         .unwrap_or("/");
     let request_path_and_query = origin_path_and_query.to_string();
-    let target_uri = format!("{origin_scheme}://{origin_host}{origin_path_and_query}")
+    // The target keeps any userinfo of `origin_url`, so the request builder
+    // refuses it instead of the forward silently dropping the credentials.
+    let origin_authority = &parsed_origin[url::Position::BeforeUsername..url::Position::AfterPort];
+    let target_uri = format!("{origin_scheme}://{origin_authority}{origin_path_and_query}")
         .parse::<Uri>()
         .change_context(TrustedServerError::Proxy {
             message: "invalid publisher origin uri".to_string(),
         })?;
 
-    log::debug!("Proxying request to configured publisher backend");
+    log::debug!("Proxying request to the configured publisher origin");
 
     let request_path = req.uri().path().to_string();
     let is_get = req.method() == http::Method::GET;
@@ -4974,7 +4775,7 @@ pub async fn handle_publisher_request(
         .and_then(|co| co.auction_timeout_ms)
         .unwrap_or(settings.auction.timeout_ms);
 
-    let ad_bids_state = AdBidsState::default();
+    let mut ad_bids_state = AdBidsState::default();
 
     let price_granularity = settings
         .creative_opportunities
@@ -4986,7 +4787,7 @@ pub async fn handle_publisher_request(
     // keys on it, and that gate now runs while the request is still in hand.
     let assembly_mode = configured_assembly_mode(settings);
 
-    let auction_client_request = request_head_snapshot(&req);
+    let mut auction_client_request = request_head_snapshot(&req);
 
     // Everything request-derived is computed here, in one place, because this is
     // the last point where the request is still in hand: the origin send below
@@ -5042,6 +4843,16 @@ pub async fn handle_publisher_request(
     let datadome_suppression_requires_origin = suppress_datadome_client_side_tag;
     let datadome_suppression_requires_full_body =
         suppress_datadome_client_side_tag && is_html_document_request(&req);
+    let diagnostics_requires_full_body =
+        gpt_diagnostics.requires_private_no_store() && is_html_document_request(&req);
+    // An honored reader's document carries the decision only when the transform runs.
+    // A 304 would reuse a copy the browser stored before the signal was honored, and
+    // the copies it stores afterwards are `no-store`, so the full fetch costs little.
+    // Only a `GET` revalidates a stored copy; a write keeps its preconditions. The
+    // range stays too: a 206 is never rewritten, so dropping it would only turn a
+    // partial download, such as a PDF opened in a tab, into a full one.
+    let gpc_honored_requires_full_body =
+        gpc_honored && req.method() == Method::GET && is_html_document_request(&req);
     // The reader's own request semantics, read before any stripping. A reader who asked
     // for a range or a conditional response must not be handed a full document
     // synthesized from a template shared with other readers, whatever the origin is then
@@ -5058,6 +4869,7 @@ pub async fn handle_publisher_request(
 
     if should_run_ad_stack
         || datadome_suppression_requires_full_body
+        || diagnostics_requires_full_body
         || (async_html_finish_present
             && req.method() == Method::GET
             && is_html_document_request(&req))
@@ -5066,14 +4878,17 @@ pub async fn handle_publisher_request(
         // receive a cached 304 or partial 206. Non-document subresources contain
         // no executable injected tag, so retain their validators and ranges.
         strip_conditional_and_range_headers(&mut req);
+    } else if gpc_honored_requires_full_body {
+        strip_cache_validators(&mut req);
     }
 
     // Computed *after* the strip above, deliberately. These conditions ask whether the
     // origin's response can be shared, and the origin only ever sees the request as it
     // stands here. Judging the pre-strip headers marked a repeat visitor's `If-None-Match`
     // navigation unshareable even though the origin was about to be asked an
-    // unconditional question and return a full document — losing readthrough for exactly
-    // the repeat-visit population this work targets, with nothing gained.
+    // unconditional question and return a full document, undercounting shareable
+    // reach for exactly the repeat-visit population this work targets, with nothing
+    // gained.
     //
     // The strip removes four headers; this predicate tests six plus `Cache-Control`
     // request directives, so `If-Match`, `If-Unmodified-Since` and a `no-store` reader
@@ -5083,8 +4898,7 @@ pub async fn handle_publisher_request(
         || datadome_suppression_requires_origin;
 
     let method_is_cacheable = req.method() == Method::GET;
-    // Read while the request is still in hand: the readthrough policy below applies to
-    // documents only, and the origin send consumes these headers.
+    // Read while the request is still in hand: the origin request consumes these headers.
     let request_is_document = is_html_document_request(&req);
     let shared_request_inputs = SharedRequestInputs {
         method_is_cacheable,
@@ -5093,21 +4907,13 @@ pub async fn handle_publisher_request(
         cookie_disqualifies,
         request_requires_origin,
     };
-    // Cookie variants belong to the template key only. The platform readthrough key
-    // cannot distinguish them, including an absent configured cookie, so these
-    // deployments must fetch origin bytes while retaining per-variant templates.
+    // Cookie variants belong to the template key only. A platform cache key cannot
+    // distinguish them, including an absent configured cookie, so telemetry counts
+    // those responses as not shareable between readers.
     let origin_response_is_shareable = origin_response_is_shareable(SharedRequestInputs {
         cookie_disqualifies: cookie_disqualifies || !key_cookie_names.is_empty(),
         ..shared_request_inputs
     });
-    // Readthrough is off unless an operator turns it on. Unlike the cookie flag, which
-    // only ever applies to cookie-bearing requests, this gate would otherwise admit every
-    // cookieless request the moment this code deploys — and cookieless first-time visitors
-    // are exactly the readers an origin issues a session cookie to.
-    let origin_readthrough_enabled = settings
-        .creative_opportunities
-        .as_ref()
-        .is_some_and(CreativeOpportunitiesConfig::origin_readthrough_enabled);
     let request_can_use_shared_template = !async_html_finish_present
         && request_can_use_shared_template(
             shared_request_inputs,
@@ -5123,12 +4929,38 @@ pub async fn handle_publisher_request(
     if matches!(assembly_mode, AssemblyMode::Esi) && !reader_supports_assembly {
         log::debug!("template_cache bypass: reader accepts no representation TS can assemble");
     }
-    // Strip the internal `fastly-ssl` scheme signal before forwarding to the
-    // origin. On the EdgeZero path the entry point re-injects this header from
-    // trusted Fastly TLS metadata so in-process scheme detection works; the
-    // legacy path never sets it. Either way it is an internal edge signal that
-    // must not leak to publisher backends.
+    // Keep the Fastly scheme signal and any client-supplied TLS metadata
+    // out of the publisher request, regardless of which adapter received it.
     req.headers_mut().remove("fastly-ssl");
+    let tls_headers: Vec<_> = req
+        .headers()
+        .keys()
+        .filter(|name| name.as_str().starts_with("x-ts-tls-"))
+        .cloned()
+        .collect();
+    for name in tls_headers {
+        req.headers_mut().remove(name);
+    }
+    // `ts-eids` was already read from `cookie_jar` above. Unless the operator
+    // opts in, it stays out of the origin request so it cannot push the
+    // origin's `Cookie` header past its size limit (#1726).
+    if !settings.ec.forward_eids_cookie_to_origin {
+        strip_cookie_by_name(req.headers_mut(), COOKIE_TS_EIDS);
+    }
+    // The EID mirror is for page scripts only, and Trusted Server read it when
+    // it built the EC context, so it never reaches the origin, where it would
+    // add up to its full size to the origin's `Cookie` header.
+    strip_cookie_by_name(req.headers_mut(), COOKIE_TS_EIDS_MIRROR);
+    // Write the configured client-IP header before the template cache key reads
+    // `req.headers()` below. A key built from the client's copy, or from its absence,
+    // would let readers with different resolved addresses share a template whose
+    // origin response varies on this header. This stays after `request_head_snapshot`,
+    // so the auction request never carries it.
+    set_origin_client_ip_header(
+        &mut req,
+        settings.publisher.origin_client_ip_header.as_deref(),
+        services.client_info().client_ip,
+    );
     // The template cache key is built here, before the request is consumed, because every field
     // is request-derived and this is the last point where the request is in hand.
     //
@@ -5153,22 +4985,14 @@ pub async fn handle_publisher_request(
     if reader_requires_origin && matches!(assembly_mode, AssemblyMode::Esi) {
         log::debug!("template_cache bypass: request cache semantics or diagnostics require origin");
     }
-    // Capture the reader URL before origin rewriting, including its query. Inline
-    // assembly has no template key, but readthrough still needs both purge scopes.
-    let readthrough_reader_url =
-        if origin_readthrough_enabled && origin_response_is_shareable && request_is_document {
-            format!("{request_scheme}://{request_host}{request_path_and_query}")
-        } else {
-            String::new()
-        };
     let template_cache_key =
         request_can_use_shared_template.then(|| crate::platform::TemplateCacheKey {
             url: target_uri.to_string(),
             request_host: request_host.to_string(),
             request_scheme: request_scheme.to_string(),
-            // Captured before `rewrite_origin_request` below replaces the URI with the
-            // origin target. Path *and* query: a different query is a different page, and
-            // a purge caller types the whole address.
+            // The reader's own path, not the origin target. Path *and* query: a
+            // different query is a different page, and a purge caller types the
+            // whole address.
             request_path: request_path_and_query.clone(),
             origin_identity: format!("{}\0{}", settings.publisher.origin_url, origin_host_header),
             assembly_mode,
@@ -5184,90 +5008,125 @@ pub async fn handle_publisher_request(
         });
     let mut template_cache_response_state = matches!(assembly_mode, AssemblyMode::Esi)
         .then_some(TemplateCacheResponseState::BypassRequest);
-    rewrite_origin_request(&mut req, target_uri, &origin_host_header)?;
 
     let request_method = req.method().clone();
-    let mut origin_request = Some(req);
-    let eid_cookie_may_need_persistence = cookie_jar
-        .as_ref()
-        .is_some_and(|jar| jar.get(COOKIE_TS_EIDS).is_some() || jar.get(COOKIE_SHAREDID).is_some());
-    // This decision also gates the concurrent origin send below. A marker skip
-    // cannot currently delay the origin behind an auction because marker
-    // validation requires a non-empty registry, and every such auction sets
-    // `auction_needs_row` and retains the preload.
+    // Ad-serving documents bypass the platform cache. Every other publisher
+    // request keeps the platform default.
+    let origin_cache_policy = if should_run_ad_stack {
+        OutboundCachePolicy::Bypass
+    } else {
+        OutboundCachePolicy::PlatformDefault
+    };
+    let mut origin_request = Some(publisher_origin_request(
+        req,
+        target_uri,
+        host_authority_override,
+        origin_cache_policy,
+        origin,
+    )?);
+    let origin_client = services.outbound_client();
     let should_preload_ec = should_preload_ec_snapshot(&EcSnapshotPreloadInput {
         is_navigation,
         is_get,
+        has_navigation_permit: ec_context.has_navigation_permit(),
         has_ec_id: active_ec_id.is_some(),
         has_kv: kv.is_some(),
-        marker_valid: ec_context.pull_sync_marker().is_valid(),
-        auction_needs_row: should_run_auction
-            && auction
-                .registry
-                .is_some_and(|registry| !registry.is_empty()),
-        eid_cookie_may_need_persistence,
+        // The row decides whether the EC goes to bidders as `user.id`, and
+        // supplies the auction's stored EIDs.
+        auction_needs_row: should_run_auction,
         privacy_needs_row: crate::ec::consent::ec_consent_withdrawn(&consent_context),
+        // A freshly generated EC already holds an authoritative `Missing`
+        // snapshot: its row is only created by this navigation's write.
+        snapshot_already_read: !matches!(
+            ec_context.kv_snapshot(),
+            crate::ec::EcKvSnapshot::NotRead
+        ),
     });
     let mut pending_origin = None;
-    // A shared-template hit skips the origin entirely, and an in-flight request
-    // cannot be recalled — so when this request is eligible for one, the origin
+    // The overlap hides the EC snapshot read behind the origin fetch. A
+    // shared-template hit skips the origin entirely, and an in-flight request
+    // cannot be recalled, so when this request is eligible for one, the origin
     // waits for the lookup below. Starting it here would make every hit pay for
-    // a fetch whose response is discarded. Requests with no template cache key —
-    // every request in the default `Inline` assembly mode — keep the overlap.
-    if should_preload_ec
-        && template_cache_key.is_none()
-        && services.http_client().supports_concurrent_fanout()
-        && services
-            .http_client()
-            .supports_pending_streaming_responses()
-    {
-        let origin_req = origin_request.take().ok_or_else(|| {
+    // a fetch whose response is discarded. Requests with no template cache key,
+    // every request in the default `Inline` assembly mode included, keep the
+    // overlap.
+    if should_preload_ec && template_cache_key.is_none() {
+        let request = origin_request.take().ok_or_else(|| {
             Report::new(TrustedServerError::Proxy {
                 message: "publisher origin request was already consumed".to_owned(),
             })
         })?;
-        let mut platform_request =
-            PlatformHttpRequest::new(origin_req, backend_name.clone()).with_stream_response();
-        // Apply the opt-in shareability policy, or preserve the existing ad-stack
-        // bypass policy when readthrough is disabled.
-        platform_request = apply_origin_cache_intent(
-            platform_request,
-            origin_readthrough_enabled,
-            origin_response_is_shareable,
-            should_run_ad_stack,
-            request_is_document,
-            &readthrough_reader_url,
-        );
-        pending_origin = Some(
-            services
-                .http_client()
-                .send_async(platform_request)
-                .await
-                .change_context(TrustedServerError::Proxy {
-                    message: "Failed to start publisher origin request".to_string(),
-                })?,
-        );
+        // `begin` captures the scope when it is called, so the call is made
+        // inside `run` and the origin body joins the response-body scope.
+        let started = owner
+            .run(async { origin_client.begin(request).await })
+            .await;
+        pending_origin = Some(started.map_err(|error| {
+            outbound_error(
+                error,
+                TrustedServerError::Proxy {
+                    message: "Failed to start publisher origin request".to_owned(),
+                },
+                OutboundRequestSource::ClientForward,
+            )
+        })?);
     }
     if should_preload_ec && let (Some(graph), Some(active_ec_id)) = (kv, active_ec_id) {
-        let refreshed = graph.load_snapshot(active_ec_id);
-        // Never downgrade an in-request Add-confirmed Present snapshot: a
-        // freshly created row can read back Missing/Failed on an
-        // eventually-consistent store, and rotating or suppressing that
-        // just-generated identity would fragment it. Adopt the refresh only
-        // when it keeps or upgrades to a Present row (the intended
-        // generation-refresh) — otherwise retain the confirmed entry.
-        let keep_present = ec_context.kv_snapshot().entry_for(active_ec_id).is_some()
-            && refreshed.entry_for(active_ec_id).is_none();
-        if !keep_present {
-            ec_context.set_kv_snapshot(refreshed);
-        }
+        // A new EC's row is created only in finalize, so no snapshot read
+        // before this point can be an in-request confirmed row to protect.
+        ec_context.set_kv_snapshot(graph.load_snapshot(active_ec_id).await);
     }
+    // Bidders get the EC only when this request read its consented row. An EC
+    // minted on this request has no row until finalize creates it, and that
+    // create can still fail or be skipped (a redirect), so it is not sent to
+    // bidders until a later request proves it was issued. The minted EC still
+    // gates the client's `ts-eids`, which consent already allows.
+    let bidder_ec = bidder_ec_id(
+        ec_id.filter(|_| !ec_context.ec_generated()),
+        kv,
+        ec_context.kv_snapshot(),
+    );
 
     // Dispatch SSP bid requests while req still has the original client headers
     // (User-Agent, x-forwarded-for, cookies, etc.).  The borrow ends when
     // dispatch_auction returns — DispatchedAuction holds no lifetime — so req
     // can be mutated and sent to origin immediately after.
     let mut auction_observation: Option<AuctionObservationContext> = None;
+
+    let mut trace_request = trace_gate
+        .filter(|gate| gate.document_eligible(&gpt_diagnostics))
+        .map(|_| {
+            build_auction_request(
+                &MatchedSlotsContext {
+                    matched_slots: &matched_slots,
+                    request_path: &request_path,
+                },
+                bidder_ec,
+                settings.ec.send_to_bidders,
+                &consent_context,
+                &request_info,
+                &settings.publisher.domain,
+                auction_client_request
+                    .headers()
+                    .get("user-agent")
+                    .and_then(|value| value.to_str().ok()),
+            )
+        });
+    let trace_auction = trace_request.as_ref().and_then(|request| {
+        TraceAuctionCarry::capture_if_enabled(
+            true,
+            TraceAuctionSource::InitialNavigationSsat,
+            &request.slots,
+        )
+    });
+    if let Some(trace) = &trace_auction {
+        auction_client_request
+            .extensions_mut()
+            .insert(trace.clone());
+    }
+    let mut trace_cancellation = trace_auction
+        .as_ref()
+        .map(TraceAuctionCarry::cancellation_guard);
 
     let mut auction_request_for_telemetry: Option<AuctionRequest> = None;
     let mut dispatched_auction = if matched_slots.is_empty() {
@@ -5299,18 +5158,22 @@ pub async fn handle_publisher_request(
                 matched_slots: &matched_slots,
                 request_path: &request_path,
             };
-            let mut auction_request = build_auction_request(
-                &slots_ctx,
-                ec_id,
-                &consent_context,
-                &request_info,
-                &settings.publisher.domain,
-                user_agent,
-            );
+            let mut auction_request = trace_request.take().unwrap_or_else(|| {
+                build_auction_request(
+                    &slots_ctx,
+                    bidder_ec,
+                    settings.ec.send_to_bidders,
+                    &consent_context,
+                    &request_info,
+                    &settings.publisher.domain,
+                    user_agent,
+                )
+            });
             apply_auction_eids_and_device(
                 &mut auction_request,
                 &AuctionEidTargeting {
                     cookie_jar: cookie_jar.as_ref(),
+                    sharedid_opted_out,
                     ec_id,
                     kv_snapshot: ec_context.kv_snapshot(),
                     partner_registry: auction.registry,
@@ -5324,13 +5187,17 @@ pub async fn handle_publisher_request(
                 settings,
                 request: &auction_client_request,
                 timeout_ms: auction_timeout_ms,
-                transport_timeout_ms: auction_timeout_ms,
                 provider_responses: None,
                 services,
             };
-            match auction
-                .orchestrator
-                .dispatch_auction(&auction_request, &auction_context)
+            // The batch the auction starts captures the ambient scope, so it runs
+            // inside the response-body owner and lives until egress ends.
+            match owner
+                .run(
+                    auction
+                        .orchestrator
+                        .dispatch_auction(&auction_request, &auction_context),
+                )
                 .await
             {
                 DispatchAuctionOutcome::Dispatched(dispatched) => {
@@ -5385,6 +5252,12 @@ pub async fn handle_publisher_request(
                 }
             }
         } else {
+            if let Some(trace) = &trace_auction {
+                trace.finish(
+                    TraceAuctionTerminalStatus::Skipped,
+                    Some(TraceAuctionTerminalReason::PolicySkipped),
+                );
+            }
             let skip_reason = if ad_templates_disabled {
                 "ad_templates_disabled"
             } else if !auction.orchestrator.is_enabled() {
@@ -5412,6 +5285,9 @@ pub async fn handle_publisher_request(
             None
         }
     };
+    if let Some(trace) = &trace_auction {
+        ad_bids_state.attach_trace(trace.clone());
+    }
     log::info!(
         "dispatch_auction: {}",
         if dispatched_auction.is_some() {
@@ -5492,14 +5368,18 @@ pub async fn handle_publisher_request(
                         ad_bids_state.clone(),
                     );
                     params.seam_ad_slots = seam_ad_slots.clone();
+                    params.gpc_honored = gpc_honored;
                     params.dispatched_auction = dispatched_auction.take();
                     params.auction_observation = auction_observation.take();
                     params.auction_request = auction_request_for_telemetry.clone();
-                    return Ok(PublisherResponse::AssembleTemplate {
-                        response,
-                        template: entry.body,
-                        params: Box::new(params),
-                    });
+                    return Ok((
+                        PublisherResponse::AssembleTemplate {
+                            response,
+                            template: entry.body,
+                            params: Box::new(params),
+                        },
+                        owner,
+                    ));
                 }
             }
             Ok(crate::platform::TemplateCacheLookup::Reserved(reservation)) => {
@@ -5525,35 +5405,23 @@ pub async fn handle_publisher_request(
         }
     }
 
-    // SSP requests are already racing through the platform HTTP client, so
-    // origin TTFB tracks origin latency rather than the auction timeout.
+    // Provider operations are already running while the origin loads. Collection
+    // retains buffered results, then waits only for the original remaining budget.
     let origin_result = if let Some(pending) = pending_origin {
-        services.http_client().wait(pending).await
+        pending.collect().await
     } else {
-        let origin_req = origin_request.take().ok_or_else(|| {
+        let request = origin_request.take().ok_or_else(|| {
             Report::new(TrustedServerError::Proxy {
                 message: "publisher origin request was already consumed".to_owned(),
             })
         })?;
-        let mut platform_request = PlatformHttpRequest::new(origin_req, backend_name);
-        if services.http_client().supports_streaming_responses() {
-            platform_request = platform_request.with_stream_response();
-        }
-        // Apply the opt-in shareability policy, or preserve the existing ad-stack
-        // bypass policy when readthrough is disabled.
-        platform_request = apply_origin_cache_intent(
-            platform_request,
-            origin_readthrough_enabled,
-            origin_response_is_shareable,
-            should_run_ad_stack,
-            request_is_document,
-            &readthrough_reader_url,
-        );
-        services.http_client().send(platform_request).await
+        // `send` captures the scope when it is called, so the call is made
+        // inside `run` and the origin body joins the response-body scope.
+        owner.run(async { origin_client.send(request).await }).await
     };
-    let mut response = match origin_result {
-        Ok(platform_response) => platform_response.response,
-        Err(err) => {
+    let mut response = match origin_result.and_then(OutboundResponse::into_response) {
+        Ok(response) => response,
+        Err(error) => {
             if let Some(dispatched) = dispatched_auction.take() {
                 emit_abandoned_auction(
                     services,
@@ -5563,11 +5431,13 @@ pub async fn handle_publisher_request(
                 )
                 .await;
             }
-            return Err(err.change_context(TrustedServerError::Proxy {
-                message: "Failed to proxy request to origin".to_string(),
-            }));
+            return Err(origin_fetch_error(error));
         }
     };
+
+    if let Some(trace) = &trace_auction {
+        response.extensions_mut().insert(trace.clone());
+    }
 
     log::debug!(
         "Publisher origin response received: status={}, header_count={}",
@@ -5575,7 +5445,9 @@ pub async fn handle_publisher_request(
         response.headers().len()
     );
 
-    if should_run_ad_stack && response.status() == StatusCode::NOT_MODIFIED {
+    if (should_run_ad_stack || diagnostics_requires_full_body)
+        && response.status() == StatusCode::NOT_MODIFIED
+    {
         if let Some(dispatched) = dispatched_auction.take() {
             emit_abandoned_auction(
                 services,
@@ -5596,7 +5468,7 @@ pub async fn handle_publisher_request(
                 message: "failed to build unexpected origin 304 response".to_string(),
             })?;
         enforce_terminal_private_cache_privacy(&mut response);
-        return Ok(PublisherResponse::Buffered(response));
+        return Ok((PublisherResponse::Buffered(response), owner));
     }
 
     // Map origin URLs in navigation, preload, and CSP headers to the serving host,
@@ -5682,13 +5554,31 @@ pub async fn handle_publisher_request(
     // a marker, the head seam emitted no `adSlots`, and nothing assembled either.
     let assembly_mode = effective_assembly_mode(settings, template_cache_key.is_some());
 
-    let ad_slots_script = template_ad_slots_script(
-        assembly_mode,
-        should_run_ad_stack,
-        settings,
-        &matched_slots,
-        &request_path,
-    );
+    let ad_slots_script = if matches!(assembly_mode, AssemblyMode::Inline)
+        && should_run_ad_stack
+        && trace_auction.is_some()
+    {
+        settings.creative_opportunities.as_ref().map(|co_config| {
+            build_ad_slots_script_with_trace(
+                &matched_slots,
+                co_config,
+                &request_path,
+                trace_auction.as_ref(),
+            )
+        })
+    } else {
+        template_ad_slots_script(
+            assembly_mode,
+            should_run_ad_stack,
+            settings,
+            &matched_slots,
+            &request_path,
+        )
+    };
+
+    if ad_slots_script.is_none() && trace_auction.is_some() {
+        ad_bids_state.withhold_ad_initialization();
+    }
 
     // §4.7: HTML with synthesized per-navigation auction state must not be
     // stored or validated as an origin representation. Strip both browser and
@@ -5734,7 +5624,12 @@ pub async fn handle_publisher_request(
     if !range_associated_html_bypass
         && (is_html_content_type(&origin_content_type) || is_not_modified)
     {
-        if should_run_ad_stack || assembled_response_must_be_private {
+        // A GPC-honored HTML document carries a reader-specific value; a shared cache
+        // must not serve it to a reader whose signal was not honored. The decision holds
+        // for every request this reader makes, so an image's or script's 304 carries no
+        // value and keeps the origin's caching policy and validators.
+        let gpc_honored_html = gpc_honored && is_html_content_type(&origin_content_type);
+        if should_run_ad_stack || assembled_response_must_be_private || gpc_honored_html {
             enforce_synthesized_html_cache_privacy(&mut response);
         } else if is_server_side_ad_eligible_navigation(
             is_get,
@@ -5766,7 +5661,7 @@ pub async fn handle_publisher_request(
         settings,
         &request_path,
         &request_method,
-        edge_header,
+        origin.edge_header,
         &mut response,
     )?;
 
@@ -5788,7 +5683,11 @@ pub async fn handle_publisher_request(
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let route = if range_associated_html_bypass {
+    // Rewriting changes the body's length, so a range-associated body no longer
+    // matches the origin's `Content-Range` once processed. Relay it unmodified.
+    let range_associated_bypass = range_associated_html_bypass
+        || (response_is_range_associated(&response) && is_processable_content_type(&content_type));
+    let route = if range_associated_bypass {
         ResponseRoute::BufferedUnmodified
     } else {
         classify_response_route(status, &content_type, &content_encoding, request_host)
@@ -5804,7 +5703,7 @@ pub async fn handle_publisher_request(
         set_response_compression(&mut response, reader_compression);
     }
 
-    match route {
+    let publisher_response = match route {
         ResponseRoute::PassThrough => {
             log::debug!(
                 "Pass-through binary response - Content-Type: '{}', status: {}",
@@ -5829,9 +5728,7 @@ pub async fn handle_publisher_request(
                 )
                 .await;
             }
-            let (parts, body) = response.into_parts();
-            let response = Response::from_parts(parts, EdgeBody::empty());
-            Ok(PublisherResponse::PassThrough { response, body })
+            PublisherResponse::Buffered(response)
         }
         ResponseRoute::BufferedUnmodified => {
             // Unsupported or unprocessable responses must bypass rewriting
@@ -5864,7 +5761,7 @@ pub async fn handle_publisher_request(
                     services,
                     auction_observation.take(),
                     dispatched,
-                    if range_associated_html_bypass {
+                    if range_associated_bypass {
                         "partial_response"
                     } else {
                         "buffered_unmodified_response"
@@ -5872,7 +5769,7 @@ pub async fn handle_publisher_request(
                 )
                 .await;
             }
-            Ok(PublisherResponse::Buffered(response))
+            PublisherResponse::Buffered(response)
         }
         ResponseRoute::Stream => {
             log::debug!(
@@ -5883,13 +5780,30 @@ pub async fn handle_publisher_request(
 
             let body = std::mem::replace(response.body_mut(), EdgeBody::empty());
             response.headers_mut().remove(header::CONTENT_LENGTH);
+            let trace_bootstrap = trace_gate
+                .filter(|gate| {
+                    is_html_content_type(&content_type) && gate.document_eligible(&gpt_diagnostics)
+                })
+                .map(|gate| {
+                    trace_document_bootstrap(
+                        &gate,
+                        services.client_info(),
+                        ec_context.geo_info(),
+                        Utc::now(),
+                    )
+                });
 
-            Ok(PublisherResponse::Stream {
+            if let Some(guard) = &mut trace_cancellation {
+                guard.disarm();
+            }
+
+            PublisherResponse::Stream {
                 response,
                 body,
                 params: Box::new(OwnedProcessResponseParams {
                     response_status: status,
                     range_associated: false,
+                    input_cap: origin.input_cap,
                     // The transform writes here; the post-transform gate reads it. Always
                     // present on the live path so no future caller has to remember to
                     // supply it — the handlers themselves stay gated on authorization.
@@ -5911,10 +5825,13 @@ pub async fn handle_publisher_request(
                     dispatched_auction,
                     price_granularity,
                     gpt_diagnostics: Some(gpt_diagnostics),
+                    trace_bootstrap,
+                    gpc_honored,
                 }),
-            })
+            }
         }
-    }
+    };
+    Ok((publisher_response, owner))
 }
 
 /// Bundle of the per-request creative-opportunity inputs that travel together.
@@ -5931,6 +5848,7 @@ pub(crate) struct MatchedSlotsContext<'a> {
 /// helper within the project's 7-argument cap.
 struct AuctionEidTargeting<'a> {
     cookie_jar: Option<&'a CookieJar>,
+    sharedid_opted_out: bool,
     ec_id: Option<&'a str>,
     kv_snapshot: &'a crate::ec::EcKvSnapshot,
     partner_registry: Option<&'a PartnerRegistry>,
@@ -5965,7 +5883,16 @@ fn apply_auction_eids_and_device(
         targeting.partner_registry,
         targeting.ec_context,
     );
-    let merged_eids = merge_auction_eids(client_eids, kv_eids);
+    let client_eids = filter_client_eids_by_provider_policy(
+        client_eids,
+        targeting.partner_registry,
+        targeting.kv_snapshot,
+        targeting.ec_context,
+    );
+    let merged_eids = strip_opted_out_sharedid_eids(
+        merge_auction_eids(client_eids, kv_eids),
+        targeting.sharedid_opted_out,
+    );
     let had_eids = merged_eids.as_ref().is_some_and(|v| !v.is_empty());
     auction_request.user.eids =
         gate_eids_by_consent(merged_eids, auction_request.user.consent.as_ref());
@@ -5992,9 +5919,13 @@ fn apply_auction_eids_and_device(
 }
 
 /// Build an [`AuctionRequest`] from matched creative opportunity slots.
+///
+/// The request ID is always random. `ec_id` becomes `user.id` only when
+/// forwarding is enabled and `consent_context` allows it. See [`UserInfo::for_auction`].
 pub(crate) fn build_auction_request(
     slots_ctx: &MatchedSlotsContext<'_>,
     ec_id: Option<&str>,
+    send_to_bidders: bool,
     consent_context: &crate::consent::ConsentContext,
     request_info: &crate::http_util::RequestInfo,
     publisher_domain: &str,
@@ -6014,20 +5945,17 @@ pub(crate) fn build_auction_request(
         request_info.scheme, publisher_domain, slots_ctx.request_path
     );
     let page_url = sanitize_publisher_page_url(Some(&page_candidate), publisher_domain);
-    let ec_id = ec_id.filter(|id| !id.is_empty());
-    let request_id = ec_id.map_or_else(
-        || format!("ts-req-{}", uuid::Uuid::new_v4().simple()),
-        |id| format!("ts-{id}"),
-    );
-    AuctionRequest {
-        id: request_id,
+    let mut request = AuctionRequest {
+        // Never derive the request ID from the EC: bidders receive it even
+        // when they may not receive `user.id`.
+        id: format!("ts-req-{}", uuid::Uuid::new_v4().simple()),
         slots,
         publisher: PublisherInfo {
             domain: publisher_domain.to_owned(),
             page_url: Some(page_url.clone()),
         },
         user: UserInfo {
-            id: ec_id.map(str::to_string),
+            id: None,
             consent: Some(consent_context.clone()),
             eids: None,
         },
@@ -6041,16 +5969,30 @@ pub(crate) fn build_auction_request(
             page: page_url,
         }),
         context: std::collections::HashMap::new(),
-    }
+    };
+    set_auction_ec_identity(&mut request, ec_id, consent_context, send_to_bidders);
+    request
+}
+
+/// Sets the auction's `user.id` to `ec_id` through [`UserInfo::for_auction`],
+/// which requires both publisher opt-in and consent.
+///
+/// The request ID stays random: bidders receive it even when they may not
+/// receive `user.id`, so it is never derived from the EC.
+fn set_auction_ec_identity(
+    request: &mut AuctionRequest,
+    ec_id: Option<&str>,
+    consent: &crate::consent::ConsentContext,
+    send_to_bidders: bool,
+) {
+    request.user.id = UserInfo::for_auction(ec_id, consent.clone(), send_to_bidders).id;
 }
 
 /// Mint the browser-visible auction correlation token for GPT diagnostics.
 ///
 /// The token is freshly generated per auction and carries no user identity.
-/// [`AuctionRequest::id`] must never be used here: for a consented visitor it is
-/// `ts-{ec_id}`, so publishing it in `window.tsjs.bids` would hand the `HttpOnly`
-/// EC identifier to any script on the page, and — being stable per visitor — it
-/// could not distinguish one auction from the next either.
+/// It is separate from [`AuctionRequest::id`], which is sent to bidders, so the
+/// browser-visible value never doubles as the outbound request ID.
 ///
 /// Returns `None` unless the GPT diagnostics integration is enabled, since
 /// nothing else consumes the value.
@@ -6085,6 +6027,48 @@ fn html_escape_for_script(s: &str) -> String {
         }
     }
     out
+}
+
+fn trace_document_bootstrap(
+    gate: &TraceCaptureGate,
+    client: &ClientInfo,
+    geo: Option<&GeoInfo>,
+    captured_at: DateTime<Utc>,
+) -> String {
+    let mut client = client.clone();
+    let mut geo = geo;
+    if let Some(client_ip) = gate.client_ip() {
+        if client.client_ip != Some(client_ip) {
+            // Runtime geo describes the forwarder when the reader differs.
+            geo = None;
+        }
+        client.client_ip = Some(client_ip);
+    }
+    let mut bootstrap = String::from("<script>window.__tsjs_trace_active=true;");
+    match project_request_context(&client, geo, gate.cookies(), captured_at) {
+        Ok(context) => {
+            if let Some(script) = trace_document_context_script(&context) {
+                bootstrap.push_str(&script);
+            }
+        }
+        Err(_) => log::warn!("trace_document_context_unavailable"),
+    }
+    bootstrap.push_str("</script>");
+    bootstrap
+}
+
+fn trace_document_context_script(context: &impl serde::Serialize) -> Option<String> {
+    let json = match serde_json::to_string(context) {
+        Ok(json) => json,
+        Err(_) => {
+            log::warn!("trace_document_context_unavailable");
+            return None;
+        }
+    };
+    Some(format!(
+        "(function(){{var c=JSON.parse(\"{}\");Object.freeze(c.network);Object.freeze(c.cookies.ts_ec);Object.freeze(c.cookies.ts_eids);Object.freeze(c.cookies.ts_tester);Object.freeze(c.cookies.diagnostics_session);Object.freeze(c.cookies);window.__tsjs_trace_request_context=Object.freeze(c);}})();",
+        html_escape_for_script(&json),
+    ))
 }
 
 /// Maximum length Google Ad Manager accepts for a key-value targeting value.
@@ -6134,11 +6118,10 @@ pub(crate) fn build_bid_map_with_auction_id(
 ) -> serde_json::Map<String, serde_json::Value> {
     // Inline creatives render in a foreign origin (PUC's srcdoc under GAM), so
     // their proxy/click URLs must be absolute against the origin the visitor is
-    // actually on — scheme, host, and port. Fall back to the configured publisher
-    // domain only when the request origin is unknown (e.g. an empty host on a
-    // non-navigation path), where no inline render is expected anyway.
+    // actually on — scheme, host, and port. Use the configured public origin
+    // only when the request origin is unknown.
     let base_origin = if request_origin.is_empty() {
-        format!("https://{}", settings.publisher.domain)
+        settings.publisher.effective_public_origin()
     } else {
         request_origin.to_owned()
     };
@@ -6353,9 +6336,24 @@ pub(crate) fn build_bid_map_with_auction_id(
 /// The JSON is embedded via `JSON.parse(…)` so the browser parser never sees
 /// raw `</script>` sequences inside the string.
 pub(crate) fn build_bids_script(bid_map: &serde_json::Map<String, serde_json::Value>) -> String {
+    build_bids_script_with_trace(bid_map, None)
+}
+
+fn build_bids_script_with_trace(
+    bid_map: &serde_json::Map<String, serde_json::Value>,
+    trace: Option<&TraceAuctionCarry>,
+) -> String {
     let json = serde_json::to_string(bid_map)
         .expect("serde_json::to_string of Map<String,Value> should be infallible");
     let escaped = html_escape_for_script(&json);
+    let transport = trace_transport_script(trace);
+    let (transport_script, scheduler_arguments) =
+        transport.as_ref().map_or((String::new(), "b"), |json| {
+            (
+                format!("var x=JSON.parse(\"{}\");", html_escape_for_script(json)),
+                "b,undefined,x",
+            )
+        });
     // adInit() defines GPT slots on the publisher's `-container` wrappers, which
     // mutates those ad-slot subtrees. Calling it synchronously here (this script
     // runs at body-parse time) lands those mutations inside React's hydration
@@ -6391,11 +6389,12 @@ pub(crate) fn build_bids_script(bid_map: &serde_json::Map<String, serde_json::Va
         "<script>(function(){{\
 var t=window.tsjs=window.tsjs||{{}};\
 var b=JSON.parse(\"{}\");\
+{}\
 var s=t.scheduleInitialAdInit;\
-if(typeof s===\"function\")s(b);\
+if(typeof s===\"function\")s({});\
 else t.bids=b;\
 }})();</script>",
-        escaped
+        escaped, transport_script, scheduler_arguments
     )
 }
 
@@ -6422,22 +6421,79 @@ pub(crate) fn build_seam_script(
     slots_json: &str,
     bid_map: &serde_json::Map<String, serde_json::Value>,
 ) -> String {
+    build_seam_script_with_trace(slots_json, bid_map, None)
+}
+
+fn trace_transport_script(trace: Option<&TraceAuctionCarry>) -> Option<String> {
+    trace
+        .and_then(TraceAuctionCarry::transport)
+        .map(|transport| {
+            serde_json::to_string(&transport)
+                .unwrap_or_else(|_| trace_serialization_unavailable().to_string())
+        })
+}
+
+fn build_trace_only_script(trace: Option<&TraceAuctionCarry>) -> String {
+    let Some(transport) = trace_transport_script(trace) else {
+        return String::new();
+    };
+    format!(
+        "<script>(function(){{try{{\
+var t=window.tsjs=window.tsjs||{{}};\
+var x=JSON.parse(\"{}\");\
+function record(){{try{{\
+var t=window.tsjs;\
+if(window.__tsjs_trace_active!==true||!t||(t.navGeneration||0)!==0)return;\
+var g=t.traceGpt;\
+if(g&&typeof g.observeTransport===\"function\")g.observeTransport(undefined,x,\"initial_navigation_ssat\");\
+}}catch(e){{}}}}\
+if(t.traceGpt)record();else(t.que=t.que||[]).push(record);\
+}}catch(e){{}}}})();</script>",
+        html_escape_for_script(&transport)
+    )
+}
+
+fn trace_transport_value(transport: &crate::trace::TraceAuctionTransportV1) -> serde_json::Value {
+    serde_json::to_value(transport).unwrap_or_else(|_| trace_serialization_unavailable())
+}
+
+fn trace_serialization_unavailable() -> serde_json::Value {
+    log::warn!("trace evidence serialization fails");
+    serde_json::json!({"schema_version":1,"unavailable_reason":"evidence_projection_failed"})
+}
+
+fn build_seam_script_with_trace(
+    slots_json: &str,
+    bid_map: &serde_json::Map<String, serde_json::Value>,
+    trace: Option<&TraceAuctionCarry>,
+) -> String {
     // The local test script probes the minified `var a=JSON.parse`,
     // `var b=JSON.parse`, and `s(b,a)` literals below. Update the harness with any
     // semantically equivalent rewrite so its black-box checks keep matching output.
     let bids = serde_json::to_string(bid_map)
         .expect("serde_json::to_string of Map<String,Value> should be infallible");
+    let transport = trace_transport_script(trace);
+    let (transport_script, scheduler_arguments) =
+        transport.as_ref().map_or((String::new(), "b,a"), |json| {
+            (
+                format!("var x=JSON.parse(\"{}\");", html_escape_for_script(json)),
+                "b,a,x",
+            )
+        });
     format!(
         "<script>(function(){{\
 var t=window.tsjs=window.tsjs||{{}};\
 var a=JSON.parse(\"{}\");\
 var b=JSON.parse(\"{}\");\
+{}\
 var s=t.scheduleInitialAdInit;\
-if(typeof s===\"function\")s(b,a);\
+if(typeof s===\"function\")s({});\
 else{{t.adSlots=a;t.bids=b;}}\
 }})();</script>",
         html_escape_for_script(slots_json),
-        html_escape_for_script(&bids)
+        html_escape_for_script(&bids),
+        transport_script,
+        scheduler_arguments
     )
 }
 
@@ -7135,13 +7191,38 @@ pub(crate) fn build_ad_slots_script(
     co_config: &crate::creative_opportunities::CreativeOpportunitiesConfig,
     request_path: &str,
 ) -> String {
+    build_ad_slots_script_with_trace(matched_slots, co_config, request_path, None)
+}
+
+fn request_slot_jsons(
+    matched_slots: &[crate::creative_opportunities::CreativeOpportunitySlot],
+    co_config: &crate::creative_opportunities::CreativeOpportunitiesConfig,
+    section: &str,
+    trace: Option<&TraceAuctionCarry>,
+) -> Vec<serde_json::Value> {
+    matched_slots
+        .iter()
+        .enumerate()
+        .filter_map(|(index, slot)| {
+            let mut value = build_slot_json(slot, co_config, section)?;
+            if let Some(slot_ref) = trace.and_then(|trace| trace.slot_ref(index)) {
+                value["ext"] = serde_json::json!({"trusted_server":{"trace_slot_ref":slot_ref}});
+            }
+            Some(value)
+        })
+        .collect()
+}
+
+fn build_ad_slots_script_with_trace(
+    matched_slots: &[crate::creative_opportunities::CreativeOpportunitySlot],
+    co_config: &crate::creative_opportunities::CreativeOpportunitiesConfig,
+    request_path: &str,
+    trace: Option<&TraceAuctionCarry>,
+) -> String {
     // `{section}` derives from the same raw path `page_patterns` matched
     // against; derive it once for every slot on this request.
     let section = co_config.section_for_path(request_path);
-    let slots: Vec<serde_json::Value> = matched_slots
-        .iter()
-        .filter_map(|slot| build_slot_json(slot, co_config, &section))
-        .collect();
+    let slots = request_slot_jsons(matched_slots, co_config, &section, trace);
     let json = serde_json::to_string(&slots)
         .expect("serde_json::to_string of Vec<Value> should be infallible");
     let escaped = html_escape_for_script(&json);
@@ -7297,8 +7378,8 @@ fn normalize_page_bids_path(raw: &str) -> String {
 /// Called by the client-side SPA navigation hook after `pushState` / `popstate`.
 ///
 /// `kv` enriches the bid request with server-side EIDs from the EC identity
-/// graph. Only the Fastly adapter has a KV identity store, so Axum, Cloudflare,
-/// and Spin pass `None`; client cookie EIDs are still resolved and consent-gated
+/// graph. Fastly and selected native EC providers supply an identity store.
+/// Cloudflare and Spin pass `None`; client cookie EIDs are still resolved and consent-gated
 /// on every adapter, so no adapter forwards unconsented EIDs.
 ///
 /// # Errors
@@ -7311,7 +7392,7 @@ pub async fn handle_page_bids(
     kv: Option<&KvIdentityGraph>,
     auction: AuctionDispatch<'_>,
     ec_context: &mut EcContext,
-    req: Request<EdgeBody>,
+    mut req: Request<EdgeBody>,
 ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
     // CSRF-style gate: refuse cross-site invocations before any other work —
     // including the not-configured 404 below, which would otherwise tell a
@@ -7420,6 +7501,7 @@ pub async fn handle_page_bids(
     let consent_context = ec_context.consent().clone();
     let geo = ec_context.geo_info().cloned();
     let cookie_jar = handle_request_cookies(&req)?;
+    let sharedid_opted_out = sharedid_opted_out(&req);
 
     // Same fail-closed jurisdiction-aware gate the publisher navigation path
     // uses — relies on the adapter's geo-aware EC context.
@@ -7460,6 +7542,36 @@ pub async fn handle_page_bids(
     // unchanged) but skip the live auction, matching the existing behavior.
     let ad_stack_enabled = ad_templates_enabled && auction_enabled && consent_allows_auction;
 
+    let mut trace_request = req
+        .extensions()
+        .get::<TraceCaptureGate>()
+        .filter(|gate| gate.base_active())
+        .map(|_| {
+            build_auction_request(
+                &MatchedSlotsContext {
+                    matched_slots: &matched_slots,
+                    request_path: &path_param,
+                },
+                None,
+                settings.ec.send_to_bidders,
+                &consent_context,
+                &request_info,
+                &settings.publisher.domain,
+                req.headers()
+                    .get("user-agent")
+                    .and_then(|value| value.to_str().ok()),
+            )
+        });
+    let trace_auction = trace_request.as_ref().and_then(|request| {
+        TraceAuctionCarry::capture_if_enabled(true, TraceAuctionSource::SpaPageBids, &request.slots)
+    });
+    if let Some(trace) = &trace_auction {
+        req.extensions_mut().insert(trace.clone());
+    }
+    let _trace_cancellation = trace_auction
+        .as_ref()
+        .map(TraceAuctionCarry::cancellation_guard);
+
     let (winning_bids, prebuilt_bid_map) = if matched_slots.is_empty() {
         (std::collections::HashMap::new(), None)
     } else {
@@ -7484,11 +7596,12 @@ pub async fn handle_page_bids(
             };
             // Load the identity-graph snapshot only now that a live auction is
             // actually running (enabled, consent-granted, slots matched, not a
-            // bot/prefetch) and a partner registry exists to consume server-side
-            // EIDs. Kill-switch, no-slot, bot/prefetch, and no-registry requests
-            // never reach here, so they incur no billable KV read.
-            let page_bids_kv_snapshot = match (kv, ec_id.as_deref(), auction.registry) {
-                (Some(graph), Some(ec_id), Some(_)) => graph.load_snapshot(ec_id),
+            // bot/prefetch). The row decides whether the EC goes to bidders as
+            // `user.id`, and with a partner registry it supplies server-side
+            // EIDs. Kill-switch, no-slot and bot/prefetch requests never reach
+            // here, so they incur no billable KV read.
+            let page_bids_kv_snapshot = match (kv, ec_id.as_deref()) {
+                (Some(graph), Some(ec_id)) => graph.load_snapshot(ec_id).await,
                 _ => crate::ec::EcKvSnapshot::NotRead,
             };
             // Hand the loaded row to the request context so response
@@ -7498,18 +7611,33 @@ pub async fn handle_page_bids(
             if !matches!(page_bids_kv_snapshot, crate::ec::EcKvSnapshot::NotRead) {
                 ec_context.set_kv_snapshot(page_bids_kv_snapshot.clone());
             }
-            let mut auction_request = build_auction_request(
-                &slots_ctx,
-                ec_id.as_deref(),
-                &consent_context,
-                &request_info,
-                &settings.publisher.domain,
-                user_agent,
-            );
+            let bidder_ec = bidder_ec_id(ec_id.as_deref(), kv, &page_bids_kv_snapshot);
+            let mut auction_request = match trace_request.take() {
+                // The trace request was built before the row was read.
+                Some(mut request) => {
+                    set_auction_ec_identity(
+                        &mut request,
+                        bidder_ec,
+                        &consent_context,
+                        settings.ec.send_to_bidders,
+                    );
+                    request
+                }
+                None => build_auction_request(
+                    &slots_ctx,
+                    bidder_ec,
+                    settings.ec.send_to_bidders,
+                    &consent_context,
+                    &request_info,
+                    &settings.publisher.domain,
+                    user_agent,
+                ),
+            };
             apply_auction_eids_and_device(
                 &mut auction_request,
                 &AuctionEidTargeting {
                     cookie_jar: cookie_jar.as_ref(),
+                    sharedid_opted_out,
                     ec_id: ec_id.as_deref(),
                     kv_snapshot: &page_bids_kv_snapshot,
                     partner_registry: auction.registry,
@@ -7526,7 +7654,6 @@ pub async fn handle_page_bids(
                 settings,
                 request: &req,
                 timeout_ms,
-                transport_timeout_ms: timeout_ms,
                 provider_responses: None,
                 services,
             };
@@ -7537,7 +7664,10 @@ pub async fn handle_page_bids(
             {
                 Ok(result) => {
                     let winning_bids = result.winning_bids.clone();
-                    let auction_id = diagnostics_auction_id(settings);
+                    let auction_id = trace_auction
+                        .as_ref()
+                        .map(|trace| trace.token().to_string())
+                        .or_else(|| diagnostics_auction_id(settings));
                     let bid_map = build_bid_map_with_auction_id(
                         &winning_bids,
                         co_config.price_granularity,
@@ -7547,6 +7677,9 @@ pub async fn handle_page_bids(
                         auction_id.as_deref(),
                     );
                     let delivered_winner_slots = bid_map.keys().cloned().collect();
+                    if let Some(trace) = &trace_auction {
+                        trace.observe_delivery(&winning_bids, &delivered_winner_slots);
+                    }
                     emit_auction_events_best_effort_lazy(services, || {
                         build_auction_events(
                             observation,
@@ -7568,7 +7701,7 @@ pub async fn handle_page_bids(
                             observation,
                             AuctionTerminalOutcome::ExecutionFailed {
                                 request: Some(&auction_request),
-                                provider_responses: &[],
+                                provider_responses: failed_dispatch_responses(&e),
                                 reason: "execution_failed",
                                 elapsed_ms,
                             },
@@ -7579,6 +7712,12 @@ pub async fn handle_page_bids(
                 }
             }
         } else {
+            if let Some(trace) = &trace_auction {
+                trace.finish(
+                    TraceAuctionTerminalStatus::Skipped,
+                    Some(TraceAuctionTerminalReason::PolicySkipped),
+                );
+            }
             let skip_reason = if !ad_templates_enabled {
                 "ad_templates_disabled"
             } else if !auction_enabled {
@@ -7617,23 +7756,26 @@ pub async fn handle_page_bids(
             None,
         )
     });
-
     // Gate slots on the ad-stack kill switch / consent: when disabled, return no
     // slots so the SPA hook does not call `adInit()` / create GPT slots.
     let slots_json: Vec<serde_json::Value> = if ad_stack_enabled {
         let section = co_config.section_for_path(&path_param);
-        matched_slots
-            .iter()
-            .filter_map(|slot| build_slot_json(slot, co_config, &section))
-            .collect()
+        request_slot_jsons(&matched_slots, co_config, &section, trace_auction.as_ref())
     } else {
         Vec::new()
     };
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "slots": slots_json,
         "bids": bid_map,
     });
+    if let Some(trace) = &trace_auction {
+        body["trace_auction"] = trace_transport_value(
+            &trace
+                .transport()
+                .unwrap_or_else(crate::trace::TraceAuctionTransportV1::unavailable),
+        );
+    }
     let body = serde_json::to_string(&body).change_context(TrustedServerError::Proxy {
         message: "Failed to serialize page-bids response".to_string(),
     })?;
@@ -7645,6 +7787,9 @@ pub async fn handle_page_bids(
     );
     enforce_terminal_private_cache_privacy(&mut response);
     mark_deprecated_alias(&mut response, is_legacy_alias);
+    if let Some(trace) = trace_auction {
+        response.extensions_mut().insert(trace);
+    }
 
     Ok(response)
 }
@@ -7677,6 +7822,7 @@ fn mark_deprecated_alias(response: &mut Response<EdgeBody>, is_legacy_alias: boo
 mod tests {
     use std::future::Future as _;
     use std::io::{self, Read as _};
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use brotli::Decompressor;
@@ -7684,12 +7830,173 @@ mod tests {
     use flate2::read::GzDecoder;
     use flate2::write::GzEncoder;
 
+    use base64::Engine as _;
+
     use super::*;
     use crate::auction::orchestrator::OrchestrationResult;
-    use crate::auction::provider::{AuctionProvider, ProviderRequestOutcome};
     use crate::auction::types::AuctionResponse;
     use crate::creative_opportunities::{CreativeOpportunityFormat, CreativeOpportunitySlot};
-    use crate::platform::PlatformCacheIntent;
+    use crate::platform::test_support::build_services_with_outbound_client;
+    use crate::streaming_processor::STREAM_CHUNK_SIZE;
+    use crate::test_support::scripted_client::{
+        RecordedRequest, ScriptedHttpClient, ScriptedReply, TestClock,
+    };
+
+    /// The input cap Axum passes with the default 16 MiB `max_buffered_body_bytes`, for
+    /// tests that buffer a response as the buffered adapters do.
+    const TEST_BUFFERED_INPUT_CAP: Option<u64> = Some(16 * 1024 * 1024);
+
+    /// Host of the publisher origin in [`create_test_settings`].
+    fn test_origin_host() -> String {
+        create_test_settings().publisher.origin_host()
+    }
+
+    /// The scripted upstream a publisher test sends its origin request and bids through.
+    ///
+    /// The origin answers its requests in the order the test queued answers with
+    /// [`PublisherUpstream::queue_origin`], whatever their path, as an origin
+    /// serving the page under test. Bidders are scripted on
+    /// [`PublisherUpstream::client`] by method and URI. Clones share the script.
+    #[derive(Clone)]
+    struct PublisherUpstream {
+        clock: TestClock,
+        client: ScriptedHttpClient,
+        origin_host: String,
+        origin_replies: Arc<Mutex<std::collections::VecDeque<ScriptedReply>>>,
+        observer: Arc<Mutex<Option<UpstreamObserver>>>,
+    }
+
+    /// A test callback that sees each request the upstream records.
+    type UpstreamObserver = Arc<dyn Fn(&RecordedRequest) + Send + Sync>;
+
+    impl PublisherUpstream {
+        /// An upstream whose origin is the [`create_test_settings`] origin.
+        fn new() -> Self {
+            Self::for_origin(&test_origin_host())
+        }
+
+        /// An upstream whose origin answers requests to `origin_host`.
+        fn for_origin(origin_host: &str) -> Self {
+            let origin_host = origin_host.to_owned();
+            let answered_host = origin_host.clone();
+            let clock = TestClock::new();
+            let script = ScriptedHttpClient::new(&clock);
+            let rearm = script.clone();
+            let origin_replies: Arc<Mutex<std::collections::VecDeque<ScriptedReply>>> =
+                Arc::default();
+            let queued = Arc::clone(&origin_replies);
+            let observer: Arc<Mutex<Option<UpstreamObserver>>> = Arc::default();
+            let observed = Arc::clone(&observer);
+            // Each origin request takes the next queued answer as it is recorded,
+            // before the script looks its reply up.
+            let client = script.with_request_observer(move |request| {
+                if request.uri.host() == Some(answered_host.as_str()) {
+                    let next = queued
+                        .lock()
+                        .expect("should lock the queued origin replies")
+                        .pop_front();
+                    if let Some(reply) = next {
+                        rearm.respond_to(request.method.clone(), &request.uri.to_string(), reply);
+                    }
+                }
+                let observer = observed
+                    .lock()
+                    .expect("should lock the upstream observer")
+                    .clone();
+                if let Some(observer) = observer {
+                    observer(request);
+                }
+            });
+            Self {
+                clock,
+                client,
+                origin_host,
+                origin_replies,
+                observer,
+            }
+        }
+
+        /// Calls `observer` with each request as the upstream records it.
+        fn observe(&self, observer: impl Fn(&RecordedRequest) + Send + Sync + 'static) {
+            *self
+                .observer
+                .lock()
+                .expect("should lock the upstream observer") = Some(Arc::new(observer));
+        }
+
+        /// Queues the origin's answer to its next request.
+        fn queue_origin(
+            &self,
+            status: u16,
+            body: impl Into<bytes::Bytes>,
+            headers: Vec<(&str, &str)>,
+        ) {
+            let mut reply = ScriptedReply::status(
+                StatusCode::from_u16(status).expect("should script a valid origin status"),
+            );
+            for (name, value) in headers {
+                reply = reply.header(name, value);
+            }
+            self.queue_origin_reply(reply.body(body));
+        }
+
+        /// Queues `reply` as the origin's answer to its next request.
+        fn queue_origin_reply(&self, reply: ScriptedReply) {
+            self.origin_replies
+                .lock()
+                .expect("should lock the queued origin replies")
+                .push_back(reply);
+        }
+
+        /// Every request the origin received, in arrival order.
+        fn origin_requests(&self) -> Vec<RecordedRequest> {
+            self.client
+                .requests()
+                .into_iter()
+                .filter(|request| request.uri.host() == Some(self.origin_host.as_str()))
+                .collect()
+        }
+
+        /// The URI of every request the origin received.
+        fn origin_uris(&self) -> Vec<String> {
+            self.origin_requests()
+                .iter()
+                .map(|request| request.uri.to_string())
+                .collect()
+        }
+
+        /// The cache policy of every request the origin received.
+        fn origin_cache_policies(&self) -> Vec<OutboundCachePolicy> {
+            self.origin_requests()
+                .iter()
+                .map(|request| request.cache_policy.clone())
+                .collect()
+        }
+
+        /// The headers of every request the origin received, as text pairs.
+        fn origin_headers(&self) -> Vec<Vec<(String, String)>> {
+            self.origin_requests()
+                .iter()
+                .map(|request| {
+                    request
+                        .headers
+                        .iter()
+                        .filter_map(|(name, value)| {
+                            value
+                                .to_str()
+                                .ok()
+                                .map(|value| (name.as_str().to_owned(), value.to_owned()))
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+
+        /// Services whose outbound requests go to this upstream, on its clock.
+        fn services(&self) -> RuntimeServices {
+            build_services_with_outbound_client(&self.client, &self.clock)
+        }
+    }
 
     /// Every shared condition passing, as the base for single-condition negations.
     fn all_shareable() -> SharedRequestInputs {
@@ -7699,6 +8006,162 @@ mod tests {
             authorization_disqualifies: false,
             cookie_disqualifies: false,
             request_requires_origin: false,
+        }
+    }
+
+    #[test]
+    fn runtime_origin_snapshot_preserves_https_fallback() {
+        let mut request = Request::builder()
+            .uri("/article")
+            .header(header::HOST, "client-supplied.example.com")
+            .body(EdgeBody::empty())
+            .expect("should construct normalized runtime request");
+        request
+            .extensions_mut()
+            .insert(crate::http_util::RuntimeRequestOrigin::new(
+                edgezero_core::ingress::InboundOrigin::parse(
+                    "https",
+                    "publisher.example.com:8443",
+                    edgezero_core::ingress::OriginSource::RuntimeUri,
+                )
+                .expect("should validate runtime origin"),
+            ));
+
+        let snapshot = request_head_snapshot(&request);
+        let info = RequestInfo::from_request(&snapshot, &crate::platform::ClientInfo::default())
+            .expect("should accept runtime snapshot metadata");
+
+        assert_eq!(
+            info.scheme, "https",
+            "should preserve runtime HTTPS scheme in publisher snapshot"
+        );
+        assert_eq!(
+            info.host, "publisher.example.com:8443",
+            "should preserve runtime authority in publisher snapshot"
+        );
+    }
+
+    #[test]
+    fn public_origin_snapshot_preserves_accepted_and_frozen_rejected_decisions() {
+        let mut settings = crate::test_support::tests::create_test_settings();
+        settings.publisher.domain = "publisher.example.com".to_owned();
+        settings.trusted_forwarder = Some(crate::settings::TrustedForwarderConfig {
+            auth_header: crate::forwarder::FORWARDER_AUTH_HEADER.to_owned(),
+            shared_secret: crate::redacted::Redacted::new(
+                "fictional-forwarder-secret-0123456789".to_owned(),
+            ),
+        });
+        for accepted in [true, false] {
+            let mut request = http::Request::builder()
+                .uri("http://internal.example.com/article?x=1")
+                .header(header::HOST, "internal.example.com")
+                .header(
+                    crate::forwarder::FORWARDER_AUTH_HEADER,
+                    "fictional-forwarder-secret-0123456789",
+                )
+                .header("x-forwarded-host", "publisher.example.com:8443")
+                .header("x-forwarded-proto", "https")
+                .body(EdgeBody::empty())
+                .expect("should construct request");
+            if !accepted {
+                request
+                    .headers_mut()
+                    .remove(crate::forwarder::FORWARDER_AUTH_HEADER);
+            }
+            let ingress = edgezero_core::ingress::RequestIngress::new(
+                edgezero_core::ingress::CapturedTarget::Unavailable(
+                    edgezero_core::ingress::TargetUnavailable::NotExposed,
+                ),
+                Some(
+                    edgezero_core::ingress::InboundOrigin::parse(
+                        "http",
+                        "internal.example.com",
+                        edgezero_core::ingress::OriginSource::RuntimeUri,
+                    )
+                    .expect("should construct transport origin"),
+                ),
+                edgezero_core::ingress::HeaderFidelity::default(),
+            );
+            request.extensions_mut().insert(ingress);
+            crate::test_support::tests::with_request_parts(&mut request, |parts| {
+                crate::forwarder::prepare_trusted_forwarder(parts, &settings)
+            });
+            let mut snapshot = request_head_snapshot(&request);
+            assert!(
+                snapshot
+                    .extensions()
+                    .get::<crate::forwarder::ForwarderPreparation>()
+                    .is_some(),
+                "should preserve frozen forwarding decision"
+            );
+            let retained = snapshot
+                .extensions()
+                .get::<edgezero_core::ingress::RequestIngress>()
+                .expect("should preserve immutable ingress");
+            let original = request
+                .extensions()
+                .get::<edgezero_core::ingress::RequestIngress>()
+                .expect("should retain ingress on source request");
+            assert_eq!(
+                retained.origin().map(|origin| (
+                    origin.scheme(),
+                    origin.authority(),
+                    origin.source()
+                )),
+                original.origin().map(|origin| (
+                    origin.scheme(),
+                    origin.authority(),
+                    origin.source()
+                )),
+                "should preserve actual transport origin"
+            );
+            assert!(
+                matches!(
+                    retained.target(),
+                    edgezero_core::ingress::CapturedTarget::Unavailable(
+                        edgezero_core::ingress::TargetUnavailable::NotExposed
+                    )
+                ),
+                "should preserve unavailable target evidence"
+            );
+            assert_eq!(
+                retained.header_fidelity(&http::header::COOKIE),
+                original.header_fidelity(&http::header::COOKIE),
+                "should preserve cookie fidelity"
+            );
+            snapshot.headers_mut().insert(
+                crate::forwarder::FORWARDER_AUTH_HEADER,
+                http::HeaderValue::from_static("fictional-forwarder-secret-0123456789"),
+            );
+            snapshot.headers_mut().insert(
+                "x-forwarded-host",
+                http::HeaderValue::from_static("publisher.example.com:8443"),
+            );
+            snapshot
+                .headers_mut()
+                .insert("x-forwarded-proto", http::HeaderValue::from_static("https"));
+            crate::test_support::tests::with_request_parts(&mut snapshot, |parts| {
+                crate::forwarder::prepare_trusted_forwarder(parts, &settings);
+            });
+            let info = crate::http_util::RequestInfo::from_request(
+                &snapshot,
+                &crate::platform::ClientInfo::default(),
+            )
+            .expect("should accept frozen snapshot metadata");
+            assert_eq!(
+                info.host,
+                if accepted {
+                    "publisher.example.com:8443"
+                } else {
+                    "internal.example.com"
+                },
+                "should retain initial trust decision"
+            );
+            assert_eq!(
+                info.scheme,
+                if accepted { "https" } else { "http" },
+                "should retain initial public or ingress scheme"
+            );
         }
     }
 
@@ -7846,7 +8309,7 @@ mod tests {
         assert_eq!(snapshot.uri(), request.uri());
         assert_eq!(snapshot.headers(), request.headers());
         assert!(
-            matches!(snapshot.body(), EdgeBody::Once(bytes) if bytes.is_empty()),
+            snapshot.body().as_bytes().is_some_and(<[u8]>::is_empty),
             "snapshot should never duplicate the request body"
         );
     }
@@ -7856,12 +8319,12 @@ mod tests {
         let baseline = EcSnapshotPreloadInput {
             is_navigation: true,
             is_get: true,
+            has_navigation_permit: true,
             has_ec_id: true,
             has_kv: true,
-            marker_valid: false,
             auction_needs_row: false,
-            eid_cookie_may_need_persistence: false,
             privacy_needs_row: false,
+            snapshot_already_read: false,
         };
         assert!(should_preload_ec_snapshot(&baseline));
         assert!(!should_preload_ec_snapshot(&EcSnapshotPreloadInput {
@@ -7880,176 +8343,133 @@ mod tests {
             has_kv: false,
             ..baseline
         }));
+        assert!(
+            !should_preload_ec_snapshot(&EcSnapshotPreloadInput {
+                snapshot_already_read: true,
+                ..baseline
+            }),
+            "should skip the preload when the snapshot was already read"
+        );
     }
 
     #[test]
-    fn valid_marker_skips_only_when_no_other_consumer_needs_snapshot() {
-        let marker_only = EcSnapshotPreloadInput {
+    fn ec_snapshot_preload_without_a_permit_reads_only_for_auction_or_withdrawal() {
+        let no_permit = EcSnapshotPreloadInput {
             is_navigation: true,
             is_get: true,
+            has_navigation_permit: false,
             has_ec_id: true,
             has_kv: true,
-            marker_valid: true,
             auction_needs_row: false,
-            eid_cookie_may_need_persistence: false,
             privacy_needs_row: false,
+            snapshot_already_read: false,
         };
-        assert!(!should_preload_ec_snapshot(&marker_only));
-        assert!(should_preload_ec_snapshot(&EcSnapshotPreloadInput {
-            auction_needs_row: true,
-            ..marker_only
-        }));
-        assert!(should_preload_ec_snapshot(&EcSnapshotPreloadInput {
-            eid_cookie_may_need_persistence: true,
-            ..marker_only
-        }));
-        assert!(should_preload_ec_snapshot(&EcSnapshotPreloadInput {
-            privacy_needs_row: true,
-            ..marker_only
-        }));
+
+        assert!(
+            !should_preload_ec_snapshot(&no_permit),
+            "should not read a row the navigation can never write"
+        );
+        assert!(
+            should_preload_ec_snapshot(&EcSnapshotPreloadInput {
+                auction_needs_row: true,
+                ..no_permit
+            }),
+            "should read the row for the auction's stored EIDs"
+        );
+        assert!(
+            should_preload_ec_snapshot(&EcSnapshotPreloadInput {
+                privacy_needs_row: true,
+                ..no_permit
+            }),
+            "should read the row for a withdrawal"
+        );
     }
+
     use crate::auction::types::{AdFormat, AdSlot, MediaType};
     use crate::consent::ConsentContext;
     use crate::ec::kv_backend::test_support::InMemoryEcKv;
     use crate::ec::kv_backend::{EcKvLookup, EcKvStore, EcKvWrite, EcKvWriteOutcome};
     use crate::integrations::IntegrationRegistry;
-    use crate::platform::test_support::{
-        NoopSecretStore, StubHttpClient, build_services_with_http_client,
-        build_services_with_secret_http_client_and_client_ip, noop_services,
-        noop_services_with_telemetry_sink,
-    };
+    use crate::platform::test_support::{noop_services, noop_services_with_telemetry_sink};
     use crate::test_support::tests::{crate_test_settings_str, create_test_settings};
     use edgezero_core::body::Body as EdgeBody;
     use http::{Method, Request as HttpRequest, StatusCode, header};
     use std::sync::Arc;
 
-    /// [`EcKvStore`] that records how many HTTP calls the shared stub client had
-    /// made at the moment of each identity-graph lookup. This exposes the
-    /// interleaving between origin dispatch and the EC KV read so scheduling
-    /// tests can prove origin starts before the lookup only for concurrent
-    /// clients.
+    /// [`EcKvStore`] that records how many origin requests the upstream had
+    /// received at the moment of each identity-graph lookup. This exposes the
+    /// interleaving between origin dispatch and the EC KV read, so scheduling
+    /// tests can prove the overlapped origin request starts before the lookup.
     struct OrderRecordingKv {
         inner: InMemoryEcKv,
-        http: Arc<StubHttpClient>,
+        http: PublisherUpstream,
         http_calls_at_lookup: Arc<AtomicUsize>,
         lookups: Arc<AtomicUsize>,
     }
 
     const SCHEDULING_PROVIDER: &str = "scheduling-capture";
 
-    #[derive(Debug)]
-    struct CapturedSchedulingAuction {
-        request: AuctionRequest,
-        client_uri: String,
-        client_host: Option<String>,
-        client_fastly_ssl: Option<String>,
-        client_user_agent: Option<String>,
-        http_calls_at_dispatch: usize,
-        lookups_at_dispatch: usize,
-    }
+    /// Endpoint of the [`SCHEDULING_PROVIDER`] that `legacy_provider_map` configures.
+    const SCHEDULING_ENDPOINT: &str = "https://scheduling-capture.example/openrtb2/auction";
 
-    struct SchedulingCaptureProvider {
-        captured: Arc<Mutex<Option<CapturedSchedulingAuction>>>,
-        http: Arc<StubHttpClient>,
-        lookups: Arc<AtomicUsize>,
-    }
-
-    #[async_trait::async_trait(?Send)]
-    impl AuctionProvider for SchedulingCaptureProvider {
-        fn provider_name(&self) -> &'static str {
-            SCHEDULING_PROVIDER
-        }
-
-        async fn request_bids(
-            &self,
-            request: &AuctionRequest,
-            context: &AuctionContext<'_>,
-        ) -> Result<ProviderRequestOutcome, Report<TrustedServerError>> {
-            let header_value = |name: &str| {
-                context
-                    .request
-                    .headers()
-                    .get(name)
-                    .and_then(|value| value.to_str().ok())
-                    .map(str::to_owned)
-            };
-            *self.captured.lock().expect("should lock captured auction") =
-                Some(CapturedSchedulingAuction {
-                    request: request.clone(),
-                    client_uri: context.request.uri().to_string(),
-                    client_host: header_value(header::HOST.as_str()),
-                    client_fastly_ssl: header_value("fastly-ssl"),
-                    client_user_agent: header_value(header::USER_AGENT.as_str()),
-                    http_calls_at_dispatch: self.http.recorded_backend_names().len(),
-                    lookups_at_dispatch: self.lookups.load(Ordering::SeqCst),
-                });
-            Err(Report::new(TrustedServerError::Auction {
-                message: "scheduling capture only".to_owned(),
-            }))
-        }
-
-        async fn parse_response(
-            &self,
-            _response: crate::platform::PlatformResponse,
-            _response_time_ms: u64,
-        ) -> Result<AuctionResponse, Report<TrustedServerError>> {
-            panic!("parse_response must not run when scheduling capture fails")
-        }
-
-        fn timeout_ms(&self) -> u32 {
-            100
-        }
-
-        fn backend_name(&self, _services: &RuntimeServices, _timeout_ms: u32) -> Option<String> {
-            Some("scheduling-capture-backend".to_owned())
-        }
+    /// What had happened when the scheduling provider's bid request left.
+    struct BidderDispatch {
+        body: bytes::Bytes,
+        origin_calls: usize,
+        lookups: usize,
     }
 
     struct SchedulingProbeOutcome {
         lookups: usize,
         http_calls_at_lookup: usize,
-        stream_flags: Vec<bool>,
-        cache_intents: Vec<PlatformCacheIntent>,
+        origin_modes: Vec<edgezero_core::outbound::OutboundSendMode>,
+        cache_policies: Vec<OutboundCachePolicy>,
         body_is_stream: bool,
         request_rewritten: bool,
         response_is_private: bool,
         auction_preserved_client_snapshot: bool,
         origin_kv_auction_order: bool,
+        /// Whether any request reached the scheduling bid endpoint.
+        bidder_dispatched: bool,
         datadome_tag_suppressed: bool,
         ok: bool,
     }
 
+    #[async_trait::async_trait(?Send)]
     impl EcKvStore for OrderRecordingKv {
         fn store_name(&self) -> &str {
             self.inner.store_name()
         }
-        fn lookup(&self, _key: &str) -> Result<Option<EcKvLookup>, Report<TrustedServerError>> {
+        async fn lookup(
+            &self,
+            _key: &str,
+        ) -> Result<Option<EcKvLookup>, Report<TrustedServerError>> {
             self.lookups.fetch_add(1, Ordering::SeqCst);
             self.http_calls_at_lookup
-                .store(self.http.recorded_backend_names().len(), Ordering::SeqCst);
+                .store(self.http.origin_requests().len(), Ordering::SeqCst);
             // Report a miss: the scheduling assertions only care about ordering.
             Ok(None)
         }
-        fn key_exists(&self, key: &str) -> Result<bool, Report<TrustedServerError>> {
-            self.inner.key_exists(key)
+        async fn key_exists(&self, key: &str) -> Result<bool, Report<TrustedServerError>> {
+            self.inner.key_exists(key).await
         }
 
-        fn insert(
+        async fn insert(
             &self,
             key: &str,
             write: EcKvWrite<'_>,
         ) -> Result<EcKvWriteOutcome, Report<TrustedServerError>> {
-            self.inner.insert(key, write)
+            self.inner.insert(key, write).await
         }
-        fn list_keys_with_prefix(
+        async fn list_keys_with_prefix(
             &self,
             prefix: &str,
             limit: u32,
         ) -> Result<Vec<String>, Report<TrustedServerError>> {
-            self.inner.list_keys_with_prefix(prefix, limit)
+            self.inner.list_keys_with_prefix(prefix, limit).await
         }
-        fn delete(&self, key: &str) -> Result<(), Report<TrustedServerError>> {
-            self.inner.delete(key)
+        async fn delete(&self, key: &str) -> Result<(), Report<TrustedServerError>> {
+            self.inner.delete(key).await
         }
     }
 
@@ -8120,55 +8540,61 @@ mod tests {
         }
     }
 
-    /// Drives one EC-capable navigation and captures the complete pending-origin
+    /// Drives one EC-capable navigation and captures the overlapped origin
     /// ordering plus the origin and auction views of the request.
-    async fn run_scheduling_probe(
-        concurrent_fanout: bool,
-        streaming_responses: bool,
-        pending_streaming_responses: bool,
-        queue_origin: bool,
-    ) -> SchedulingProbeOutcome {
+    async fn run_scheduling_probe(request: Request<EdgeBody>) -> SchedulingProbeOutcome {
         let settings = scheduling_settings();
-        let http = Arc::new(StubHttpClient::new());
-        http.set_concurrent_fanout(concurrent_fanout);
-        http.set_streaming_responses_supported(streaming_responses);
-        http.set_pending_streaming_responses_supported(pending_streaming_responses);
-        if queue_origin {
-            http.push_response_with_headers(
-                200,
-                b"<html><body>ok</body></html>".to_vec(),
-                vec![("content-type", "text/html; charset=utf-8")],
-            );
-        }
+        let http = PublisherUpstream::new();
+        http.queue_origin(
+            200,
+            b"<html><body>ok</body></html>".to_vec(),
+            vec![("content-type", "text/html; charset=utf-8")],
+        );
         let lookups = Arc::new(AtomicUsize::new(0));
         let http_calls_at_lookup = Arc::new(AtomicUsize::new(0));
         let graph = KvIdentityGraph::new(OrderRecordingKv {
             inner: InMemoryEcKv::new("order-store"),
-            http: Arc::clone(&http),
+            http: http.clone(),
             http_calls_at_lookup: Arc::clone(&http_calls_at_lookup),
             lookups: Arc::clone(&lookups),
         });
-        let services = build_services_with_http_client(
-            Arc::clone(&http) as Arc<dyn crate::platform::PlatformHttpClient>
+        let bidder_dispatch = Arc::new(Mutex::new(None));
+        {
+            let upstream = http.clone();
+            let lookups = Arc::clone(&lookups);
+            let bidder_dispatch = Arc::clone(&bidder_dispatch);
+            http.observe(move |request| {
+                if request.uri != SCHEDULING_ENDPOINT {
+                    return;
+                }
+                *bidder_dispatch
+                    .lock()
+                    .expect("should lock the bidder dispatch") = Some(BidderDispatch {
+                    body: request.body.clone(),
+                    origin_calls: upstream.origin_requests().len(),
+                    lookups: lookups.load(Ordering::SeqCst),
+                });
+            });
+        }
+        http.client.respond_to(
+            Method::POST,
+            SCHEDULING_ENDPOINT,
+            ScriptedReply::status(StatusCode::NO_CONTENT),
         );
+        let services = http.services();
         let ec_id = format!("{}.CkId01", "b".repeat(64));
         let mut ec_context = EcContext::new_for_test_with_ip(
             Some(ec_id),
             scheduling_consent(),
             Some("203.0.113.7".to_owned()),
         );
+        ec_context.set_navigation_permit(crate::ec::page_load::NavigationPermit::for_test());
         assert!(
             ec_context.ec_allowed() && ec_context.ec_value().is_some(),
             "test precondition: an active, consent-allowed EC must exist"
         );
-        let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-        let captured_auction = Arc::new(Mutex::new(None));
-        let mut orchestrator = orchestrator;
-        orchestrator.register_provider(Arc::new(SchedulingCaptureProvider {
-            captured: Arc::clone(&captured_auction),
-            http: Arc::clone(&http),
-            lookups: Arc::clone(&lookups),
-        }));
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
         let slots = [scheduling_slot()];
 
         let result = handle_publisher_request(
@@ -8182,22 +8608,28 @@ mod tests {
                 slots: &slots,
                 registry: None,
             },
-            navigation_request(),
-            EdgeCacheHeader::SurrogateControl,
+            request,
+            PublisherOriginOptions {
+                edge_header: EdgeCacheHeader::SurrogateControl,
+                input_cap: None,
+                response_decoding: ResponseDecoding::Original,
+            },
         )
         .await;
+        let (result, _owner) = match result {
+            Ok((response, owner)) => (Ok(response), Some(owner)),
+            Err(error) => (Err(error), None),
+        };
 
         let ok = result.is_ok();
         let body_is_stream = result.as_ref().ok().is_some_and(|response| match response {
-            PublisherResponse::PassThrough { body, .. } => body.is_stream(),
             PublisherResponse::Buffered(response) => response.body().is_stream(),
             PublisherResponse::Stream { body, .. } => body.is_stream(),
             PublisherResponse::AssembleTemplate { response, .. } => response.body().is_stream(),
         });
         let response_is_private = result.as_ref().ok().is_some_and(|response| {
             let headers = match response {
-                PublisherResponse::PassThrough { response, .. }
-                | PublisherResponse::Stream { response, .. }
+                PublisherResponse::Stream { response, .. }
                 | PublisherResponse::AssembleTemplate { response, .. }
                 | PublisherResponse::Buffered(response) => response.headers(),
             };
@@ -8206,9 +8638,13 @@ mod tests {
                 .and_then(|value| value.to_str().ok())
                 == Some(crate::cache_policy::NO_STORE_PRIVATE_CACHE_CONTROL)
         });
-        let recorded_headers = http.recorded_request_headers();
-        let request_rewritten = http.recorded_request_uris()
+        let recorded_headers = http.origin_headers();
+        let request_rewritten = http.origin_uris()
             == vec!["https://origin.test-publisher.com/article"]
+            && http
+                .origin_requests()
+                .first()
+                .is_some_and(|request| request.host_authority == test_origin_host())
             && recorded_headers.first().is_some_and(|headers| {
                 let header_value = |name: &str| {
                     headers
@@ -8216,31 +8652,27 @@ mod tests {
                         .find(|(header_name, _)| header_name.eq_ignore_ascii_case(name))
                         .map(|(_, value)| value.as_str())
                 };
-                header_value(header::HOST.as_str()) == Some("origin.test-publisher.com")
+                header_value(header::HOST.as_str()).is_none()
                     && header_value("fastly-ssl").is_none()
                     && header_value(header::IF_NONE_MATCH.as_str()).is_none()
                     && header_value(header::RANGE.as_str()).is_none()
             });
 
-        let captured_auction = captured_auction
+        let bidder_dispatch = bidder_dispatch
             .lock()
-            .expect("should lock captured auction")
+            .expect("should lock the bidder dispatch")
             .take();
-        let auction_preserved_client_snapshot = captured_auction.as_ref().is_some_and(|captured| {
-            captured.client_uri == "https://publisher.example/article"
-                && captured.client_host.as_deref() == Some("publisher.example")
-                && captured.client_fastly_ssl.as_deref() == Some("1")
-                && captured.client_user_agent.as_deref() == Some("scheduling-browser")
-                && captured
-                    .request
-                    .device
-                    .as_ref()
-                    .and_then(|device| device.user_agent.as_deref())
-                    == Some("scheduling-browser")
+        let article_page = format!("https://{}/article", settings.publisher.domain);
+        let auction_preserved_client_snapshot = bidder_dispatch.as_ref().is_some_and(|dispatch| {
+            let auction: serde_json::Value =
+                serde_json::from_slice(&dispatch.body).expect("should send a JSON bid request");
+            auction["device"]["ua"] == "scheduling-browser"
+                && auction["site"]["page"] == article_page
         });
-        let origin_kv_auction_order = captured_auction.as_ref().is_some_and(|captured| {
-            captured.http_calls_at_dispatch == 1 && captured.lookups_at_dispatch == 1
-        });
+        let origin_kv_auction_order = bidder_dispatch
+            .as_ref()
+            .is_some_and(|dispatch| dispatch.origin_calls == 1 && dispatch.lookups == 1);
+        let bidder_dispatched = bidder_dispatch.is_some();
         let datadome_tag_suppressed = if let Ok(response) = result {
             let registry = IntegrationRegistry::new(&settings)
                 .expect("should create integration registry with DataDome");
@@ -8251,6 +8683,7 @@ mod tests {
                 &registry,
                 &orchestrator,
                 &services,
+                TEST_BUFFERED_INPUT_CAP,
             )
             .await
             .ok()
@@ -8266,213 +8699,58 @@ mod tests {
         SchedulingProbeOutcome {
             lookups: lookups.load(Ordering::SeqCst),
             http_calls_at_lookup: http_calls_at_lookup.load(Ordering::SeqCst),
-            stream_flags: http.recorded_stream_response_flags(),
-            cache_intents: http.recorded_cache_intents(),
+            origin_modes: http
+                .origin_requests()
+                .iter()
+                .map(|request| request.mode)
+                .collect(),
+            cache_policies: http.origin_cache_policies(),
             body_is_stream,
             request_rewritten,
             response_is_private,
             auction_preserved_client_snapshot,
             origin_kv_auction_order,
+            bidder_dispatched,
             datadome_tag_suppressed,
             ok,
         }
     }
 
-    #[derive(Clone, Copy)]
-    enum MarkerProbe {
-        Valid,
-        Malformed,
-        WrongEc,
-        Expired,
-        PartnerSetMismatch,
-    }
-
-    fn marker_partner(source_domain: &str) -> crate::settings::EcPartner {
-        crate::settings::EcPartner {
-            name: format!("Marker partner {source_domain}"),
-            source_domain: source_domain.to_owned(),
-            openrtb_atype: crate::settings::EcPartner::default_openrtb_atype(),
-            bidstream_enabled: true,
-            api_token: Some(crate::redacted::Redacted::new(format!(
-                "marker-{source_domain}-api-token-32-bytes-minimum"
-            ))),
-            batch_rate_limit: crate::settings::EcPartner::default_batch_rate_limit(),
-            pull_sync_enabled: true,
-            pull_sync_url: Some(format!("https://sync.{source_domain}/pull")),
-            pull_sync_allowed_domains: vec![format!("sync.{source_domain}")],
-            pull_sync_ttl_sec: crate::settings::EcPartner::default_pull_sync_ttl_sec(),
-            pull_sync_rate_limit: crate::settings::EcPartner::default_pull_sync_rate_limit(),
-            ts_pull_token: Some(crate::redacted::Redacted::new("pull-token".to_owned())),
-        }
-    }
-
-    async fn run_marker_lookup_probe(
-        probe: MarkerProbe,
-        has_eid_cookie: bool,
-        has_matched_auction_slot: bool,
-    ) -> usize {
-        let mut settings = if has_matched_auction_slot {
-            scheduling_settings()
-        } else {
-            create_test_settings()
-        };
-        settings.ec.partners = vec![marker_partner("ssp.example.com")];
-        let registry = PartnerRegistry::from_config(&settings.ec.partners)
-            .expect("should build pull partner registry");
-        let http = Arc::new(StubHttpClient::new());
-        http.set_concurrent_fanout(true);
-        http.push_response(200, b"<html><body>ok</body></html>".to_vec());
-        let lookups = Arc::new(AtomicUsize::new(0));
-        let graph = KvIdentityGraph::new(OrderRecordingKv {
-            inner: InMemoryEcKv::new("marker-store"),
-            http: Arc::clone(&http),
-            http_calls_at_lookup: Arc::new(AtomicUsize::new(0)),
-            lookups: Arc::clone(&lookups),
-        });
-        let services = build_services_with_http_client(
-            Arc::clone(&http) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
-        let ec_id = format!("{}.CkId01", "b".repeat(64));
-        let marker = match probe {
-            MarkerProbe::Valid => {
-                crate::ec::pull_sync_marker::create_marker_for_test(&settings, &registry, &ec_id)
-            }
-            MarkerProbe::Malformed => "not-a-marker".to_owned(),
-            MarkerProbe::WrongEc => crate::ec::pull_sync_marker::create_marker_for_test(
-                &settings,
-                &registry,
-                &format!("{}.Other1", "c".repeat(64)),
-            ),
-            MarkerProbe::Expired => {
-                crate::ec::pull_sync_marker::create_marker_for_test_with_expiry(
-                    &settings,
-                    &registry,
-                    &ec_id,
-                    crate::ec::current_timestamp().saturating_sub(1),
-                )
-            }
-            MarkerProbe::PartnerSetMismatch => {
-                let other_registry =
-                    PartnerRegistry::from_config(&[marker_partner("other.example.com")])
-                        .expect("should build alternate registry");
-                crate::ec::pull_sync_marker::create_marker_for_test(
-                    &settings,
-                    &other_registry,
-                    &ec_id,
-                )
-            }
-        };
-        let mut ec_context = EcContext::new_for_test_with_ip(
-            Some(ec_id),
-            scheduling_consent(),
-            Some("203.0.113.7".to_owned()),
-        );
-        ec_context.set_pull_sync_marker_for_test(
-            crate::ec::pull_sync_marker::PullSyncMarkerState::from_cookie(Some(marker)),
-        );
-        let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-        let slots = has_matched_auction_slot
-            .then(scheduling_slot)
-            .into_iter()
-            .collect::<Vec<_>>();
-        let mut request = navigation_request();
-        if has_eid_cookie {
-            request
-                .headers_mut()
-                .insert(header::COOKIE, HeaderValue::from_static("ts-eids=present"));
-        }
-
-        let result = handle_publisher_request(
-            &settings,
-            &services,
-            Some(&graph),
-            &mut ec_context,
-            AuctionDispatch {
-                integration_registry: &IntegrationRegistry::empty_for_tests(),
-                orchestrator: &orchestrator,
-                slots: &slots,
-                registry: Some(&registry),
-            },
-            request,
-            EdgeCacheHeader::SurrogateControl,
-        )
-        .await;
-
-        assert!(result.is_ok(), "should proxy the origin response");
-        lookups.load(Ordering::SeqCst)
-    }
-
     #[tokio::test]
-    async fn valid_completeness_marker_skips_pull_only_snapshot_lookup() {
-        assert_eq!(
-            run_marker_lookup_probe(MarkerProbe::Valid, false, false).await,
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn invalid_markers_fall_back_to_snapshot_lookup() {
-        for probe in [
-            MarkerProbe::Malformed,
-            MarkerProbe::WrongEc,
-            MarkerProbe::Expired,
-            MarkerProbe::PartnerSetMismatch,
-        ] {
-            assert_eq!(
-                run_marker_lookup_probe(probe, false, false).await,
-                1,
-                "invalid marker should retain the normal preload"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn valid_marker_does_not_skip_eid_cookie_persistence_lookup() {
-        assert_eq!(
-            run_marker_lookup_probe(MarkerProbe::Valid, true, false).await,
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn valid_marker_does_not_skip_auction_snapshot_lookup() {
-        assert_eq!(
-            run_marker_lookup_probe(MarkerProbe::Valid, false, true).await,
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn concurrent_client_starts_origin_before_ec_lookup() {
-        let outcome = run_scheduling_probe(true, true, true, true).await;
+    async fn overlapped_navigation_starts_origin_before_ec_lookup() {
+        let outcome = run_scheduling_probe(navigation_request()).await;
 
         assert!(outcome.ok, "should proxy the origin response");
         assert_eq!(outcome.lookups, 1, "should perform exactly one EC lookup");
         assert_eq!(
             outcome.http_calls_at_lookup, 1,
-            "a concurrent client must start the origin before its EC KV lookup"
+            "the overlapped path must start the origin before its EC KV lookup"
         );
-        assert_eq!(outcome.stream_flags, vec![true]);
         assert_eq!(
-            outcome.cache_intents,
-            vec![PlatformCacheIntent::Bypass],
-            "pending publisher origin request should bypass platform caching"
+            outcome.origin_modes,
+            vec![edgezero_core::outbound::OutboundSendMode::Begin],
+            "the overlapped path should begin the origin request"
+        );
+        assert_eq!(
+            outcome.cache_policies,
+            vec![OutboundCachePolicy::Bypass],
+            "the overlapped publisher origin request should bypass platform caching"
         );
         assert!(
             outcome.body_is_stream,
-            "pending origin wait should preserve the publisher body stream"
+            "the collected origin response should keep the publisher body stream"
         );
         assert!(
             outcome.request_rewritten,
-            "pending origin path should preserve rewriting and header filtering"
+            "the overlapped path should retarget the request and filter its headers"
         );
         assert!(
             outcome.response_is_private,
-            "DataDome-suppressed pending HTML should remain private"
+            "DataDome-suppressed overlapped HTML should remain private"
         );
         assert!(
             outcome.origin_kv_auction_order,
-            "pending origin should start before KV lookup and auction dispatch"
+            "the origin should start before the KV lookup and the auction dispatch"
         );
         assert!(
             outcome.auction_preserved_client_snapshot,
@@ -8485,56 +8763,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eager_client_reads_ec_before_starting_origin() {
-        let outcome = run_scheduling_probe(false, false, false, true).await;
+    async fn overlapped_origin_start_failure_skips_ec_and_auction_work() {
+        // A navigation GET that carries body bytes cannot be forwarded, so
+        // `begin` refuses it before the EC lookup or the auction runs.
+        let mut request = navigation_request();
+        *request.body_mut() = EdgeBody::from("example GET body");
 
-        assert!(outcome.ok, "should proxy the origin response");
-        assert_eq!(outcome.lookups, 1, "should perform exactly one EC lookup");
-        assert_eq!(
-            outcome.http_calls_at_lookup, 0,
-            "an eager client must not start the origin before its EC KV lookup"
-        );
-        assert_eq!(outcome.stream_flags, vec![false]);
-    }
-
-    #[tokio::test]
-    async fn concurrent_send_streaming_without_pending_streaming_uses_eager_fallback() {
-        let outcome = run_scheduling_probe(true, true, false, true).await;
-
-        assert!(outcome.ok, "should proxy through the eager send fallback");
-        assert_eq!(outcome.lookups, 1, "should perform exactly one EC lookup");
-        assert_eq!(
-            outcome.http_calls_at_lookup, 0,
-            "client without pending streaming must preload EC before eager send"
-        );
-        assert_eq!(outcome.stream_flags, vec![true]);
-        assert!(
-            outcome.body_is_stream,
-            "eager fallback should retain streamed body"
-        );
-    }
-
-    #[tokio::test]
-    async fn pending_streaming_does_not_require_eager_send_streaming() {
-        let outcome = run_scheduling_probe(true, false, true, true).await;
-
-        assert!(outcome.ok, "should proxy through the pending origin path");
-        assert_eq!(outcome.lookups, 1, "should perform exactly one EC lookup");
-        assert_eq!(
-            outcome.http_calls_at_lookup, 1,
-            "pending-stream support should start origin before the EC lookup"
-        );
-        assert_eq!(outcome.stream_flags, vec![true]);
-        assert!(
-            outcome.body_is_stream,
-            "pending-stream support should retain the streamed body independently of eager send"
-        );
-    }
-
-    #[tokio::test]
-    async fn concurrent_origin_start_failure_skips_ec_and_auction_work() {
-        // No origin response is queued, so the concurrent `send_async` fails.
-        let outcome = run_scheduling_probe(true, true, true, false).await;
+        let outcome = run_scheduling_probe(request).await;
 
         assert!(
             !outcome.ok,
@@ -8543,6 +8778,10 @@ mod tests {
         assert_eq!(
             outcome.lookups, 0,
             "origin-start failure must occur before any EC KV work"
+        );
+        assert!(
+            !outcome.bidder_dispatched,
+            "origin-start failure must occur before any auction dispatch"
         );
     }
 
@@ -9304,32 +9543,6 @@ mod tests {
         }
     }
 
-    struct ChunkedReader {
-        chunks: std::collections::VecDeque<Vec<u8>>,
-        read_count: Arc<AtomicUsize>,
-    }
-
-    impl ChunkedReader {
-        fn new(chunks: &[&[u8]], read_count: Arc<AtomicUsize>) -> Self {
-            Self {
-                chunks: chunks.iter().map(|chunk| chunk.to_vec()).collect(),
-                read_count,
-            }
-        }
-    }
-
-    impl io::Read for ChunkedReader {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let Some(chunk) = self.chunks.pop_front() else {
-                return Ok(0);
-            };
-            self.read_count.fetch_add(1, Ordering::SeqCst);
-            let len = chunk.len().min(buf.len());
-            buf[..len].copy_from_slice(&chunk[..len]);
-            Ok(len)
-        }
-    }
-
     struct RecordingProcessor {
         read_count: Arc<AtomicUsize>,
         body_close_processed_at: Arc<AtomicUsize>,
@@ -9397,6 +9610,40 @@ mod tests {
         output
     }
 
+    /// Wraps `bytes` as an origin stream of [`STREAM_CHUNK_SIZE`] chunks, the body
+    /// every publisher origin fetch returns.
+    fn origin_stream(bytes: impl AsRef<[u8]>) -> EdgeBody {
+        let chunks: Vec<_> = bytes
+            .as_ref()
+            .chunks(STREAM_CHUNK_SIZE)
+            .map(bytes::Bytes::copy_from_slice)
+            .collect();
+        EdgeBody::stream(futures::stream::iter(chunks))
+    }
+
+    /// Runs `body` through [`stream_publisher_body_async`] as an origin stream,
+    /// with no dispatched auction.
+    async fn process_origin_body(
+        body: impl AsRef<[u8]>,
+        output: &mut Vec<u8>,
+        params: &mut OwnedProcessResponseParams,
+        settings: &Settings,
+        registry: &IntegrationRegistry,
+    ) -> Result<(), Report<TrustedServerError>> {
+        let orchestrator = crate::auction::build_orchestrator(settings)
+            .expect("should build the auction orchestrator");
+        stream_publisher_body_async(
+            origin_stream(body),
+            output,
+            params,
+            settings,
+            registry,
+            &orchestrator,
+            &noop_services(),
+        )
+        .await
+    }
+
     fn make_stream_params(
         settings: &Settings,
         content_encoding: &str,
@@ -9404,6 +9651,7 @@ mod tests {
         OwnedProcessResponseParams {
             response_status: StatusCode::OK,
             range_associated: false,
+            input_cap: None,
             csp_nonce_observed: None,
             template_cache_key: None,
             seam_ad_slots: None,
@@ -9421,6 +9669,8 @@ mod tests {
             dispatched_auction: None,
             price_granularity: Default::default(),
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
@@ -9454,6 +9704,310 @@ mod tests {
         }
     }
 
+    #[test]
+    fn publisher_targeting_honors_prebid_optout_without_a_partner_registry() {
+        let ec_id = format!("{}.optout", "a".repeat(64));
+        let eids = serde_json::json!([
+            {"source":"pubcid.org","uids":[{"id":"11111111-1111-4111-8111-111111111111","atype":1}]},
+            {"source":"other.example.com","uids":[{"id":"example-id","atype":1}]}
+        ]);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(eids.to_string());
+        for opted_out in [false, true] {
+            let mut request = http::Request::builder()
+                .header(header::COOKIE, format!("ts-ec={ec_id}; ts-eids={encoded}"))
+                .body(EdgeBody::empty())
+                .expect("should build targeting request");
+            if opted_out {
+                request.headers_mut().append(
+                    header::COOKIE,
+                    "_pbjs_id_optout="
+                        .parse()
+                        .expect("should add empty opt-out in later field"),
+                );
+            }
+            let services = noop_services();
+            let context = EcContext::read_from_request_with_geo(
+                &create_test_settings(),
+                &request,
+                &services,
+                Some(&crate::platform::GeoInfo::country_region("AU", None)),
+            )
+            .expect("should read actual request cookie policy");
+            let jar = handle_request_cookies(&request).expect("should read EIDs cookie");
+            let mut auction = test_auction_request();
+            apply_auction_eids_and_device(
+                &mut auction,
+                &AuctionEidTargeting {
+                    cookie_jar: jar.as_ref(),
+                    sharedid_opted_out: sharedid_opted_out(&request),
+                    ec_id: Some(&ec_id),
+                    kv_snapshot: &crate::ec::EcKvSnapshot::NotRead,
+                    partner_registry: None,
+                    ec_context: &context,
+                    services: &services,
+                    geo: None,
+                    path_label: "Server-side",
+                },
+            );
+            if opted_out {
+                assert!(
+                    auction.user.eids.is_none(),
+                    "should withhold all EIDs in shared publisher targeting"
+                );
+            } else {
+                assert_eq!(
+                    auction.user.eids.expect("should retain control EIDs").len(),
+                    2,
+                    "should preserve targeting without opt-out"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn publisher_targeting_honors_sharedid_optout_from_later_cookie_field() {
+        let eids = serde_json::json!([
+            {"source":"pubcid.org","uids":[{"id":"11111111-1111-4111-8111-111111111111","atype":1}]},
+            {"source":"other.example.com","uids":[{"id":"other-uid","atype":1}]}
+        ]);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(eids.to_string());
+        let mut request = http::Request::builder()
+            .header(header::COOKIE, format!("ts-eids={encoded}"))
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build split-cookie publisher request");
+        request.headers_mut().append(
+            header::COOKIE,
+            "_pubcid_optout=1".parse().expect("should add later optout"),
+        );
+        let jar = handle_request_cookies(&request).expect("should parse first-field EIDs");
+        let ec_id = format!("{}.split1", "a".repeat(64));
+        let context = EcContext::new_for_test(
+            Some(ec_id.clone()),
+            ConsentContext {
+                jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+                ..ConsentContext::default()
+            },
+        );
+        let services = noop_services();
+        let mut auction = test_auction_request();
+        apply_auction_eids_and_device(
+            &mut auction,
+            &AuctionEidTargeting {
+                cookie_jar: jar.as_ref(),
+                sharedid_opted_out: sharedid_opted_out(&request),
+                ec_id: Some(&ec_id),
+                kv_snapshot: &crate::ec::EcKvSnapshot::NotRead,
+                partner_registry: None,
+                ec_context: &context,
+                services: &services,
+                geo: None,
+                path_label: "Server-side",
+            },
+        );
+        let sources: Vec<_> = auction
+            .user
+            .eids
+            .expect("should retain unrelated EID")
+            .into_iter()
+            .map(|eid| eid.source)
+            .collect();
+        assert_eq!(
+            sources,
+            ["other.example.com"],
+            "should apply the all-field optout to both publisher and page-bids targeting"
+        );
+    }
+
+    fn vendor_42_denied_consent() -> ConsentContext {
+        let mut purposes = vec![false; 24];
+        purposes[0] = true;
+        purposes[3] = true;
+        ConsentContext {
+            jurisdiction: crate::consent::jurisdiction::Jurisdiction::Gdpr,
+            gdpr_applies: true,
+            tcf: Some(crate::consent::types::TcfConsent {
+                version: 2,
+                cmp_id: 1,
+                cmp_version: 1,
+                consent_screen: 0,
+                consent_language: "EN".to_owned(),
+                vendor_list_version: 1,
+                tcf_policy_version: 4,
+                created_ds: 0,
+                last_updated_ds: 0,
+                purpose_consents: purposes,
+                purpose_legitimate_interests: vec![false; 24],
+                vendor_consents: Vec::new(),
+                vendor_legitimate_interests: Vec::new(),
+                special_feature_opt_ins: vec![false; 12],
+            }),
+            ..ConsentContext::default()
+        }
+    }
+
+    #[test]
+    fn shared_auction_targeting_drops_opted_out_cookie_eids() {
+        // Exercise the shared targeting helper; route wiring has separate coverage.
+        let path_label = "Shared targeting";
+        let partners: Vec<crate::settings::EcPartner> = ["ids.example.com", "other.example.com"]
+            .iter()
+            .map(|source| {
+                serde_json::from_value(serde_json::json!({
+                    "name": source, "source_domain": source, "bidstream_enabled": true
+                }))
+                .expect("should build partner")
+            })
+            .collect();
+        let mut ec = create_test_settings().ec;
+        ec.partners = partners;
+        ec.identity_providers = vec![
+            toml::from_str(
+                "id = \"example-provider\"\nkind = \"test\"\nsources = [\"ids.example.com\"]",
+            )
+            .expect("should parse provider"),
+        ];
+        let registry =
+            PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
+        let cookie_eids = serde_json::json!([
+            {"source": "ids.example.com", "id": "owned-uid", "atype": 1},
+            {"source": "other.example.com", "id": "other-uid", "atype": 1}
+        ]);
+        let mut jar = CookieJar::new();
+        jar.add_original(
+            cookie::Cookie::build((
+                COOKIE_TS_EIDS,
+                base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&cookie_eids).expect("should serialize")),
+            ))
+            .secure(true)
+            .build(),
+        );
+        let ec_id = format!("{}.navvnd", "a".repeat(64));
+        let ec_context = EcContext::new_for_test(
+            Some(ec_id.clone()),
+            ConsentContext {
+                jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+                ..ConsentContext::default()
+            },
+        );
+        let mut entry = crate::ec::kv_types::KvEntry::tombstone(1);
+        entry.consent.ok = true;
+        entry.opt_outs.insert(
+            crate::ec::eid_types::ProviderId::new("example-provider"),
+            u64::MAX,
+        );
+        let snapshot = crate::ec::EcKvSnapshot::Present {
+            ec_id: ec_id.clone(),
+            entry: Box::new(entry),
+            generation: None,
+        };
+        let services = noop_services();
+        let mut auction_request = test_auction_request();
+
+        // Act
+        apply_auction_eids_and_device(
+            &mut auction_request,
+            &AuctionEidTargeting {
+                cookie_jar: Some(&jar),
+                sharedid_opted_out: false,
+                ec_id: Some(&ec_id),
+                kv_snapshot: &snapshot,
+                partner_registry: Some(&registry),
+                ec_context: &ec_context,
+                services: &services,
+                geo: None,
+                path_label,
+            },
+        );
+
+        // Assert
+        let sources: Vec<&str> = auction_request
+            .user
+            .eids
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|eid| eid.source.as_str())
+            .collect();
+        assert_eq!(
+            sources,
+            vec!["other.example.com"],
+            "should drop remembered opt-out cookie EIDs from shared targeting"
+        );
+    }
+
+    #[test]
+    fn navigation_auction_drops_vendor_denied_cookie_eids() {
+        // Arrange: a provider with vendor 42 owns one source, consent denies it.
+        let partners: Vec<crate::settings::EcPartner> = ["ids.example.com", "other.example.com"]
+            .iter()
+            .map(|source| {
+                serde_json::from_value(serde_json::json!({
+                    "name": source, "source_domain": source, "bidstream_enabled": true
+                }))
+                .expect("should build partner")
+            })
+            .collect();
+        let mut registry = PartnerRegistry::from_config(&partners).expect("should build registry");
+        assert!(
+            registry.mark_provider_owned(
+                "ids.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                std::num::NonZeroU16::new(42)
+            ),
+            "should mark the provider source"
+        );
+        let cookie_eids = serde_json::json!([
+            {"source": "ids.example.com", "id": "owned-uid", "atype": 1},
+            {"source": "other.example.com", "id": "other-uid", "atype": 1}
+        ]);
+        let mut jar = CookieJar::new();
+        jar.add_original(
+            cookie::Cookie::build((
+                COOKIE_TS_EIDS,
+                base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_vec(&cookie_eids).expect("should serialize")),
+            ))
+            .secure(true)
+            .build(),
+        );
+        let ec_id = format!("{}.navvnd", "a".repeat(64));
+        let ec_context = EcContext::new_for_test(Some(ec_id.clone()), vendor_42_denied_consent());
+        let services = noop_services();
+        let mut auction_request = test_auction_request();
+
+        // Act
+        apply_auction_eids_and_device(
+            &mut auction_request,
+            &AuctionEidTargeting {
+                cookie_jar: Some(&jar),
+                sharedid_opted_out: false,
+                ec_id: Some(&ec_id),
+                kv_snapshot: &crate::ec::EcKvSnapshot::NotRead,
+                partner_registry: Some(&registry),
+                ec_context: &ec_context,
+                services: &services,
+                geo: None,
+                path_label: "Server-side",
+            },
+        );
+
+        // Assert
+        let sources: Vec<&str> = auction_request
+            .user
+            .eids
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .map(|eid| eid.source.as_str())
+            .collect();
+        assert_eq!(
+            sources,
+            vec!["other.example.com"],
+            "should drop the cookie EID of the vendor-denied provider source"
+        );
+    }
+
     fn build_request(method: Method, uri: &str) -> HttpRequest<EdgeBody> {
         HttpRequest::builder()
             .method(method)
@@ -9462,8 +10016,8 @@ mod tests {
             .expect("should build test request")
     }
 
-    #[test]
-    fn stream_publisher_body_injects_active_diagnostics_for_materialized_html() {
+    #[tokio::test]
+    async fn stream_publisher_body_async_injects_active_diagnostics() {
         let mut settings = create_test_settings();
         settings
             .integrations
@@ -9491,14 +10045,15 @@ mod tests {
         params.gpt_diagnostics = Some(decision);
         let mut output = Vec::new();
 
-        stream_publisher_body(
-            EdgeBody::from("<html><head><title>Example</title></head><body></body></html>"),
+        process_origin_body(
+            "<html><head><title>Example</title></head><body></body></html>",
             &mut output,
-            &params,
+            &mut params,
             &settings,
             &integration_registry,
         )
-        .expect("should process materialized HTML");
+        .await
+        .expect("should process streamed HTML");
 
         let html = String::from_utf8(output).expect("should produce UTF-8 HTML");
         assert!(
@@ -9511,8 +10066,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stream_publisher_body_round_trips_gzip() {
+    #[tokio::test]
+    async fn stream_publisher_body_async_round_trips_gzip_json() {
         let settings = create_test_settings();
         let integration_registry = IntegrationRegistry::with_plan(
             &settings,
@@ -9524,16 +10079,17 @@ mod tests {
         .expect("should create integration registry");
         let input = b"{\"asset\":\"https://origin.test-publisher.com/path/file.js\"}";
         let compressed = gzip_encode(input);
-        let params = make_stream_params(&settings, "gzip");
+        let mut params = make_stream_params(&settings, "gzip");
         let mut output = Vec::new();
 
-        stream_publisher_body(
-            EdgeBody::from(compressed),
+        process_origin_body(
+            compressed,
             &mut output,
-            &params,
+            &mut params,
             &settings,
             &integration_registry,
         )
+        .await
         .expect("should stream gzip response through rewrite pipeline");
 
         let decoded = gzip_decode(&output);
@@ -9548,8 +10104,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stream_publisher_body_round_trips_brotli() {
+    #[tokio::test]
+    async fn stream_publisher_body_async_round_trips_brotli_json() {
         let settings = create_test_settings();
         let integration_registry = IntegrationRegistry::with_plan(
             &settings,
@@ -9561,16 +10117,17 @@ mod tests {
         .expect("should create integration registry");
         let input = b"{\"asset\":\"https://origin.test-publisher.com/path/file.css\"}";
         let compressed = brotli_encode(input);
-        let params = make_stream_params(&settings, "br");
+        let mut params = make_stream_params(&settings, "br");
         let mut output = Vec::new();
 
-        stream_publisher_body(
-            EdgeBody::from(compressed),
+        process_origin_body(
+            compressed,
             &mut output,
-            &params,
+            &mut params,
             &settings,
             &integration_registry,
         )
+        .await
         .expect("should stream brotli response through rewrite pipeline");
 
         let decoded = brotli_decode(&output);
@@ -9617,6 +10174,686 @@ mod tests {
         );
     }
 
+    mod trace_document_tests {
+        use super::*;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        use chrono::TimeZone as _;
+
+        use crate::test_support::tests::run_pre_dispatch_hook;
+        use crate::trace::{TracePreDispatchHook, TraceTerminalResponse};
+
+        async fn gate_and_decision(
+            settings: &Settings,
+        ) -> (
+            TraceCaptureGate,
+            crate::integrations::gpt_diagnostics::GptDiagnosticsRequestDecision,
+        ) {
+            let request = request("", Some("__Host-ts-console=1"), "document");
+            let hook = TracePreDispatchHook::new(
+                Arc::new(settings.clone()),
+                Arc::new(|_| panic!("should not query setup metadata for a publisher document")),
+            );
+            let mut request = run_pre_dispatch_hook(hook, request)
+                .await
+                .expect("should continue publisher routing");
+            let decision =
+                crate::integrations::gpt_diagnostics::prepare_request(settings, &mut request)
+                    .expect("should prepare active navigation decision");
+            let gate = *request
+                .extensions()
+                .get::<TraceCaptureGate>()
+                .expect("should retain frozen incoming gate after cookie sanitation");
+            (gate, decision)
+        }
+
+        fn fixed_clock() -> DateTime<Utc> {
+            Utc.with_ymd_and_hms(2026, 10, 6, 1, 2, 3)
+                .single()
+                .expect("should construct a strict UTC example clock")
+        }
+
+        fn context_from_script(script: &str) -> serde_json::Value {
+            let literal = script
+                .split_once("var c=JSON.parse(")
+                .expect("should parse context through a quoted JSON string")
+                .1
+                .split_once(");Object.freeze(c.network)")
+                .expect("should freeze the newly parsed context before publishing it")
+                .0;
+            let json: String = serde_json::from_str(literal)
+                .expect("should recover the original JSON from the script-safe string literal");
+            serde_json::from_str(&json).expect("should decode the exact bounded request context")
+        }
+
+        struct UnserializableContext;
+
+        impl serde::Serialize for UnserializableContext {
+            fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+                Err(<S::Error as serde::ser::Error>::custom(
+                    "fictional context serialization failure",
+                ))
+            }
+        }
+
+        fn settings(trace_enabled: bool) -> Settings {
+            let mut settings = create_test_settings();
+            settings
+                .integrations
+                .insert_config(
+                    "gpt_diagnostics",
+                    &serde_json::json!({"enabled":true,"trace_page_enabled":trace_enabled}),
+                )
+                .expect("should configure document trace gate");
+            settings
+        }
+
+        fn request(query: &str, cookie: Option<&str>, destination: &str) -> Request<EdgeBody> {
+            let mut request = HttpRequest::builder()
+                .method(Method::GET)
+                .uri(format!("https://publisher.example/article{query}"))
+                .header(header::HOST, "publisher.example")
+                .header("sec-fetch-dest", destination)
+                .header(header::USER_AGENT, "example-browser")
+                .body(EdgeBody::empty())
+                .expect("should build publisher document request");
+            if let Some(cookie) = cookie {
+                request.headers_mut().insert(
+                    header::COOKIE,
+                    HeaderValue::from_bytes(cookie.as_bytes())
+                        .expect("should encode fictional cookie input"),
+                );
+            }
+            request
+        }
+
+        async fn render_trace_document_fixture(
+            settings: &Settings,
+            request: Request<EdgeBody>,
+            content_type: &str,
+        ) -> (Response<EdgeBody>, String) {
+            let stub = PublisherUpstream::new();
+            stub.queue_origin(200, b"<html><head><title>Example</title></head><body>publisher ads remain</body></html>".to_vec(),
+                vec![("content-type",content_type),("cache-control","public, max-age=300"),("etag","\"origin-example\"")]);
+            let services = RuntimeServices {
+                client_info: ClientInfo {
+                    client_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))),
+                    ..ClientInfo::default()
+                },
+                ..stub.services()
+            };
+            let hook = TracePreDispatchHook::new(
+                Arc::new(settings.clone()),
+                Arc::new(|_| {
+                    panic!("should not request setup metadata on ordinary publisher traffic")
+                }),
+            );
+            let mut request = run_pre_dispatch_hook(hook, request)
+                .await
+                .expect("should continue ordinary publisher routing");
+            crate::integrations::gpt_diagnostics::prepare_request(settings, &mut request)
+                .expect("should prepare effective diagnostics decision");
+            assert!(
+                !request
+                    .headers()
+                    .get(header::COOKIE)
+                    .is_some_and(|value| value
+                        .as_bytes()
+                        .windows(17)
+                        .any(|part| part == b"__Host-ts-console")),
+                "should exercise sanitized cookies rather than re-reading the original session"
+            );
+            let (publisher, _owner) = run_publisher_proxy(settings, &services, request).await;
+            let orchestrator = crate::auction::build_orchestrator(settings)
+                .expect("should build the auction orchestrator");
+            let registry =
+                IntegrationRegistry::new(settings).expect("should build publisher registry");
+            let response = buffer_publisher_response_async(
+                publisher,
+                &Method::GET,
+                settings,
+                &registry,
+                &orchestrator,
+                &services,
+                TEST_BUFFERED_INPUT_CAP,
+            )
+            .await
+            .expect("should finalize publisher response");
+            let (parts, body) = response.into_parts();
+            let text = String::from_utf8(
+                body.into_bytes()
+                    .expect("should buffer transformed test body")
+                    .to_vec(),
+            )
+            .expect("should produce UTF8 publisher document");
+            (Response::from_parts(parts, EdgeBody::empty()), text)
+        }
+
+        #[tokio::test]
+        async fn trace_document_gate_uses_frozen_cookie_and_effective_navigation_decision() {
+            for (trace_enabled, cookie, query, destination, prefetch, bot, active) in [
+                (
+                    true,
+                    Some("__Host-ts-console=1"),
+                    "",
+                    "document",
+                    false,
+                    false,
+                    true,
+                ),
+                (true, None, "?ts_console=1", "document", false, false, false),
+                (
+                    true,
+                    Some("__Host-ts-console=1"),
+                    "?ts_console=0",
+                    "document",
+                    false,
+                    false,
+                    false,
+                ),
+                (
+                    true,
+                    Some("__Host-ts-console=1"),
+                    "?ts_console=invalid",
+                    "document",
+                    false,
+                    false,
+                    false,
+                ),
+                (
+                    true,
+                    Some("__Host-ts-console=1"),
+                    "?ts_console=1&ts_console=1",
+                    "document",
+                    false,
+                    false,
+                    false,
+                ),
+                (
+                    true,
+                    Some("__Host-ts-console=1; __Host-ts-console=1"),
+                    "",
+                    "document",
+                    false,
+                    false,
+                    false,
+                ),
+                (
+                    true,
+                    Some("__Host-ts-console=invalid"),
+                    "",
+                    "document",
+                    false,
+                    false,
+                    false,
+                ),
+                (
+                    true,
+                    Some("__Host-ts-console=1, unrelated=example"),
+                    "",
+                    "document",
+                    false,
+                    false,
+                    false,
+                ),
+                (
+                    true,
+                    Some("__Host-ts-console=1; unrelated=\u{fffd}"),
+                    "",
+                    "document",
+                    false,
+                    false,
+                    false,
+                ),
+                (
+                    true,
+                    Some("__Host-ts-console=1"),
+                    "",
+                    "document",
+                    true,
+                    false,
+                    false,
+                ),
+                (
+                    true,
+                    Some("__Host-ts-console=1"),
+                    "",
+                    "document",
+                    false,
+                    true,
+                    false,
+                ),
+                (
+                    true,
+                    Some("__Host-ts-console=1"),
+                    "",
+                    "empty",
+                    false,
+                    false,
+                    false,
+                ),
+                (
+                    false,
+                    Some("__Host-ts-console=1"),
+                    "",
+                    "document",
+                    false,
+                    false,
+                    false,
+                ),
+                (true, None, "", "document", false, false, false),
+            ] {
+                let settings = settings(trace_enabled);
+                let mut request = request(query, cookie, destination);
+                if prefetch {
+                    request
+                        .headers_mut()
+                        .insert("sec-purpose", HeaderValue::from_static("prefetch"));
+                }
+                if bot {
+                    request.headers_mut().insert(
+                        header::USER_AGENT,
+                        HeaderValue::from_static(BOT_USER_AGENT_FRAGMENTS[0]),
+                    );
+                    assert!(
+                        is_bot_user_agent(&request),
+                        "should exercise the existing crawler opt-out policy"
+                    );
+                }
+                let (response, html) =
+                    render_trace_document_fixture(&settings, request, "text/html; charset=utf-8")
+                        .await;
+                assert_eq!(
+                    html.contains("window.__tsjs_trace_active=true"),
+                    active,
+                    "should evaluate frozen session plus effective decision for query={query} destination={destination} trace={trace_enabled} prefetch={prefetch} bot={bot} cookie={cookie:?}"
+                );
+                assert_eq!(
+                    html.contains("window.__tsjs_trace_request_context"),
+                    active,
+                    "should expose context only for an eligible document"
+                );
+                assert!(
+                    html.contains("publisher ads remain"),
+                    "should preserve publisher advertising content"
+                );
+                assert!(
+                    !html.contains("/_ts/trace/assets/"),
+                    "should not inject setup-page assets into publisher traffic"
+                );
+                assert!(
+                    response
+                        .extensions()
+                        .get::<TraceTerminalResponse>()
+                        .is_none(),
+                    "should retain ordinary publisher finalization rather than local trace terminal policy"
+                );
+                if active {
+                    assert_eq!(
+                        response.headers()[header::CACHE_CONTROL],
+                        "no-store, private",
+                        "should retain terminal diagnostics privacy"
+                    );
+                    assert!(
+                        !response.headers().contains_key(header::ETAG),
+                        "should strip origin validators from private document"
+                    );
+                    assert!(
+                        html.contains("192.0.2.0/24") && !html.contains("192.0.2.99"),
+                        "should project only masked trusted client IP"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn trace_document_uses_authenticated_reader_ip_and_matching_geo() {
+            for authenticated in [false, true] {
+                let mut settings = settings(true);
+                settings.trusted_client_ip = Some(crate::settings::TrustedClientIpConfig {
+                    ip_header: "x-example-client-ip".to_owned(),
+                    auth_header: "x-ts-forwarder-auth".to_owned(),
+                    shared_secret: crate::redacted::Redacted::new(
+                        "fictional-client-secret-0123456789".to_owned(),
+                    ),
+                });
+                let mut request = request("", Some("__Host-ts-console=1"), "document");
+                request.headers_mut().insert(
+                    "x-example-client-ip",
+                    HeaderValue::from_static("198.51.100.7"),
+                );
+                if authenticated {
+                    request.headers_mut().insert(
+                        "x-ts-forwarder-auth",
+                        HeaderValue::from_static("fictional-client-secret-0123456789"),
+                    );
+                }
+                let mut publisher_request = HttpRequest::builder()
+                    .uri(request.uri().clone())
+                    .body(EdgeBody::empty())
+                    .expect("should build publisher request");
+                *publisher_request.headers_mut() = request.headers().clone();
+                let (_, html) =
+                    render_trace_document_fixture(&settings, publisher_request, "text/html").await;
+                assert!(
+                    html.contains(if authenticated {
+                        "198.51.100.0/24"
+                    } else {
+                        "192.0.2.0/24"
+                    }),
+                    "should project the authenticated reader or runtime fallback in the publisher report"
+                );
+                let hook = TracePreDispatchHook::new(
+                    Arc::new(settings),
+                    Arc::new(|_| panic!("should not fetch setup metadata for a document")),
+                );
+                let request = run_pre_dispatch_hook(hook, request)
+                    .await
+                    .expect("should capture document gate");
+                let gate = request
+                    .extensions()
+                    .get::<TraceCaptureGate>()
+                    .expect("should retain document gate");
+                assert!(
+                    !request.headers().contains_key("x-ts-forwarder-auth"),
+                    "should sanitize credentials before document rendering"
+                );
+                for runtime_ip in ["192.0.2.99", "198.51.100.7"] {
+                    let client = ClientInfo {
+                        client_ip: Some(runtime_ip.parse().expect("should parse runtime IP")),
+                        ..ClientInfo::default()
+                    };
+                    let geo = GeoInfo::country_region("EX", None);
+                    let context = context_from_script(&trace_document_bootstrap(
+                        gate,
+                        &client,
+                        Some(&geo),
+                        fixed_clock(),
+                    ));
+                    assert_eq!(
+                        context["network"].get("country").is_some(),
+                        !authenticated || runtime_ip == "198.51.100.7",
+                        "should retain geo only for the reported client address"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn trace_document_non_html_responses_never_publish_bootstrap() {
+            for content_type in [
+                "application/json",
+                "text/x-component",
+                "application/octet-stream",
+            ] {
+                let (_, html) = render_trace_document_fixture(
+                    &settings(true),
+                    request("", Some("__Host-ts-console=1"), "document"),
+                    content_type,
+                )
+                .await;
+                assert!(
+                    !html.contains("__tsjs_trace_"),
+                    "should leave API, SPA Flight and binary responses without document globals"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn trace_document_context_is_script_safe_and_emitted_once_before_main_bundle() {
+            let settings = settings(true);
+            let (gate, decision) = gate_and_decision(&settings).await;
+            let sentinel = "</script><script>example\\\"&\u{2028}\u{2029}";
+            let client = ClientInfo {
+                client_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))),
+                server_hostname: Some(sentinel.to_owned()),
+                h2_fingerprint: Some("fictional-private-fingerprint".to_owned()),
+                ..ClientInfo::default()
+            };
+            let bootstrap = trace_document_bootstrap(&gate, &client, None, fixed_clock());
+            assert_eq!(
+                context_from_script(&bootstrap)["network"]["edge_hostname"],
+                sentinel,
+                "should preserve allowed metadata exactly after safe JSON decoding"
+            );
+            assert!(
+                !bootstrap.contains("</script><script>"),
+                "should prevent trusted metadata from terminating the inline script"
+            );
+            assert!(
+                !bootstrap.contains("fictional-private-fingerprint"),
+                "should omit unsupported private metadata"
+            );
+            assert!(
+                !bootstrap.contains('\u{2028}') && !bootstrap.contains('\u{2029}'),
+                "should escape script line and paragraph separators"
+            );
+            let mut params = make_stream_params(&settings, "");
+            params.content_type = "text/html".to_owned();
+            params.gpt_diagnostics = Some(decision);
+            params.trace_bootstrap = Some(bootstrap);
+            let registry =
+                IntegrationRegistry::new(&settings).expect("should build publisher registry");
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
+            let body = EdgeBody::from_stream(futures::stream::iter([
+                Ok(bytes::Bytes::from_static(b"<html><hea")),
+                Ok(bytes::Bytes::from_static(
+                    b"d><title>Example</title></head><head></head><bo",
+                )),
+                Ok(bytes::Bytes::from_static(
+                    b"dy>publisher ads remain</body></html>",
+                )),
+            ]));
+            let mut output = Vec::new();
+            stream_publisher_body_async(
+                body,
+                &mut output,
+                &mut params,
+                &settings,
+                &registry,
+                &orchestrator,
+                &noop_services(),
+            )
+            .await
+            .expect("should preserve bootstrap across streamed head boundaries");
+            let html = String::from_utf8(output).expect("should produce UTF8 HTML");
+            assert_eq!(
+                html.matches("window.__tsjs_trace_active=true").count(),
+                1,
+                "should publish exactly one literal activation flag"
+            );
+            assert_eq!(
+                html.matches("window.__tsjs_trace_request_context").count(),
+                1,
+                "should publish one request context even with repeated heads"
+            );
+            assert!(
+                html.find("window.__tsjs_trace_request_context")
+                    .expect("should publish context")
+                    < html
+                        .find("id=\"trustedserver-js\"")
+                        .expect("should publish main TSJS bundle"),
+                "should initialize request context before main TSJS executes"
+            );
+            assert!(
+                html.contains("publisher ads remain"),
+                "should preserve publisher content"
+            );
+            let mut output = Vec::new();
+            process_origin_body(
+                "<html><body>publisher ads remain</body></html>",
+                &mut output,
+                &mut params,
+                &settings,
+                &registry,
+            )
+            .await
+            .expect("should preserve documents without a source head");
+            let html = String::from_utf8(output).expect("should preserve UTF8 body-only document");
+            assert!(
+                html.contains("publisher ads remain") && !html.contains("__tsjs_trace_"),
+                "should preserve existing body-only behavior without inventing a new injection seam"
+            );
+        }
+
+        #[tokio::test]
+        async fn trace_document_context_failure_retains_flag_advertising_and_terminal_privacy() {
+            let mut settings = settings(true);
+            settings.response_headers.insert(
+                "cache-control".to_owned(),
+                "public, max-age=3600".to_owned(),
+            );
+            settings
+                .response_headers
+                .insert("surrogate-control".to_owned(), "max-age=3600".to_owned());
+            let (gate, decision) = gate_and_decision(&settings).await;
+            let invalid_clock = Utc
+                .with_ymd_and_hms(10000, 1, 1, 0, 0, 0)
+                .single()
+                .expect("should construct an unsupported projection clock");
+            let bootstrap =
+                trace_document_bootstrap(&gate, &ClientInfo::default(), None, invalid_clock);
+            assert_eq!(
+                bootstrap, "<script>window.__tsjs_trace_active=true;</script>",
+                "should omit failed context and retain the independent evaluated gate"
+            );
+            assert!(
+                trace_document_context_script(&UnserializableContext).is_none(),
+                "should omit a serialization failure without publishing error text"
+            );
+            let mut response = Response::new(EdgeBody::empty());
+            crate::integrations::gpt_diagnostics::finalize_response(&decision, &mut response);
+            crate::response_privacy::apply_response_headers_with_cache_privacy(
+                &settings,
+                &mut response,
+            );
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store, private",
+                "should retain diagnostics privacy after failed context and hostile operator cache policy"
+            );
+            assert!(
+                !response.headers().contains_key("surrogate-control"),
+                "should prevent edge cache overrides after a failed context"
+            );
+            assert!(
+                response
+                    .extensions()
+                    .get::<crate::response_privacy::TerminalPrivateResponse>()
+                    .is_some(),
+                "should preserve ordinary diagnostics terminal privacy"
+            );
+            assert!(
+                response
+                    .extensions()
+                    .get::<TraceTerminalResponse>()
+                    .is_none(),
+                "should never substitute local trace terminal policy for a publisher document"
+            );
+            let mut params = make_stream_params(&settings, "");
+            params.content_type = "text/html".to_owned();
+            params.gpt_diagnostics = Some(decision);
+            params.trace_bootstrap = Some(bootstrap);
+            let mut output = Vec::new();
+            process_origin_body(
+                "<html><head></head><body>publisher ads remain</body></html>",
+                &mut output,
+                &mut params,
+                &settings,
+                &IntegrationRegistry::new(&settings).expect("should build registry"),
+            )
+            .await
+            .expect("should preserve advertising after context failure");
+            let html = String::from_utf8(output).expect("should preserve UTF8 document");
+            assert!(
+                html.contains("publisher ads remain")
+                    && html.contains("window.__tsjs_trace_active=true")
+                    && !html.contains("window.__tsjs_trace_request_context"),
+                "should retain advertising and the flag while omitting unavailable context"
+            );
+        }
+
+        #[tokio::test]
+        async fn trace_document_shared_esi_processor_drops_request_bootstrap_explicitly() {
+            let mut settings = settings(true);
+            settings.creative_opportunities = Some(
+                serde_json::from_value(
+                    serde_json::json!({"gam_network_id":"12345","assembly_mode":"esi"}),
+                )
+                .expect("should configure fictional shared assembly"),
+            );
+            let (gate, decision) = gate_and_decision(&settings).await;
+            let registry = IntegrationRegistry::new(&settings).expect("should build registry");
+            let mut processor = create_html_stream_processor(HtmlStreamProcessorParams {
+                origin_host: "origin.example.com",
+                request_host: "publisher.example.com",
+                request_scheme: "https",
+                settings: &settings,
+                integration_registry: &registry,
+                ad_slots_script: None,
+                ad_bids_state: Arc::new(Mutex::new(None)),
+                suppress_datadome_client_side_tag: false,
+                gpt_diagnostics: Some(decision),
+                trace_bootstrap: Some(trace_document_bootstrap(
+                    &gate,
+                    &ClientInfo::default(),
+                    None,
+                    fixed_clock(),
+                )),
+                gpc_honored: false,
+                shared_template_authorized: true,
+                csp_nonce_observed: None,
+                deferred_inline_marker: None,
+            })
+            .expect("should create shared processor");
+            let bytes = processor
+                .process_chunk(
+                    b"<html><head></head><body>shared example</body></html>",
+                    true,
+                )
+                .expect("should transform shared example");
+            let html = String::from_utf8(bytes).expect("should produce UTF8 shared template");
+            assert!(
+                !html.contains("__tsjs_trace_") && !html.contains("__tsjs_gpt_diagnostics_active"),
+                "should explicitly exclude both request bootstraps from shared ESI bytes"
+            );
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        #[tokio::test]
+        #[ignore = "requires the declared Node toolchain for emitted-script execution"]
+        async fn trace_document_emitted_script_deep_freezes_owned_context_in_node() {
+            let settings = settings(true);
+            let (gate, _) = gate_and_decision(&settings).await;
+            let sentinel = "</script><script>example\\\"&\u{2028}\u{2029}";
+            let client = ClientInfo {
+                server_hostname: Some(sentinel.to_owned()),
+                tls_protocol: Some("fictional\ninvalid".to_owned()),
+                ..ClientInfo::default()
+            };
+            let bootstrap = trace_document_bootstrap(&gate, &client, None, fixed_clock());
+            let script = bootstrap
+                .strip_prefix("<script>")
+                .and_then(|script| script.strip_suffix("</script>"))
+                .expect("should contain exactly one inline script wrapper");
+            let probe = format!(
+                "'use strict';globalThis.window={{}};{script};const c=window.__tsjs_trace_request_context;if(window.__tsjs_trace_active!==true)throw Error('missing literal gate');if(c.network.edge_hostname!==process.argv[1])throw Error('metadata did not roundtrip');if(Object.hasOwn(c.network,'tls_protocol'))throw Error('unsupported metadata published');for(const v of [c,c.network,c.cookies,c.cookies.ts_ec,c.cookies.ts_eids,c.cookies.ts_tester,c.cookies.diagnostics_session])if(!Object.isFrozen(v))throw Error('mutable context');let rejected=false;try{{c.cookies.diagnostics_session.state='absent'}}catch{{rejected=true}}if(!rejected)throw Error('context mutation accepted');"
+            );
+            let output = std::process::Command::new("node")
+                .arg("-e")
+                .arg(probe)
+                .arg(sentinel)
+                .output()
+                .expect("should execute emitted script with the declared Node toolchain");
+            assert!(
+                output.status.success(),
+                "should deeply freeze freshly parsed context: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
     /// Drive `handle_publisher_request` with no creative opportunities — a plain
     /// proxy with no server-side auction. Hides the auction/EC wiring so callers
     /// read like a simple `(settings, services, req)` proxy.
@@ -9624,8 +10861,9 @@ mod tests {
         settings: &Settings,
         services: &RuntimeServices,
         req: Request<EdgeBody>,
-    ) -> PublisherResponse {
-        let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+    ) -> (PublisherResponse, OutboundScopeOwner) {
+        let orchestrator = crate::auction::build_orchestrator(settings)
+            .expect("should build the auction orchestrator");
         let mut ec_context =
             EcContext::read_from_request(settings, &req, services).expect("should read EC context");
         handle_publisher_request(
@@ -9640,7 +10878,11 @@ mod tests {
                 registry: None,
             },
             req,
-            EdgeCacheHeader::SurrogateControl,
+            PublisherOriginOptions {
+                edge_header: EdgeCacheHeader::SurrogateControl,
+                input_cap: None,
+                response_decoding: ResponseDecoding::Original,
+            },
         )
         .await
         .expect("should proxy publisher request")
@@ -9703,6 +10945,7 @@ mod tests {
                 })));
 
             let config = HtmlProcessorConfig {
+                public_origin: "https://publisher.example.com".to_string(),
                 csp_nonce_observed: None,
                 origin_host: "origin.example.com".to_string(),
                 request_host: "example.com".to_string(),
@@ -9712,6 +10955,8 @@ mod tests {
                 ad_bids_state,
                 max_buffered_body_bytes: 16 * 1024 * 1024,
                 gpt_diagnostics,
+                trace_bootstrap: None,
+                gpc_honored: false,
                 body_close,
                 suppress_datadome_client_side_tag: false,
             };
@@ -10319,10 +11564,9 @@ mod tests {
         //! link; this tests that they connect.
 
         use super::*;
+        use crate::auction::test_support::{assert_no_user_eids, user_eids};
+        use crate::consent::jurisdiction::Jurisdiction;
         use crate::platform::ClientInfo;
-        use crate::platform::test_support::{
-            NoopConfigStore, NoopGeo, NoopSecretStore, StubBackend, StubHttpClient,
-        };
         use crate::test_support::tests::crate_test_settings_str;
         use std::collections::HashMap;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10585,20 +11829,6 @@ mod tests {
             settings
         }
 
-        /// Settings with the readthrough opt-in turned on.
-        ///
-        /// A separate helper rather than a default, because the flag being off by default
-        /// is the property that keeps this change inert until an operator asks for it.
-        fn settings_with_readthrough_enabled(mode: &str) -> Settings {
-            let mut settings = settings_with_mode(mode);
-            settings
-                .creative_opportunities
-                .as_mut()
-                .expect("settings_with_mode should configure creative opportunities")
-                .origin_readthrough_enabled = Some(true);
-            settings
-        }
-
         fn settings_with_mode_and_template_cache_max_age(mode: &str, seconds: u32) -> Settings {
             let mut settings = settings_with_mode(mode);
             settings
@@ -10610,27 +11840,21 @@ mod tests {
         }
 
         fn services(
-            http_client: Arc<StubHttpClient>,
+            upstream: &PublisherUpstream,
             cache: Arc<MemoryTemplateCache>,
         ) -> RuntimeServices {
-            RuntimeServices::builder()
-                .config_store(Arc::new(NoopConfigStore))
-                .secret_store(Arc::new(NoopSecretStore))
-                .kv_store(Arc::new(edgezero_core::key_value_store::NoopKvStore))
-                .backend(Arc::new(StubBackend))
-                .http_client(http_client)
-                .geo(Arc::new(NoopGeo))
-                .client_info(ClientInfo::default())
-                .template_cache(cache)
-                .build()
+            RuntimeServices {
+                template_cache: cache,
+                ..upstream.services()
+            }
         }
 
         fn services_with_assembler(
-            http_client: Arc<StubHttpClient>,
+            upstream: &PublisherUpstream,
             cache: Arc<MemoryTemplateCache>,
             assembler: Arc<RecordingTemplateAssembler>,
         ) -> RuntimeServices {
-            services(http_client, cache).with_template_assembler(assembler)
+            services(upstream, cache).with_template_assembler(assembler)
         }
 
         /// A template cache **and** a telemetry sink.
@@ -10639,23 +11863,15 @@ mod tests {
         /// sink, and `services_with_telemetry` in the SSAT module sets the sink and no
         /// cache. Cache-outcome telemetry cannot be asserted end to end without both.
         fn services_with_cache_and_telemetry(
-            http_client: Arc<StubHttpClient>,
+            upstream: &PublisherUpstream,
             cache: Arc<MemoryTemplateCache>,
             telemetry_sink: Arc<RecordingTelemetrySink>,
         ) -> RuntimeServices {
-            let telemetry_sink: Arc<dyn crate::auction::telemetry::AuctionTelemetrySink> =
-                telemetry_sink;
-            RuntimeServices::builder()
-                .config_store(Arc::new(NoopConfigStore))
-                .secret_store(Arc::new(NoopSecretStore))
-                .kv_store(Arc::new(edgezero_core::key_value_store::NoopKvStore))
-                .backend(Arc::new(StubBackend))
-                .http_client(http_client)
-                .geo(Arc::new(NoopGeo))
-                .client_info(ClientInfo::default())
-                .template_cache(cache)
-                .auction_telemetry_sink(telemetry_sink)
-                .build()
+            RuntimeServices {
+                template_cache: cache,
+                auction_telemetry_sink: telemetry_sink,
+                ..upstream.services()
+            }
         }
 
         /// The most recent `summary` row the sink recorded.
@@ -10685,8 +11901,8 @@ mod tests {
         /// Shareable HTML: no `Set-Cookie`, no `Vary`, a public `Cache-Control`. Every
         /// condition the gate checks is satisfied, so a bypass here would be a bug in
         /// the wiring rather than in the fixture.
-        fn queue_shareable_html(stub: &StubHttpClient) {
-            stub.push_response_with_headers(
+        fn queue_shareable_html(stub: &PublisherUpstream) {
+            stub.queue_origin(
                 200,
                 b"<html><head></head><body>origin</body></html>".to_vec(),
                 vec![
@@ -10764,92 +11980,6 @@ mod tests {
         /// string that cannot appear in the fixture page by accident.
         const STUB_BID_CPM: f64 = 3.5;
 
-        /// An auction provider that returns one genuine winning bid.
-        ///
-        /// Every other fixture in this file leaves the orchestrator with no providers, so
-        /// every auction resolves to an empty bid map. That is exactly why a defect that
-        /// discarded *non-empty* maps survived: no test ever produced one.
-        struct WinningBidProvider {
-            price: f64,
-        }
-
-        #[async_trait::async_trait(?Send)]
-        impl crate::auction::provider::AuctionProvider for WinningBidProvider {
-            fn provider_name(&self) -> &'static str {
-                STUB_BIDDER
-            }
-
-            async fn request_bids(
-                &self,
-                _request: &AuctionRequest,
-                context: &crate::auction::types::AuctionContext<'_>,
-            ) -> Result<crate::auction::provider::ProviderRequestOutcome, Report<TrustedServerError>>
-            {
-                let request = PlatformHttpRequest::new(
-                    HttpRequest::builder()
-                        .method(Method::POST)
-                        .uri("https://bidder.example.com/openrtb2/auction")
-                        .body(EdgeBody::empty())
-                        .expect("should build stub bid request"),
-                    "stub-bidder-backend",
-                );
-                context
-                    .services
-                    .http_client()
-                    .send_async(request)
-                    .await
-                    .change_context(TrustedServerError::Auction {
-                        message: "stub bid launch failed".to_string(),
-                    })
-                    .map(crate::auction::provider::ProviderRequestOutcome::pending)
-            }
-
-            async fn parse_response(
-                &self,
-                _response: crate::platform::PlatformResponse,
-                response_time_ms: u64,
-            ) -> Result<crate::auction::types::AuctionResponse, Report<TrustedServerError>>
-            {
-                Ok(crate::auction::types::AuctionResponse::success(
-                    STUB_BIDDER,
-                    vec![Bid {
-                        slot_id: "test-slot".to_string(),
-                        price: Some(self.price),
-                        currency: "USD".to_string(),
-                        creative: None,
-                        adomain: None,
-                        bidder: STUB_BIDDER.to_string(),
-                        returned_seat: None,
-                        width: 728,
-                        height: 90,
-                        nurl: None,
-                        burl: None,
-                        bid_id: None,
-                        creative_id: None,
-                        renderer: None,
-                        ad_id: Some("stub-creative-1".to_string()),
-                        cache_id: None,
-                        cache_host: None,
-                        cache_path: None,
-                        metadata: Default::default(),
-                    }],
-                    response_time_ms,
-                ))
-            }
-
-            fn timeout_ms(&self) -> u32 {
-                2000
-            }
-
-            fn backend_name(
-                &self,
-                _services: &RuntimeServices,
-                _timeout_ms: u32,
-            ) -> Option<String> {
-                Some("stub-bidder-backend".to_string())
-            }
-        }
-
         /// [`settings_with_mode`], with an auction provider that actually bids.
         fn settings_with_bidder(mode: &str) -> Settings {
             let mut settings = settings_with_mode(mode);
@@ -10858,12 +11988,33 @@ mod tests {
             settings
         }
 
-        /// Queue the bidder's canned response.
+        /// Endpoint of the stub bidder that `legacy_provider_map` configures.
+        const STUB_BIDDER_ENDPOINT: &str = "https://stub-bidder.example/openrtb2/auction";
+
+        /// Queues one genuine winning bid at `price` for the stub bidder's next request.
         ///
-        /// Must be pushed **before** the origin HTML: the stub client serves one shared
-        /// FIFO queue, and the auction is dispatched before the origin fetch.
-        fn queue_bid_response(stub: &StubHttpClient) {
-            stub.push_response(200, b"{}".to_vec());
+        ///
+        /// Every other fixture in this file leaves the auction without bids, so every
+        /// auction resolves to an empty bid map. That is exactly why a defect that
+        /// discarded *non-empty* maps survived: no test ever produced one.
+        fn queue_winning_bid(bidders: &ScriptedHttpClient, price: f64) {
+            bidders.respond_to(
+                Method::POST,
+                STUB_BIDDER_ENDPOINT,
+                ScriptedReply::status(StatusCode::OK).body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "seatbid": [{"seat": STUB_BIDDER, "bid": [{
+                            "impid": "test-slot",
+                            "price": price,
+                            "adid": "stub-creative-1",
+                            "adm": "<div>stub creative</div>",
+                            "w": 728,
+                            "h": 90
+                        }]}]
+                    }))
+                    .expect("should serialize the stub bid"),
+                ),
+            );
         }
 
         /// Which finalizer a request is driven through.
@@ -10893,7 +12044,8 @@ mod tests {
                 settings,
                 services,
                 request,
-                AuctionOrchestrator::new(settings.auction.clone()),
+                crate::auction::build_orchestrator(settings)
+                    .expect("should build the auction orchestrator"),
                 Finalizer::Streaming,
             )
             .await
@@ -10910,36 +12062,9 @@ mod tests {
                 settings,
                 services,
                 request,
-                AuctionOrchestrator::new(settings.auction.clone()),
+                crate::auction::build_orchestrator(settings)
+                    .expect("should build the auction orchestrator"),
                 finalizer,
-            )
-            .await
-        }
-
-        /// [`run`], with a provider registered so the auction returns a real bid.
-        async fn run_bidding(
-            settings: &Arc<Settings>,
-            services: &RuntimeServices,
-            request: Request<EdgeBody>,
-        ) -> Response<EdgeBody> {
-            run_bidding_at_price(settings, services, request, STUB_BID_CPM).await
-        }
-
-        /// [`run_bidding`], with a distinct winning CPM for this request.
-        async fn run_bidding_at_price(
-            settings: &Arc<Settings>,
-            services: &RuntimeServices,
-            request: Request<EdgeBody>,
-            price: f64,
-        ) -> Response<EdgeBody> {
-            let mut orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            orchestrator.register_provider(Arc::new(WinningBidProvider { price }));
-            run_with_orchestrator(
-                settings,
-                services,
-                request,
-                orchestrator,
-                Finalizer::Streaming,
             )
             .await
         }
@@ -10949,25 +12074,24 @@ mod tests {
             let settings = Arc::new(crate::publisher::allow_eof_test_settings(
                 settings_with_bidder("inline"),
             ));
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
-            let services = services(Arc::clone(&stub), cache);
+            let services = services(&stub, cache);
             let registry = IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
                 super::TerminalTestFactory,
             )]);
-            let mut orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            orchestrator.register_provider(Arc::new(WinningBidProvider {
-                price: STUB_BID_CPM,
-            }));
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
+            let bidders = stub.client.clone();
+            queue_winning_bid(&bidders, STUB_BID_CPM);
             let orchestrator = Arc::new(orchestrator);
-            queue_bid_response(&stub);
             queue_shareable_html(&stub);
             let consent = crate::consent::ConsentContext {
                 jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
                 ..Default::default()
             };
             let mut ec_context = EcContext::new_for_test(None, consent);
-            let response = handle_publisher_request(
+            let (response, _owner) = handle_publisher_request(
                 &settings,
                 &services,
                 None,
@@ -10979,7 +12103,11 @@ mod tests {
                     registry: None,
                 },
                 navigation_request(),
-                EdgeCacheHeader::SMaxageFallback,
+                PublisherOriginOptions {
+                    edge_header: EdgeCacheHeader::SMaxageFallback,
+                    input_cap: None,
+                    response_decoding: ResponseDecoding::Original,
+                },
             )
             .await
             .expect("should launch the winning auction");
@@ -11036,10 +12164,10 @@ mod tests {
                         crate::publisher::allow_eof_test_settings(settings_with_bidder("inline"));
                     settings.auction.enabled = live;
                     let settings = Arc::new(settings);
-                    let stub = Arc::new(StubHttpClient::new());
+                    let stub = PublisherUpstream::new();
                     let sink = Arc::new(RecordingTelemetrySink::default());
                     let services = services_with_cache_and_telemetry(
-                        Arc::clone(&stub),
+                        &stub,
                         Arc::new(MemoryTemplateCache::default()),
                         Arc::clone(&sink),
                     );
@@ -11048,13 +12176,10 @@ mod tests {
                         IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
                             super::CountingTerminalFactory(Arc::clone(&calls)),
                         )]);
-                    let mut orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-                    orchestrator.register_provider(Arc::new(WinningBidProvider {
-                        price: STUB_BID_CPM,
-                    }));
-                    if live {
-                        queue_bid_response(&stub);
-                    }
+                    let orchestrator = crate::auction::build_orchestrator(&settings)
+                        .expect("should build the auction orchestrator");
+                    let bidders = stub.client.clone();
+                    queue_winning_bid(&bidders, STUB_BID_CPM);
                     let raw = b"<p>Example partial article</p>";
                     let mut headers = vec![
                         ("content-type", "text/html"),
@@ -11067,7 +12192,7 @@ mod tests {
                     if content_range {
                         headers.push(("content-range", "bytes 0-29/100"));
                     }
-                    stub.push_response_with_headers(status, raw.to_vec(), headers);
+                    stub.queue_origin(status, raw.to_vec(), headers);
                     let consent = crate::consent::ConsentContext {
                         jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
                         ..Default::default()
@@ -11079,7 +12204,7 @@ mod tests {
                             .extensions_mut()
                             .insert(crate::integrations::datadome::DataDomeClientTagSuppressed);
                     }
-                    let publisher = handle_publisher_request(
+                    let (publisher, _owner) = handle_publisher_request(
                         &settings,
                         &services,
                         None,
@@ -11091,7 +12216,11 @@ mod tests {
                             registry: None,
                         },
                         request,
-                        EdgeCacheHeader::SMaxageFallback,
+                        PublisherOriginOptions {
+                            edge_header: EdgeCacheHeader::SMaxageFallback,
+                            input_cap: None,
+                            response_decoding: ResponseDecoding::Original,
+                        },
                     )
                     .await
                     .expect("should classify partial HTML before synthesized policy");
@@ -11165,176 +12294,14 @@ mod tests {
             }
         }
 
-        #[derive(Default)]
-        struct RawOriginCacheClient {
-            cached: Mutex<Option<Vec<u8>>>,
-            misses: AtomicUsize,
-            hits: AtomicUsize,
-        }
-
-        #[async_trait::async_trait(?Send)]
-        impl crate::platform::PlatformHttpClient for RawOriginCacheClient {
-            async fn send(
-                &self,
-                request: crate::platform::PlatformHttpRequest,
-            ) -> Result<crate::platform::PlatformResponse, Report<crate::platform::PlatformError>>
-            {
-                assert!(
-                    matches!(
-                        request.cache_intent,
-                        crate::platform::PlatformCacheIntent::Shared { .. }
-                    ),
-                    "should retain raw-origin cache eligibility"
-                );
-                let mut cached = self.cached.lock().expect("should lock raw origin cache");
-                let bytes = if let Some(bytes) = cached.as_ref() {
-                    self.hits.fetch_add(1, Ordering::SeqCst);
-                    bytes.clone()
-                } else {
-                    self.misses.fetch_add(1, Ordering::SeqCst);
-                    let bytes =
-                        b"<html><head></head><body>example raw article</body></html>".to_vec();
-                    *cached = Some(bytes.clone());
-                    bytes
-                };
-                Ok(crate::platform::PlatformResponse::new(
-                    Response::builder()
-                        .header(header::CONTENT_TYPE, "text/html")
-                        .header(header::CACHE_CONTROL, "public, max-age=60")
-                        .body(EdgeBody::from(bytes))
-                        .expect("should construct raw origin response"),
-                ))
-            }
-
-            async fn send_async(
-                &self,
-                _: crate::platform::PlatformHttpRequest,
-            ) -> Result<
-                crate::platform::PlatformPendingRequest,
-                Report<crate::platform::PlatformError>,
-            > {
-                panic!("should not dispatch an auction in the raw-origin cache fixture")
-            }
-
-            async fn select(
-                &self,
-                _: Vec<crate::platform::PlatformPendingRequest>,
-            ) -> Result<crate::platform::PlatformSelectResult, Report<crate::platform::PlatformError>>
-            {
-                panic!("should not collect an auction in the raw-origin cache fixture")
-            }
-        }
-
         #[tokio::test]
-        async fn html_finalization_runs_again_on_a_raw_origin_cache_hit() {
-            let client = Arc::new(RawOriginCacheClient::default());
-            let template_cache = Arc::new(MemoryTemplateCache::default());
-            let mut settings =
-                crate::publisher::allow_eof_test_settings(settings_with_readthrough_enabled("esi"));
-            settings.auction.enabled = false;
-            let settings = Arc::new(settings);
-            let services = RuntimeServices::builder()
-                .config_store(Arc::new(NoopConfigStore))
-                .secret_store(Arc::new(NoopSecretStore))
-                .kv_store(Arc::new(edgezero_core::key_value_store::NoopKvStore))
-                .backend(Arc::new(StubBackend))
-                .http_client(client.clone())
-                .geo(Arc::new(NoopGeo))
-                .client_info(ClientInfo::default())
-                .template_cache(template_cache.clone())
-                .build();
-            let registry = IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
-                super::TerminalTestFactory,
-            )]);
-            let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
-            for _ in 0..2 {
-                let response = handle_publisher_request(
-                    &settings,
-                    &services,
-                    None,
-                    &mut EcContext::default(),
-                    AuctionDispatch {
-                        integration_registry: &registry,
-                        orchestrator: &orchestrator,
-                        slots: &[],
-                        registry: None,
-                    },
-                    navigation_request(),
-                    EdgeCacheHeader::SMaxageFallback,
-                )
-                .await
-                .expect("should obtain raw origin HTML");
-                let response = publisher_response_into_streaming_response(
-                    response,
-                    &Method::GET,
-                    Arc::clone(&settings),
-                    &registry,
-                    Arc::clone(&orchestrator),
-                    services.clone(),
-                )
-                .await
-                .expect("should finalize cached or uncached raw HTML");
-                assert_eq!(
-                    header_of(&response, header::CACHE_CONTROL),
-                    Some(crate::cache_policy::NO_STORE_PRIVATE_CACHE_CONTROL),
-                    "should keep both synthesized responses private"
-                );
-                let body = body_of(response).await;
-                assert_eq!(
-                    body.windows(b"<!--example-finalized-->".len())
-                        .filter(|bytes| *bytes == b"<!--example-finalized-->")
-                        .count(),
-                    1,
-                    "should run finalization once for each raw response"
-                );
-            }
-            assert_eq!(
-                client.misses.load(Ordering::SeqCst),
-                1,
-                "should fetch origin once"
-            );
-            assert_eq!(
-                client.hits.load(Ordering::SeqCst),
-                1,
-                "should serve a raw cache hit"
-            );
-            assert!(
-                !client
-                    .cached
-                    .lock()
-                    .expect("should lock raw origin cache")
-                    .as_ref()
-                    .expect("should retain raw cached HTML")
-                    .windows(b"example-finalized".len())
-                    .any(|bytes| bytes == b"example-finalized"),
-                "should cache raw bytes without terminal replacements"
-            );
-            assert!(
-                template_cache
-                    .lookups
-                    .lock()
-                    .expect("should lock template lookups")
-                    .is_empty(),
-                "should skip template lookup on both requests"
-            );
-            assert!(
-                template_cache
-                    .stored_keys
-                    .lock()
-                    .expect("should lock template stores")
-                    .is_empty(),
-                "should not store finalized HTML as a shared template"
-            );
-        }
-
-        #[tokio::test]
-        async fn html_finalizers_bypass_warm_and_cold_templates_but_keep_origin_readthrough() {
-            let stub = Arc::new(StubHttpClient::new());
+        async fn html_finalizers_bypass_warm_and_cold_templates() {
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(crate::publisher::allow_eof_test_settings(
-                settings_with_readthrough_enabled("esi"),
+                settings_with_mode("esi"),
             ));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
             let _ = body_of(run(&settings, &services, navigation_request()).await).await;
             let lookups_before = cache.lookups.lock().expect("should lock lookups").len();
@@ -11347,7 +12314,10 @@ mod tests {
             let registry = IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
                 super::TerminalTestFactory,
             )]);
-            let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
+            let orchestrator = Arc::new(
+                crate::auction::build_orchestrator(&settings)
+                    .expect("should build the auction orchestrator"),
+            );
             for path in ["/article", "/article-cold"] {
                 queue_shareable_html(&stub);
                 let mut request = navigation_request();
@@ -11355,7 +12325,7 @@ mod tests {
                     .parse()
                     .expect("should parse an example URL");
                 let mut ec_context = EcContext::default();
-                let response = handle_publisher_request(
+                let (response, _owner) = handle_publisher_request(
                     &settings,
                     &services,
                     None,
@@ -11367,7 +12337,11 @@ mod tests {
                         registry: None,
                     },
                     request,
-                    EdgeCacheHeader::SMaxageFallback,
+                    PublisherOriginOptions {
+                        edge_header: EdgeCacheHeader::SMaxageFallback,
+                        input_cap: None,
+                        response_decoding: ResponseDecoding::Original,
+                    },
                 )
                 .await
                 .expect("should request raw origin HTML");
@@ -11414,13 +12388,6 @@ mod tests {
                 stores_before,
                 "should never store terminal output"
             );
-            assert!(
-                stub.recorded_cache_intents().iter().all(|intent| matches!(
-                    intent,
-                    crate::platform::PlatformCacheIntent::Shared { .. }
-                )),
-                "should retain configured raw-origin readthrough"
-            );
             let _ = body_of(run(&settings, &services, navigation_request()).await).await;
             assert!(
                 cache.lookups.lock().expect("should lock lookups").len() > lookups_before,
@@ -11435,15 +12402,35 @@ mod tests {
             orchestrator: AuctionOrchestrator,
             finalizer: Finalizer,
         ) -> Response<EdgeBody> {
-            let orchestrator = Arc::new(orchestrator);
-            let registry =
-                IntegrationRegistry::new(settings).expect("should create integration registry");
             let consent = crate::consent::ConsentContext {
                 jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
                 ..Default::default()
             };
+            run_with_consent(
+                settings,
+                services,
+                request,
+                consent,
+                orchestrator,
+                finalizer,
+            )
+            .await
+        }
+
+        /// [`run_with_orchestrator`], for a reader with the given consent context.
+        async fn run_with_consent(
+            settings: &Arc<Settings>,
+            services: &RuntimeServices,
+            request: Request<EdgeBody>,
+            consent: crate::consent::ConsentContext,
+            orchestrator: AuctionOrchestrator,
+            finalizer: Finalizer,
+        ) -> Response<EdgeBody> {
+            let orchestrator = Arc::new(orchestrator);
+            let registry =
+                IntegrationRegistry::new(settings).expect("should create integration registry");
             let mut ec_context = EcContext::new_for_test(None, consent);
-            let publisher_response = handle_publisher_request(
+            let (publisher_response, owner) = handle_publisher_request(
                 settings,
                 services,
                 None,
@@ -11455,12 +12442,16 @@ mod tests {
                     registry: None,
                 },
                 request,
-                EdgeCacheHeader::SMaxageFallback,
+                PublisherOriginOptions {
+                    edge_header: EdgeCacheHeader::SMaxageFallback,
+                    input_cap: None,
+                    response_decoding: ResponseDecoding::Original,
+                },
             )
             .await
             .expect("should proxy publisher request");
 
-            finalize_test_publisher_response(
+            let response = finalize_test_publisher_response(
                 publisher_response,
                 settings,
                 services,
@@ -11468,7 +12459,536 @@ mod tests {
                 orchestrator,
                 finalizer,
             )
-            .await
+            .await;
+            owner
+                .attach(response)
+                .expect("should attach the owner once, as the adapters do")
+        }
+
+        /// A reader with the given jurisdiction and `Sec-GPC` state.
+        fn gpc_reader(jurisdiction: Jurisdiction, gpc: bool) -> crate::consent::ConsentContext {
+            crate::consent::ConsentContext {
+                jurisdiction,
+                gpc,
+                ..Default::default()
+            }
+        }
+
+        /// Runs one reader through both phases and returns the headers with the body text.
+        async fn run_gpc_reader(
+            settings: &Arc<Settings>,
+            services: &RuntimeServices,
+            request: Request<EdgeBody>,
+            consent: crate::consent::ConsentContext,
+            finalizer: Finalizer,
+        ) -> (Response<EdgeBody>, String) {
+            let response = run_with_consent(
+                settings,
+                services,
+                request,
+                consent,
+                crate::auction::build_orchestrator(settings)
+                    .expect("should build the auction orchestrator"),
+                finalizer,
+            )
+            .await;
+            let (parts, body) = response.into_parts();
+            let html = String::from_utf8(body_of(Response::from_parts(parts.clone(), body)).await)
+                .expect("should emit example UTF-8 HTML");
+            (Response::from_parts(parts, EdgeBody::empty()), html)
+        }
+
+        /// The response's `Cache-Control` value, or empty when absent.
+        fn cache_control(response: &Response<EdgeBody>) -> String {
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned()
+        }
+
+        #[tokio::test]
+        async fn a_shared_template_exposes_gpc_honored_only_to_honored_readers() {
+            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+                let stub = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let settings = Arc::new(settings_with_mode("esi"));
+                let services = services(&stub, Arc::clone(&cache));
+                let california = || Jurisdiction::UsState("CA".to_owned());
+                queue_shareable_html(&stub);
+
+                let (miss, miss_html) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    navigation_request(),
+                    gpc_reader(california(), true),
+                    finalizer,
+                )
+                .await;
+                assert_eq!(
+                    miss.headers()
+                        .get(HEADER_X_TS_TEMPLATE_CACHE)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("miss-stored"),
+                    "should build the shared template on the first request"
+                );
+                assert_eq!(
+                    miss_html
+                        .matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                        .count(),
+                    1,
+                    "should expose the decision to the honored reader that built the template: \
+                     {miss_html}"
+                );
+                {
+                    let entries = cache.entries.lock().expect("should lock entries");
+                    let stored = entries.values().next().expect("should store a template");
+                    let template =
+                        core::str::from_utf8(&stored.body).expect("should store UTF-8 template");
+                    assert!(
+                        !template.contains("gpcHonored"),
+                        "should keep the reader-specific decision out of the shared template: \
+                         {template}"
+                    );
+                }
+
+                for (request, consent, expected, case) in [
+                    (
+                        navigation_request(),
+                        gpc_reader(california(), false),
+                        0,
+                        "a listed-state reader without GPC",
+                    ),
+                    (
+                        navigation_request(),
+                        gpc_reader(Jurisdiction::NonRegulated, true),
+                        0,
+                        "a GPC reader outside a regulated state",
+                    ),
+                    (
+                        navigation_request(),
+                        gpc_reader(california(), true),
+                        1,
+                        "a listed-state GPC reader",
+                    ),
+                    (
+                        prefetch_navigation_request(),
+                        gpc_reader(california(), true),
+                        1,
+                        "a listed-state GPC reader the ad stack skipped",
+                    ),
+                ] {
+                    let (hit, html) =
+                        run_gpc_reader(&settings, &services, request, consent, finalizer).await;
+                    assert_eq!(
+                        hit.headers()
+                            .get(HEADER_X_TS_TEMPLATE_CACHE)
+                            .and_then(|value| value.to_str().ok()),
+                        Some("hit"),
+                        "should serve {case} from the shared template"
+                    );
+                    assert_eq!(
+                        html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                            .count(),
+                        expected,
+                        "should expose the decision {expected} time(s) to {case}: {html}"
+                    );
+                    assert!(
+                        html.find("</body>").is_some_and(|body_end| {
+                            html.find("gpcHonored").is_none_or(|at| at < body_end)
+                        }),
+                        "should splice the decision before the structural body end for {case}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn an_inline_document_exposes_gpc_honored_in_the_head() {
+            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+                let settings = Arc::new(settings_with_mode("inline"));
+                for (consent, expected, case) in [
+                    (
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), true),
+                        1,
+                        "a listed-state GPC reader",
+                    ),
+                    (
+                        gpc_reader(Jurisdiction::UsState("US".to_owned()), true),
+                        1,
+                        "a GPC reader whose US state is unresolved",
+                    ),
+                    (
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), false),
+                        0,
+                        "a listed-state reader without GPC",
+                    ),
+                    (
+                        gpc_reader(Jurisdiction::Unknown, true),
+                        0,
+                        "a GPC reader without geolocation",
+                    ),
+                ] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    queue_shareable_html(&stub);
+                    let (_, html) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        navigation_request(),
+                        consent,
+                        finalizer,
+                    )
+                    .await;
+                    assert_eq!(
+                        html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                            .count(),
+                        expected,
+                        "should expose the decision {expected} time(s) to {case}: {html}"
+                    );
+                    if expected == 1 {
+                        let head_end = html.find("</head>").expect("should keep the head");
+                        assert!(
+                            html.find("gpcHonored").is_some_and(|at| at < head_end),
+                            "should expose the decision in the head for {case}: {html}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_transformed_template_bypass_delivers_gpc_honored_through_the_seam() {
+            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+                let stub = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let settings = Arc::new(settings_with_mode("esi"));
+                let services = services(&stub, Arc::clone(&cache));
+                // Publisher-authored ESI is detected only after the transform, so the
+                // shared reservation is revoked and this reader receives its own seam.
+                stub.queue_origin(
+                    200,
+                    b"<html><head></head><body><!--ESI publisher--></body></html>".to_vec(),
+                    vec![
+                        ("content-type", "text/html; charset=utf-8"),
+                        ("cache-control", "public, max-age=300"),
+                    ],
+                );
+                let (response, html) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    navigation_request(),
+                    gpc_reader(Jurisdiction::UsState("CA".to_owned()), true),
+                    finalizer,
+                )
+                .await;
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(HEADER_X_TS_TEMPLATE_CACHE)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("bypass-response"),
+                    "should bypass the shared template after the transform"
+                );
+                assert_eq!(
+                    html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                        .count(),
+                    1,
+                    "should deliver the decision once through the bypassed seam: {html}"
+                );
+                assert!(
+                    cache
+                        .entries
+                        .lock()
+                        .expect("should lock entries")
+                        .is_empty(),
+                    "should store nothing for a bypassed response"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn gpc_is_not_exposed_when_the_operator_disables_the_gpc_opt_out() {
+            let mut settings = settings_with_mode("inline");
+            settings.consent.us_privacy_defaults.gpc_implies_optout = false;
+            let settings = Arc::new(settings);
+            let stub = PublisherUpstream::new();
+            let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+            queue_shareable_html(&stub);
+            let (_, html) = run_gpc_reader(
+                &settings,
+                &services,
+                navigation_request(),
+                gpc_reader(Jurisdiction::UsState("CA".to_owned()), true),
+                Finalizer::Buffered,
+            )
+            .await;
+            assert!(
+                !html.contains("gpcHonored"),
+                "should not claim a sale opt-out the operator disabled: {html}"
+            );
+            assert!(
+                html.contains("window.tsjs"),
+                "should still rewrite the document, so absence is meaningful: {html}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_document_is_private_even_when_the_ad_stack_is_off() {
+            let settings = Arc::new(settings_with_mode("inline"));
+            for (gpc, expect_private, finalizer) in [
+                (true, true, Finalizer::Buffered),
+                (false, false, Finalizer::Buffered),
+                (true, true, Finalizer::Streaming),
+                (false, false, Finalizer::Streaming),
+            ] {
+                let stub = PublisherUpstream::new();
+                let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                queue_shareable_html(&stub);
+                let (response, html) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    prefetch_navigation_request(),
+                    gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                    finalizer,
+                )
+                .await;
+                assert_eq!(
+                    html.contains("gpcHonored"),
+                    gpc,
+                    "should expose the decision only with GPC: {html}"
+                );
+                let cache_control = cache_control(&response);
+                assert_eq!(
+                    cache_control.contains("private") && cache_control.contains("no-store"),
+                    expect_private,
+                    "should make the document private exactly when it carries the decision \
+                     (gpc={gpc}): {cache_control}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_readers_asset_revalidation_keeps_the_origin_cache_policy() {
+            let settings = Arc::new(settings_with_mode("inline"));
+            for gpc in [false, true] {
+                let stub = PublisherUpstream::new();
+                let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                stub.queue_origin(
+                    304,
+                    Vec::new(),
+                    vec![
+                        ("cache-control", "public, max-age=600"),
+                        ("etag", "\"logo-v1\""),
+                    ],
+                );
+                let request = HttpRequest::builder()
+                    .method(Method::GET)
+                    .uri("https://ts.example.com/images/logo.png")
+                    .header(header::HOST, "ts.example.com")
+                    .header("sec-fetch-dest", "image")
+                    .header(header::IF_NONE_MATCH, "\"logo-v1\"")
+                    .body(EdgeBody::empty())
+                    .expect("should build an image revalidation");
+                let (response, _) = run_gpc_reader(
+                    &settings,
+                    &services,
+                    request,
+                    gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                    Finalizer::Buffered,
+                )
+                .await;
+                assert!(
+                    stub.origin_requests()
+                        .first()
+                        .is_some_and(|request| request.headers.contains_key(header::IF_NONE_MATCH)),
+                    "should forward the asset's validator to the origin (gpc={gpc})"
+                );
+                assert_eq!(
+                    response.status(),
+                    StatusCode::NOT_MODIFIED,
+                    "should pass the origin's 304 through (gpc={gpc})"
+                );
+                assert_eq!(
+                    cache_control(&response),
+                    "public, max-age=600",
+                    "should keep the asset's caching policy (gpc={gpc})"
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::ETAG)
+                        .and_then(|value| value.to_str().ok()),
+                    Some("\"logo-v1\""),
+                    "should keep the asset's validator (gpc={gpc})"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_conditional_navigation_gets_a_full_document() {
+            for mode in ["inline", "esi"] {
+                let settings = Arc::new(settings_with_mode(mode));
+                for gpc in [false, true] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    stub.queue_origin(
+                        200,
+                        b"<html><head></head><body>origin</body></html>".to_vec(),
+                        vec![
+                            ("content-type", "text/html; charset=utf-8"),
+                            ("cache-control", "public, max-age=0"),
+                            ("etag", "\"page-v1\""),
+                        ],
+                    );
+                    // `/about` matches no slot, so the ad stack does not strip the
+                    // reader's validators and range on its own.
+                    let request = HttpRequest::builder()
+                        .method(Method::GET)
+                        .uri("https://ts.example.com/about")
+                        .header(header::HOST, "ts.example.com")
+                        .header("sec-fetch-dest", "document")
+                        .header("sec-fetch-mode", "navigate")
+                        .header(header::IF_NONE_MATCH, "\"page-v1\"")
+                        .header(header::IF_MODIFIED_SINCE, "Tue, 01 Dec 2026 00:00:00 GMT")
+                        .body(EdgeBody::empty())
+                        .expect("should build a conditional navigation");
+                    let (_, html) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        request,
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                        Finalizer::Buffered,
+                    )
+                    .await;
+                    let origin_requests = stub.origin_requests();
+                    let origin_request = origin_requests
+                        .first()
+                        .expect("should ask the origin for the document");
+                    for name in [header::IF_NONE_MATCH, header::IF_MODIFIED_SINCE] {
+                        assert_eq!(
+                            origin_request.headers.contains_key(&name),
+                            !gpc,
+                            "should drop {name} only for an honored reader ({mode}, gpc={gpc})"
+                        );
+                    }
+                    assert_eq!(
+                        html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                            .count(),
+                        usize::from(gpc),
+                        "should deliver the decision in the full document ({mode}, gpc={gpc}): \
+                         {html}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_document_write_keeps_its_precondition() {
+            for mode in ["inline", "esi"] {
+                let settings = Arc::new(settings_with_mode(mode));
+                for gpc in [false, true] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    stub.queue_origin(
+                        412,
+                        Vec::new(),
+                        vec![("content-type", "text/html; charset=utf-8")],
+                    );
+                    // A form-style write is a document navigation too. Its
+                    // `If-None-Match: *` asks the origin to refuse an overwrite.
+                    let request = HttpRequest::builder()
+                        .method(Method::POST)
+                        .uri("https://ts.example.com/about")
+                        .header(header::HOST, "ts.example.com")
+                        .header("sec-fetch-dest", "document")
+                        .header("sec-fetch-mode", "navigate")
+                        .header(header::IF_NONE_MATCH, "*")
+                        .body(EdgeBody::from(b"field=example".to_vec()))
+                        .expect("should build a conditional document write");
+                    let (response, _) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        request,
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                        Finalizer::Buffered,
+                    )
+                    .await;
+                    let origin_requests = stub.origin_requests();
+                    let origin_request = origin_requests
+                        .first()
+                        .expect("should send the write to the origin");
+                    assert_eq!(
+                        origin_request
+                            .headers
+                            .get(header::IF_NONE_MATCH)
+                            .and_then(|value| value.to_str().ok()),
+                        Some("*"),
+                        "should keep the write's precondition ({mode}, gpc={gpc})"
+                    );
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::PRECONDITION_FAILED,
+                        "should relay the origin's precondition failure ({mode}, gpc={gpc})"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_gpc_honored_range_navigation_keeps_its_range() {
+            for mode in ["inline", "esi"] {
+                let settings = Arc::new(settings_with_mode(mode));
+                for gpc in [false, true] {
+                    let stub = PublisherUpstream::new();
+                    let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
+                    stub.queue_origin(
+                        206,
+                        b"%PDF-example".to_vec(),
+                        vec![
+                            ("content-type", "application/pdf"),
+                            ("content-range", "bytes 0-11/4096"),
+                            ("etag", "\"report-v1\""),
+                        ],
+                    );
+                    // A PDF opened in a tab is a document navigation, and its
+                    // content type is unknown until the origin answers.
+                    let request = HttpRequest::builder()
+                        .method(Method::GET)
+                        .uri("https://ts.example.com/report.pdf")
+                        .header(header::HOST, "ts.example.com")
+                        .header("sec-fetch-dest", "document")
+                        .header("sec-fetch-mode", "navigate")
+                        .header(header::RANGE, "bytes=0-11")
+                        .header(header::IF_RANGE, "\"report-v1\"")
+                        .body(EdgeBody::empty())
+                        .expect("should build a range navigation");
+                    let (response, _) = run_gpc_reader(
+                        &settings,
+                        &services,
+                        request,
+                        gpc_reader(Jurisdiction::UsState("CA".to_owned()), gpc),
+                        Finalizer::Buffered,
+                    )
+                    .await;
+                    let origin_requests = stub.origin_requests();
+                    let origin_request = origin_requests
+                        .first()
+                        .expect("should ask the origin for the range");
+                    for name in [header::RANGE, header::IF_RANGE] {
+                        assert!(
+                            origin_request.headers.contains_key(&name),
+                            "should forward {name} to the origin ({mode}, gpc={gpc})"
+                        );
+                    }
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::PARTIAL_CONTENT,
+                        "should relay the origin's partial response ({mode}, gpc={gpc})"
+                    );
+                }
+            }
         }
 
         async fn finalize_test_publisher_response(
@@ -11497,6 +13017,7 @@ mod tests {
                     registry,
                     &orchestrator,
                     services,
+                    TEST_BUFFERED_INPUT_CAP,
                 )
                 .await
                 .expect("should finalize publisher response"),
@@ -11509,15 +13030,15 @@ mod tests {
         /// can be stored, and one it refused keeps streaming exactly like `inline`. A
         /// helper that assumed either would silently only ever test one of them.
         async fn body_of(response: Response<EdgeBody>) -> Vec<u8> {
-            match response.into_body() {
-                EdgeBody::Stream(mut stream) => {
+            match response.into_body().into_stream() {
+                Ok(mut stream) => {
                     let mut out = Vec::new();
                     while let Some(chunk) = stream.next().await {
                         out.extend_from_slice(&chunk.expect("stream chunk should read"));
                     }
                     out
                 }
-                other => other
+                Err(other) => other
                     .into_bytes()
                     .expect("a non-stream body has its bytes in hand")
                     .to_vec(),
@@ -11526,10 +13047,10 @@ mod tests {
 
         #[tokio::test]
         async fn harness_emits_a_summary_row_for_an_ad_serving_navigation() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let sink = Arc::new(RecordingTelemetrySink::default());
             let services = services_with_cache_and_telemetry(
-                Arc::clone(&stub),
+                &stub,
                 Arc::new(MemoryTemplateCache::default()),
                 Arc::clone(&sink),
             );
@@ -11555,7 +13076,10 @@ mod tests {
             services: &RuntimeServices,
             request: Request<EdgeBody>,
         ) {
-            let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
+            let orchestrator = Arc::new(
+                crate::auction::build_orchestrator(settings)
+                    .expect("should build the auction orchestrator"),
+            );
             let kv = crate::ec::kv::KvIdentityGraph::in_memory("test-store");
             let consent = crate::consent::ConsentContext {
                 jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
@@ -11563,7 +13087,7 @@ mod tests {
             };
             let mut ec_context = EcContext::new_for_test(Some("test-ec-id".to_owned()), consent);
 
-            let _ = handle_publisher_request(
+            let (_, _owner) = handle_publisher_request(
                 settings,
                 services,
                 Some(&kv),
@@ -11575,73 +13099,47 @@ mod tests {
                     registry: None,
                 },
                 request,
-                EdgeCacheHeader::SMaxageFallback,
+                PublisherOriginOptions {
+                    edge_header: EdgeCacheHeader::SMaxageFallback,
+                    input_cap: None,
+                    response_decoding: ResponseDecoding::Original,
+                },
             )
             .await
             .expect("should proxy publisher request");
         }
 
         #[tokio::test]
-        async fn the_ec_preload_fetch_path_applies_the_same_cache_gate() {
-            // The call site a naive revert missed. Reverting only this one previously
-            // passed all 2,697 tests; this is the behavioral cover for it.
-            let stub = Arc::new(StubHttpClient::new());
+        async fn the_ec_preload_fetch_path_bypasses_for_the_ad_stack() {
+            let stub = PublisherUpstream::new();
             let services = services_with_cache_and_telemetry(
-                Arc::clone(&stub),
+                &stub,
                 Arc::new(MemoryTemplateCache::default()),
                 Arc::new(RecordingTelemetrySink::default()),
             );
-            stub.set_pending_streaming_responses_supported(true);
-            let settings = Arc::new(settings_with_readthrough_enabled("inline"));
-            queue_shareable_html(&stub);
-
-            run_through_ec_preload(&settings, &services, navigation_request()).await;
-
-            assert_eq!(
-                stub.recorded_cache_intents(),
-                vec![PlatformCacheIntent::Shared {
-                    surrogate_key: format!(
-                        "ts-template {}",
-                        crate::platform::reader_url_surrogate_key("http://ts.example.com/article")
-                    ),
-                }],
-                "the EC-preload path must honor the gate, not decide for itself"
-            );
-        }
-
-        #[tokio::test]
-        async fn the_ec_preload_fetch_path_still_bypasses_when_readthrough_is_off() {
-            let stub = Arc::new(StubHttpClient::new());
-            let services = services_with_cache_and_telemetry(
-                Arc::clone(&stub),
-                Arc::new(MemoryTemplateCache::default()),
-                Arc::new(RecordingTelemetrySink::default()),
-            );
-            stub.set_pending_streaming_responses_supported(true);
             let settings = Arc::new(settings_with_mode("inline"));
             queue_shareable_html(&stub);
 
             run_through_ec_preload(&settings, &services, navigation_request()).await;
 
             assert_eq!(
-                stub.recorded_cache_intents(),
-                vec![PlatformCacheIntent::Bypass],
+                stub.origin_cache_policies(),
+                vec![OutboundCachePolicy::Bypass],
                 "the opt-in must gate both fetch paths, not only the non-preload one"
             );
         }
 
         #[tokio::test]
-        async fn disabled_readthrough_preserves_non_ad_origin_caching() {
+        async fn non_ad_origin_requests_keep_platform_default_caching() {
             for without_creative_config in [false, true] {
-                let stub = Arc::new(StubHttpClient::new());
-                let services =
-                    services(Arc::clone(&stub), Arc::new(MemoryTemplateCache::default()));
+                let stub = PublisherUpstream::new();
+                let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
                 let mut settings = settings_with_mode("inline");
                 if without_creative_config {
                     settings.creative_opportunities = None;
                 }
                 let settings = Arc::new(settings);
-                stub.push_response_with_headers(
+                stub.queue_origin(
                     200,
                     b"body {}".to_vec(),
                     vec![
@@ -11658,221 +13156,26 @@ mod tests {
                 let _ = run(&settings, &services, request).await;
 
                 assert_eq!(
-                    stub.recorded_cache_intents(),
-                    vec![PlatformCacheIntent::Default],
+                    stub.origin_cache_policies(),
+                    vec![OutboundCachePolicy::PlatformDefault],
                     "should preserve existing subresource caching with unchanged settings"
                 );
             }
         }
 
         #[tokio::test]
-        async fn enabled_readthrough_still_preserves_subresource_caching() {
-            // Browsers send first-party cookies on subresources, so judging assets on
-            // shareability would bypass the edge cache for most repeat-visitor asset
-            // traffic — and tag the rest with `ts-template`, so the template rollback
-            // purge would flush every cached asset at once.
-            for cookie in [None, Some("ts-ec=abc")] {
-                let stub = Arc::new(StubHttpClient::new());
-                let services =
-                    services(Arc::clone(&stub), Arc::new(MemoryTemplateCache::default()));
-                let settings = Arc::new(settings_with_readthrough_enabled("inline"));
-                stub.push_response_with_headers(
-                    200,
-                    b"body {}".to_vec(),
-                    vec![
-                        ("content-type", "text/css"),
-                        ("cache-control", "public, max-age=300"),
-                    ],
-                );
-                let mut request = HttpRequest::builder()
-                    .uri("https://ts.example.com/style.css")
-                    .header(header::HOST, "ts.example.com")
-                    .header("sec-fetch-dest", "style")
-                    .body(EdgeBody::empty())
-                    .expect("should build an asset request");
-                if let Some(cookie) = cookie {
-                    request.headers_mut().insert(
-                        header::COOKIE,
-                        HeaderValue::from_str(cookie).expect("should build a cookie header"),
-                    );
-                }
-
-                let _ = run(&settings, &services, request).await;
-
-                assert_eq!(
-                    stub.recorded_cache_intents(),
-                    vec![PlatformCacheIntent::Default],
-                    "the opt-in governs documents; a subresource keeps the platform default \
-                     (cookie={cookie:?})"
-                );
-            }
-        }
-
-        #[tokio::test]
-        async fn disabled_readthrough_preserves_non_ad_preload_caching() {
-            let stub = Arc::new(StubHttpClient::new());
-            let services = services(Arc::clone(&stub), Arc::new(MemoryTemplateCache::default()));
-            stub.set_pending_streaming_responses_supported(true);
+        async fn non_ad_preload_requests_keep_platform_default_caching() {
+            let stub = PublisherUpstream::new();
+            let services = services(&stub, Arc::new(MemoryTemplateCache::default()));
             let settings = Arc::new(settings_with_mode("inline"));
             queue_shareable_html(&stub);
 
             run_through_ec_preload(&settings, &services, prefetch_navigation_request()).await;
 
             assert_eq!(
-                stub.recorded_cache_intents(),
-                vec![PlatformCacheIntent::Default],
+                stub.origin_cache_policies(),
+                vec![OutboundCachePolicy::PlatformDefault],
                 "should preserve existing non-ad caching through EC preload"
-            );
-        }
-
-        #[test]
-        fn cache_intent_matches_the_explicit_opt_in_policy() {
-            let shared = PlatformCacheIntent::Shared {
-                surrogate_key: format!(
-                    "ts-template {}",
-                    reader_url_surrogate_key("https://example.com/article")
-                ),
-            };
-            for (enabled, shareable, ad_stack, document, expected) in [
-                (false, false, false, true, PlatformCacheIntent::Default),
-                (false, false, true, true, PlatformCacheIntent::Bypass),
-                (false, true, false, true, PlatformCacheIntent::Default),
-                (false, true, true, true, PlatformCacheIntent::Bypass),
-                (true, false, false, true, PlatformCacheIntent::Bypass),
-                (true, false, true, true, PlatformCacheIntent::Bypass),
-                (true, true, false, true, shared.clone()),
-                (true, true, true, true, shared),
-                // A subresource keeps the platform default whatever the gate says, so
-                // enabling readthrough never bypasses an asset fetch or tags it for the
-                // template rollback purge.
-                (true, false, false, false, PlatformCacheIntent::Default),
-                (true, true, false, false, PlatformCacheIntent::Default),
-            ] {
-                let request = PlatformHttpRequest::new(
-                    HttpRequest::builder()
-                        .body(EdgeBody::empty())
-                        .expect("should build request"),
-                    "backend",
-                );
-                assert_eq!(
-                    apply_origin_cache_intent(
-                        request,
-                        enabled,
-                        shareable,
-                        ad_stack,
-                        document,
-                        "https://example.com/article"
-                    )
-                    .cache_intent,
-                    expected,
-                    "should honor the explicit policy (enabled={enabled}, shareable={shareable}, ad_stack={ad_stack}, document={document})"
-                );
-            }
-        }
-
-        #[tokio::test]
-        async fn readthrough_tags_the_reader_url_before_origin_rewriting_in_inline_mode() {
-            for preload in [false, true] {
-                let stub = Arc::new(StubHttpClient::new());
-                let services =
-                    services(Arc::clone(&stub), Arc::new(MemoryTemplateCache::default()));
-                stub.set_pending_streaming_responses_supported(preload);
-                let settings = Arc::new(settings_with_readthrough_enabled("inline"));
-                queue_shareable_html(&stub);
-                let mut request = navigation_request();
-                request
-                    .headers_mut()
-                    .insert("x-forwarded-proto", HeaderValue::from_static("https"));
-                *request.uri_mut() = "https://ts.example.com/article?b=2&a=1"
-                    .parse()
-                    .expect("should parse reader URI");
-                if preload {
-                    run_through_ec_preload(&settings, &services, request).await;
-                } else {
-                    let _ = run(&settings, &services, request).await;
-                }
-                let page_key = crate::platform::reader_url_surrogate_key(
-                    "https://ts.example.com/article?a=1&b=2",
-                );
-                assert_eq!(
-                    stub.recorded_cache_intents(),
-                    vec![PlatformCacheIntent::Shared {
-                        surrogate_key: format!("ts-template {page_key}"),
-                    }],
-                    "should attach the URL-purge and all-purge keys independently of template eligibility (preload={preload})"
-                );
-            }
-        }
-
-        #[tokio::test]
-        async fn a_shareable_navigation_no_longer_forces_an_origin_miss() {
-            // The point of issue #852. A cookieless, ad-serving navigation used to set
-            // pass on every origin fetch, so every pageview paid a full origin round
-            // trip.
-            //
-            // This asserts the *intent* recorded on the outbound request, not a cache
-            // hit, because a hit is not observable here. Measured under Viceroy 0.17 with
-            // the gate enabled, the request judged shareable, and an origin responding
-            // `Cache-Control: public, max-age=60` with no `Set-Cookie`: two identical
-            // navigations still produced two origin fetches. Viceroy does not implement
-            // the readthrough cache, so the saving this gate exists for cannot be
-            // demonstrated locally in any form — only the decision that enables it.
-            let stub = Arc::new(StubHttpClient::new());
-            let services = services_with_cache_and_telemetry(
-                Arc::clone(&stub),
-                Arc::new(MemoryTemplateCache::default()),
-                Arc::new(RecordingTelemetrySink::default()),
-            );
-            let settings = Arc::new(settings_with_readthrough_enabled("esi"));
-            queue_shareable_html(&stub);
-
-            let _ = run(&settings, &services, navigation_request()).await;
-
-            assert_eq!(
-                stub.recorded_cache_intents(),
-                vec![PlatformCacheIntent::Shared {
-                    surrogate_key: format!(
-                        "ts-template {}",
-                        crate::platform::reader_url_surrogate_key("http://ts.example.com/article")
-                    ),
-                }],
-                "a shareable navigation must not force a MISS"
-            );
-        }
-
-        #[tokio::test]
-        async fn a_repeat_visitor_revalidating_still_gets_readthrough() {
-            // The conditional headers are stripped before the origin is asked, so it
-            // returns a full document that is shareable like any other. Judging the
-            // pre-strip request marked this unshareable and cost readthrough for exactly
-            // the repeat-visit population the change targets.
-            let stub = Arc::new(StubHttpClient::new());
-            let services = services_with_cache_and_telemetry(
-                Arc::clone(&stub),
-                Arc::new(MemoryTemplateCache::default()),
-                Arc::new(RecordingTelemetrySink::default()),
-            );
-            let settings = Arc::new(settings_with_readthrough_enabled("esi"));
-            queue_shareable_html(&stub);
-
-            let mut request = navigation_request();
-            request.headers_mut().insert(
-                header::IF_NONE_MATCH,
-                HeaderValue::from_static("\"cached\""),
-            );
-
-            let _ = run(&settings, &services, request).await;
-
-            assert_eq!(
-                stub.recorded_cache_intents(),
-                vec![PlatformCacheIntent::Shared {
-                    surrogate_key: format!(
-                        "ts-template {}",
-                        crate::platform::reader_url_surrogate_key("http://ts.example.com/article")
-                    ),
-                }],
-                "a stripped conditional navigation asks the origin an unconditional \
-                 question, so its answer is shareable"
             );
         }
 
@@ -11880,13 +13183,13 @@ mod tests {
         async fn a_reader_asking_for_a_range_is_not_served_a_shared_template() {
             // The other half, and the invariant that caught an over-broad first attempt:
             // stripping changes what the origin is asked, not what the reader wanted.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let services = services_with_cache_and_telemetry(
-                Arc::clone(&stub),
+                &stub,
                 Arc::new(MemoryTemplateCache::default()),
                 Arc::new(RecordingTelemetrySink::default()),
             );
-            let settings = Arc::new(settings_with_readthrough_enabled("esi"));
+            let settings = Arc::new(settings_with_mode("esi"));
             queue_shareable_html(&stub);
             queue_shareable_html(&stub);
 
@@ -11900,7 +13203,7 @@ mod tests {
             let _ = run(&settings, &services, request).await;
 
             assert_eq!(
-                stub.recorded_cache_intents().len(),
+                stub.origin_cache_policies().len(),
                 2,
                 "the range request must reach the origin rather than be answered from the \
                  warm shared template"
@@ -11908,87 +13211,11 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn unshareable_requests_still_bypass() {
-            // Each of these is a distinct reason the origin response cannot be held in a
-            // shared cache, and each must reach the same decision on its own.
-            for (label, request) in [
-                ("cookie", navigation_request_with_cookie("ts-ec=abc")),
-                ("authorization", {
-                    let mut request = navigation_request();
-                    request.headers_mut().insert(
-                        header::AUTHORIZATION,
-                        HeaderValue::from_static("Basic dXNlcjpwYXNz"),
-                    );
-                    request
-                }),
-                ("non-GET", {
-                    let mut request = navigation_request();
-                    *request.method_mut() = Method::POST;
-                    request
-                }),
-                ("conditional", {
-                    let mut request = navigation_request();
-                    request
-                        .headers_mut()
-                        .insert(header::IF_MATCH, HeaderValue::from_static("\"tag\""));
-                    request
-                }),
-            ] {
-                let stub = Arc::new(StubHttpClient::new());
-                let services = services_with_cache_and_telemetry(
-                    Arc::clone(&stub),
-                    Arc::new(MemoryTemplateCache::default()),
-                    Arc::new(RecordingTelemetrySink::default()),
-                );
-                let settings = Arc::new(settings_with_readthrough_enabled("esi"));
-                queue_shareable_html(&stub);
-
-                let _ = run(&settings, &services, request).await;
-
-                assert_eq!(
-                    stub.recorded_cache_intents(),
-                    vec![PlatformCacheIntent::Bypass],
-                    "a {label}-bearing request must bypass the shared cache"
-                );
-            }
-        }
-
-        #[tokio::test]
-        async fn a_request_that_skips_the_ad_stack_is_still_judged_on_shareability() {
-            // The tightening half, and the term that left the condition. A prefetch runs
-            // no auction, so it used to skip the bypass; whether an auction runs says
-            // nothing about whether the origin's response may be shared.
-            let stub = Arc::new(StubHttpClient::new());
-            let services = services_with_cache_and_telemetry(
-                Arc::clone(&stub),
-                Arc::new(MemoryTemplateCache::default()),
-                Arc::new(RecordingTelemetrySink::default()),
-            );
-            let settings = Arc::new(settings_with_readthrough_enabled("esi"));
-            queue_shareable_html(&stub);
-
-            let _ = run(&settings, &services, {
-                let mut request = prefetch_navigation_request();
-                request
-                    .headers_mut()
-                    .insert(header::COOKIE, HeaderValue::from_static("ts-ec=abc"));
-                request
-            })
-            .await;
-
-            assert_eq!(
-                stub.recorded_cache_intents(),
-                vec![PlatformCacheIntent::Bypass],
-                "an ad-stack opt-out that is also unshareable must still bypass"
-            );
-        }
-
-        #[tokio::test]
         async fn navigation_records_whether_the_origin_response_was_shareable() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let sink = Arc::new(RecordingTelemetrySink::default());
             let services = services_with_cache_and_telemetry(
-                Arc::clone(&stub),
+                &stub,
                 Arc::new(MemoryTemplateCache::default()),
                 Arc::clone(&sink),
             );
@@ -12013,10 +13240,10 @@ mod tests {
 
         #[tokio::test]
         async fn cookieless_navigation_records_the_origin_response_as_shareable() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let sink = Arc::new(RecordingTelemetrySink::default());
             let services = services_with_cache_and_telemetry(
-                Arc::clone(&stub),
+                &stub,
                 Arc::new(MemoryTemplateCache::default()),
                 Arc::clone(&sink),
             );
@@ -12037,10 +13264,10 @@ mod tests {
         #[tokio::test]
         async fn non_document_requests_do_not_count_toward_readthrough_gate_reach() {
             for fetch_metadata in [true, false] {
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
                 let sink = Arc::new(RecordingTelemetrySink::default());
                 let services = services_with_cache_and_telemetry(
-                    Arc::clone(&stub),
+                    &stub,
                     Arc::new(MemoryTemplateCache::default()),
                     Arc::clone(&sink),
                 );
@@ -12071,11 +13298,181 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn public_origin_publisher_rewrites_html_and_partitions_template_cache() {
+            let mut settings = settings_with_mode("esi");
+            settings.publisher.domain = "publisher.example.com".to_owned();
+            settings.publisher.origin_url = "http://origin.example.com".to_owned();
+            settings.publisher.origin_host_header_override = Some("backend.example.com".to_owned());
+            settings.trusted_forwarder = Some(crate::settings::TrustedForwarderConfig {
+                auth_header: crate::forwarder::FORWARDER_AUTH_HEADER.to_owned(),
+                shared_secret: crate::redacted::Redacted::new(
+                    "fictional-forwarder-secret-0123456789".to_owned(),
+                ),
+            });
+            let settings = Arc::new(settings);
+            let stub = PublisherUpstream::for_origin("origin.example.com");
+            let cache = Arc::new(MemoryTemplateCache::default());
+            let services = services(&stub, Arc::clone(&cache));
+            for _ in 0..2 {
+                stub.queue_origin(200,
+                    b"<html><head></head><body><a href=\"http://origin.example.com/next\">next</a></body></html>".to_vec(),
+                    vec![("content-type", "text/html; charset=utf-8"), ("cache-control", "public, max-age=300")]);
+            }
+            for (authority, expected_fetches) in [
+                ("publisher.example.com:8443", 1),
+                ("publisher.example.com:8443", 1),
+                ("publisher.example.com:9443", 2),
+            ] {
+                let mut request = navigation_request();
+                *request.uri_mut() = "http://internal.example.com/article"
+                    .parse()
+                    .expect("should parse transport URI");
+                request.headers_mut().insert(
+                    header::HOST,
+                    HeaderValue::from_static("internal.example.com"),
+                );
+                request.headers_mut().insert(
+                    crate::forwarder::FORWARDER_AUTH_HEADER,
+                    HeaderValue::from_static("fictional-forwarder-secret-0123456789"),
+                );
+                request
+                    .headers_mut()
+                    .insert("x-forwarded-host", HeaderValue::from_static(authority));
+                request
+                    .headers_mut()
+                    .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+                crate::test_support::tests::with_request_parts(&mut request, |parts| {
+                    crate::forwarder::prepare_trusted_forwarder(parts, &settings)
+                });
+                let response = run(&settings, &services, request).await;
+                let body = String::from_utf8(body_of(response).await).expect("should decode HTML");
+                assert!(
+                    body.contains(&format!("https://{authority}/next")),
+                    "should rewrite publisher links to public origin: {body}"
+                );
+                assert!(
+                    !body.contains("internal.example.com"),
+                    "should not expose transport authority in HTML"
+                );
+                assert_eq!(
+                    stub.origin_uris().len(),
+                    expected_fetches,
+                    "should hit cache only for the same public authority"
+                );
+            }
+            for key in cache
+                .lookups
+                .lock()
+                .expect("should lock cache lookups")
+                .iter()
+            {
+                assert_eq!(
+                    key.request_scheme, "https",
+                    "should partition templates by public scheme"
+                );
+                assert!(
+                    matches!(
+                        key.request_host.as_str(),
+                        "publisher.example.com:8443" | "publisher.example.com:9443"
+                    ),
+                    "should partition templates by public authority"
+                );
+            }
+            for uri in stub.origin_uris() {
+                assert_eq!(
+                    uri, "http://origin.example.com/article",
+                    "should connect only to configured publisher origin"
+                );
+            }
+            for request in stub.origin_requests() {
+                assert_eq!(
+                    (
+                        request.host_authority.as_str(),
+                        request.has_host_authority_override
+                    ),
+                    ("backend.example.com", true),
+                    "should retain the configured backend host as the authority override"
+                );
+            }
+            for fields in stub.origin_headers() {
+                assert!(
+                    !fields.iter().any(|(name, _)| matches!(
+                        name.as_str(),
+                        "x-ts-forwarder-auth" | "x-forwarded-host" | "x-forwarded-proto"
+                    )),
+                    "should not forward public-origin inputs"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn origin_client_ip_header_keys_shared_templates_by_resolved_ip() {
+            for name in ["fastly-client-ip", "x-real-ip"] {
+                let upstream = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let mut settings = settings_with_mode("esi");
+                settings.publisher.origin_client_ip_header = Some(name.to_owned());
+                settings
+                    .creative_opportunities
+                    .as_mut()
+                    .expect("should configure creative opportunities")
+                    .template_cache_vary = Some(vec![name.to_owned()]);
+                let settings = Arc::new(settings);
+                for marker in ["page-for-reader-a", "page-for-reader-b"] {
+                    upstream.queue_origin(
+                        200,
+                        format!("<html><head></head><body>{marker}</body></html>").into_bytes(),
+                        vec![
+                            ("content-type", "text/html; charset=utf-8"),
+                            ("cache-control", "public, max-age=300"),
+                            ("vary", name),
+                        ],
+                    );
+                }
+
+                // Both readers send the same client-supplied copy, so a key read
+                // before replacement would match and serve reader A's page to B.
+                for (client_ip, marker) in [
+                    (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)), "page-for-reader-a"),
+                    (
+                        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
+                        "page-for-reader-b",
+                    ),
+                ] {
+                    let reader_services = RuntimeServices {
+                        client_info: ClientInfo {
+                            client_ip: Some(client_ip),
+                            ..ClientInfo::default()
+                        },
+                        ..services(&upstream, Arc::clone(&cache))
+                    };
+                    let mut request = navigation_request();
+                    request.headers_mut().insert(
+                        header::HeaderName::from_static(name),
+                        HeaderValue::from_static("203.0.113.50"),
+                    );
+
+                    let body = body_of(run(&settings, &reader_services, request).await).await;
+
+                    assert!(
+                        String::from_utf8_lossy(&body).contains(marker),
+                        "should serve {marker} when {name} carries the resolved IP"
+                    );
+                }
+                assert_eq!(
+                    upstream.origin_uris().len(),
+                    2,
+                    "should fetch the origin once per resolved IP for {name}"
+                );
+            }
+        }
+
+        #[tokio::test]
         async fn a_second_request_is_served_from_the_cache_without_touching_the_origin() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
 
             // Only one origin response is queued. If the second request reached the
             // origin it would find the queue empty, so this fixture is itself part of
@@ -12098,7 +13495,7 @@ mod tests {
             );
             let first = body_of(cold).await;
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 1,
                 "the cold request must fetch the origin"
             );
@@ -12118,7 +13515,7 @@ mod tests {
             );
             let second = body_of(warm).await;
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 1,
                 "the warm request must not fetch the origin — that saving is the point"
             );
@@ -12130,10 +13527,10 @@ mod tests {
 
         #[tokio::test]
         async fn a_pass_through_authorization_never_reaches_the_shared_template() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
             let mut request = navigation_request();
@@ -12160,10 +13557,10 @@ mod tests {
 
         #[tokio::test]
         async fn repeated_authorization_never_reaches_the_shared_template() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
             let mut request = navigation_request();
@@ -12199,7 +13596,7 @@ mod tests {
 
         #[tokio::test]
         async fn a_replaced_edge_terminated_authorization_bypasses_the_shared_template() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let mut settings = settings_with_mode("esi");
             settings.handlers[0] = toml::from_str(
@@ -12211,7 +13608,7 @@ mod tests {
             )
             .expect("should parse article auth handler");
             let settings = Arc::new(settings);
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
             let mut request = navigation_request();
@@ -12220,9 +13617,11 @@ mod tests {
                 HeaderValue::from_static("Basic dXNlcjpwYXNz"),
             );
             assert!(
-                crate::auth::enforce_basic_auth(&settings, &mut request)
-                    .expect("should evaluate auth")
-                    .is_none(),
+                crate::test_support::tests::with_request_parts(&mut request, |parts| {
+                    crate::auth::enforce_basic_auth(&settings, parts)
+                })
+                .expect("should evaluate auth")
+                .is_none(),
                 "the original credential should pass edge auth"
             );
             request.headers_mut().insert(
@@ -12248,10 +13647,10 @@ mod tests {
 
         #[tokio::test]
         async fn an_edge_terminated_authorization_still_shares_its_template() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
 
             // One origin response for two requests: the warm read is asserted by the
             // fixture running dry, exactly as in the unauthenticated case.
@@ -12290,7 +13689,7 @@ mod tests {
             let second = body_of(warm).await;
 
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 1,
                 "the warm gated request must not fetch the origin"
             );
@@ -12302,24 +13701,24 @@ mod tests {
 
         #[tokio::test]
         async fn esi_cache_hit_with_ec_snapshot_does_not_start_pending_origin() {
-            let stub = Arc::new(StubHttpClient::new());
-            stub.set_concurrent_fanout(true);
-            stub.set_streaming_responses_supported(true);
-            stub.set_pending_streaming_responses_supported(true);
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
-            let settings = Arc::new(settings_with_readthrough_enabled("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let settings = Arc::new(settings_with_mode("esi"));
+            let services = services(&stub, Arc::clone(&cache));
             let lookups = Arc::new(AtomicUsize::new(0));
             let http_calls_at_lookup = Arc::new(AtomicUsize::new(0));
             let graph = KvIdentityGraph::new(OrderRecordingKv {
                 inner: InMemoryEcKv::new("esi-scheduling-store"),
-                http: Arc::clone(&stub),
+                http: stub.clone(),
                 http_calls_at_lookup: Arc::clone(&http_calls_at_lookup),
                 lookups: Arc::clone(&lookups),
             });
             let registry =
                 IntegrationRegistry::new(&settings).expect("should create integration registry");
-            let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
+            let orchestrator = Arc::new(
+                crate::auction::build_orchestrator(&settings)
+                    .expect("should build the auction orchestrator"),
+            );
             // Only the cold request has an origin response available.
             queue_shareable_html(&stub);
 
@@ -12329,7 +13728,9 @@ mod tests {
                     scheduling_consent(),
                     Some("203.0.113.7".to_owned()),
                 );
-                let response = handle_publisher_request(
+                ec_context
+                    .set_navigation_permit(crate::ec::page_load::NavigationPermit::for_test());
+                let (response, _owner) = handle_publisher_request(
                     &settings,
                     &services,
                     Some(&graph),
@@ -12341,7 +13742,11 @@ mod tests {
                         registry: None,
                     },
                     navigation_request(),
-                    EdgeCacheHeader::SMaxageFallback,
+                    PublisherOriginOptions {
+                        edge_header: EdgeCacheHeader::SMaxageFallback,
+                        input_cap: None,
+                        response_decoding: ResponseDecoding::Original,
+                    },
                 )
                 .await
                 .expect("should serve ESI navigation with an active EC");
@@ -12380,7 +13785,7 @@ mod tests {
                     "should return the assembled publisher body"
                 );
                 assert_eq!(
-                    stub.recorded_request_uris().len(),
+                    stub.origin_uris().len(),
                     1,
                     "should fetch origin only for the cold cache miss"
                 );
@@ -12395,35 +13800,27 @@ mod tests {
                 "should consult the template cache on both navigations"
             );
             assert_eq!(
-                stub.recorded_stream_response_flags(),
-                vec![true],
-                "should preserve streaming on the cold origin fetch"
-            );
-            assert_eq!(
-                stub.recorded_cache_intents(),
-                vec![PlatformCacheIntent::Shared {
-                    surrogate_key: format!(
-                        "ts-template {}",
-                        reader_url_surrogate_key("http://ts.example.com/article")
-                    ),
-                }],
-                "a shareable cold fetch must stop forcing a MISS — the origin round \
-                 trip issue #852 exists to take off the hot path"
+                stub.origin_requests()
+                    .iter()
+                    .map(|request| (request.response_mode, request.mode))
+                    .collect::<Vec<_>>(),
+                vec![(
+                    edgezero_core::outbound::ResponseMode::Streamed,
+                    edgezero_core::outbound::OutboundSendMode::Send
+                )],
+                "should stream the cold origin fetch, sent after the template lookup"
             );
         }
 
         #[tokio::test]
         async fn only_the_cold_miss_uses_the_platform_assembler() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let assembler = Arc::new(RecordingTemplateAssembler::default());
             assembler.require_store_before_call(Arc::clone(&cache.insert_completed));
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services_with_assembler(
-                Arc::clone(&stub),
-                Arc::clone(&cache),
-                Arc::clone(&assembler),
-            );
+            let services =
+                services_with_assembler(&stub, Arc::clone(&cache), Arc::clone(&assembler));
             queue_shareable_html(&stub);
 
             let cold = run(&settings, &services, navigation_request()).await;
@@ -12451,16 +13848,13 @@ mod tests {
 
         #[tokio::test]
         async fn a_platform_assembly_failure_falls_back_to_a_complete_byte_seam() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let assembler = Arc::new(RecordingTemplateAssembler::default());
             assembler.fail.store(true, Ordering::Relaxed);
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services_with_assembler(
-                Arc::clone(&stub),
-                Arc::clone(&cache),
-                Arc::clone(&assembler),
-            );
+            let services =
+                services_with_assembler(&stub, Arc::clone(&cache), Arc::clone(&assembler));
             queue_shareable_html(&stub);
 
             let response = run(&settings, &services, navigation_request()).await;
@@ -12486,16 +13880,13 @@ mod tests {
                     "<esi:remove>publisher</esi:remove>",
                 ),
             ] {
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
                 let cache = Arc::new(MemoryTemplateCache::default());
                 let assembler = Arc::new(RecordingTemplateAssembler::default());
                 let settings = Arc::new(settings_with_mode("esi"));
-                let services = services_with_assembler(
-                    Arc::clone(&stub),
-                    Arc::clone(&cache),
-                    Arc::clone(&assembler),
-                );
-                stub.push_response_with_headers(
+                let services =
+                    services_with_assembler(&stub, Arc::clone(&cache), Arc::clone(&assembler));
+                stub.queue_origin(
                     200,
                     format!("<html><head></head><body>{source}</body></html>").into_bytes(),
                     vec![
@@ -12539,12 +13930,12 @@ mod tests {
 
         #[tokio::test]
         async fn ineligible_requests_and_responses_never_use_the_platform_assembler() {
-            let inline_stub = Arc::new(StubHttpClient::new());
+            let inline_stub = PublisherUpstream::new();
             let inline_cache = Arc::new(MemoryTemplateCache::default());
             let inline_assembler = Arc::new(RecordingTemplateAssembler::default());
             let inline_settings = Arc::new(settings_with_mode("inline"));
             let inline_services = services_with_assembler(
-                Arc::clone(&inline_stub),
+                &inline_stub,
                 Arc::clone(&inline_cache),
                 Arc::clone(&inline_assembler),
             );
@@ -12554,16 +13945,16 @@ mod tests {
                 body_of(run(&inline_settings, &inline_services, navigation_request()).await).await;
             assert_eq!(inline_assembler.calls.load(Ordering::Relaxed), 0);
 
-            let private_stub = Arc::new(StubHttpClient::new());
+            let private_stub = PublisherUpstream::new();
             let private_cache = Arc::new(MemoryTemplateCache::default());
             let private_assembler = Arc::new(RecordingTemplateAssembler::default());
             let esi_settings = Arc::new(settings_with_mode("esi"));
             let private_services = services_with_assembler(
-                Arc::clone(&private_stub),
+                &private_stub,
                 Arc::clone(&private_cache),
                 Arc::clone(&private_assembler),
             );
-            private_stub.push_response_with_headers(
+            private_stub.queue_origin(
                 200,
                 b"<html><head></head><body>private origin</body></html>".to_vec(),
                 vec![
@@ -12577,11 +13968,11 @@ mod tests {
                 body_of(run(&esi_settings, &private_services, navigation_request()).await).await;
             assert_eq!(private_assembler.calls.load(Ordering::Relaxed), 0);
 
-            let authenticated_stub = Arc::new(StubHttpClient::new());
+            let authenticated_stub = PublisherUpstream::new();
             let authenticated_cache = Arc::new(MemoryTemplateCache::default());
             let authenticated_assembler = Arc::new(RecordingTemplateAssembler::default());
             let authenticated_services = services_with_assembler(
-                Arc::clone(&authenticated_stub),
+                &authenticated_stub,
                 Arc::clone(&authenticated_cache),
                 Arc::clone(&authenticated_assembler),
             );
@@ -12603,12 +13994,12 @@ mod tests {
             .await;
             assert_eq!(authenticated_assembler.calls.load(Ordering::Relaxed), 0);
 
-            let failed_cache_stub = Arc::new(StubHttpClient::new());
+            let failed_cache_stub = PublisherUpstream::new();
             let failed_cache = Arc::new(MemoryTemplateCache::default());
             failed_cache.fail_lookup.store(true, Ordering::Relaxed);
             let failed_cache_assembler = Arc::new(RecordingTemplateAssembler::default());
             let failed_cache_services = services_with_assembler(
-                Arc::clone(&failed_cache_stub),
+                &failed_cache_stub,
                 Arc::clone(&failed_cache),
                 Arc::clone(&failed_cache_assembler),
             );
@@ -12621,15 +14012,15 @@ mod tests {
 
         #[tokio::test]
         async fn fastly_surrogate_control_still_allows_a_cold_fill_and_warm_hit() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode_and_template_cache_max_age("esi", 1_200));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
 
             // This is the policy observed on the publisher that exposed the bug. Fastly
             // gives the surrogate lifetime edge precedence; the configured safety
             // ceiling allows the origin's twenty-minute edge freshness.
-            stub.push_response_with_headers(
+            stub.queue_origin(
                 200,
                 b"<html><head></head><body>origin</body></html>".to_vec(),
                 vec![
@@ -12670,7 +14061,7 @@ mod tests {
             );
             let _ = body_of(warm).await;
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 1,
                 "the warm request must reuse the template authorized by Surrogate-Control"
             );
@@ -12678,11 +14069,11 @@ mod tests {
 
         #[tokio::test]
         async fn one_identity_template_is_negotiated_per_reader_on_miss_and_hit() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
-            stub.push_response_with_headers(
+            let services = services(&stub, Arc::clone(&cache));
+            stub.queue_origin(
                 200,
                 gzip_encode(b"<html><head></head><body>origin</body></html>"),
                 vec![
@@ -12762,18 +14153,92 @@ mod tests {
             );
             let warm_brotli_decoded = brotli_decode(&body_of(warm_brotli).await);
 
-            assert_eq!(stub.recorded_request_uris().len(), 1);
+            assert_eq!(stub.origin_uris().len(), 1);
             assert_eq!(cold_decoded, warm_identity_body);
             assert_eq!(warm_gzip_decoded, warm_identity_body);
             assert_eq!(warm_brotli_decoded, warm_identity_body);
         }
 
+        /// The `Cookie` fields the origin receives for a request carrying
+        /// `ts-eids` beside other first-party cookies.
+        async fn origin_cookies_with_eids_cookie(
+            forward_eids_cookie_to_origin: bool,
+        ) -> Vec<String> {
+            origin_cookies_for(
+                "session=1; ts-eids=W10; euconsent-v2=example",
+                forward_eids_cookie_to_origin,
+            )
+            .await
+        }
+
+        /// The `Cookie` fields the origin receives for a request carrying
+        /// `cookie`.
+        async fn origin_cookies_for(
+            cookie: &'static str,
+            forward_eids_cookie_to_origin: bool,
+        ) -> Vec<String> {
+            let stub = PublisherUpstream::new();
+            let cache = Arc::new(MemoryTemplateCache::default());
+            let mut settings = settings_with_mode("inline");
+            settings.ec.forward_eids_cookie_to_origin = forward_eids_cookie_to_origin;
+            let settings = Arc::new(settings);
+            let services = services(&stub, Arc::clone(&cache));
+            queue_shareable_html(&stub);
+            let mut request = navigation_request();
+            request
+                .headers_mut()
+                .insert(header::COOKIE, HeaderValue::from_static(cookie));
+
+            run(&settings, &services, request).await;
+
+            stub.origin_headers()
+                .first()
+                .expect("should send one origin request")
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(header::COOKIE.as_str()))
+                .map(|(_, value)| value.clone())
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn origin_request_omits_eids_cookie_by_default() {
+            assert_eq!(
+                origin_cookies_with_eids_cookie(false).await,
+                vec!["session=1; euconsent-v2=example"],
+                "should strip ts-eids from the origin request and keep the other cookies"
+            );
+        }
+
+        #[tokio::test]
+        async fn origin_request_omits_the_eids_mirror_cookie_whatever_the_forwarding_setting() {
+            for forward_eids_cookie_to_origin in [false, true] {
+                assert_eq!(
+                    origin_cookies_for(
+                        "session=1; __Host-ts-eids-mirror=W10; euconsent-v2=example",
+                        forward_eids_cookie_to_origin,
+                    )
+                    .await,
+                    vec!["session=1; euconsent-v2=example"],
+                    "should strip the EID mirror cookie from the origin request"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn origin_request_keeps_eids_cookie_when_the_operator_opts_in() {
+            assert_eq!(
+                origin_cookies_with_eids_cookie(true).await,
+                vec!["session=1; ts-eids=W10; euconsent-v2=example"],
+                "should forward the Cookie header unchanged when forwarding is on"
+            );
+        }
+
         #[tokio::test]
         async fn esi_unsupported_reader_encoding_still_injects_tsjs() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
             let mut request = navigation_request();
             request.headers_mut().insert(
@@ -12784,7 +14249,7 @@ mod tests {
             let body = String::from_utf8(body_of(run(&settings, &services, request).await).await)
                 .expect("should return UTF-8 HTML");
 
-            let forwarded = stub.recorded_request_headers();
+            let forwarded = stub.origin_headers();
             assert!(
                 forwarded[0].iter().any(|(name, value)| {
                     name.eq_ignore_ascii_case("accept-encoding") && value == "identity"
@@ -12809,12 +14274,12 @@ mod tests {
         #[tokio::test]
         async fn an_unsupported_origin_encoding_bypasses_template_cache_without_relabeling_the_body()
          {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             let wire_body = b"opaque-zstd-wire-bytes".to_vec();
-            stub.push_response_with_headers(
+            stub.queue_origin(
                 200,
                 wire_body.clone(),
                 vec![
@@ -12858,10 +14323,10 @@ mod tests {
                 (header::RANGE, "bytes=0-31"),
                 (header::IF_NONE_MATCH, "\"reader-validator\""),
             ] {
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
                 let cache = Arc::new(MemoryTemplateCache::default());
                 let settings = Arc::new(settings_with_mode("esi"));
-                let services = services(Arc::clone(&stub), Arc::clone(&cache));
+                let services = services(&stub, Arc::clone(&cache));
                 queue_shareable_html(&stub);
                 queue_shareable_html(&stub);
 
@@ -12873,7 +14338,7 @@ mod tests {
                 let _ = body_of(run(&settings, &services, revalidating).await).await;
 
                 assert_eq!(
-                    stub.recorded_request_uris().len(),
+                    stub.origin_uris().len(),
                     2,
                     "{name}: {value} must reach the origin even when template cache is warm"
                 );
@@ -12998,8 +14463,8 @@ mod tests {
         /// The marker is reserved, but publisher content can still contain it. The
         /// transform adds its own terminal placeholder; repeated markers then make the
         /// response bypass the template cache rather than requiring normalization.
-        fn queue_html_that_collides_with_the_marker(stub: &StubHttpClient) {
-            stub.push_response_with_headers(
+        fn queue_html_that_collides_with_the_marker(stub: &PublisherUpstream) {
+            stub.queue_origin(
                 200,
                 format!(
                     "<html><head></head><body><script>window.publisherMarker=\
@@ -13016,10 +14481,10 @@ mod tests {
         #[tokio::test]
         async fn origin_marker_collision_bypasses_template_cache_without_mutating_publisher_bytes()
         {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_html_that_collides_with_the_marker(&stub);
             queue_html_that_collides_with_the_marker(&stub);
 
@@ -13042,7 +14507,7 @@ mod tests {
                     "should preserve a publisher marker inside script data: {document}"
                 );
             }
-            assert_eq!(stub.recorded_request_uris().len(), 2);
+            assert_eq!(stub.origin_uris().len(), 2);
             assert!(
                 cache
                     .entries
@@ -13055,11 +14520,11 @@ mod tests {
 
         #[tokio::test]
         async fn html_without_an_explicit_body_gets_a_terminal_seam_instead_of_a_500() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
-            stub.push_response_with_headers(
+            let services = services(&stub, Arc::clone(&cache));
+            stub.queue_origin(
                 200,
                 b"<div>origin fragment</div>".to_vec(),
                 vec![
@@ -13081,7 +14546,7 @@ mod tests {
                 assert!(document.contains("origin fragment"));
                 assert!(!document.contains(AD_ASSEMBLY_SEAM));
             }
-            assert_eq!(stub.recorded_request_uris().len(), 1);
+            assert_eq!(stub.origin_uris().len(), 1);
             assert!(
                 !cache
                     .entries
@@ -13099,10 +14564,10 @@ mod tests {
             // headers were committed and, on the streaming adapter, the document head
             // was already on the wire — so the only available failure was a truncated
             // response. Falling back to the origin is a slower correct page.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
             // Fill the cache legitimately, then corrupt the stored body in place so the
@@ -13148,7 +14613,7 @@ mod tests {
                 "the reader should get a complete page, not a committed-then-broken one"
             );
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 2,
                 "an unusable entry must be treated as a miss and refetched"
             );
@@ -13196,10 +14661,10 @@ mod tests {
                  off the value under which the old marker was stored"
             );
 
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
             // Fill the cache the ordinary way, then plant a predecessor's entry
@@ -13259,10 +14724,10 @@ mod tests {
             // `scheduleInitialAdInit` — scheduling `adInit` for exactly the traffic that
             // opted out — as long as the template was already cached.
             for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
                 let cache = Arc::new(MemoryTemplateCache::default());
                 let settings = Arc::new(settings_with_mode("esi"));
-                let services = services(Arc::clone(&stub), Arc::clone(&cache));
+                let services = services(&stub, Arc::clone(&cache));
                 queue_shareable_html(&stub);
 
                 // A normal navigation fills the cache; only then is a hit available for
@@ -13294,7 +14759,7 @@ mod tests {
                 .expect("served document should be UTF-8");
 
                 assert_eq!(
-                    stub.recorded_request_uris().len(),
+                    stub.origin_uris().len(),
                     1,
                     "the opted-out request must be a cache hit, or the hit finalizer is \
                      never reached"
@@ -13326,18 +14791,15 @@ mod tests {
             // auction always resolves to `{}`, so a seam that discarded every non-empty
             // bid map looked identical to one that worked — which is precisely how the
             // shared modes shipped serving zero bids.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_bidder("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
-
-            // Bid first, page second: one FIFO queue, and the auction is dispatched
-            // before the origin fetch.
-            queue_bid_response(&stub);
+            let (services, bidders) = (services(&stub, Arc::clone(&cache)), stub.client.clone());
             queue_shareable_html(&stub);
+            queue_winning_bid(&bidders, STUB_BID_CPM);
 
             let cold = String::from_utf8(
-                body_of(run_bidding(&settings, &services, navigation_request()).await).await,
+                body_of(run(&settings, &services, navigation_request()).await).await,
             )
             .expect("cold document should be UTF-8");
             let cold_bids = seam_bids(&cold);
@@ -13361,13 +14823,13 @@ mod tests {
 
             // The warm request needs only the bid response: a hit skips the origin
             // entirely, so an unused page fixture here would mask a fetch.
-            queue_bid_response(&stub);
+            queue_winning_bid(&bidders, STUB_BID_CPM);
             let warm = String::from_utf8(
-                body_of(run_bidding(&settings, &services, navigation_request()).await).await,
+                body_of(run(&settings, &services, navigation_request()).await).await,
             )
             .expect("warm document should be UTF-8");
             assert_eq!(
-                stub.recorded_request_uris()
+                stub.origin_uris()
                     .iter()
                     .filter(|uri| uri.contains("/article"))
                     .count(),
@@ -13392,14 +14854,14 @@ mod tests {
 
         #[tokio::test]
         async fn max_age_zero_reload_reuses_a_warm_template_and_runs_a_fresh_auction() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_bidder("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let (services, bidders) = (services(&stub, Arc::clone(&cache)), stub.client.clone());
 
-            queue_bid_response(&stub);
             queue_shareable_html(&stub);
-            let cold = run_bidding(&settings, &services, navigation_request()).await;
+            queue_winning_bid(&bidders, STUB_BID_CPM);
+            let cold = run(&settings, &services, navigation_request()).await;
             assert_eq!(
                 cold.headers()
                     .get(HEADER_X_TS_TEMPLATE_CACHE)
@@ -13411,13 +14873,13 @@ mod tests {
             // Keep an origin response available so the old bypass behavior completes
             // normally and fails on the observable cache state rather than a fixture
             // underflow. A correct warm reload leaves this response untouched.
-            queue_bid_response(&stub);
             queue_shareable_html(&stub);
             let mut reload = navigation_request();
             reload
                 .headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("max-age=0"));
-            let warm = run_bidding(&settings, &services, reload).await;
+            queue_winning_bid(&bidders, STUB_BID_CPM);
+            let warm = run(&settings, &services, reload).await;
             assert_eq!(
                 warm.headers()
                     .get(HEADER_X_TS_TEMPLATE_CACHE)
@@ -13436,7 +14898,7 @@ mod tests {
             let warm = String::from_utf8(body_of(warm).await)
                 .expect("warm reload document should be UTF-8");
 
-            let requests = stub.recorded_request_uris();
+            let requests = stub.origin_uris();
             assert_eq!(
                 requests
                     .iter()
@@ -13446,9 +14908,10 @@ mod tests {
                 "the reload must reuse the warm article template"
             );
             assert_eq!(
-                stub.recorded_backend_names()
+                bidders
+                    .requests()
                     .iter()
-                    .filter(|backend| backend.as_str() == "stub-bidder-backend")
+                    .filter(|request| request.uri == STUB_BIDDER_ENDPOINT)
                     .count(),
                 2,
                 "each navigation must dispatch its own auction even when template cache hits"
@@ -13472,10 +14935,10 @@ mod tests {
             // Both paths are checked. The miss path assembles after the transform; the
             // hit path assembles after reading the cache. They are separate call sites
             // and only one of them running would still look like success on the other.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
             let cold = String::from_utf8(
@@ -13488,7 +14951,7 @@ mod tests {
             .expect("warm response should be utf-8");
 
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 1,
                 "the second request must be a hit, or this only tests one path"
             );
@@ -13511,10 +14974,10 @@ mod tests {
             // these were swapped, the cache would hold one visitor's bids and serve them
             // to the next — and every test above would still pass, because the served
             // page would look correct.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
             let _ = run(&settings, &services, navigation_request()).await;
@@ -13562,10 +15025,10 @@ mod tests {
                 let mut templates = Vec::new();
                 for request in [navigation_request(), prefetch_navigation_request()] {
                     // Independent fills force distinct per-request RSC namespaces.
-                    let stub = Arc::new(StubHttpClient::new());
+                    let stub = PublisherUpstream::for_origin("origin.example.com");
                     let cache = Arc::new(MemoryTemplateCache::default());
-                    let services = services(Arc::clone(&stub), Arc::clone(&cache));
-                    stub.push_response_with_headers(
+                    let services = services(&stub, Arc::clone(&cache));
+                    stub.queue_origin(
                         200,
                         html.to_vec(),
                         vec![
@@ -13628,15 +15091,18 @@ mod tests {
             // Safe by construction — the cap error propagates before the store runs — but
             // "by construction" is exactly the kind of claim that stops being true after
             // an unrelated refactor moves one line.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let mut raw = settings_with_mode("esi");
             raw.publisher.max_buffered_body_bytes = 8;
             let settings = Arc::new(raw);
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
-            let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
+            let orchestrator = Arc::new(
+                crate::auction::build_orchestrator(&settings)
+                    .expect("should build the auction orchestrator"),
+            );
             let registry =
                 IntegrationRegistry::new(&settings).expect("should create integration registry");
             let consent = crate::consent::ConsentContext {
@@ -13644,7 +15110,7 @@ mod tests {
                 ..Default::default()
             };
             let mut ec_context = EcContext::new_for_test(None, consent);
-            let publisher_response = handle_publisher_request(
+            let (publisher_response, _owner) = handle_publisher_request(
                 &settings,
                 &services,
                 None,
@@ -13656,7 +15122,11 @@ mod tests {
                     registry: None,
                 },
                 navigation_request(),
-                EdgeCacheHeader::SMaxageFallback,
+                PublisherOriginOptions {
+                    edge_header: EdgeCacheHeader::SMaxageFallback,
+                    input_cap: None,
+                    response_decoding: ResponseDecoding::Original,
+                },
             )
             .await
             .expect("the request itself should succeed; the cap trips during streaming");
@@ -13693,17 +15163,17 @@ mod tests {
             // real failure mode here, since a template cache hit returns before the point where the
             // publisher path stamps the response private. HTML with no `Cache-Control`
             // is heuristically cacheable, so "nothing to forbid" is not safety.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
             let _cold = run(&settings, &services, navigation_request()).await;
             let warm = run(&settings, &services, navigation_request()).await;
 
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 1,
                 "the second request must be a hit, or this asserts nothing"
             );
@@ -13732,10 +15202,10 @@ mod tests {
             // this path does. A returning visitor sets no cookie, so that net never
             // fires and this path is the only thing standing between an assembled
             // per-user document and a shared cache.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
             let _cold = run(&settings, &services, navigation_request()).await;
@@ -13763,12 +15233,14 @@ mod tests {
                 _client_ip: Option<std::net::IpAddr>,
             ) -> Result<Option<GeoInfo>, Report<crate::platform::PlatformError>> {
                 Ok(Some(GeoInfo {
-                    city: self.0.to_string(),
+                    city: Some(self.0.to_string()),
                     country: self.0.to_string(),
-                    continent: self.0.to_string(),
-                    latitude: 1.0,
-                    longitude: 2.0,
-                    metro_code: 3,
+                    continent: Some(self.0.to_string()),
+                    coordinates: Some(crate::platform::GeoCoordinates {
+                        latitude: 1.0,
+                        longitude: 2.0,
+                    }),
+                    metro_code: Some(3),
                     region: Some(self.0.to_string()),
                     asn: Some(4),
                 }))
@@ -13788,24 +15260,21 @@ mod tests {
         /// store, so sharing a cache would let the first user's entry answer for the
         /// second and the comparison would prove nothing.
         async fn stored_template_for(user: &SyntheticUser) -> Vec<u8> {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = RuntimeServices::builder()
-                .config_store(Arc::new(NoopConfigStore))
-                .secret_store(Arc::new(NoopSecretStore))
-                .kv_store(Arc::new(edgezero_core::key_value_store::NoopKvStore))
-                .backend(Arc::new(StubBackend))
-                .http_client(Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>)
-                .geo(Arc::new(StubGeo(user.geo_marker)))
-                .client_info(ClientInfo::default())
-                .template_cache(
-                    Arc::clone(&cache) as Arc<dyn crate::platform::PlatformTemplateCache>
-                )
-                .build();
+            let services = RuntimeServices {
+                geo: Arc::new(StubGeo(user.geo_marker)),
+                template_cache: Arc::clone(&cache)
+                    as Arc<dyn crate::platform::PlatformTemplateCache>,
+                ..stub.services()
+            };
             queue_shareable_html(&stub);
 
-            let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
+            let orchestrator = Arc::new(
+                crate::auction::build_orchestrator(&settings)
+                    .expect("should build the auction orchestrator"),
+            );
             let registry =
                 IntegrationRegistry::new(&settings).expect("should create integration registry");
             let consent = crate::consent::ConsentContext {
@@ -13813,7 +15282,7 @@ mod tests {
                 ..Default::default()
             };
             let mut ec_context = EcContext::new_for_test(Some(user.ec_id.to_string()), consent);
-            let publisher_response = handle_publisher_request(
+            let (publisher_response, _owner) = handle_publisher_request(
                 &settings,
                 &services,
                 None,
@@ -13825,7 +15294,11 @@ mod tests {
                     registry: None,
                 },
                 navigation_request(),
-                EdgeCacheHeader::SMaxageFallback,
+                PublisherOriginOptions {
+                    edge_header: EdgeCacheHeader::SMaxageFallback,
+                    input_cap: None,
+                    response_decoding: ResponseDecoding::Original,
+                },
             )
             .await
             .expect("should proxy publisher request");
@@ -13897,10 +15370,10 @@ mod tests {
         async fn inline_mode_never_reads_or_writes_the_cache() {
             // The shipped path. If this ever cached, per-user ad state would be shared
             // between visitors — the exact failure the whole design exists to avoid.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("inline"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
             queue_shareable_html(&stub);
 
@@ -13908,7 +15381,7 @@ mod tests {
             let _ = run(&settings, &services, navigation_request()).await;
 
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 2,
                 "inline must fetch the origin every time"
             );
@@ -13970,9 +15443,9 @@ mod tests {
             //
             // This drives the real request path and asserts on the keys the cache was
             // actually handed, which is the only place that mutation is visible.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             let first = Arc::new(settings_with_prebid_timeout("esi", 1000));
             let second = Arc::new(settings_with_prebid_timeout("esi", 2500));
             queue_shareable_html(&stub);
@@ -13993,7 +15466,7 @@ mod tests {
                  serves the first configuration's injected markup to the second"
             );
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 2,
                 "the second configuration must have missed and fetched the origin rather \
                  than reading the first's template"
@@ -14009,9 +15482,9 @@ mod tests {
             //
             // The two `Settings` are parsed independently, so their `[integrations]`
             // maps iterate in different orders — which is what exercises the sort.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             let first = Arc::new(settings_with_prebid_timeout("esi", 1000));
             let second = Arc::new(settings_with_prebid_timeout("esi", 1000));
             queue_shareable_html(&stub);
@@ -14030,7 +15503,7 @@ mod tests {
                 "equal configurations must name one key, or the cache never hits"
             );
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 1,
                 "the second request must be served from the first's template"
             );
@@ -14042,9 +15515,9 @@ mod tests {
                 .expect("should serialize cache settings");
             source["auction"]["allowed_context_keys"] =
                 serde_json::json!(["zeta", "alpha", "gamma", "beta", "epsilon", "delta"]);
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
 
             for _ in 0..16 {
                 let settings = Arc::new(
@@ -14066,7 +15539,7 @@ mod tests {
                 "should store one template"
             );
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 1,
                 "should fetch the origin only for the first request"
             );
@@ -14082,124 +15555,6 @@ mod tests {
                 .header(header::COOKIE, "ts-ec=abc123")
                 .body(EdgeBody::empty())
                 .expect("should build cookie-bearing request")
-        }
-
-        #[tokio::test]
-        async fn readthrough_never_collapses_template_cookie_variants() {
-            let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
-            Arc::make_mut(&mut settings)
-                .creative_opportunities
-                .as_mut()
-                .expect("should configure opportunities")
-                .origin_readthrough_enabled = Some(true);
-            let stub = Arc::new(StubHttpClient::new());
-            let cache = Arc::new(MemoryTemplateCache::default());
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
-            for arm in ["absent", "A", "B", "empty"] {
-                stub.push_response_with_headers(
-                    200,
-                    format!("<html><head></head><body>arm-{arm}</body></html>").into_bytes(),
-                    vec![
-                        ("content-type", "text/html"),
-                        ("cache-control", "public, max-age=300"),
-                    ],
-                );
-            }
-            for (index, (cookie, arm)) in [
-                (None, "absent"),
-                (Some("ab_bucket=A"), "A"),
-                (Some("ab_bucket=B"), "B"),
-                (Some("ab_bucket="), "empty"),
-                (Some("ab_bucket=A"), "A"),
-                (Some("ab_bucket=B"), "B"),
-            ]
-            .iter()
-            .enumerate()
-            {
-                let fields: Vec<&[u8]> = cookie.iter().map(|value| value.as_bytes()).collect();
-                let response = run(&settings, &services, cookie_policy_request(&fields)).await;
-                assert_eq!(
-                    response.headers()[HEADER_X_TS_TEMPLATE_CACHE],
-                    if index < 4 { "miss-stored" } else { "hit" },
-                    "should still cache separate templates"
-                );
-                let body = String::from_utf8(body_of(response).await).expect("should decode HTML");
-                assert!(
-                    body.contains(&format!("arm-{arm}")),
-                    "should preserve each cookie variant"
-                );
-            }
-            assert_eq!(
-                stub.recorded_cache_intents(),
-                vec![PlatformCacheIntent::Bypass; 4],
-                "should never cache origin bytes without the template cookie dimensions, even when the key cookie is absent"
-            );
-            assert_eq!(
-                stored_cache_keys(&cache).len(),
-                4,
-                "should store each template variant"
-            );
-        }
-
-        #[tokio::test]
-        async fn readthrough_respects_named_session_bypass_without_disabling_anonymous_sharing() {
-            let mut settings = cookie_policy_settings(None, Some(&["session"]), true);
-            Arc::make_mut(&mut settings)
-                .creative_opportunities
-                .as_mut()
-                .expect("should configure opportunities")
-                .origin_readthrough_enabled = Some(true);
-            let stub = Arc::new(StubHttpClient::new());
-            let cache = Arc::new(MemoryTemplateCache::default());
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
-            queue_shareable_html(&stub);
-            queue_shareable_html(&stub);
-            let _ = run(&settings, &services, cookie_policy_request(&[])).await;
-            let response = run(&settings, &services, cookie_policy_request(&[b"session="])).await;
-            assert_eq!(
-                response.headers()[HEADER_X_TS_TEMPLATE_CACHE],
-                "bypass-request",
-                "should not read an anonymous template for a session"
-            );
-            assert_eq!(
-                stub.recorded_cache_intents(),
-                vec![
-                    PlatformCacheIntent::Shared {
-                        surrogate_key: format!(
-                            "ts-template {}",
-                            reader_url_surrogate_key("http://ts.example.com/article")
-                        )
-                    },
-                    PlatformCacheIntent::Bypass,
-                ],
-                "should share anonymous bytes while refusing even an empty named session"
-            );
-        }
-
-        #[tokio::test]
-        async fn readthrough_preload_bypasses_configured_cookie_dimensions() {
-            let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
-            let config = Arc::make_mut(&mut settings)
-                .creative_opportunities
-                .as_mut()
-                .expect("should configure opportunities");
-            config.origin_readthrough_enabled = Some(true);
-            config.assembly_mode = Some(AssemblyMode::Inline);
-            let stub = Arc::new(StubHttpClient::new());
-            stub.set_pending_streaming_responses_supported(true);
-            let services = services(Arc::clone(&stub), Arc::new(MemoryTemplateCache::default()));
-            queue_shareable_html(&stub);
-            run_through_ec_preload(
-                &settings,
-                &services,
-                cookie_policy_request(&[b"ab_bucket=A"]),
-            )
-            .await;
-            assert_eq!(
-                stub.recorded_cache_intents(),
-                vec![PlatformCacheIntent::Bypass],
-                "should apply the cookie-dimension exclusion on the pending origin path too"
-            );
         }
 
         fn cookie_policy_settings(
@@ -14234,23 +15589,13 @@ mod tests {
             request
         }
 
-        // Exercise raw fields at the prepared-request boundary. Ordinary diagnostics
-        // preparation removes invalid fields/empty pairs before generic cookie handling.
-        fn prepared_cookie_policy_request(fields: &[&[u8]]) -> Request<EdgeBody> {
-            let mut request = cookie_policy_request(fields);
-            request.extensions_mut().insert(
-                crate::integrations::gpt_diagnostics::GptDiagnosticsRequestDecision::default(),
-            );
-            request
-        }
-
         #[tokio::test]
         async fn template_cookie_publisher_key_only_admits_listed_cookies() {
             for unused in [None, Some([].as_slice())] {
                 let settings = cookie_policy_settings(Some(&["ab_bucket"]), unused, false);
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
                 let cache = Arc::new(MemoryTemplateCache::default());
-                let services = services(Arc::clone(&stub), Arc::clone(&cache));
+                let services = services(&stub, Arc::clone(&cache));
                 queue_shareable_html(&stub);
                 queue_shareable_html(&stub);
                 for _ in 0..2 {
@@ -14265,7 +15610,7 @@ mod tests {
                     .await;
                 }
                 assert_eq!(
-                    stub.recorded_request_uris().len(),
+                    stub.origin_uris().len(),
                     1,
                     "should share a listed-only variant even with independence false"
                 );
@@ -14295,7 +15640,7 @@ mod tests {
                     "should not store an unlisted-cookie response"
                 );
                 assert_eq!(
-                    stub.recorded_request_uris().len(),
+                    stub.origin_uris().len(),
                     2,
                     "should fetch unlisted-cookie origin HTML"
                 );
@@ -14308,9 +15653,9 @@ mod tests {
                 for unused in [None, Some([].as_slice()), Some(["ab_bucket"].as_slice())] {
                     for warm in [false, true] {
                         let settings = cookie_policy_settings(unused, Some(&["session"]), true);
-                        let stub = Arc::new(StubHttpClient::new());
+                        let stub = PublisherUpstream::new();
                         let cache = Arc::new(MemoryTemplateCache::default());
-                        let services = services(Arc::clone(&stub), Arc::clone(&cache));
+                        let services = services(&stub, Arc::clone(&cache));
                         if warm {
                             queue_shareable_html(&stub);
                             let _ = body_of(
@@ -14332,7 +15677,7 @@ mod tests {
                         let lookups = looked_up_cache_keys(&cache).len();
                         let stores = stored_cache_keys(&cache).len();
                         for session in [b"session=".as_slice(), b"session=token".as_slice()] {
-                            stub.push_response_with_headers(
+                            stub.queue_origin(
                                 200,
                                 b"<html><head></head><body>personal-account</body></html>".to_vec(),
                                 vec![
@@ -14374,7 +15719,7 @@ mod tests {
                             "should never store session HTML"
                         );
                         assert_eq!(
-                            stub.recorded_request_uris().len(),
+                            stub.origin_uris().len(),
                             usize::from(warm) + 2,
                             "should fetch every session request"
                         );
@@ -14403,11 +15748,11 @@ mod tests {
                     .as_mut()
                     .expect("should configure opportunities")
                     .template_cache_vary = Some(vec!["x-exp-variant".to_string()]);
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
                 let cache = Arc::new(MemoryTemplateCache::default());
-                let services = services(Arc::clone(&stub), Arc::clone(&cache));
+                let services = services(&stub, Arc::clone(&cache));
                 for arm in ["A", "B"] {
-                    stub.push_response_with_headers(
+                    stub.queue_origin(
                         200,
                         format!("<html><head></head><body>arm-{arm}</body></html>").into_bytes(),
                         vec![
@@ -14451,7 +15796,7 @@ mod tests {
                     );
                 }
                 assert_eq!(
-                    stub.recorded_request_uris().len(),
+                    stub.origin_uris().len(),
                     2,
                     "should skip origin on both warm arms"
                 );
@@ -14464,11 +15809,11 @@ mod tests {
         #[tokio::test]
         async fn template_cookie_publisher_absent_and_empty_are_separate() {
             let settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             for variant in ["absent", "empty"] {
-                stub.push_response_with_headers(
+                stub.queue_origin(
                     200,
                     format!("<html><head></head><body>variant-{variant}</body></html>")
                         .into_bytes(),
@@ -14499,7 +15844,7 @@ mod tests {
                 "should store both presence variants"
             );
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 2,
                 "should hit both variants without origin"
             );
@@ -14522,16 +15867,16 @@ mod tests {
                     .as_mut()
                     .expect("should configure opportunities")
                     .template_cache_vary = Some(vec!["x-exp-variant".to_string()]);
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
                 let cache = Arc::new(MemoryTemplateCache::default());
-                let services = services(Arc::clone(&stub), Arc::clone(&cache));
+                let services = services(&stub, Arc::clone(&cache));
                 let mut response_headers = vec![
                     ("content-type", "text/html"),
                     ("cache-control", "public, max-age=300"),
                 ];
                 response_headers.extend(guard);
                 for _ in 0..2 {
-                    stub.push_response_with_headers(
+                    stub.queue_origin(
                         200,
                         b"<html><head></head><body>origin</body></html>".to_vec(),
                         response_headers.clone(),
@@ -14554,7 +15899,7 @@ mod tests {
                     "should never store a disqualified response"
                 );
                 assert_eq!(
-                    stub.recorded_request_uris().len(),
+                    stub.origin_uris().len(),
                     2,
                     "should fetch each disqualified response"
                 );
@@ -14563,19 +15908,18 @@ mod tests {
 
         #[tokio::test]
         async fn template_cookie_publisher_malformed_later_fields_and_duplicates_bypass() {
+            // Request preparation already drops non-UTF-8 fields and empty pairs, so
+            // these are the malformed shapes that reach the evaluator.
             for fields in [
-                vec![b"ab_bucket=A".as_slice(), b"unknown=\xff".as_slice()],
                 vec![b"ab_bucket=A".as_slice(), b"ab_bucket=B".as_slice()],
                 vec![b"ab_bucket=A; ab_bucket=A".as_slice()],
                 vec![b"ab_bucket=A; broken".as_slice()],
-                vec![b"ab_bucket=A;".as_slice()],
-                vec![b"ab_bucket=A".as_slice(), b"".as_slice()],
             ] {
                 for warm in [false, true] {
                     let settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
-                    let stub = Arc::new(StubHttpClient::new());
+                    let stub = PublisherUpstream::new();
                     let cache = Arc::new(MemoryTemplateCache::default());
-                    let services = services(Arc::clone(&stub), Arc::clone(&cache));
+                    let services = services(&stub, Arc::clone(&cache));
                     if warm {
                         queue_shareable_html(&stub);
                         let _ = body_of(
@@ -14596,12 +15940,7 @@ mod tests {
                     let lookups = looked_up_cache_keys(&cache).len();
                     let stores = stored_cache_keys(&cache).len();
                     queue_shareable_html(&stub);
-                    let response = run(
-                        &settings,
-                        &services,
-                        prepared_cookie_policy_request(&fields),
-                    )
-                    .await;
+                    let response = run(&settings, &services, cookie_policy_request(&fields)).await;
                     assert_eq!(
                         response.headers()[HEADER_X_TS_TEMPLATE_CACHE],
                         "bypass-request",
@@ -14619,7 +15958,7 @@ mod tests {
                         "should never store ambiguous input"
                     );
                     assert_eq!(
-                        stub.recorded_request_uris().len(),
+                        stub.origin_uris().len(),
                         usize::from(warm) + 1,
                         "should forward requests accepted by earlier validation"
                     );
@@ -14628,60 +15967,13 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn template_cookie_publisher_selected_invalid_header_keeps_existing_error() {
-            let settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
-            let stub = Arc::new(StubHttpClient::new());
-            let cache = Arc::new(MemoryTemplateCache::default());
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            let mut ec_context =
-                EcContext::new_for_test(None, crate::consent::ConsentContext::default());
-            let error = handle_publisher_request(
-                &settings,
-                &services,
-                None,
-                &mut ec_context,
-                AuctionDispatch {
-                    integration_registry: &IntegrationRegistry::empty_for_tests(),
-                    orchestrator: &orchestrator,
-                    slots: &[article_slot()],
-                    registry: None,
-                },
-                prepared_cookie_policy_request(&[b"ab_bucket=\xff"]),
-                EdgeCacheHeader::SMaxageFallback,
-            )
-            .await
-            .err()
-            .expect("should retain the existing selected-header error");
-            assert!(
-                matches!(
-                    error.current_context(),
-                    TrustedServerError::InvalidHeaderValue { .. }
-                ),
-                "should preserve the existing error type"
-            );
-            assert!(
-                looked_up_cache_keys(&cache).is_empty(),
-                "should not reach shared lookup"
-            );
-            assert!(
-                stored_cache_keys(&cache).is_empty(),
-                "should not store invalid requests"
-            );
-            assert!(
-                stub.recorded_request_uris().is_empty(),
-                "should retain earlier rejection before origin"
-            );
-        }
-
-        #[tokio::test]
         async fn template_cookie_publisher_ignores_json_without_changing_origin_cookies() {
             for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
                 let settings =
                     cookie_policy_settings(Some(&["ab_bucket"]), Some(&["session"]), true);
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
                 let cache = Arc::new(MemoryTemplateCache::default());
-                let services = services(Arc::clone(&stub), Arc::clone(&cache));
+                let services = services(&stub, Arc::clone(&cache));
                 let cold_cookie = r#"ab_bucket=A; g_state={"enabled":true,"count":1}"#;
                 queue_shareable_html(&stub);
                 for (cookie, state) in [
@@ -14702,7 +15994,7 @@ mod tests {
                     );
                     let _ = body_of(response).await;
                 }
-                let forwarded = stub.recorded_request_headers();
+                let forwarded = stub.origin_headers();
                 assert_eq!(
                     forwarded.len(),
                     1,
@@ -14748,9 +16040,9 @@ mod tests {
         #[tokio::test]
         async fn template_cookie_publisher_uses_cookies_after_existing_preparation() {
             let settings = cookie_policy_settings(Some(&["ab_bucket"]), None, false);
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
             // Normal preparation strips invalid fields and empty pairs before origin
             // forwarding. Preserve it; the cache policy sees the prepared request.
@@ -14779,11 +16071,11 @@ mod tests {
             );
             let _ = body_of(warm).await;
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 1,
                 "should preserve existing request preparation"
             );
-            let forwarded = stub.recorded_request_headers();
+            let forwarded = stub.origin_headers();
             assert_eq!(forwarded.len(), 1, "should record one origin request");
             let forwarded_cookies = forwarded[0]
                 .iter()
@@ -14801,16 +16093,16 @@ mod tests {
         async fn template_cookie_publisher_empty_lists_keep_legacy_behavior() {
             for independent in [false, true] {
                 let settings = cookie_policy_settings(Some(&[]), Some(&[]), independent);
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
                 let cache = Arc::new(MemoryTemplateCache::default());
-                let services = services(Arc::clone(&stub), Arc::clone(&cache));
+                let services = services(&stub, Arc::clone(&cache));
                 for _ in 0..2 {
                     queue_shareable_html(&stub);
                     let _ =
                         body_of(run(&settings, &services, cookie_navigation_request()).await).await;
                 }
                 assert_eq!(
-                    stub.recorded_request_uris().len(),
+                    stub.origin_uris().len(),
                     if independent { 1 } else { 2 },
                     "should retain legacy boolean eligibility"
                 );
@@ -14837,9 +16129,9 @@ mod tests {
                 template_fingerprint(&third),
                 "should fingerprint the bypass policy"
             );
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             for settings in [&first, &second, &third] {
                 queue_shareable_html(&stub);
                 let _ = body_of(
@@ -14864,7 +16156,7 @@ mod tests {
                 "should not reuse entries admitted under another bypass policy"
             );
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 3,
                 "should fetch after each policy change"
             );
@@ -14880,9 +16172,9 @@ mod tests {
             config.template_cache_key_cookies = Some(vec!["ab_bucket".to_string()]);
             config.origin_is_cookie_independent = Some(true);
             let settings = Arc::new(raw);
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let (services, bidders) = (services(&stub, Arc::clone(&cache)), stub.client.clone());
             for (index, field) in [
                 b"ab_bucket=A; ts-ec=reader1".as_slice(),
                 b"ab_bucket=A; ts-ec=reader2".as_slice(),
@@ -14890,17 +16182,11 @@ mod tests {
             .iter()
             .enumerate()
             {
-                queue_bid_response(&stub);
                 if index == 0 {
                     queue_shareable_html(&stub);
                 }
-                let response = run_bidding_at_price(
-                    &settings,
-                    &services,
-                    cookie_policy_request(&[field]),
-                    if index == 0 { 3.5 } else { 7.5 },
-                )
-                .await;
+                queue_winning_bid(&bidders, if index == 0 { 3.5 } else { 7.5 });
+                let response = run(&settings, &services, cookie_policy_request(&[field])).await;
                 assert_eq!(
                     response.headers()[HEADER_X_TS_TEMPLATE_CACHE],
                     if index == 0 { "miss-stored" } else { "hit" },
@@ -14924,7 +16210,7 @@ mod tests {
                     "should assemble this request's winning bid"
                 );
             }
-            let requests = stub.recorded_request_uris();
+            let requests = stub.origin_uris();
             assert_eq!(
                 requests
                     .iter()
@@ -14934,8 +16220,12 @@ mod tests {
                 "should fetch one shared origin template"
             );
             assert_eq!(
-                requests.len(),
-                3,
+                bidders
+                    .requests()
+                    .iter()
+                    .filter(|request| request.uri == STUB_BIDDER_ENDPOINT)
+                    .count(),
+                2,
                 "should run a fresh auction on each reader request"
             );
             let entries = cache.entries.lock().expect("should lock templates");
@@ -14960,16 +16250,201 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn template_cookie_publisher_warm_variant_finalizes_ec_withdrawal() {
-            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+        async fn publisher_auction_withholds_an_ec_minted_on_this_request() {
+            let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
+            Arc::make_mut(&mut settings).ec.send_to_bidders = true;
+            Arc::make_mut(&mut settings).auction.providers =
+                crate::auction_config_types::AuctionConfig::legacy_provider_map(&[
+                    SCHEDULING_PROVIDER,
+                ]);
+            let stub = PublisherUpstream::new();
+            let cache = Arc::new(MemoryTemplateCache::default());
+            let services = services(&stub, Arc::clone(&cache));
+            let graph = KvIdentityGraph::in_memory("minted-ec-store");
+            let registry =
+                IntegrationRegistry::new(&settings).expect("should create integration registry");
+            let partners = PartnerRegistry::empty();
+            queue_shareable_html(&stub);
+            stub.client.respond_to(
+                Method::POST,
+                SCHEDULING_ENDPOINT,
+                ScriptedReply::status(StatusCode::NO_CONTENT),
+            );
+            let minted = format!("{}.Mint01", "c".repeat(64));
+            let mut ec_context = EcContext::new_for_test(None, scheduling_consent());
+            ec_context.replace_with_generated(
+                minted.clone(),
+                crate::ec::EcKvSnapshot::Missing {
+                    ec_id: minted.clone(),
+                },
+            );
+            let orchestrator = Arc::new(
+                crate::auction::build_orchestrator(&settings)
+                    .expect("should build the auction orchestrator"),
+            );
+
+            let (response, _owner) = handle_publisher_request(
+                &settings,
+                &services,
+                Some(&graph),
+                &mut ec_context,
+                AuctionDispatch {
+                    integration_registry: &IntegrationRegistry::empty_for_tests(),
+                    orchestrator: &orchestrator,
+                    slots: &[article_slot()],
+                    registry: Some(&partners),
+                },
+                cookie_policy_request(&[b"ab_bucket=A"]),
+                PublisherOriginOptions {
+                    edge_header: EdgeCacheHeader::SMaxageFallback,
+                    input_cap: None,
+                    response_decoding: ResponseDecoding::Original,
+                },
+            )
+            .await
+            .expect("should serve a first visit");
+            let response = finalize_test_publisher_response(
+                response,
+                &settings,
+                &services,
+                &registry,
+                orchestrator,
+                Finalizer::Buffered,
+            )
+            .await;
+            let body = body_of(response).await;
+
+            assert!(!body.is_empty(), "should render the page");
+            let requests = stub.client.requests();
+            let auction: serde_json::Value = serde_json::from_slice(
+                &requests
+                    .iter()
+                    .rfind(|request| request.uri == SCHEDULING_ENDPOINT)
+                    .expect("should dispatch the auction")
+                    .body,
+            )
+            .expect("should send a JSON bid request");
+            assert_eq!(
+                auction["user"]["id"].as_str(),
+                None,
+                "should not send an EC whose row does not exist yet"
+            );
+        }
+
+        #[tokio::test]
+        async fn publisher_auction_forwards_ts_eids_cookie_for_an_ec_minted_on_this_request() {
+            for with_ec_store in [true, false] {
+                // Arrange
                 let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
+                Arc::make_mut(&mut settings).ec.send_to_bidders = true;
                 Arc::make_mut(&mut settings).auction.providers =
                     crate::auction_config_types::AuctionConfig::legacy_provider_map(&[
                         SCHEDULING_PROVIDER,
                     ]);
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
                 let cache = Arc::new(MemoryTemplateCache::default());
-                let services = services(Arc::clone(&stub), Arc::clone(&cache));
+                let services = services(&stub, Arc::clone(&cache));
+                let graph = KvIdentityGraph::in_memory("minted-ec-eids-store");
+                let kv = with_ec_store.then_some(&graph);
+                let registry = IntegrationRegistry::new(&settings)
+                    .expect("should create integration registry");
+                let partners = PartnerRegistry::empty();
+                queue_shareable_html(&stub);
+                stub.client.respond_to(
+                    Method::POST,
+                    SCHEDULING_ENDPOINT,
+                    ScriptedReply::status(StatusCode::NO_CONTENT),
+                );
+                let minted = format!("{}.Mint02", "c".repeat(64));
+                let mut ec_context = EcContext::new_for_test(None, scheduling_consent());
+                ec_context.replace_with_generated(
+                    minted.clone(),
+                    crate::ec::EcKvSnapshot::Missing {
+                        ec_id: minted.clone(),
+                    },
+                );
+                let orchestrator = Arc::new(
+                    crate::auction::build_orchestrator(&settings)
+                        .expect("should build the auction orchestrator"),
+                );
+                let eids = serde_json::json!([
+                    {"source": "ids.example.com", "uids": [{"id": "cookie-uid", "atype": 1}]}
+                ]);
+                let encoded = base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    eids.to_string(),
+                );
+                let cookie = format!("ab_bucket=A; ts-eids={encoded}");
+
+                // Act
+                let (response, _owner) = handle_publisher_request(
+                    &settings,
+                    &services,
+                    kv,
+                    &mut ec_context,
+                    AuctionDispatch {
+                        integration_registry: &IntegrationRegistry::empty_for_tests(),
+                        orchestrator: &orchestrator,
+                        slots: &[article_slot()],
+                        registry: Some(&partners),
+                    },
+                    cookie_policy_request(&[cookie.as_bytes()]),
+                    PublisherOriginOptions {
+                        edge_header: EdgeCacheHeader::SMaxageFallback,
+                        input_cap: None,
+                        response_decoding: ResponseDecoding::Original,
+                    },
+                )
+                .await
+                .expect("should serve a first visit");
+                let response = finalize_test_publisher_response(
+                    response,
+                    &settings,
+                    &services,
+                    &registry,
+                    orchestrator,
+                    Finalizer::Buffered,
+                )
+                .await;
+                let _body = body_of(response).await;
+
+                // Assert
+                let requests = stub.client.requests();
+                let auction: serde_json::Value = serde_json::from_slice(
+                    &requests
+                        .iter()
+                        .rfind(|request| request.uri == SCHEDULING_ENDPOINT)
+                        .expect("should dispatch the auction")
+                        .body,
+                )
+                .expect("should send a JSON bid request");
+                assert_eq!(
+                    auction["user"]["id"].as_str(),
+                    None,
+                    "should not send an EC minted on this request (EC store: {with_ec_store})"
+                );
+                assert!(
+                    auction["user"]["eids"]
+                        .to_string()
+                        .contains("ids.example.com"),
+                    "should forward ts-eids cookie EIDs for a minted EC (EC store: {with_ec_store}), got user = {}",
+                    auction["user"]
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn template_cookie_publisher_warm_variant_finalizes_ec_withdrawal() {
+            for finalizer in [Finalizer::Streaming, Finalizer::Buffered] {
+                let mut settings = cookie_policy_settings(Some(&["ab_bucket"]), None, true);
+                Arc::make_mut(&mut settings).ec.send_to_bidders = true;
+                Arc::make_mut(&mut settings).auction.providers =
+                    crate::auction_config_types::AuctionConfig::legacy_provider_map(&[
+                        SCHEDULING_PROVIDER,
+                    ]);
+                let stub = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let services = services(&stub, Arc::clone(&cache));
                 let graph = KvIdentityGraph::in_memory("cookie-withdrawal-store");
                 let identities = [
                     format!("{}.Read01", "a".repeat(64)),
@@ -14989,6 +16464,7 @@ mod tests {
                                 crate::ec::current_timestamp(),
                             ),
                         )
+                        .await
                         .expect("should seed a live reader identity");
                 }
                 let registry = IntegrationRegistry::new(&settings)
@@ -15024,21 +16500,25 @@ mod tests {
                         scheduling_consent()
                     };
                     let mut ec_context = EcContext::new_for_test(Some(identity.clone()), consent);
+                    // A publisher page load: only a navigation may write the tombstone.
+                    ec_context
+                        .set_navigation_permit(crate::ec::page_load::NavigationPermit::for_test());
                     assert_eq!(
                         ec_context.ec_allowed(),
                         !withdrawn,
                         "should apply reader consent"
                     );
-                    let captured = Arc::new(Mutex::new(None));
-                    let mut orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-                    orchestrator.register_provider(Arc::new(SchedulingCaptureProvider {
-                        captured: Arc::clone(&captured),
-                        http: Arc::clone(&stub),
-                        lookups: Arc::new(AtomicUsize::new(0)),
-                    }));
-                    let orchestrator = Arc::new(orchestrator);
+                    stub.client.respond_to(
+                        Method::POST,
+                        SCHEDULING_ENDPOINT,
+                        ScriptedReply::status(StatusCode::NO_CONTENT),
+                    );
+                    let orchestrator = Arc::new(
+                        crate::auction::build_orchestrator(&settings)
+                            .expect("should build the auction orchestrator"),
+                    );
                     let cookies = format!("ab_bucket=A; ts-ec={identity}");
-                    let response = handle_publisher_request(
+                    let (response, _owner) = handle_publisher_request(
                         &settings,
                         &services,
                         Some(&graph),
@@ -15050,7 +16530,11 @@ mod tests {
                             registry: Some(&partners),
                         },
                         cookie_policy_request(&[cookies.as_bytes()]),
-                        EdgeCacheHeader::SMaxageFallback,
+                        PublisherOriginOptions {
+                            edge_header: EdgeCacheHeader::SMaxageFallback,
+                            input_cap: None,
+                            response_decoding: ResponseDecoding::Original,
+                        },
                     )
                     .await
                     .expect("should serve a reader with an existing EC");
@@ -15072,10 +16556,16 @@ mod tests {
                         &mut ec_context,
                         Some(&graph),
                         &partners,
-                        None,
-                        None,
+                        &crate::ec::finalize::FinalizeRequest {
+                            eids_cookie: None,
+                            sharedid: &crate::ec::sharedid::SharedIdRequest::default(),
+                            now: Some(crate::ec::eid_types::UnixSeconds::new(
+                                crate::ec::current_timestamp(),
+                            )),
+                        },
                         &mut response,
-                    );
+                    )
+                    .await;
                     assert_eq!(
                         response.headers()[HEADER_X_TS_TEMPLATE_CACHE],
                         if index == 0 { "miss-stored" } else { "hit" },
@@ -15106,10 +16596,17 @@ mod tests {
                     );
                     let body = body_of(response).await;
                     assert!(!body.is_empty(), "should render a complete reader response");
-                    let captured = captured.lock().expect("should lock captured auction");
-                    let auction = captured.as_ref().expect("should dispatch a reader auction");
+                    let requests = stub.client.requests();
+                    let auction: serde_json::Value = serde_json::from_slice(
+                        &requests
+                            .iter()
+                            .rfind(|request| request.uri == SCHEDULING_ENDPOINT)
+                            .expect("should dispatch a reader auction")
+                            .body,
+                    )
+                    .expect("should send a JSON bid request");
                     assert_eq!(
-                        auction.request.user.id.as_deref(),
+                        auction["user"]["id"].as_str(),
                         if withdrawn {
                             None
                         } else {
@@ -15118,34 +16615,22 @@ mod tests {
                         "should use this reader's identity and suppress it after withdrawal"
                     );
                     if withdrawn {
-                        assert!(
-                            auction.request.user.eids.is_none(),
-                            "should suppress withdrawn EIDs"
-                        );
+                        assert_no_user_eids(&auction, "should suppress withdrawn EIDs");
                     } else {
-                        let eids = auction
-                            .request
-                            .user
-                            .eids
-                            .as_ref()
-                            .expect("should include consenting reader EIDs");
+                        let eids = user_eids(&auction, "should include consenting reader EIDs");
                         assert_eq!(eids.len(), 1, "should expose only the configured partner");
                         assert_eq!(
-                            eids[0].source, "example.com",
+                            eids[0]["source"], "example.com",
                             "should use the registered source"
                         );
                         assert_eq!(
-                            eids[0].uids[0].id,
-                            format!("partner-reader-{index}"),
+                            eids[0]["uids"][0]["id"].as_str(),
+                            Some(format!("partner-reader-{index}").as_str()),
                             "should use this reader's partner identity on cold and warm requests"
                         );
                     }
                 }
-                assert_eq!(
-                    stub.recorded_request_uris().len(),
-                    1,
-                    "should fetch origin only once"
-                );
+                assert_eq!(stub.origin_uris().len(), 1, "should fetch origin only once");
                 assert_eq!(
                     looked_up_cache_keys(&cache).len(),
                     3,
@@ -15159,6 +16644,7 @@ mod tests {
                 for (index, identity) in identities.iter().enumerate() {
                     let (entry, _) = graph
                         .get(identity)
+                        .await
                         .expect("should read reader identity")
                         .expect("should retain the live row or its tombstone");
                     assert_eq!(
@@ -15193,10 +16679,10 @@ mod tests {
             // The shipped default, and the reason the cache is nearly inert on real
             // traffic: TS sets its own identity cookie, so essentially every repeat
             // visitor arrives carrying one and is excluded in both directions.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
             queue_shareable_html(&stub);
 
@@ -15204,7 +16690,7 @@ mod tests {
             let _ = run(&settings, &services, cookie_navigation_request()).await;
 
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 2,
                 "both requests must reach the origin"
             );
@@ -15222,7 +16708,7 @@ mod tests {
         async fn a_declared_cookie_independent_origin_lets_repeat_visitors_share() {
             // The opt-in. Without it the cache can only ever serve first-ever page
             // views, which is not the population the issue cares about.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let mut raw = settings_with_mode("esi");
             raw.creative_opportunities
@@ -15230,7 +16716,7 @@ mod tests {
                 .expect("fixture configures creative opportunities")
                 .origin_is_cookie_independent = Some(true);
             let settings = Arc::new(raw);
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
             queue_shareable_html(&stub);
 
@@ -15238,7 +16724,7 @@ mod tests {
             let _ = run(&settings, &services, cookie_navigation_request()).await;
 
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 1,
                 "the second cookie-bearing request should be served from the cache"
             );
@@ -15256,10 +16742,10 @@ mod tests {
             // That is a coincidence between two independent conditions, and the whole
             // protection rests on it. This pins the consequence directly, so the
             // relationship is checked rather than merely reasoned about.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
             let _ = run(&settings, &services, diagnostics_navigation_request()).await;
@@ -15276,10 +16762,10 @@ mod tests {
 
         #[tokio::test]
         async fn active_diagnostics_bypass_an_already_warm_template() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
             queue_shareable_html(&stub);
 
@@ -15289,7 +16775,7 @@ mod tests {
                 .expect("diagnostics document should be UTF-8");
 
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 2,
                 "request-private diagnostics must reach the origin even when an ordinary \
                  shared template is warm"
@@ -15305,9 +16791,858 @@ mod tests {
             );
         }
 
+        mod trace_document_cache_tests {
+            use super::*;
+            use std::net::{IpAddr, Ipv4Addr};
+
+            use crate::test_support::tests::run_pre_dispatch_hook;
+            use crate::trace::TracePreDispatchHook;
+            use serde::Deserialize as _;
+
+            fn decode_script_json(document: &str, prefix: &str) -> serde_json::Value {
+                let (_, source) = document
+                    .split_once(prefix)
+                    .expect("should locate request script JSON");
+                let encoded = String::deserialize(&mut serde_json::Deserializer::from_str(source))
+                    .expect("should decode escaped JSON string");
+                serde_json::from_str(&encoded).expect("should decode server-owned JSON")
+            }
+
+            #[test]
+            fn trace_transport_scripts_preserve_all_terminal_envelopes_and_escape_payloads() {
+                for (status, reason) in [
+                    (TraceAuctionTerminalStatus::Completed, None),
+                    (
+                        TraceAuctionTerminalStatus::Skipped,
+                        Some(TraceAuctionTerminalReason::PolicySkipped),
+                    ),
+                    (
+                        TraceAuctionTerminalStatus::DispatchFailed,
+                        Some(TraceAuctionTerminalReason::NoProviderLaunched),
+                    ),
+                    (
+                        TraceAuctionTerminalStatus::ExecutionFailed,
+                        Some(TraceAuctionTerminalReason::CollectionFailed),
+                    ),
+                    (
+                        TraceAuctionTerminalStatus::Abandoned,
+                        Some(TraceAuctionTerminalReason::Unknown),
+                    ),
+                ] {
+                    let carry = TraceAuctionCarry::capture_if_enabled(
+                        true,
+                        TraceAuctionSource::InitialNavigationSsat,
+                        &[article_slot().to_ad_slot()],
+                    )
+                    .expect("should capture trace model");
+                    carry.finish(status, reason);
+                    let expected =
+                        serde_json::to_value(carry.transport().expect("should finish model"))
+                            .expect("should serialize checked evidence");
+                    let bids = serde_json::json!({"slot":{"adm":"</script>\"\\\u{2028}\u{2029}"}})
+                        .as_object()
+                        .expect("should construct bids map")
+                        .clone();
+                    let slots = serde_json::json!([{"id":"slot","targeting":{"example":"</script>\"\\\u{2028}\u{2029}"}}]);
+                    let mut state = AdBidsState::default();
+                    state.set(bids.clone());
+                    state.attach_trace(carry);
+                    for script in [
+                        inline_bids_script(&state),
+                        state.build_seam_script(&slots.to_string()),
+                    ] {
+                        assert_eq!(
+                            decode_script_json(&script, "var x=JSON.parse("),
+                            expected,
+                            "should preserve every checked terminal envelope"
+                        );
+                        assert_eq!(
+                            decode_script_json(&script, "var b=JSON.parse("),
+                            serde_json::Value::Object(bids.clone()),
+                            "should preserve ordinary bids"
+                        );
+                        assert_eq!(
+                            script.matches("</script>").count(),
+                            1,
+                            "should escape embedded closing tags"
+                        );
+                        assert!(
+                            !script.contains('\u{2028}') && !script.contains('\u{2029}'),
+                            "should escape JavaScript separators"
+                        );
+                    }
+                    assert_eq!(
+                        decode_script_json(
+                            &state.build_seam_script(&slots.to_string()),
+                            "var a=JSON.parse("
+                        ),
+                        slots,
+                        "should preserve ordinary slot definitions"
+                    );
+                }
+            }
+
+            #[test]
+            fn trace_transport_projection_failure_keeps_the_ordinary_bids_and_slot_helper_clean() {
+                let settings = settings_with_mode("inline");
+                let co = settings
+                    .creative_opportunities
+                    .as_ref()
+                    .expect("should configure slots");
+                let slot = article_slot();
+                let mut auction_slot = slot.to_ad_slot();
+                auction_slot.formats =
+                    vec![auction_slot.formats[0].clone(); usize::from(u16::MAX) + 17];
+                let carry = TraceAuctionCarry::capture_if_enabled(
+                    true,
+                    TraceAuctionSource::InitialNavigationSsat,
+                    &[auction_slot],
+                )
+                .expect("should capture source failure privately");
+                carry.finish(TraceAuctionTerminalStatus::Completed, None);
+                let mut state = AdBidsState::default();
+                let bids = serde_json::json!({"slot":{"hb_pb":"1.50"}})
+                    .as_object()
+                    .expect("should construct bid map")
+                    .clone();
+                state.set(bids.clone());
+                state.attach_trace(carry);
+                let script = inline_bids_script(&state);
+                assert_eq!(
+                    decode_script_json(&script, "var x=JSON.parse("),
+                    serde_json::json!({"schema_version":1,"unavailable_reason":"evidence_projection_failed"}),
+                    "should deliver only the fixed unavailable envelope"
+                );
+                assert_eq!(
+                    decode_script_json(&script, "var b=JSON.parse("),
+                    serde_json::Value::Object(bids),
+                    "should preserve normal bid data"
+                );
+                assert!(
+                    build_slot_json(&slot, co, "article")
+                        .expect("should render generic slot")
+                        .get("ext")
+                        .is_none(),
+                    "should leave shared generic slot helper token-free"
+                );
+                assert!(
+                    !build_ad_slots_script(&[slot], co, "/article").contains("trace_slot_ref"),
+                    "should leave template producer token-free"
+                );
+            }
+
+            #[tokio::test]
+            async fn trace_transport_live_document_binds_slots_and_reuses_token_for_actual_delivery()
+             {
+                for finalizer in [Finalizer::Buffered, Finalizer::Streaming] {
+                    for winning in [false, true] {
+                        let config = format!(
+                            "{}\n[auction]\nenabled=true\n[auction.providers.bidder]\nprotocol=\"openrtb-2.6\"\nprofile=\"standard\"\nendpoint=\"https://bidder.example.com/auction\"\nrouting=\"all_eligible\"\n[creative_opportunities]\ngam_network_id=\"12345\"\n",
+                            crate_test_settings_str()
+                        );
+                        let mut settings =
+                            Settings::from_toml(&config).expect("should configure actual bidder");
+                        settings.publisher.domain = "publisher.example.com".to_owned();
+                        settings.publisher.origin_url = "https://origin.example.com".to_owned();
+                        settings.proxy.allowed_domains =
+                            vec!["*.example.com".to_owned(), "*.example".to_owned()];
+                        settings
+                            .integrations
+                            .insert_config(
+                                "gpt_diagnostics",
+                                &serde_json::json!({"enabled":true,"trace_page_enabled":true}),
+                            )
+                            .expect("should enable trace");
+                        let settings = Arc::new(settings);
+                        let orchestrator = Arc::new(AuctionOrchestrator::from_plan(
+                            Arc::new(
+                                crate::auction::compile_auction_plan(&settings)
+                                    .expect("should compile production bidder plan"),
+                            ),
+                            None,
+                        ));
+                        let stub = PublisherUpstream::for_origin("origin.example.com");
+                        queue_shareable_html(&stub);
+                        let services = services_for_ip(
+                            &stub,
+                            Arc::new(MemoryTemplateCache::default()),
+                            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+                        );
+                        let bidders = stub.client.clone();
+                        let reply = if winning {
+                            ScriptedReply::status(StatusCode::OK).body(serde_json::to_vec(&serde_json::json!({"seatbid":[{"seat":"bidder","bid":[{"id":"bid","impid":"test-slot","price":1.5,"w":728,"h":90,"adm":"<div>Example creative</div>"}]}]})).expect("should encode winning provider response"))
+                        } else {
+                            ScriptedReply::status(StatusCode::NO_CONTENT)
+                        };
+                        bidders.respond_to(
+                            Method::POST,
+                            "https://bidder.example.com/auction",
+                            reply,
+                        );
+                        let request = navigation_request_with_cookie("__Host-ts-console=1");
+                        let mut request = run_pre_dispatch_hook(
+                            TracePreDispatchHook::new(
+                                Arc::clone(&settings),
+                                Arc::new(|_| panic!("should not load setup metadata")),
+                            ),
+                            request,
+                        )
+                        .await
+                        .expect("should freeze document gate");
+                        crate::integrations::gpt_diagnostics::prepare_request(
+                            &settings,
+                            &mut request,
+                        )
+                        .expect("should freeze diagnostics decision");
+                        let mut ec_context = EcContext::new_for_test(None, scheduling_consent());
+                        let slots = [article_slot()];
+                        let registry = IntegrationRegistry::new(&settings)
+                            .expect("should build integration registry");
+                        let (publisher, _owner) = handle_publisher_request(
+                            &settings,
+                            &services,
+                            None,
+                            &mut ec_context,
+                            AuctionDispatch {
+                                integration_registry: &registry,
+                                orchestrator: &orchestrator,
+                                slots: &slots,
+                                registry: None,
+                            },
+                            request,
+                            PublisherOriginOptions {
+                                edge_header: EdgeCacheHeader::SMaxageFallback,
+                                input_cap: None,
+                                response_decoding: ResponseDecoding::Original,
+                            },
+                        )
+                        .await
+                        .expect("should dispatch real publisher auction");
+                        let response = finalize_test_publisher_response(
+                            publisher,
+                            &settings,
+                            &services,
+                            &registry,
+                            orchestrator,
+                            finalizer,
+                        )
+                        .await;
+                        assert!(
+                            response
+                                .extensions()
+                                .get::<crate::response_privacy::TerminalPrivateResponse>()
+                                .is_some(),
+                            "should preserve ordinary terminal-private response"
+                        );
+                        assert!(
+                            response
+                                .extensions()
+                                .get::<crate::trace::TraceTerminalResponse>()
+                                .is_none(),
+                            "should keep publisher finalization active"
+                        );
+                        let carry = response
+                            .extensions()
+                            .get::<TraceAuctionCarry>()
+                            .expect("should retain request carry")
+                            .clone();
+                        let token = carry.token().to_string();
+                        let document = String::from_utf8(body_of(response).await)
+                            .expect("should deliver HTML");
+                        let transport = decode_script_json(&document, "var x=JSON.parse(");
+                        let evidence = &transport["evidence"];
+                        assert_eq!(
+                            evidence["source"], "initial_navigation_ssat",
+                            "should retain source"
+                        );
+                        assert_eq!(
+                            evidence["terminal_status"], "completed",
+                            "should finish actual provider work"
+                        );
+                        assert_eq!(
+                            evidence["diagnostic_auction_id"], token,
+                            "should reuse pre-dispatch identity"
+                        );
+                        let emitted = decode_script_json(&document, ".adSlots=JSON.parse(");
+                        assert_eq!(
+                            emitted[0]["ext"]["trusted_server"]["trace_slot_ref"],
+                            evidence["slots"][0]["slot_ref"],
+                            "should bind exact emitted slot occurrence"
+                        );
+                        assert_eq!(
+                            evidence["slots"][0]["candidate"],
+                            if winning { "selected" } else { "no_candidate" },
+                            "should use actual bid-map delivery"
+                        );
+                        let bids = decode_script_json(&document, "var b=JSON.parse(");
+                        if winning {
+                            assert_eq!(
+                                bids["test-slot"]["hb_auction_id"], token,
+                                "should share the opportunity token"
+                            );
+                        }
+                        assert_eq!(
+                            document.matches("var x=JSON.parse(").count(),
+                            1,
+                            "should deliver one request transport"
+                        );
+                        assert_eq!(
+                            (
+                                stub.origin_requests().len(),
+                                bidders
+                                    .requests()
+                                    .iter()
+                                    .filter(|request| request.method == Method::POST)
+                                    .count()
+                            ),
+                            (1, 1),
+                            "should execute the origin and the bidder HTTP calls"
+                        );
+                    }
+                }
+            }
+
+            fn services_for_ip(
+                stub: &PublisherUpstream,
+                cache: Arc<MemoryTemplateCache>,
+                ip: IpAddr,
+            ) -> RuntimeServices {
+                RuntimeServices {
+                    template_cache: cache,
+                    client_info: ClientInfo {
+                        client_ip: Some(ip),
+                        ..ClientInfo::default()
+                    },
+                    ..stub.services()
+                }
+            }
+
+            async fn run_frozen(
+                settings: &Arc<Settings>,
+                services: &RuntimeServices,
+                request: Request<EdgeBody>,
+            ) -> Response<EdgeBody> {
+                let hook = TracePreDispatchHook::new(
+                    Arc::clone(settings),
+                    Arc::new(|_| panic!("should never query setup metadata for publisher traffic")),
+                );
+                let mut request = run_pre_dispatch_hook(hook, request)
+                    .await
+                    .expect("should continue publisher routing");
+                crate::integrations::gpt_diagnostics::prepare_request(settings, &mut request)
+                    .expect(
+                        "should freeze effective document diagnostics before publisher processing",
+                    );
+                run(settings, services, request).await
+            }
+
+            fn settings_without_ad_stack() -> Arc<Settings> {
+                let mut settings = settings_with_mode("inline");
+                settings.auction.enabled = false;
+                settings.creative_opportunities = None;
+                settings
+                    .integrations
+                    .insert_config(
+                        "gpt_diagnostics",
+                        &serde_json::json!({"enabled":true,"trace_page_enabled":true}),
+                    )
+                    .expect("should configure document tracing without the ad stack");
+                Arc::new(settings)
+            }
+
+            fn conditional_trace_request(cookie: bool) -> Request<EdgeBody> {
+                let mut request = if cookie {
+                    navigation_request_with_cookie("__Host-ts-console=1")
+                } else {
+                    navigation_request()
+                };
+                for (name, value) in [
+                    (header::IF_NONE_MATCH, "\"cached-document\""),
+                    (header::IF_MODIFIED_SINCE, "Wed, 21 Oct 2015 07:28:00 GMT"),
+                    (header::RANGE, "bytes=0-99"),
+                    (header::IF_RANGE, "\"cached-document\""),
+                ] {
+                    request
+                        .headers_mut()
+                        .insert(name, HeaderValue::from_static(value));
+                }
+                request
+            }
+
+            #[tokio::test]
+            async fn trace_document_reload_gets_full_origin_body_without_the_ad_stack() {
+                for (cookie, query, destination, strip, active) in [
+                    (true, None, "document", true, true),
+                    (false, Some("ts_console=1"), "document", true, false),
+                    (true, Some("ts_console=0"), "document", true, false),
+                    (false, None, "document", false, false),
+                    (true, None, "script", false, false),
+                ] {
+                    let stub = PublisherUpstream::new();
+                    let services = services_for_ip(
+                        &stub,
+                        Arc::new(MemoryTemplateCache::default()),
+                        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+                    );
+                    let settings = settings_without_ad_stack();
+                    let mut request = conditional_trace_request(cookie);
+                    if let Some(query) = query {
+                        *request.uri_mut() = format!("https://ts.example.com/article?{query}")
+                            .parse()
+                            .expect("should construct an explicit diagnostics directive");
+                    }
+                    request
+                        .headers_mut()
+                        .insert("sec-fetch-dest", HeaderValue::from_static(destination));
+                    queue_shareable_html(&stub);
+
+                    let response = run_frozen(&settings, &services, request).await;
+
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::OK,
+                        "should return origin HTML"
+                    );
+                    let recorded = stub.origin_headers();
+                    let outbound = recorded.first().expect("should record the origin request");
+                    for name in [
+                        header::IF_NONE_MATCH,
+                        header::IF_MODIFIED_SINCE,
+                        header::RANGE,
+                        header::IF_RANGE,
+                    ] {
+                        assert_eq!(
+                            outbound
+                                .iter()
+                                .any(|(key, _)| key.eq_ignore_ascii_case(name.as_str())),
+                            !strip,
+                            "should strip {name} only for request-scoped document changes"
+                        );
+                    }
+                    let document = String::from_utf8(body_of(response).await)
+                        .expect("should render the complete publisher document");
+                    assert_eq!(
+                        document.contains("window.__tsjs_trace_active=true"),
+                        active,
+                        "should bootstrap only a frozen active incoming document session"
+                    );
+                }
+            }
+
+            #[tokio::test]
+            async fn trace_transport_document_gate_delivers_skip_facts_without_telemetry() {
+                for (cookie, query, active) in [
+                    (false, None, false),
+                    (false, Some("ts_console=1"), false),
+                    (true, Some("ts_console=0"), false),
+                    (true, None, true),
+                ] {
+                    let stub = PublisherUpstream::new();
+                    let services = services_for_ip(
+                        &stub,
+                        Arc::new(MemoryTemplateCache::default()),
+                        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+                    );
+                    let settings = settings_without_ad_stack();
+                    let mut request = conditional_trace_request(cookie);
+                    if let Some(query) = query {
+                        *request.uri_mut() = format!("https://ts.example.com/article?{query}")
+                            .parse()
+                            .expect("should build a deliberate diagnostics directive");
+                    }
+                    queue_shareable_html(&stub);
+
+                    let response = run_frozen(&settings, &services, request).await;
+
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::OK,
+                        "should preserve ordinary publisher delivery"
+                    );
+                    let carry = response
+                        .extensions()
+                        .get::<crate::trace::TraceAuctionCarry>();
+                    assert_eq!(
+                        carry.is_some(),
+                        active,
+                        "should allocate only for the frozen eligible document gate"
+                    );
+                    let expected_token = if let Some(carry) = carry {
+                        let value = serde_json::to_value(
+                            carry
+                                .transport()
+                                .expect("should retain directly observed no-slot terminal facts"),
+                        )
+                        .expect("should serialize the private transport");
+                        assert_eq!(
+                            value["evidence"]["source"], "initial_navigation_ssat",
+                            "should retain the observed source"
+                        );
+                        assert_eq!(
+                            value["evidence"]["terminal_status"], "skipped",
+                            "should not require a telemetry observation for a skip"
+                        );
+                        assert_eq!(
+                            value["evidence"]["terminal_reason"], "no_eligible_slots",
+                            "should preserve the definitive empty slot list"
+                        );
+                        Some(
+                            value["evidence"]["diagnostic_auction_id"]
+                                .as_str()
+                                .expect("should preserve auction token")
+                                .to_owned(),
+                        )
+                    } else {
+                        None
+                    };
+                    let document = String::from_utf8(body_of(response).await)
+                        .expect("should preserve the publisher HTML");
+                    if let Some(token) = expected_token {
+                        assert!(
+                            document.contains(&token),
+                            "should deliver the directly observed skipped auction even with zero bids"
+                        );
+                        assert!(
+                            !document.contains("s(b,undefined,x)"),
+                            "should withhold the ad scheduler when ordinary ad slots are absent"
+                        );
+                    } else {
+                        assert!(
+                            !document.contains("initial_navigation_ssat"),
+                            "should omit inactive transport"
+                        );
+                    }
+                }
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            #[tokio::test]
+            #[ignore = "requires the declared Node toolchain for emitted-script execution"]
+            async fn trace_document_skipped_emitted_script_leaves_ad_state_untouched() {
+                for gate in [
+                    "missing_opportunities",
+                    "auction_disabled",
+                    "consent_denied",
+                    "unmatched_path",
+                ] {
+                    for finalizer in [Finalizer::Buffered, Finalizer::Streaming] {
+                        let stub = PublisherUpstream::new();
+                        let services = services_for_ip(
+                            &stub,
+                            Arc::new(MemoryTemplateCache::default()),
+                            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+                        );
+                        queue_shareable_html(&stub);
+                        let mut settings = settings_with_mode("inline");
+                        settings.auction.enabled = gate != "auction_disabled";
+                        if gate == "missing_opportunities" {
+                            settings.creative_opportunities = None;
+                        }
+                        settings
+                            .integrations
+                            .insert_config(
+                                "gpt_diagnostics",
+                                &serde_json::json!({"enabled":true,"trace_page_enabled":true}),
+                            )
+                            .expect("should enable trace");
+                        let settings = Arc::new(settings);
+                        let mut request = conditional_trace_request(true);
+                        if gate == "unmatched_path" {
+                            *request.uri_mut() = "https://ts.example.com/unmatched"
+                                .parse()
+                                .expect("should build unmatched path");
+                        }
+                        let mut request = run_pre_dispatch_hook(
+                            TracePreDispatchHook::new(
+                                Arc::clone(&settings),
+                                Arc::new(|_| panic!("should not load setup metadata")),
+                            ),
+                            request,
+                        )
+                        .await
+                        .expect("should freeze trace gate");
+                        crate::integrations::gpt_diagnostics::prepare_request(
+                            &settings,
+                            &mut request,
+                        )
+                        .expect("should freeze diagnostics decision");
+                        let mut ec_context = EcContext::new_for_test(
+                            None,
+                            crate::consent::ConsentContext {
+                                jurisdiction: if gate == "consent_denied" {
+                                    crate::consent::jurisdiction::Jurisdiction::Gdpr
+                                } else {
+                                    crate::consent::jurisdiction::Jurisdiction::NonRegulated
+                                },
+                                ..Default::default()
+                            },
+                        );
+                        let orchestrator = Arc::new(
+                            crate::auction::build_orchestrator(&settings)
+                                .expect("should build the auction orchestrator"),
+                        );
+                        let registry = IntegrationRegistry::new(&settings)
+                            .expect("should register integrations");
+                        let (response, _owner) = handle_publisher_request(
+                            &settings,
+                            &services,
+                            None,
+                            &mut ec_context,
+                            AuctionDispatch {
+                                integration_registry: &registry,
+                                orchestrator: &orchestrator,
+                                slots: &[article_slot()],
+                                registry: None,
+                            },
+                            request,
+                            PublisherOriginOptions {
+                                edge_header: EdgeCacheHeader::SMaxageFallback,
+                                input_cap: None,
+                                response_decoding: ResponseDecoding::Original,
+                            },
+                        )
+                        .await
+                        .expect("should preserve publisher response");
+                        let document = String::from_utf8(
+                            body_of(
+                                finalize_test_publisher_response(
+                                    response,
+                                    &settings,
+                                    &services,
+                                    &registry,
+                                    orchestrator,
+                                    finalizer,
+                                )
+                                .await,
+                            )
+                            .await,
+                        )
+                        .expect("should render publisher HTML");
+                        let script = document
+                            .rsplit_once("<script>")
+                            .expect("should emit the request-only body script")
+                            .1
+                            .split_once("</script>")
+                            .expect("should close the body script")
+                            .0;
+                        let probe = r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const script = process.argv[1];
+for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
+  const bids = {example: 'publisher-owned'};
+  const slots = [{id: 'publisher-owned'}];
+  const records = [];
+  let schedulerCalls = 0;
+  let adInitCalls = 0;
+  const api = {bids, adSlots: slots, initialAdInitScheduled: false, navGeneration: 0,
+    scheduleInitialAdInit() {schedulerCalls++;},
+    adInit() {adInitCalls++;}};
+  const bridge = {observeTransport(delivered, transport, source) {
+    if (mode === 'throws') throw Error('private diagnostic failure');
+    assert.equal(delivered, undefined);
+    assert.equal(source, 'initial_navigation_ssat');
+    assert.equal(transport.evidence.terminal_status, 'skipped');
+    records.push(transport);
+  }};
+  if (mode !== 'queued' && mode !== 'stale') api.traceGpt = bridge;
+  const window = {tsjs: api, __tsjs_trace_active: mode !== 'inactive'};
+  vm.runInNewContext(script, {window});
+  if (mode === 'queued' || mode === 'stale') {
+    assert.equal(records.length, 0);
+    assert.equal(api.que.length, 1);
+    api.traceGpt = bridge;
+    if (mode === 'stale') api.navGeneration = 1;
+    api.que[0]();
+  }
+  assert.equal(records.length, mode === 'ready' || mode === 'queued' ? 1 : 0);
+  assert.equal(api.bids, bids);
+  assert.equal(api.adSlots, slots);
+  assert.equal(api.initialAdInitScheduled, false);
+  assert.equal(schedulerCalls, 0);
+  assert.equal(adInitCalls, 0);
+}
+"#;
+                        let output = std::process::Command::new("node")
+                            .args(["-e", probe, script])
+                            .output()
+                            .expect("should execute the emitted script with Node");
+                        assert!(
+                            output.status.success(),
+                            "should observe only trace evidence: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                }
+            }
+
+            #[tokio::test]
+            async fn trace_document_reload_rejects_unexpected_origin_304_without_the_ad_stack() {
+                for content_type in [None, Some("text/html")] {
+                    let stub = PublisherUpstream::new();
+                    let services = services_for_ip(
+                        &stub,
+                        Arc::new(MemoryTemplateCache::default()),
+                        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+                    );
+                    let mut headers = vec![("etag", "\"cached-document\"")];
+                    if let Some(content_type) = content_type {
+                        headers.push(("content-type", content_type));
+                    }
+                    stub.queue_origin(304, Vec::new(), headers);
+
+                    let response = run_frozen(
+                        &settings_without_ad_stack(),
+                        &services,
+                        conditional_trace_request(true),
+                    )
+                    .await;
+
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::BAD_GATEWAY,
+                        "should reject an origin that cannot deliver a fresh diagnostics document"
+                    );
+                    assert_eq!(
+                        response.headers()[header::CACHE_CONTROL],
+                        "no-store, private",
+                        "should keep the terminal error private"
+                    );
+                    assert!(
+                        !response.headers().contains_key(header::ETAG),
+                        "should not preserve stale document validators"
+                    );
+                    assert!(
+                        !String::from_utf8(body_of(response).await)
+                            .expect("should return a fixed UTF-8 error")
+                            .contains("__tsjs_trace_"),
+                        "should not fabricate a publisher capture from an empty response"
+                    );
+                }
+            }
+
+            #[tokio::test]
+            async fn trace_document_active_readers_bypass_warm_template_and_keep_distinct_contexts()
+            {
+                let stub = PublisherUpstream::new();
+                let cache = Arc::new(MemoryTemplateCache::default());
+                let mut settings = settings_with_mode("esi");
+                settings
+                    .creative_opportunities
+                    .as_mut()
+                    .expect("should configure shared assembly")
+                    .origin_is_cookie_independent = Some(true);
+                settings
+                    .integrations
+                    .insert_config(
+                        "gpt_diagnostics",
+                        &serde_json::json!({"enabled":true,"trace_page_enabled":true}),
+                    )
+                    .expect("should configure document trace");
+                let settings = Arc::new(settings);
+                let first = services_for_ip(
+                    &stub,
+                    Arc::clone(&cache),
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99)),
+                );
+                let second = services_for_ip(
+                    &stub,
+                    Arc::clone(&cache),
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 129)),
+                );
+                for _ in 0..3 {
+                    queue_shareable_html(&stub);
+                }
+                let warm = String::from_utf8(
+                    body_of(run_frozen(&settings, &first, navigation_request()).await).await,
+                )
+                .expect("should warm a neutral shared document");
+                assert!(
+                    !warm.contains("__tsjs_trace_"),
+                    "should leave inactive shared documents without trace globals"
+                );
+                for (services, mask, other_mask, raw_ip) in [
+                    (&first, "192.0.2.0/24", "198.51.100.0/24", "192.0.2.99"),
+                    (&second, "198.51.100.0/24", "192.0.2.0/24", "198.51.100.129"),
+                ] {
+                    let response = run_frozen(
+                        &settings,
+                        services,
+                        navigation_request_with_cookie("__Host-ts-console=1"),
+                    )
+                    .await;
+                    assert_eq!(
+                        response.headers()[header::CACHE_CONTROL],
+                        "no-store, private",
+                        "should preserve per-reader terminal privacy"
+                    );
+                    assert!(
+                        response
+                            .extensions()
+                            .get::<crate::response_privacy::TerminalPrivateResponse>()
+                            .is_some(),
+                        "should retain existing publisher terminal guard"
+                    );
+                    let document = String::from_utf8(body_of(response).await)
+                        .expect("should produce active reader document");
+                    assert_eq!(
+                        document.matches("window.__tsjs_trace_active=true").count(),
+                        1,
+                        "should inject once per active origin response"
+                    );
+                    assert!(
+                        document.contains(mask)
+                            && !document.contains(other_mask)
+                            && !document.contains(raw_ip),
+                        "should project only this reader's masked trusted facts"
+                    );
+                }
+                let inactive = String::from_utf8(
+                    body_of(run_frozen(&settings, &second, navigation_request()).await).await,
+                )
+                .expect("should reuse neutral cached document");
+                assert!(
+                    !inactive.contains("__tsjs_trace_") && !inactive.contains("198.51.100.0/24"),
+                    "should never replay an active reader's context from shared storage"
+                );
+                assert_eq!(
+                    stub.origin_uris().len(),
+                    3,
+                    "should fetch origin for both active readers and use cached bytes only for inactive requests"
+                );
+                assert_eq!(
+                    cache
+                        .lookups
+                        .lock()
+                        .expect("should lock cache lookup record")
+                        .len(),
+                    2,
+                    "should bypass shared cache lookup entirely for active trace documents"
+                );
+                let entries = cache
+                    .entries
+                    .lock()
+                    .expect("should lock stored shared entries");
+                assert_eq!(
+                    entries.len(),
+                    1,
+                    "should retain only the original neutral shared template"
+                );
+                for entry in entries.values() {
+                    let shared = String::from_utf8_lossy(&entry.body);
+                    assert!(
+                        !shared.contains("__tsjs_trace_")
+                            && !shared.contains("192.0.2.0/24")
+                            && !shared.contains("198.51.100.0/24"),
+                        "should never store trace globals or either reader's context in shared template bytes"
+                    );
+                }
+            }
+        }
+
         #[tokio::test]
         async fn datadome_suppressed_request_bypasses_a_warm_shared_template() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let mut raw = settings_with_mode("esi");
             raw.integrations
@@ -15320,7 +17655,7 @@ mod tests {
                 )
                 .expect("should configure DataDome integration");
             let settings = Arc::new(raw);
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
             queue_shareable_html(&stub);
 
@@ -15352,7 +17687,7 @@ mod tests {
                 .expect("suppressed document should be UTF-8");
 
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 2,
                 "the suppressed navigation must reach the origin even when template cache is warm"
             );
@@ -15369,14 +17704,14 @@ mod tests {
 
         #[tokio::test]
         async fn real_diagnostics_query_bypasses_template_cache_and_keeps_its_private_bootstrap() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let mut raw = settings_with_mode("esi");
             raw.integrations
                 .insert_config("gpt_diagnostics", &serde_json::json!({ "enabled": true }))
                 .expect("should configure diagnostics");
             let settings = Arc::new(raw);
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
             let mut request = navigation_request();
@@ -15415,7 +17750,7 @@ mod tests {
 
         #[tokio::test]
         async fn real_diagnostics_cookie_bypasses_a_warm_cookie_independent_template() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let mut raw = settings_with_mode("esi");
             raw.creative_opportunities
@@ -15426,7 +17761,7 @@ mod tests {
                 .insert_config("gpt_diagnostics", &serde_json::json!({ "enabled": true }))
                 .expect("should configure diagnostics");
             let settings = Arc::new(raw);
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
             queue_shareable_html(&stub);
 
@@ -15447,7 +17782,7 @@ mod tests {
             let document = String::from_utf8(body_of(response).await)
                 .expect("diagnostics document should be UTF-8");
 
-            assert_eq!(stub.recorded_request_uris().len(), 2);
+            assert_eq!(stub.origin_uris().len(), 2);
             assert_eq!(
                 cache.lookups.lock().expect("should lock lookups").len(),
                 1,
@@ -15458,11 +17793,11 @@ mod tests {
 
         #[tokio::test]
         async fn a_cache_backend_failure_falls_back_to_origin_and_is_observable() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             cache.fail_lookup.store(true, Ordering::Relaxed);
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
             let response = run(&settings, &services, navigation_request()).await;
@@ -15477,7 +17812,7 @@ mod tests {
             let document = String::from_utf8(body_of(response).await)
                 .expect("fallback document should be UTF-8");
             assert!(document.contains("origin"));
-            assert_eq!(stub.recorded_request_uris().len(), 1);
+            assert_eq!(stub.origin_uris().len(), 1);
         }
 
         #[tokio::test]
@@ -15490,10 +17825,10 @@ mod tests {
             // Asserted on the body *shape* rather than on timing: a timing test would be
             // flaky, and `EdgeBody::Stream` is the structural fact that produces the
             // timing.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
             // Warm the cache, then take the hit.
@@ -15501,7 +17836,7 @@ mod tests {
             let warm = run(&settings, &services, navigation_request()).await;
 
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 1,
                 "the second request must be a hit, or this asserts nothing"
             );
@@ -15518,7 +17853,7 @@ mod tests {
             // So pull exactly one chunk and prove the auction has not been collected
             // yet — `ad_bids_state` is only written by the collector. No timing
             // involved, so nothing to be flaky about.
-            let EdgeBody::Stream(mut stream) = warm.into_body() else {
+            let Ok(mut stream) = warm.into_body().into_stream() else {
                 panic!("a cache hit must stream, not buffer");
             };
             let first = stream
@@ -15547,14 +17882,14 @@ mod tests {
             //
             // Bypassing is the *normal* case against a real origin, so this path runs
             // far more often than the shared one. It has to produce a working page.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
 
             // A `Set-Cookie` from the origin disqualifies the response, exactly as a
             // real origin does.
-            stub.push_response_with_headers(
+            stub.queue_origin(
                 200,
                 b"<html><head></head><body>origin</body></html>".to_vec(),
                 vec![
@@ -15593,10 +17928,10 @@ mod tests {
             // `tsjs.adSlots` can come from. Sending only bids left it at its `[]` default,
             // `adInit` defined nothing, and the page rendered perfectly with zero TS ads —
             // green tests, healthy-looking page, no revenue.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
             let miss = body_of(run(&settings, &services, navigation_request()).await).await;
@@ -15622,10 +17957,10 @@ mod tests {
             // kill-switched or consent-denied request can still assemble an empty-bids
             // document, and would have kept the origin's public caching directives — so a
             // downstream cache could serve that to a later eligible reader.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
 
             let bot = HttpRequest::builder()
@@ -15658,11 +17993,11 @@ mod tests {
             // of a shared cache, and also silently dropped Content-Security-Policy —
             // a weaker page, served faster. Policy headers are per-URL, so they belong
             // with the template.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
-            stub.push_response_with_headers(
+            let services = services(&stub, Arc::clone(&cache));
+            stub.queue_origin(
                 200,
                 b"<html><head></head><body>origin</body></html>".to_vec(),
                 vec![
@@ -15696,11 +18031,11 @@ mod tests {
             // The header rewrite runs before the template-cache gate captures policy
             // metadata, so a hit replays the serving-host CSP and Link rather than the
             // origin-only values that would block or bypass the rewritten page.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
-            stub.push_response_with_headers(
+            let services = services(&stub, Arc::clone(&cache));
+            stub.queue_origin(
                 200,
                 b"<html><head></head><body>origin</body></html>".to_vec(),
                 vec![
@@ -15721,7 +18056,7 @@ mod tests {
             let warm = run(&settings, &services, navigation_request()).await;
 
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 1,
                 "should serve the second navigation from the template cache"
             );
@@ -15749,11 +18084,11 @@ mod tests {
 
         #[tokio::test]
         async fn a_cache_hit_preserves_every_repeated_policy_header_in_order() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
-            stub.push_response_with_headers(
+            let services = services(&stub, Arc::clone(&cache));
+            stub.queue_origin(
                 200,
                 b"<html><head></head><body>origin</body></html>".to_vec(),
                 vec![
@@ -15795,12 +18130,12 @@ mod tests {
 
         #[tokio::test]
         async fn nonce_bearing_csp_bypasses_the_shared_template_cache() {
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             for _ in 0..2 {
-                stub.push_response_with_headers(
+                stub.queue_origin(
                     200,
                     b"<html><head><script nonce=reader-nonce></script></head><body>origin</body></html>"
                         .to_vec(),
@@ -15819,7 +18154,7 @@ mod tests {
             let _ = body_of(run(&settings, &services, navigation_request()).await).await;
 
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 2,
                 "a response-bound CSP nonce and its HTML must never be reused from template cache"
             );
@@ -15837,12 +18172,12 @@ mod tests {
             // The response-header gate cannot see this policy at all. Storing the document
             // would replay one response's nonce to every later reader — the exact thing the
             // header check exists to prevent.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             for _ in 0..2 {
-                stub.push_response_with_headers(
+                stub.queue_origin(
                     200,
                     br#"<html><head><meta http-equiv="Content-Security-Policy" content="script-src 'nonce-reader-nonce'"><script nonce="reader-nonce"></script></head><body>origin</body></html>"#
                         .to_vec(),
@@ -15865,7 +18200,7 @@ mod tests {
             let _ = body_of(run(&settings, &services, navigation_request()).await).await;
 
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 2,
                 "the warm request must reach the origin, not a replayed nonce"
             );
@@ -15883,12 +18218,12 @@ mod tests {
         async fn a_nonce_attribute_without_a_policy_bypasses_the_shared_template_cache() {
             // Fail closed: the attributes say the document was written for a per-response
             // policy, whether or not the policy itself survived to this scan.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             for _ in 0..2 {
-                stub.push_response_with_headers(
+                stub.queue_origin(
                     200,
                     br#"<html><head><script nonce="reader-nonce"></script></head><body>origin</body></html>"#
                         .to_vec(),
@@ -15902,7 +18237,7 @@ mod tests {
             let _ = body_of(run(&settings, &services, navigation_request()).await).await;
             let _ = body_of(run(&settings, &services, navigation_request()).await).await;
 
-            assert_eq!(stub.recorded_request_uris().len(), 2);
+            assert_eq!(stub.origin_uris().len(), 2);
             assert!(
                 cache
                     .entries
@@ -15918,11 +18253,11 @@ mod tests {
             // literal, and the payload's `</script>` then terminates the publisher's script
             // — in the response served cold and in the template every warm reader gets.
             const PUBLISHER_SCRIPT: &str = r#"<script>const marker = "</body>";</script>"#;
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
-            stub.push_response_with_headers(
+            let services = services(&stub, Arc::clone(&cache));
+            stub.queue_origin(
                 200,
                 format!("<html><head></head>{PUBLISHER_SCRIPT}<p>article</p></html>").into_bytes(),
                 vec![
@@ -15941,7 +18276,7 @@ mod tests {
             .expect("the warm document should be UTF-8");
 
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 1,
                 "the document is otherwise shareable and must still be stored and reused"
             );
@@ -15962,11 +18297,11 @@ mod tests {
             // The reverse search took the *last* `</body>` sequence, so the seam landed
             // inside this comment and the assembled bids never executed.
             const TRAILING_COMMENT: &str = "<!-- </body> -->";
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
-            stub.push_response_with_headers(
+            let services = services(&stub, Arc::clone(&cache));
+            stub.queue_origin(
                 200,
                 format!("<html><head></head><body><p>article</p></body>{TRAILING_COMMENT}</html>")
                     .into_bytes(),
@@ -15985,7 +18320,7 @@ mod tests {
             )
             .expect("the warm document should be UTF-8");
 
-            assert_eq!(stub.recorded_request_uris().len(), 1);
+            assert_eq!(stub.origin_uris().len(), 1);
             for (label, document) in [("cold", &cold), ("warm", &warm)] {
                 assert!(
                     document.contains(TRAILING_COMMENT),
@@ -16009,16 +18344,16 @@ mod tests {
             // here for both. Serving the cached GET to the POST swallows the mutating
             // request entirely: the origin never sees it, the caller gets 200 and a page,
             // and nothing anywhere reports a problem.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
             queue_shareable_html(&stub);
 
             // Warm the cache with a GET.
             let _ = run(&settings, &services, navigation_request()).await;
-            assert_eq!(stub.recorded_request_uris().len(), 1);
+            assert_eq!(stub.origin_uris().len(), 1);
 
             let post = HttpRequest::builder()
                 .method(Method::POST)
@@ -16029,7 +18364,7 @@ mod tests {
             let _ = run(&settings, &services, post).await;
 
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 2,
                 "the POST must reach the origin rather than being answered from the \
                  cached GET"
@@ -16046,10 +18381,10 @@ mod tests {
             // The stored template is perfectly cacheable; this request is not entitled
             // to it. The store gate cannot express that, because it is a property of
             // the reader rather than of the bytes — which is why the lookup re-checks.
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             let cache = Arc::new(MemoryTemplateCache::default());
             let settings = Arc::new(settings_with_mode("esi"));
-            let services = services(Arc::clone(&stub), Arc::clone(&cache));
+            let services = services(&stub, Arc::clone(&cache));
             queue_shareable_html(&stub);
             queue_shareable_html(&stub);
 
@@ -16060,7 +18395,8 @@ mod tests {
                 "the cold request should have populated the cache"
             );
 
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let consent = crate::consent::ConsentContext {
                 jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
                 ..Default::default()
@@ -16074,7 +18410,7 @@ mod tests {
                 .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
                 .body(EdgeBody::empty())
                 .expect("should build authenticated request");
-            let _ = handle_publisher_request(
+            let (_, _owner) = handle_publisher_request(
                 &settings,
                 &services,
                 None,
@@ -16086,13 +18422,17 @@ mod tests {
                     registry: None,
                 },
                 authenticated,
-                EdgeCacheHeader::SMaxageFallback,
+                PublisherOriginOptions {
+                    edge_header: EdgeCacheHeader::SMaxageFallback,
+                    input_cap: None,
+                    response_decoding: ResponseDecoding::Original,
+                },
             )
             .await
             .expect("should proxy publisher request");
 
             assert_eq!(
-                stub.recorded_request_uris().len(),
+                stub.origin_uris().len(),
                 2,
                 "an authenticated request must reach the origin rather than read a \
                  shared template"
@@ -16188,58 +18528,41 @@ mod tests {
         }
 
         #[test]
-        fn a_private_directive_on_a_second_cache_control_line_is_refused() {
-            // `HeaderMap::get` returns the first value only. An origin that sends
-            // `Cache-Control: public, max-age=300` and then `Cache-Control: private` on a
-            // separate line means exactly what one comma-joined line would mean, but the
-            // second line was invisible — so a response the origin marked private was
-            // written to a cache shared between readers. The `Vary` reads a few lines up
-            // already use `get_all` for the same reason.
-            let mut split = edgezero_core::http::HeaderMap::new();
-            split.append(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=300"),
-            );
-            split.append(header::CACHE_CONTROL, HeaderValue::from_static("private"));
-
-            assert_eq!(
-                template_cache_bypass_reason(
-                    AssemblyMode::Esi,
-                    false,
-                    false,
-                    StatusCode::OK,
-                    "text/html",
-                    &split,
-                    &nothing_covered(),
+        fn every_cache_control_line_contributes_to_template_admission() {
+            // Reading just the first value would let a later private or no-store
+            // directive leak through into a shared cache.
+            for (label, first, second, expected) in [
+                (
+                    "private on second line",
+                    "public, max-age=300",
+                    "private",
+                    Some(TemplateCacheBypassReason::OriginNotShareable),
                 ),
-                Some(TemplateCacheBypassReason::OriginNotShareable),
-                "a directive on any Cache-Control line must disqualify the response"
-            );
-        }
-
-        #[test]
-        fn a_no_store_directive_on_a_second_cache_control_line_is_refused() {
-            // Same defect, the other directive that matters — `no-store` is the one an
-            // origin uses for a response that must not be written down anywhere.
-            let mut split = edgezero_core::http::HeaderMap::new();
-            split.append(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("max-age=60"),
-            );
-            split.append(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-
-            assert_eq!(
-                template_cache_bypass_reason(
-                    AssemblyMode::Esi,
-                    false,
-                    false,
-                    StatusCode::OK,
-                    "text/html",
-                    &split,
-                    &nothing_covered(),
+                (
+                    "no-store on second line",
+                    "max-age=60",
+                    "no-store",
+                    Some(TemplateCacheBypassReason::OriginNotShareable),
                 ),
-                Some(TemplateCacheBypassReason::OriginNotShareable)
-            );
+                ("both lines permit caching", "public", "max-age=60", None),
+            ] {
+                let mut headers = edgezero_core::http::HeaderMap::new();
+                headers.append(header::CACHE_CONTROL, HeaderValue::from_static(first));
+                headers.append(header::CACHE_CONTROL, HeaderValue::from_static(second));
+                assert_eq!(
+                    template_cache_bypass_reason(
+                        AssemblyMode::Esi,
+                        false,
+                        false,
+                        StatusCode::OK,
+                        "text/html",
+                        &headers,
+                        &nothing_covered()
+                    ),
+                    expected,
+                    "{label}: should apply all cache directives to shared template admission"
+                );
+            }
         }
 
         #[test]
@@ -16501,32 +18824,6 @@ mod tests {
                 ),
                 Ok(Duration::from_secs(300)),
                 "Fastly edge freshness should not require browser freshness"
-            );
-        }
-
-        #[test]
-        fn repeated_cache_control_lines_without_a_disqualifier_still_cache() {
-            // The other direction: reading every value must not turn an ordinary
-            // multi-line `Cache-Control` into a bypass, or the fix would disable the
-            // cache instead of tightening it.
-            let mut split = edgezero_core::http::HeaderMap::new();
-            split.append(header::CACHE_CONTROL, HeaderValue::from_static("public"));
-            split.append(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("max-age=60"),
-            );
-
-            assert_eq!(
-                template_cache_bypass_reason(
-                    AssemblyMode::Esi,
-                    false,
-                    false,
-                    StatusCode::OK,
-                    "text/html",
-                    &split,
-                    &nothing_covered(),
-                ),
-                None
             );
         }
 
@@ -17135,8 +19432,8 @@ mod tests {
             crate_test_settings_str()
         ))
         .expect("should parse settings with cache rule");
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response_with_headers(
+        let stub = PublisherUpstream::new();
+        stub.queue_origin(
             200,
             b"png".to_vec(),
             vec![
@@ -17144,9 +19441,7 @@ mod tests {
                 (header::CACHE_CONTROL.as_str(), "public, max-age=60"),
             ],
         );
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
+        let services = stub.services();
         let request = HttpRequest::builder()
             .method(Method::GET)
             .uri("https://publisher.example/assets/logo.0123abcd.png")
@@ -17154,9 +19449,9 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response = run_publisher_proxy(&settings, &services, request).await;
-        let PublisherResponse::PassThrough { response, .. } = response else {
-            panic!("should pass through non-HTML asset response");
+        let (response, _owner) = run_publisher_proxy(&settings, &services, request).await;
+        let PublisherResponse::Buffered(response) = response else {
+            panic!("should return the non-HTML asset response unmodified");
         };
 
         assert_eq!(
@@ -17179,8 +19474,7 @@ mod tests {
 
     fn proxy_response_headers(response: &PublisherResponse) -> &header::HeaderMap {
         match response {
-            PublisherResponse::PassThrough { response, .. }
-            | PublisherResponse::Stream { response, .. }
+            PublisherResponse::Stream { response, .. }
             | PublisherResponse::AssembleTemplate { response, .. }
             | PublisherResponse::Buffered(response) => response.headers(),
         }
@@ -17196,11 +19490,183 @@ mod tests {
             .expect("should build request")
     }
 
+    fn header_values(req: &Request<EdgeBody>, name: &str) -> Vec<String> {
+        req.headers()
+            .get_all(name)
+            .iter()
+            .map(|value| {
+                value
+                    .to_str()
+                    .expect("should read ASCII header value")
+                    .to_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn origin_client_ip_header_is_left_alone_when_unconfigured() {
+        let mut req = publisher_page_request();
+        req.headers_mut().insert(
+            "fastly-client-ip",
+            HeaderValue::from_static("198.51.100.20"),
+        );
+
+        set_origin_client_ip_header(
+            &mut req,
+            None,
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
+        );
+
+        assert_eq!(
+            header_values(&req, "fastly-client-ip"),
+            vec!["198.51.100.20"],
+            "should not touch the request when no header is configured"
+        );
+    }
+
+    #[test]
+    fn origin_client_ip_header_replaces_every_client_supplied_copy() {
+        let mut req = publisher_page_request();
+        req.headers_mut().append(
+            "fastly-client-ip",
+            HeaderValue::from_static("198.51.100.20"),
+        );
+        req.headers_mut().append(
+            "fastly-client-ip",
+            HeaderValue::from_static("198.51.100.21"),
+        );
+
+        set_origin_client_ip_header(
+            &mut req,
+            Some("fastly-client-ip"),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
+        );
+
+        assert_eq!(
+            header_values(&req, "fastly-client-ip"),
+            vec!["192.0.2.7"],
+            "should send exactly one value holding the resolved client IP"
+        );
+    }
+
+    #[test]
+    fn origin_client_ip_header_carries_ipv6_addresses() {
+        let mut req = publisher_page_request();
+
+        set_origin_client_ip_header(
+            &mut req,
+            Some("x-forwarded-for"),
+            Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7))),
+        );
+
+        assert_eq!(
+            header_values(&req, "x-forwarded-for"),
+            vec!["2001:db8::7"],
+            "should write the bare IPv6 address"
+        );
+    }
+
+    #[test]
+    fn origin_client_ip_header_is_removed_without_a_resolved_ip() {
+        let mut req = publisher_page_request();
+        req.headers_mut().insert(
+            "fastly-client-ip",
+            HeaderValue::from_static("198.51.100.20"),
+        );
+
+        set_origin_client_ip_header(&mut req, Some("fastly-client-ip"), None);
+
+        assert!(
+            header_values(&req, "fastly-client-ip").is_empty(),
+            "should drop a client-supplied value when no client IP was resolved"
+        );
+    }
+
+    #[tokio::test]
+    async fn publisher_origin_request_omits_internal_tls_headers() {
+        let upstream = PublisherUpstream::new();
+        upstream.queue_origin(200, "ok", vec![("content-type", "text/plain")]);
+        let request = HttpRequest::builder()
+            .uri("https://publisher.example/article")
+            .header(header::HOST, "publisher.example")
+            .header("fastly-ssl", "1")
+            .header("X-TS-TLS-Protocol", "TLSv1.3")
+            .header("x-ts-tls-cipher", "untrusted")
+            .header("x-ts-tls-cipher", "duplicate")
+            .header("x-ts-tls-future", "untrusted")
+            .header("x-publisher", "keep")
+            .body(EdgeBody::empty())
+            .expect("should build publisher request");
+
+        run_publisher_proxy(&create_test_settings(), &upstream.services(), request).await;
+
+        let requests = upstream.origin_requests();
+        let origin = requests.first().expect("should reach the publisher origin");
+        for name in [
+            "fastly-ssl",
+            "x-ts-tls-protocol",
+            "x-ts-tls-cipher",
+            "x-ts-tls-future",
+        ] {
+            assert!(
+                !origin.headers.contains_key(name),
+                "should strip {name} before forwarding to the publisher"
+            );
+        }
+        assert_eq!(
+            origin.headers["x-publisher"], "keep",
+            "should forward unrelated publisher headers"
+        );
+    }
+
+    #[tokio::test]
+    async fn publisher_origin_request_carries_configured_client_ip_header() {
+        let mut settings = create_test_settings();
+        settings.publisher.origin_client_ip_header = Some("fastly-client-ip".to_owned());
+        let upstream = PublisherUpstream::new();
+        upstream.queue_origin(
+            200,
+            b"png".to_vec(),
+            vec![(header::CONTENT_TYPE.as_str(), "image/png")],
+        );
+        let services = RuntimeServices {
+            client_info: crate::platform::ClientInfo {
+                client_ip: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7))),
+                ..Default::default()
+            },
+            ..upstream.services()
+        };
+        let request = HttpRequest::builder()
+            .method(Method::GET)
+            .uri("https://publisher.example/assets/logo.png")
+            .header(header::HOST, "publisher.example")
+            .header("fastly-client-ip", "198.51.100.20")
+            .body(EdgeBody::empty())
+            .expect("should build request");
+
+        run_publisher_proxy(&settings, &services, request).await;
+
+        let origin_headers = upstream.origin_headers();
+        let first = origin_headers
+            .first()
+            .expect("should send one origin request");
+        let client_ip_values: Vec<&str> = first
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("fastly-client-ip"))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        assert_eq!(
+            client_ip_values,
+            vec!["192.0.2.7"],
+            "should forward the resolved client IP, not the client-supplied value"
+        );
+    }
+
     #[tokio::test]
     async fn transformed_page_headers_map_origin_urls_to_serving_host() {
         let settings = create_test_settings();
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response_with_headers(
+        let stub = PublisherUpstream::new();
+        stub.queue_origin(
             302,
             b"<html><body><a href=\"https://origin.test-publisher.com/landing.html\">go</a></body></html>"
                 .to_vec(),
@@ -17224,11 +19690,10 @@ mod tests {
                 ),
             ],
         );
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
+        let services = stub.services();
 
-        let response = run_publisher_proxy(&settings, &services, publisher_page_request()).await;
+        let (response, _owner) =
+            run_publisher_proxy(&settings, &services, publisher_page_request()).await;
 
         assert!(
             matches!(response, PublisherResponse::Stream { .. }),
@@ -17268,8 +19733,8 @@ mod tests {
     #[tokio::test]
     async fn bodiless_redirect_location_maps_origin_url_to_serving_host() {
         let settings = create_test_settings();
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response_with_headers(
+        let stub = PublisherUpstream::new();
+        stub.queue_origin(
             301,
             Vec::new(),
             vec![(
@@ -17277,11 +19742,10 @@ mod tests {
                 "http://origin.test-publisher.com/moved?x=1",
             )],
         );
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
+        let services = stub.services();
 
-        let response = run_publisher_proxy(&settings, &services, publisher_page_request()).await;
+        let (response, _owner) =
+            run_publisher_proxy(&settings, &services, publisher_page_request()).await;
 
         assert!(
             matches!(response, PublisherResponse::Buffered(_)),
@@ -17303,19 +19767,13 @@ mod tests {
     ) -> String {
         let mut settings = create_test_settings();
         settings.publisher.origin_url = origin_url.to_string();
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response_with_headers(
-            303,
-            Vec::new(),
-            vec![(header::LOCATION.as_str(), location)],
-        );
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
+        let stub = PublisherUpstream::new();
+        stub.queue_origin(303, Vec::new(), vec![(header::LOCATION.as_str(), location)]);
+        let services = stub.services();
         let mut request = publisher_page_request();
         *request.method_mut() = method;
 
-        let response = run_publisher_proxy(&settings, &services, request).await;
+        let (response, _owner) = run_publisher_proxy(&settings, &services, request).await;
 
         proxy_response_headers(&response)
             .get(header::LOCATION)
@@ -17377,8 +19835,8 @@ mod tests {
     async fn overridden_host_redirect_with_cookie_is_not_rewritten_into_a_loop() {
         let mut settings = create_test_settings();
         settings.publisher.origin_host_header_override = Some("publisher.example".to_string());
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response_with_headers(
+        let stub = PublisherUpstream::new();
+        stub.queue_origin(
             301,
             Vec::new(),
             vec![
@@ -17389,11 +19847,10 @@ mod tests {
                 (header::SET_COOKIE.as_str(), "AWSALB=abc123; Path=/"),
             ],
         );
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
+        let services = stub.services();
 
-        let response = run_publisher_proxy(&settings, &services, publisher_page_request()).await;
+        let (response, _owner) =
+            run_publisher_proxy(&settings, &services, publisher_page_request()).await;
 
         assert_eq!(
             proxy_response_headers(&response)
@@ -17401,6 +19858,34 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("https://origin.test-publisher.com/redirect"),
             "should not send a host-change redirect back to the URL it requested"
+        );
+    }
+
+    #[tokio::test]
+    async fn equivalent_host_override_redirect_with_cookie_stays_on_serving_host() {
+        let mut settings = create_test_settings();
+        settings.publisher.origin_url = "https://example.com".to_owned();
+        settings.publisher.origin_host_header_override = Some("example.com:443".to_owned());
+        let stub = PublisherUpstream::for_origin("example.com");
+        stub.queue_origin(
+            301,
+            Vec::new(),
+            vec![
+                (header::LOCATION.as_str(), "https://example.com/redirect"),
+                (header::SET_COOKIE.as_str(), "AWSALB=abc123; Path=/"),
+            ],
+        );
+        let services = stub.services();
+
+        let (response, _owner) =
+            run_publisher_proxy(&settings, &services, publisher_page_request()).await;
+
+        assert_eq!(
+            proxy_response_headers(&response)
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("https://publisher.example/redirect"),
+            "should treat an equivalent override as no host change and keep the redirect on the serving host"
         );
     }
 
@@ -17422,8 +19907,8 @@ mod tests {
             crate_test_settings_str()
         ))
         .expect("should parse settings with cache rule");
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response_with_headers(
+        let stub = PublisherUpstream::new();
+        stub.queue_origin(
             200,
             b"png".to_vec(),
             vec![
@@ -17432,9 +19917,7 @@ mod tests {
                 (header::SET_COOKIE.as_str(), "viewer=example; Path=/"),
             ],
         );
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
+        let services = stub.services();
         let request = HttpRequest::builder()
             .method(Method::GET)
             .uri("https://publisher.example/assets/logo.0123abcd.png")
@@ -17442,9 +19925,9 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response = run_publisher_proxy(&settings, &services, request).await;
-        let PublisherResponse::PassThrough { mut response, .. } = response else {
-            panic!("should pass through non-HTML asset response");
+        let (response, _owner) = run_publisher_proxy(&settings, &services, request).await;
+        let PublisherResponse::Buffered(mut response) = response else {
+            panic!("should return the non-HTML asset response unmodified");
         };
         crate::response_privacy::apply_response_headers_with_cache_privacy(
             &settings,
@@ -17483,8 +19966,8 @@ mod tests {
             crate_test_settings_str()
         ))
         .expect("should parse settings with cache rule");
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response_with_headers(
+        let stub = PublisherUpstream::new();
+        stub.queue_origin(
             200,
             b"<html><body>news</body></html>".to_vec(),
             vec![
@@ -17492,9 +19975,7 @@ mod tests {
                 (header::CACHE_CONTROL.as_str(), "public, max-age=60"),
             ],
         );
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
+        let services = stub.services();
         let request = HttpRequest::builder()
             .method(Method::GET)
             .uri("https://publisher.example/news/story.0123abcd.html")
@@ -17502,12 +19983,12 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response = run_publisher_proxy(&settings, &services, request).await;
+        let (response, _owner) = run_publisher_proxy(&settings, &services, request).await;
         let response = match response {
             PublisherResponse::Stream { response, .. } | PublisherResponse::Buffered(response) => {
                 response
             }
-            PublisherResponse::PassThrough { .. } | PublisherResponse::AssembleTemplate { .. } => {
+            PublisherResponse::AssembleTemplate { .. } => {
                 panic!("should classify HTML response for processing")
             }
         };
@@ -17528,126 +20009,38 @@ mod tests {
 
     mod ssat_cache_policy_tests {
         use super::*;
-        use crate::auction::provider::{AuctionProvider, ProviderRequestOutcome};
+
         use crate::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
         use crate::creative_opportunities::{CreativeOpportunityFormat, CreativeOpportunitySlot};
-        use crate::platform::test_support::{
-            NoopConfigStore, NoopGeo, NoopSecretStore, StubBackend,
-        };
-        use crate::platform::{
-            ClientInfo, PlatformError, PlatformHttpClient, PlatformPendingRequest,
-            PlatformResponse, PlatformSelectResult,
-        };
         use crate::test_support::tests::crate_test_settings_str;
 
         const ORIGIN_ETAG: &str = "\"origin-tag\"";
         const ORIGIN_LAST_MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
         const UNEXPECTED_304_PROVIDER: &str = "example-navigation-bidder";
-        const UNEXPECTED_304_BACKEND: &str = "example-navigation-bidder-backend";
 
-        struct DispatchingTestProvider;
-
-        struct RangeAwareHttpClient {
-            stub: StubHttpClient,
-        }
-
-        impl RangeAwareHttpClient {
-            fn new() -> Self {
-                Self {
-                    stub: StubHttpClient::new(),
+        /// An upstream whose origin answers a request that carries `Range` with a
+        /// partial 206 and any other request with the complete document.
+        fn range_aware_upstream() -> PublisherUpstream {
+            let upstream = PublisherUpstream::new();
+            let script = upstream.client.clone();
+            let origin_host = upstream.origin_host.clone();
+            upstream.observe(move |request| {
+                if request.uri.host() != Some(origin_host.as_str()) {
+                    return;
                 }
-            }
-        }
-
-        #[async_trait::async_trait(?Send)]
-        impl PlatformHttpClient for RangeAwareHttpClient {
-            async fn send(
-                &self,
-                request: PlatformHttpRequest,
-            ) -> Result<PlatformResponse, Report<PlatformError>> {
-                if request.request.headers().contains_key(header::RANGE) {
-                    self.stub.push_response_with_headers(
-                        206,
-                        b"<html><body>partial".to_vec(),
-                        vec![
-                            ("content-type", "text/html; charset=utf-8"),
-                            ("content-range", "bytes 0-18/39"),
-                        ],
-                    );
+                let reply = if request.headers.contains_key(header::RANGE) {
+                    ScriptedReply::status(StatusCode::PARTIAL_CONTENT)
+                        .header("content-type", "text/html; charset=utf-8")
+                        .header("content-range", "bytes 0-18/39")
+                        .body("<html><body>partial")
                 } else {
-                    self.stub.push_response_with_headers(
-                        200,
-                        b"<html><body>origin</body></html>".to_vec(),
-                        vec![("content-type", "text/html; charset=utf-8")],
-                    );
-                }
-                self.stub.send(request).await
-            }
-
-            async fn send_async(
-                &self,
-                request: PlatformHttpRequest,
-            ) -> Result<PlatformPendingRequest, Report<PlatformError>> {
-                self.stub.send_async(request).await
-            }
-
-            async fn select(
-                &self,
-                pending_requests: Vec<PlatformPendingRequest>,
-            ) -> Result<PlatformSelectResult, Report<PlatformError>> {
-                self.stub.select(pending_requests).await
-            }
-        }
-
-        #[async_trait::async_trait(?Send)]
-        impl AuctionProvider for DispatchingTestProvider {
-            fn provider_name(&self) -> &str {
-                UNEXPECTED_304_PROVIDER
-            }
-
-            async fn request_bids(
-                &self,
-                _request: &AuctionRequest,
-                context: &AuctionContext<'_>,
-            ) -> Result<ProviderRequestOutcome, Report<TrustedServerError>> {
-                let request = PlatformHttpRequest::new(
-                    HttpRequest::builder()
-                        .method(Method::POST)
-                        .uri("https://bidder.example.com/navigation-bids")
-                        .body(EdgeBody::empty())
-                        .expect("should build test provider request"),
-                    UNEXPECTED_304_BACKEND,
-                );
-                context
-                    .services
-                    .http_client()
-                    .send_async(request)
-                    .await
-                    .change_context(TrustedServerError::Auction {
-                        message: "test provider launch failed".to_string(),
-                    })
-                    .map(ProviderRequestOutcome::pending)
-            }
-
-            async fn parse_response(
-                &self,
-                _response: PlatformResponse,
-                _response_time_ms: u64,
-            ) -> Result<AuctionResponse, Report<TrustedServerError>> {
-                panic!("parse_response must not run for an unexpected origin 304");
-            }
-
-            fn timeout_ms(&self) -> u32 {
-                100
-            }
-
-            fn backend_name(
-                &self,
-                _services: &RuntimeServices,
-                _timeout_ms: u32,
-            ) -> Option<String> {
-                Some(UNEXPECTED_304_BACKEND.to_string())
-            }
+                    ScriptedReply::status(StatusCode::OK)
+                        .header("content-type", "text/html; charset=utf-8")
+                        .body("<html><body>origin</body></html>")
+                };
+                script.respond_to(request.method.clone(), &request.uri.to_string(), reply);
+            });
+            upstream
         }
 
         #[derive(Default)]
@@ -17714,20 +20107,13 @@ mod tests {
         }
 
         fn services_with_telemetry(
-            http_client: Arc<dyn crate::platform::PlatformHttpClient>,
+            upstream: &PublisherUpstream,
             telemetry_sink: Arc<RecordingTelemetrySink>,
         ) -> RuntimeServices {
-            let telemetry_sink: Arc<dyn AuctionTelemetrySink> = telemetry_sink;
-            RuntimeServices::builder()
-                .config_store(Arc::new(NoopConfigStore))
-                .secret_store(Arc::new(NoopSecretStore))
-                .kv_store(Arc::new(edgezero_core::key_value_store::NoopKvStore))
-                .backend(Arc::new(StubBackend))
-                .http_client(http_client)
-                .geo(Arc::new(NoopGeo))
-                .auction_telemetry_sink(telemetry_sink)
-                .client_info(ClientInfo::default())
-                .build()
+            RuntimeServices {
+                auction_telemetry_sink: telemetry_sink,
+                ..upstream.services()
+            }
         }
 
         fn article_slot() -> CreativeOpportunitySlot {
@@ -17762,18 +20148,18 @@ mod tests {
         }
 
         fn queue_html_response_with_cache_control(
-            stub: &StubHttpClient,
+            stub: &PublisherUpstream,
             cache_control: &'static str,
         ) {
             queue_html_response_with_status_and_cache_control(stub, 200, cache_control);
         }
 
         fn queue_html_response_with_status_and_cache_control(
-            stub: &StubHttpClient,
+            stub: &PublisherUpstream,
             status: u16,
             cache_control: &'static str,
         ) {
-            stub.push_response_with_headers(
+            stub.queue_origin(
                 status,
                 b"<html><body>origin</body></html>".to_vec(),
                 vec![
@@ -17801,7 +20187,7 @@ mod tests {
             services: &RuntimeServices,
             slots: &[CreativeOpportunitySlot],
             req: Request<EdgeBody>,
-        ) -> PublisherResponse {
+        ) -> (PublisherResponse, OutboundScopeOwner) {
             run_with_slots_and_consent(settings, services, slots, req, non_regulated_consent())
                 .await
         }
@@ -17812,8 +20198,9 @@ mod tests {
             slots: &[CreativeOpportunitySlot],
             req: Request<EdgeBody>,
             consent: crate::consent::ConsentContext,
-        ) -> PublisherResponse {
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+        ) -> (PublisherResponse, OutboundScopeOwner) {
+            let orchestrator = crate::auction::build_orchestrator(settings)
+                .expect("should build the auction orchestrator");
             run_with_orchestrator_and_consent(
                 settings,
                 services,
@@ -17831,7 +20218,7 @@ mod tests {
             orchestrator: &AuctionOrchestrator,
             slots: &[CreativeOpportunitySlot],
             req: Request<EdgeBody>,
-        ) -> PublisherResponse {
+        ) -> (PublisherResponse, OutboundScopeOwner) {
             run_with_orchestrator_and_consent(
                 settings,
                 services,
@@ -17850,7 +20237,7 @@ mod tests {
             slots: &[CreativeOpportunitySlot],
             req: Request<EdgeBody>,
             consent: crate::consent::ConsentContext,
-        ) -> PublisherResponse {
+        ) -> (PublisherResponse, OutboundScopeOwner) {
             let mut ec_context = EcContext::new_for_test(None, consent);
 
             handle_publisher_request(
@@ -17865,7 +20252,11 @@ mod tests {
                     registry: None,
                 },
                 req,
-                EdgeCacheHeader::SMaxageFallback,
+                PublisherOriginOptions {
+                    edge_header: EdgeCacheHeader::SMaxageFallback,
+                    input_cap: None,
+                    response_decoding: ResponseDecoding::Original,
+                },
             )
             .await
             .expect("should proxy publisher request")
@@ -17875,8 +20266,7 @@ mod tests {
             match response {
                 PublisherResponse::Buffered(response)
                 | PublisherResponse::Stream { response, .. }
-                | PublisherResponse::AssembleTemplate { response, .. }
-                | PublisherResponse::PassThrough { response, .. } => response.into_parts().0,
+                | PublisherResponse::AssembleTemplate { response, .. } => response.into_parts().0,
             }
         }
 
@@ -17888,29 +20278,26 @@ mod tests {
         }
 
         fn active_ec_context() -> EcContext {
-            EcContext::new_for_test_with_ip(
+            let mut ec_context = EcContext::new_for_test_with_ip(
                 Some(format!("{}.CkId01", "b".repeat(64))),
                 scheduling_consent(),
                 Some("203.0.113.7".to_owned()),
-            )
+            );
+            ec_context.set_navigation_permit(crate::ec::page_load::NavigationPermit::for_test());
+            ec_context
         }
 
         #[tokio::test]
         async fn pending_origin_wait_failure_abandons_dispatched_auction_once() {
             let settings = settings_with_dispatching_provider();
-            let mut orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            orchestrator.register_provider(Arc::new(DispatchingTestProvider));
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
-            let stub = Arc::new(StubHttpClient::new());
-            stub.set_streaming_responses_supported(true);
-            stub.set_pending_streaming_responses_supported(true);
-            queue_html_response_with_cache_control(&stub, "public, max-age=300");
-            stub.push_response(200, b"unused provider response".to_vec());
-            stub.push_wait_error();
-            let services = services_with_telemetry(
-                Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>,
-                Arc::clone(&telemetry_sink),
-            );
+            let stub = PublisherUpstream::new();
+            stub.queue_origin_reply(ScriptedReply::error(EdgeError::bad_gateway(
+                "example origin failure",
+            )));
+            let services = services_with_telemetry(&stub, Arc::clone(&telemetry_sink));
             let graph = KvIdentityGraph::new(InMemoryEcKv::new("wait-error-store"));
             let mut ec_context = active_ec_context();
             let slots = [article_slot()];
@@ -17927,7 +20314,11 @@ mod tests {
                     registry: None,
                 },
                 conditional_navigation_request(),
-                EdgeCacheHeader::SurrogateControl,
+                PublisherOriginOptions {
+                    edge_header: EdgeCacheHeader::SurrogateControl,
+                    input_cap: None,
+                    response_decoding: ResponseDecoding::Original,
+                },
             )
             .await
             {
@@ -17967,20 +20358,15 @@ mod tests {
         #[tokio::test]
         async fn pending_origin_start_failure_skips_kv_auction_and_telemetry() {
             let settings = settings_with_dispatching_provider();
-            let mut orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            orchestrator.register_provider(Arc::new(DispatchingTestProvider));
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
-            let stub = Arc::new(StubHttpClient::new());
-            stub.set_streaming_responses_supported(true);
-            stub.set_pending_streaming_responses_supported(true);
-            let services = services_with_telemetry(
-                Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>,
-                Arc::clone(&telemetry_sink),
-            );
+            let stub = PublisherUpstream::new();
+            let services = services_with_telemetry(&stub, Arc::clone(&telemetry_sink));
             let lookups = Arc::new(AtomicUsize::new(0));
             let graph = KvIdentityGraph::new(OrderRecordingKv {
                 inner: InMemoryEcKv::new("start-error-store"),
-                http: Arc::clone(&stub),
+                http: stub.clone(),
                 http_calls_at_lookup: Arc::new(AtomicUsize::new(0)),
                 lookups: Arc::clone(&lookups),
             });
@@ -17998,16 +20384,25 @@ mod tests {
                     slots: &slots,
                     registry: None,
                 },
-                conditional_navigation_request(),
-                EdgeCacheHeader::SurrogateControl,
+                {
+                    // A GET that carries body bytes cannot be forwarded, so the
+                    // overlapped `begin` fails before any other work starts.
+                    let mut request = conditional_navigation_request();
+                    *request.body_mut() = EdgeBody::from("example GET body");
+                    request
+                },
+                PublisherOriginOptions {
+                    edge_header: EdgeCacheHeader::SurrogateControl,
+                    input_cap: None,
+                    response_decoding: ResponseDecoding::Original,
+                },
             )
             .await;
 
             assert!(result.is_err(), "origin start failure should be returned");
             assert_eq!(lookups.load(Ordering::SeqCst), 0, "should skip KV lookup");
-            assert_eq!(
-                stub.recorded_backend_names(),
-                vec!["stub-backend"],
+            assert!(
+                stub.client.requests().is_empty(),
                 "should not dispatch the auction provider after origin start fails"
             );
             assert!(
@@ -18034,15 +20429,13 @@ mod tests {
             );
             let orchestrator = crate::auction::build_orchestrator_with_plan(plan, &settings)
                 .expect("should build signed plan-backed orchestrator");
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             queue_html_response_with_cache_control(&stub, "public, max-age=300");
-            let services = services_with_telemetry(
-                Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>,
-                Arc::new(RecordingTelemetrySink::default()),
-            );
+            let services =
+                services_with_telemetry(&stub, Arc::new(RecordingTelemetrySink::default()));
             let slots = [article_slot()];
 
-            let response = run_with_orchestrator(
+            let (response, _owner) = run_with_orchestrator(
                 &settings,
                 &services,
                 &orchestrator,
@@ -18053,9 +20446,14 @@ mod tests {
 
             assert_eq!(response_head(response).status, StatusCode::OK);
             assert_eq!(
-                stub.recorded_backend_names(),
-                vec!["stub-backend".to_string()],
-                "signer admission failure should skip provider I/O and still fetch the publisher origin"
+                stub.client.requests().len(),
+                stub.origin_requests().len(),
+                "signer admission failure should skip provider I/O"
+            );
+            assert_eq!(
+                stub.origin_requests().len(),
+                1,
+                "signer admission failure should still fetch the publisher origin"
             );
         }
 
@@ -18063,25 +20461,23 @@ mod tests {
         async fn eligible_navigation_bypasses_cache_and_returns_non_storable_html() {
             // Arrange
             let settings = settings_with_enabled_auction_and_creative_opportunities();
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             queue_html_response_with_cache_control(&stub, "public, max-age=300");
-            let services = build_services_with_http_client(
-                Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-            );
+            let services = stub.services();
             let slots = [article_slot()];
             let req = conditional_navigation_request();
 
             // Act
-            let response = run_with_slots(&settings, &services, &slots, req).await;
+            let (response, _owner) = run_with_slots(&settings, &services, &slots, req).await;
             let response_head = response_head(response);
 
             // Assert
             assert_eq!(
-                stub.recorded_cache_intents(),
-                vec![PlatformCacheIntent::Bypass],
+                stub.origin_cache_policies(),
+                vec![OutboundCachePolicy::Bypass],
                 "eligible publisher navigation should bypass the platform cache"
             );
-            let recorded_requests = stub.recorded_request_headers();
+            let recorded_requests = stub.origin_headers();
             let outbound_headers = recorded_requests
                 .first()
                 .expect("should record the outbound publisher request");
@@ -18122,10 +20518,8 @@ mod tests {
         async fn eligible_range_navigation_fetches_complete_html() {
             // Arrange
             let settings = settings_with_enabled_auction_and_creative_opportunities();
-            let http_client = Arc::new(RangeAwareHttpClient::new());
-            let services = build_services_with_http_client(
-                Arc::clone(&http_client) as Arc<dyn crate::platform::PlatformHttpClient>
-            );
+            let upstream = range_aware_upstream();
+            let services = upstream.services();
             let slots = [article_slot()];
             let mut req = conditional_navigation_request();
             req.headers_mut()
@@ -18134,7 +20528,7 @@ mod tests {
                 .insert(header::IF_RANGE, HeaderValue::from_static(ORIGIN_ETAG));
 
             // Act
-            let response = run_with_slots(&settings, &services, &slots, req).await;
+            let (response, _owner) = run_with_slots(&settings, &services, &slots, req).await;
             let response_head = response_head(response);
 
             // Assert
@@ -18143,7 +20537,7 @@ mod tests {
                 StatusCode::OK,
                 "eligible range navigation should fetch the complete origin document"
             );
-            let recorded_requests = http_client.stub.recorded_request_headers();
+            let recorded_requests = upstream.origin_headers();
             let outbound_headers = recorded_requests
                 .first()
                 .expect("should record the outbound publisher request");
@@ -18160,11 +20554,9 @@ mod tests {
         async fn navigation_without_matched_slots_uses_short_browser_cache_policy() {
             // Arrange
             let settings = settings_with_enabled_auction_and_creative_opportunities();
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             queue_html_response_with_cache_control(&stub, "public, max-age=300");
-            let services = build_services_with_http_client(
-                Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-            );
+            let services = stub.services();
             let mut req = conditional_navigation_request();
             req.headers_mut()
                 .insert(header::RANGE, HeaderValue::from_static("bytes=0-18"));
@@ -18172,16 +20564,16 @@ mod tests {
                 .insert(header::IF_RANGE, HeaderValue::from_static(ORIGIN_ETAG));
 
             // Act
-            let response = run_with_slots(&settings, &services, &[], req).await;
+            let (response, _owner) = run_with_slots(&settings, &services, &[], req).await;
             let response_head = response_head(response);
 
             // Assert
             assert_eq!(
-                stub.recorded_cache_intents(),
-                vec![PlatformCacheIntent::Default],
+                stub.origin_cache_policies(),
+                vec![OutboundCachePolicy::PlatformDefault],
                 "should preserve platform caching for non-ad requests while readthrough is disabled",
             );
-            let recorded_requests = stub.recorded_request_headers();
+            let recorded_requests = stub.origin_headers();
             let outbound_headers = recorded_requests
                 .first()
                 .expect("should record the outbound publisher request");
@@ -18244,15 +20636,13 @@ mod tests {
             let mut settings = settings_with_disabled_ad_templates();
             settings.proxy.allowed_domains =
                 vec!["*.example".to_string(), "*.example.com".to_string()];
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             queue_html_response_with_cache_control(&stub, "public, max-age=300");
-            let services = build_services_with_http_client(
-                Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-            );
+            let services = stub.services();
             let slots = [article_slot()];
 
             // Act
-            let response = run_with_slots(
+            let (response, _owner) = run_with_slots(
                 &settings,
                 &services,
                 &slots,
@@ -18261,7 +20651,8 @@ mod tests {
             .await;
             let registry =
                 IntegrationRegistry::new(&settings).expect("should create integration registry");
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let response = buffer_publisher_response_async(
                 response,
                 &Method::GET,
@@ -18269,6 +20660,7 @@ mod tests {
                 &registry,
                 &orchestrator,
                 &services,
+                TEST_BUFFERED_INPUT_CAP,
             )
             .await
             .expect("should buffer disabled-template response");
@@ -18282,8 +20674,8 @@ mod tests {
 
             // Assert
             assert_eq!(
-                stub.recorded_cache_intents(),
-                vec![PlatformCacheIntent::Default],
+                stub.origin_cache_policies(),
+                vec![OutboundCachePolicy::PlatformDefault],
                 "should preserve platform caching with disabled ad templates and readthrough"
             );
             assert_eq!(
@@ -18333,14 +20725,12 @@ mod tests {
         async fn disabled_auction_uses_private_browser_cache_policy() {
             // Arrange
             let settings = settings_with_disabled_auction();
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             queue_html_response_with_cache_control(&stub, "no-cache");
-            let services = build_services_with_http_client(
-                Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-            );
+            let services = stub.services();
 
             // Act
-            let response = run_with_slots(
+            let (response, _owner) = run_with_slots(
                 &settings,
                 &services,
                 &[article_slot()],
@@ -18366,14 +20756,12 @@ mod tests {
 
             for cache_control in ["no-cache", "max-age=0", "must-revalidate", "s-maxage=0"] {
                 // Arrange
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
                 queue_html_response_with_cache_control(&stub, cache_control);
-                let services = build_services_with_http_client(
-                    Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-                );
+                let services = stub.services();
 
                 // Act
-                let response =
+                let (response, _owner) =
                     run_with_slots(&settings, &services, &[], conditional_navigation_request())
                         .await;
                 let response_head = response_head(response);
@@ -18396,14 +20784,12 @@ mod tests {
 
             for cache_control in ["private, max-age=0", "No-Store"] {
                 // Arrange
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
                 queue_html_response_with_cache_control(&stub, cache_control);
-                let services = build_services_with_http_client(
-                    Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-                );
+                let services = stub.services();
 
                 // Act
-                let response =
+                let (response, _owner) =
                     run_with_slots(&settings, &services, &[], conditional_navigation_request())
                         .await;
                 let response_head = response_head(response);
@@ -18476,14 +20862,12 @@ mod tests {
                 ),
             ] {
                 // Arrange
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
                 queue_html_response_with_cache_control(&stub, "no-cache");
-                let services = build_services_with_http_client(
-                    Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-                );
+                let services = stub.services();
 
                 // Act
-                let response =
+                let (response, _owner) =
                     run_with_slots_and_consent(&settings, &services, &slots, request, consent)
                         .await;
                 let response_head = response_head(response);
@@ -18504,14 +20888,12 @@ mod tests {
         async fn absent_creative_opportunities_use_short_browser_cache_policy() {
             // Arrange
             let settings = settings_without_creative_opportunities();
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             queue_html_response_with_cache_control(&stub, "no-cache");
-            let services = build_services_with_http_client(
-                Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-            );
+            let services = stub.services();
 
             // Act
-            let response =
+            let (response, _owner) =
                 run_with_slots(&settings, &services, &[], conditional_navigation_request()).await;
             let response_head = response_head(response);
 
@@ -18532,14 +20914,12 @@ mod tests {
 
             for status in [206, 404, 500, 503] {
                 // Arrange
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
                 queue_html_response_with_status_and_cache_control(&stub, status, "no-cache");
-                let services = build_services_with_http_client(
-                    Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-                );
+                let services = stub.services();
 
                 // Act
-                let response = run_with_slots(
+                let (response, _owner) = run_with_slots(
                     &settings,
                     &services,
                     &[article_slot()],
@@ -18568,11 +20948,9 @@ mod tests {
                 .integrations
                 .insert_config("gpt_diagnostics", &serde_json::json!({ "enabled": true }))
                 .expect("should enable GPT diagnostics");
-            let stub = Arc::new(StubHttpClient::new());
+            let stub = PublisherUpstream::new();
             queue_html_response_with_cache_control(&stub, "no-cache");
-            let services = build_services_with_http_client(
-                Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-            );
+            let services = stub.services();
             let request = HttpRequest::builder()
                 .method(Method::GET)
                 .uri("https://ts.example.com/article?ts_console=1")
@@ -18582,7 +20960,8 @@ mod tests {
                 .expect("should build GPT diagnostics request");
 
             // Act
-            let response = run_with_slots(&settings, &services, &[article_slot()], request).await;
+            let (response, _owner) =
+                run_with_slots(&settings, &services, &[article_slot()], request).await;
             let response_head = response_head(response);
 
             // Assert
@@ -18617,14 +20996,12 @@ mod tests {
                     .expect("should build non-document request"),
             ] {
                 // Arrange
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
                 queue_html_response_with_cache_control(&stub, "no-cache");
-                let services = build_services_with_http_client(
-                    Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-                );
+                let services = stub.services();
 
                 // Act
-                let response =
+                let (response, _owner) =
                     run_with_slots(&settings, &services, &[article_slot()], request).await;
                 let response_head = response_head(response);
 
@@ -18645,14 +21022,11 @@ mod tests {
             for content_type in [None, Some("text/html; charset=utf-8")] {
                 // Arrange
                 let settings = settings_with_dispatching_provider();
-                let mut orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-                orchestrator.register_provider(Arc::new(DispatchingTestProvider));
+                let orchestrator = crate::auction::build_orchestrator(&settings)
+                    .expect("should build the auction orchestrator");
                 let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
-                let stub = Arc::new(StubHttpClient::new());
+                let stub = PublisherUpstream::new();
 
-                // `send_async` consumes the first response before the publisher
-                // origin request consumes the second response.
-                stub.push_response(200, b"unused provider response".to_vec());
                 let mut origin_headers = vec![
                     ("cache-control", "public, max-age=300"),
                     ("etag", ORIGIN_ETAG),
@@ -18663,15 +21037,12 @@ mod tests {
                 if let Some(content_type) = content_type {
                     origin_headers.push(("content-type", content_type));
                 }
-                stub.push_response_with_headers(304, Vec::new(), origin_headers);
-                let services = services_with_telemetry(
-                    Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>,
-                    Arc::clone(&telemetry_sink),
-                );
+                stub.queue_origin(304, Vec::new(), origin_headers);
+                let services = services_with_telemetry(&stub, Arc::clone(&telemetry_sink));
                 let slots = [article_slot()];
 
                 // Act
-                let response = run_with_orchestrator(
+                let (response, _owner) = run_with_orchestrator(
                     &settings,
                     &services,
                     &orchestrator,
@@ -18683,8 +21054,7 @@ mod tests {
                 // Assert
                 let response = match response {
                     PublisherResponse::Buffered(response) => response,
-                    PublisherResponse::PassThrough { .. }
-                    | PublisherResponse::Stream { .. }
+                    PublisherResponse::Stream { .. }
                     | PublisherResponse::AssembleTemplate { .. } => {
                         panic!("unexpected origin 304 should return a buffered response")
                     }
@@ -18752,8 +21122,8 @@ mod tests {
         async fn inactive_ad_stack_304_uses_short_browser_cache_policy() {
             // Arrange
             let settings = settings_with_enabled_auction_and_creative_opportunities();
-            let stub = Arc::new(StubHttpClient::new());
-            stub.push_response_with_headers(
+            let stub = PublisherUpstream::new();
+            stub.queue_origin(
                 304,
                 Vec::new(),
                 vec![
@@ -18764,20 +21134,16 @@ mod tests {
                     ("fastly-surrogate-control", "max-age=300"),
                 ],
             );
-            let services = build_services_with_http_client(
-                Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-            );
+            let services = stub.services();
 
             // Act
-            let response =
+            let (response, _owner) =
                 run_with_slots(&settings, &services, &[], conditional_navigation_request()).await;
 
             // Assert
             let response = match response {
                 PublisherResponse::Buffered(response) => response,
-                PublisherResponse::PassThrough { .. }
-                | PublisherResponse::Stream { .. }
-                | PublisherResponse::AssembleTemplate { .. } => {
+                PublisherResponse::Stream { .. } | PublisherResponse::AssembleTemplate { .. } => {
                     panic!("noneligible origin 304 should remain buffered")
                 }
             };
@@ -18816,11 +21182,11 @@ mod tests {
                 );
             }
             assert_eq!(
-                stub.recorded_cache_intents(),
-                vec![PlatformCacheIntent::Default],
+                stub.origin_cache_policies(),
+                vec![OutboundCachePolicy::PlatformDefault],
                 "should preserve platform revalidation for non-ad requests with readthrough disabled"
             );
-            let recorded_requests = stub.recorded_request_headers();
+            let recorded_requests = stub.origin_headers();
             let outbound_headers = recorded_requests
                 .first()
                 .expect("should record the outbound publisher request");
@@ -18842,18 +21208,16 @@ mod tests {
 
             for cache_control in ["private, max-age=0", "No-Store"] {
                 // Arrange
-                let stub = Arc::new(StubHttpClient::new());
-                stub.push_response_with_headers(
+                let stub = PublisherUpstream::new();
+                stub.queue_origin(
                     304,
                     Vec::new(),
                     vec![("cache-control", cache_control), ("etag", ORIGIN_ETAG)],
                 );
-                let services = build_services_with_http_client(
-                    Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-                );
+                let services = stub.services();
 
                 // Act
-                let response =
+                let (response, _owner) =
                     run_with_slots(&settings, &services, &[], conditional_navigation_request())
                         .await;
                 let response_head = response_head(response);
@@ -18872,13 +21236,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publisher_request_uses_platform_http_client_with_http_types() {
+    async fn publisher_request_reaches_the_origin_through_the_outbound_client() {
         let settings = create_test_settings();
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response(200, b"origin response".to_vec());
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
+        let stub = PublisherUpstream::new();
+        stub.queue_origin(200, b"origin response".to_vec(), Vec::new());
+        let services = stub.services();
         let req = HttpRequest::builder()
             .method(Method::GET)
             .uri("https://publisher.example/page")
@@ -18886,37 +21248,32 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response = match run_publisher_proxy(&settings, &services, req).await {
+        let (publisher_response, _owner) = run_publisher_proxy(&settings, &services, req).await;
+        let response = match publisher_response {
             PublisherResponse::Buffered(r) => r,
-            PublisherResponse::PassThrough { mut response, body } => {
-                *response.body_mut() = body;
-                response
-            }
             PublisherResponse::Stream { response, .. }
             | PublisherResponse::AssembleTemplate { response, .. } => response,
         };
 
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response_body_string(response), "origin response");
+        assert_eq!(response_body_string(response).await, "origin response");
         assert_eq!(
-            stub.recorded_backend_names(),
-            vec!["stub-backend".to_string()],
-            "should proxy through the platform http client"
+            stub.origin_requests().len(),
+            1,
+            "should proxy through the outbound client"
         );
     }
 
     #[tokio::test]
     async fn suppressed_navigation_removes_conditional_and_range_headers() {
         let settings = create_test_settings();
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response_with_headers(
+        let stub = PublisherUpstream::new();
+        stub.queue_origin(
             200,
             b"<html><body>origin</body></html>".to_vec(),
             vec![("content-type", "text/html; charset=utf-8")],
         );
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
+        let services = stub.services();
         let mut req = HttpRequest::builder()
             .method(Method::GET)
             .uri("https://publisher.example/page")
@@ -18931,10 +21288,10 @@ mod tests {
         req.extensions_mut()
             .insert(crate::integrations::datadome::DataDomeClientTagSuppressed);
 
-        let _response = run_publisher_proxy(&settings, &services, req).await;
+        let (_response, _owner) = run_publisher_proxy(&settings, &services, req).await;
 
         let headers = stub
-            .recorded_request_headers()
+            .origin_headers()
             .into_iter()
             .next()
             .expect("should record one outbound request");
@@ -18956,15 +21313,13 @@ mod tests {
     #[tokio::test]
     async fn suppressed_iframe_removes_conditional_and_range_headers() {
         let settings = create_test_settings();
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response_with_headers(
+        let stub = PublisherUpstream::new();
+        stub.queue_origin(
             200,
             b"<html><body>frame</body></html>".to_vec(),
             vec![("content-type", "text/html; charset=utf-8")],
         );
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
+        let services = stub.services();
         let mut req = HttpRequest::builder()
             .method(Method::GET)
             .uri("https://publisher.example/frame")
@@ -18979,10 +21334,10 @@ mod tests {
         req.extensions_mut()
             .insert(crate::integrations::datadome::DataDomeClientTagSuppressed);
 
-        let _response = run_publisher_proxy(&settings, &services, req).await;
+        let (_response, _owner) = run_publisher_proxy(&settings, &services, req).await;
 
         let headers = stub
-            .recorded_request_headers()
+            .origin_headers()
             .into_iter()
             .next()
             .expect("should record one outbound request");
@@ -19004,15 +21359,9 @@ mod tests {
     #[tokio::test]
     async fn suppressed_subresource_preserves_conditional_and_range_headers() {
         let settings = create_test_settings();
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response_with_headers(
-            200,
-            b"video".to_vec(),
-            vec![("content-type", "video/mp4")],
-        );
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
+        let stub = PublisherUpstream::new();
+        stub.queue_origin(200, b"video".to_vec(), vec![("content-type", "video/mp4")]);
+        let services = stub.services();
         let mut req = HttpRequest::builder()
             .method(Method::GET)
             .uri("https://publisher.example/video.mp4")
@@ -19027,10 +21376,10 @@ mod tests {
         req.extensions_mut()
             .insert(crate::integrations::datadome::DataDomeClientTagSuppressed);
 
-        let _response = run_publisher_proxy(&settings, &services, req).await;
+        let (_response, _owner) = run_publisher_proxy(&settings, &services, req).await;
 
         let headers = stub
-            .recorded_request_headers()
+            .origin_headers()
             .into_iter()
             .next()
             .expect("should record one outbound request");
@@ -19052,63 +21401,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn publisher_origin_fetch_leaves_stream_response_disabled_when_unsupported() {
-        let settings = create_test_settings();
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response_with_headers(
-            200,
-            b"<html><body>origin</body></html>".to_vec(),
-            vec![("content-type", "text/html; charset=utf-8")],
-        );
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
-        let req = HttpRequest::builder()
-            .method(Method::GET)
-            .uri("https://publisher.example/page")
-            .header(header::HOST, "publisher.example")
-            .body(EdgeBody::empty())
-            .expect("should build request");
-
-        let _ = run_publisher_proxy(&settings, &services, req).await;
-
-        assert_eq!(
-            stub.recorded_stream_response_flags(),
-            vec![false],
-            "publisher origin fetch must not request streams when the platform does not support them"
-        );
-    }
-
-    #[tokio::test]
-    async fn publisher_origin_fetch_sets_stream_response_when_supported() {
-        let settings = create_test_settings();
-        let stub = Arc::new(StubHttpClient::new());
-        stub.set_streaming_responses_supported(true);
-        stub.push_response_with_headers(
-            200,
-            b"<html><body>origin</body></html>".to_vec(),
-            vec![("content-type", "text/html; charset=utf-8")],
-        );
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
-        let req = HttpRequest::builder()
-            .method(Method::GET)
-            .uri("https://publisher.example/page")
-            .header(header::HOST, "publisher.example")
-            .body(EdgeBody::empty())
-            .expect("should build request");
-
-        let _ = run_publisher_proxy(&settings, &services, req).await;
-
-        assert_eq!(
-            stub.recorded_stream_response_flags(),
-            vec![true],
-            "publisher origin fetch should request streams when the platform supports them"
-        );
-    }
-
-    #[tokio::test]
     async fn handle_publisher_request_does_not_self_generate_ec() {
         // EC generation is the adapter's real-browser-gated responsibility. This
         // handler must never mint an EC ID on its own: for a navigation from a
@@ -19118,11 +21410,9 @@ mod tests {
         // exactly the conditions under which the old inline call would have
         // generated one.
         let settings = create_test_settings();
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response(200, b"<html><body>ok</body></html>".to_vec());
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
+        let stub = PublisherUpstream::new();
+        stub.queue_origin(200, b"<html><body>ok</body></html>".to_vec(), Vec::new());
+        let services = stub.services();
 
         let consent = crate::consent::ConsentContext {
             jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
@@ -19135,7 +21425,8 @@ mod tests {
             "test precondition: consent must allow EC creation"
         );
 
-        let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
         let req = HttpRequest::builder()
             .method(Method::GET)
             .uri("https://publisher.example/article")
@@ -19144,7 +21435,7 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let _ = handle_publisher_request(
+        let (_, _owner) = handle_publisher_request(
             &settings,
             &services,
             None,
@@ -19156,7 +21447,11 @@ mod tests {
                 registry: None,
             },
             req,
-            EdgeCacheHeader::SMaxageFallback,
+            PublisherOriginOptions {
+                edge_header: EdgeCacheHeader::SMaxageFallback,
+                input_cap: None,
+                response_decoding: ResponseDecoding::Original,
+            },
         )
         .await
         .expect("should proxy publisher request");
@@ -19186,17 +21481,19 @@ mod tests {
             .expect("should configure DataDome integration");
         let registry = IntegrationRegistry::new(&settings)
             .expect("should create integration registry with DataDome");
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response_with_headers(
+        let stub = PublisherUpstream::new();
+        stub.queue_origin(
             200,
             b"<html><head></head><body>content</body></html>".to_vec(),
             vec![("content-type", "text/html; charset=utf-8")],
         );
-        let services = build_services_with_secret_http_client_and_client_ip(
-            NoopSecretStore,
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>,
-            Some("192.0.2.10".parse().expect("should parse client IP")),
-        );
+        let services = RuntimeServices {
+            client_info: ClientInfo {
+                client_ip: Some("192.0.2.10".parse().expect("should parse client IP")),
+                ..ClientInfo::default()
+            },
+            ..stub.services()
+        };
         let mut req = HttpRequest::builder()
             .method(Method::GET)
             .uri("https://publisher.example/page")
@@ -19218,30 +21515,32 @@ mod tests {
             filter_outcome,
             crate::integrations::RequestFilterRegistryOutcome::Continue(_)
         ));
-        let publisher_response = run_publisher_proxy(&settings, &services, req).await;
+        let (publisher_response, _owner) = run_publisher_proxy(&settings, &services, req).await;
         let response = buffer_publisher_response_async(
             publisher_response,
             &Method::GET,
             &settings,
             &registry,
-            &AuctionOrchestrator::new(settings.auction.clone()),
+            &crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator"),
             &services,
+            TEST_BUFFERED_INPUT_CAP,
         )
         .await
         .expect("should buffer publisher response");
-        let html = response_body_string(response);
+        let html = response_body_string(response).await;
 
         assert!(!html.contains("window.ddjskey"));
         assert!(!html.contains("/integrations/datadome/tags.js"));
         assert_eq!(
-            stub.recorded_backend_names().len(),
+            stub.client.requests().len(),
             1,
             "only the publisher origin should be called"
         );
     }
 
-    #[test]
-    fn suppressed_datadome_tag_reaches_publisher_html_pipeline() {
+    #[tokio::test]
+    async fn suppressed_datadome_tag_reaches_publisher_html_pipeline() {
         let mut settings = create_test_settings();
         settings
             .integrations
@@ -19260,13 +21559,14 @@ mod tests {
         params.suppress_datadome_client_side_tag = true;
         let mut output = Vec::new();
 
-        stream_publisher_body(
-            EdgeBody::from(b"<html><head></head><body>content</body></html>".to_vec()),
+        process_origin_body(
+            b"<html><head></head><body>content</body></html>",
             &mut output,
-            &params,
+            &mut params,
             &settings,
             &registry,
         )
+        .await
         .expect("should process suppressed HTML");
 
         let html = String::from_utf8(output).expect("should produce UTF-8 HTML");
@@ -19452,15 +21752,88 @@ mod tests {
         );
     }
 
-    fn response_body_string(response: http::Response<EdgeBody>) -> String {
-        String::from_utf8(
-            response
-                .into_body()
-                .into_bytes()
-                .unwrap_or_default()
-                .to_vec(),
-        )
-        .expect("response body should be valid UTF-8")
+    mod trace_auction_publisher_terminal_tests {
+        use super::*;
+        use crate::trace::{
+            TraceAuctionCarry, TraceAuctionSource, TraceAuctionTerminalStatus, TraceProviderRole,
+        };
+
+        fn pending() -> (DispatchedAuction, TraceAuctionCarry) {
+            let request = test_auction_request();
+            let trace = TraceAuctionCarry::capture_if_enabled(
+                true,
+                TraceAuctionSource::InitialNavigationSsat,
+                &request.slots,
+            )
+            .expect("should capture the enabled publisher auction");
+            let _observation = trace.launch_provider(TraceProviderRole::Bidder);
+            (
+                DispatchedAuction::empty_for_test(request, 10).with_trace_for_test(trace.clone()),
+                trace,
+            )
+        }
+
+        fn status(trace: &TraceAuctionCarry) -> serde_json::Value {
+            serde_json::to_value(
+                trace
+                    .transport()
+                    .expect("should terminalize before telemetry"),
+            )
+            .expect("should serialize the bounded transport")["evidence"]["terminal_status"]
+                .clone()
+        }
+
+        #[tokio::test]
+        async fn trace_auction_abandons_without_a_telemetry_observation() {
+            let (dispatched, trace) = pending();
+            emit_abandoned_auction(
+                &crate::platform::test_support::noop_services(),
+                None,
+                dispatched,
+                "example_disconnection",
+            )
+            .await;
+            assert_eq!(
+                status(&trace),
+                "abandoned",
+                "should terminalize independently of telemetry construction"
+            );
+        }
+
+        #[test]
+        fn trace_auction_publisher_guard_preserves_a_clone_after_take() {
+            let (dispatched, trace) = pending();
+            let mut guard = DispatchedAuctionGuard::new(dispatched);
+            let _taken = guard.take().expect("should begin collection");
+            drop(guard);
+            assert_eq!(
+                status(&trace),
+                "abandoned",
+                "should synchronously terminalize cancellation during collection"
+            );
+        }
+
+        #[test]
+        fn trace_auction_publisher_drop_cannot_overwrite_completed_facts() {
+            let (dispatched, trace) = pending();
+            let guard = DispatchedAuctionGuard::new(dispatched);
+            trace.finish(TraceAuctionTerminalStatus::Completed, None);
+            drop(guard);
+            assert_eq!(
+                status(&trace),
+                "completed",
+                "should preserve a completed terminal observation"
+            );
+        }
+    }
+
+    async fn response_body_string(response: http::Response<EdgeBody>) -> String {
+        let bytes = response
+            .into_body()
+            .into_bytes_bounded(usize::MAX)
+            .await
+            .expect("should read the response body");
+        String::from_utf8(bytes.to_vec()).expect("response body should be valid UTF-8")
     }
 
     #[test]
@@ -19494,49 +21867,47 @@ mod tests {
     }
 
     #[test]
-    fn supported_content_encoding_accepts_known_values() {
-        assert!(is_supported_content_encoding(""), "should accept empty");
-        assert!(
-            is_supported_content_encoding("identity"),
-            "should accept identity"
-        );
-        assert!(is_supported_content_encoding("gzip"), "should accept gzip");
-        assert!(
-            is_supported_content_encoding("deflate"),
-            "should accept deflate"
-        );
-        assert!(is_supported_content_encoding("br"), "should accept br");
-    }
-
-    #[test]
-    fn supported_content_encoding_rejects_unknown_values() {
-        assert!(!is_supported_content_encoding("zstd"), "should reject zstd");
-        assert!(
-            !is_supported_content_encoding("compress"),
-            "should reject compress"
-        );
-        assert!(
-            !is_supported_content_encoding("snappy"),
-            "should reject snappy"
-        );
+    fn supported_content_encoding_classifies_coding_names() {
+        for (encoding, expected) in [
+            ("", true),
+            ("identity", true),
+            ("gzip", true),
+            ("deflate", true),
+            ("br", true),
+            ("zstd", false),
+            ("compress", false),
+            ("snappy", false),
+        ] {
+            assert_eq!(
+                is_supported_content_encoding(encoding),
+                expected,
+                "{encoding:?}: should recognize only handled content encodings"
+            );
+        }
     }
 
     #[tokio::test]
     async fn parser_seam_loop_collects_before_writing_post_body_chunks() {
         let settings = create_test_settings();
         let services = noop_services();
-        let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
         let dispatched = DispatchedAuction::empty_for_test(test_auction_request(), 500);
         let read_count = Arc::new(AtomicUsize::new(0));
         let body_close_processed_at = Arc::new(AtomicUsize::new(0));
         let token = b"<!--ts-inline-body-close-test-->";
-        let reader = ChunkedReader::new(
-            &[
-                b"<html><body>painted<!--ts-inline-body-close-test--></body>",
-                b"<script>late()</script>",
-                b"</html>",
-            ],
-            Arc::clone(&read_count),
+        let pulled = Arc::clone(&read_count);
+        let body = EdgeBody::stream(
+            futures::stream::iter([
+                bytes::Bytes::from_static(
+                    b"<html><body>painted<!--ts-inline-body-close-test--></body>",
+                ),
+                bytes::Bytes::from_static(b"<script>late()</script>"),
+                bytes::Bytes::from_static(b"</html>"),
+            ])
+            .inspect(move |_| {
+                pulled.fetch_add(1, Ordering::SeqCst);
+            }),
         );
         let mut processor = RecordingProcessor {
             read_count: Arc::clone(&read_count),
@@ -19557,13 +21928,16 @@ mod tests {
                 settings: &settings,
                 request_origin: String::new(),
             },
+            max_input_bytes: settings.publisher.max_buffered_body_bytes,
         };
         let mut output = Vec::new();
 
         body_close_hold_loop(
-            reader,
+            body,
             &mut output,
             &mut processor,
+            Compression::None,
+            Compression::None,
             ctx,
             Some(token.to_vec()),
         )
@@ -19593,78 +21967,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn parser_seam_write_failure_abandons_auction_once() {
-        struct FailingWriter;
-
-        impl Write for FailingWriter {
-            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-                Err(io::Error::other("injected write failure"))
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let settings = create_test_settings();
-        let sink = Arc::new(RecordingTelemetrySink::default());
-        let services = noop_services_with_telemetry_sink(Arc::clone(&sink) as _);
-        let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-        let ad_bids_state = AdBidsState::default();
-        let ec_context = EcContext::new_for_test(None, ConsentContext::default());
-        let ctx = AuctionCollectCtx {
-            dispatched: DispatchedAuction::empty_for_test(test_auction_request(), 500),
-            telemetry: AuctionTelemetryCarry {
-                observation: Some(AuctionObservationContext::from_parts(
-                    AuctionSource::InitialNavigation,
-                    "proxy.example.com",
-                    "/article",
-                    1,
-                    None,
-                    &ec_context,
-                )),
-                auction_request: None,
-            },
-            deps: AuctionCollectDeps {
-                price_granularity: PriceGranularity::default(),
-                ad_bids_state: &ad_bids_state,
-                orchestrator: &orchestrator,
-                services: &services,
-                settings: &settings,
-                request_origin: String::new(),
-            },
-        };
-        let mut processor = RecordingProcessor {
-            read_count: Arc::new(AtomicUsize::new(0)),
-            body_close_processed_at: Arc::new(AtomicUsize::new(0)),
-        };
-
-        let error = body_close_hold_loop(
-            std::io::Cursor::new(b"<html><body>ready"),
-            &mut FailingWriter,
-            &mut processor,
-            ctx,
-            Some(b"<!--ts-inline-body-close-test-->".to_vec()),
-        )
-        .await
-        .expect_err("injected writer failure should surface");
-        assert!(format!("{error:?}").contains("Failed to write processed chunk"));
-
-        let batches = sink.batches.lock().expect("should lock telemetry batches");
-        let summaries: Vec<_> = batches
-            .iter()
-            .flat_map(crate::auction::telemetry::AuctionEventBatch::rows)
-            .filter(|row| row.event_kind == "summary")
-            .collect();
-        assert_eq!(summaries.len(), 1, "should emit one terminal summary");
-        assert_eq!(summaries[0].terminal_status.as_deref(), Some("abandoned"));
-        assert_eq!(
-            summaries[0].terminal_reason.as_deref(),
-            Some("stream_write_error")
-        );
-    }
-
-    #[tokio::test]
     async fn parser_seam_async_sink_failures_abandon_auction_once() {
         struct FailingWriter {
             fail_flush: bool,
@@ -19689,7 +21991,8 @@ mod tests {
                 let settings = create_test_settings();
                 let sink = Arc::new(RecordingTelemetrySink::default());
                 let services = noop_services_with_telemetry_sink(Arc::clone(&sink) as _);
-                let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+                let orchestrator = crate::auction::build_orchestrator(&settings)
+                    .expect("should build the auction orchestrator");
                 let ad_bids_state = AdBidsState::default();
                 let ec_context = EcContext::new_for_test(None, ConsentContext::default());
                 let ctx = AuctionCollectCtx {
@@ -19713,6 +22016,7 @@ mod tests {
                         settings: &settings,
                         request_origin: String::new(),
                     },
+                    max_input_bytes: settings.publisher.max_buffered_body_bytes,
                 };
                 let mut processor = RecordingProcessor {
                     read_count: Arc::new(AtomicUsize::new(0)),
@@ -19728,14 +22032,13 @@ mod tests {
                         html.as_bytes(),
                     )]));
 
-                let error = body_close_hold_loop_stream(
+                let error = body_close_hold_loop(
                     body,
                     &mut FailingWriter { fail_flush },
                     &mut processor,
                     Compression::None,
                     Compression::None,
                     ctx,
-                    settings.publisher.max_buffered_body_bytes,
                     Some(b"<!--ts-inline-body-close-test-->".to_vec()),
                 )
                 .await
@@ -19785,7 +22088,8 @@ mod tests {
         // remains pending.
         let settings = create_test_settings();
         let services = noop_services();
-        let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
         let ad_bids_state = AdBidsState::default();
         let token = b"<!--ts-inline-body-close-test-->";
         let mut state = AuctionHoldState::new(
@@ -19942,255 +22246,113 @@ mod tests {
     }
 
     #[test]
-    fn test_publisher_origin_host_extraction() {
-        let settings = create_test_settings();
-        let origin_host = settings.publisher.origin_host();
-        assert_eq!(origin_host, "origin.test-publisher.com");
-
-        let mut settings_with_port = create_test_settings();
-        settings_with_port.publisher.origin_url = "origin.test-publisher.com:8080".to_string();
-        assert_eq!(
-            settings_with_port.publisher.origin_host(),
-            "origin.test-publisher.com:8080"
-        );
-    }
-
-    #[test]
-    fn test_invalid_utf8_handling() {
-        let invalid_utf8_bytes = vec![0xFF, 0xFE, 0xFD];
-        assert!(String::from_utf8(invalid_utf8_bytes.clone()).is_err());
-    }
-
-    #[test]
-    fn test_utf8_conversion_edge_cases() {
-        let test_cases = vec![
-            (vec![0xE2, 0x98, 0x83], true),
-            (vec![0xF0, 0x9F, 0x98, 0x80], true),
-            (vec![0xFF, 0xFE], false),
-            (vec![0xC0, 0x80], false),
-            (vec![0xED, 0xA0, 0x80], false),
-        ];
-
-        for (bytes, should_be_valid) in test_cases {
-            let result = String::from_utf8(bytes.clone());
-            assert_eq!(
-                result.is_ok(),
-                should_be_valid,
-                "UTF-8 validation failed for bytes: {:?}",
-                bytes
-            );
-        }
-    }
-
-    #[test]
-    fn route_streams_2xx_html_without_post_processors() {
-        assert_eq!(
-            classify_response_route(
+    fn response_route_depends_on_status_media_encoding_and_host() {
+        for (status, content_type, encoding, host, expected) in [
+            (
                 StatusCode::OK,
                 "text/html; charset=utf-8",
                 "gzip",
-                "example.com"
+                "example.com",
+                ResponseRoute::Stream,
             ),
-            ResponseRoute::Stream,
-        );
-    }
-
-    #[test]
-    fn route_streams_mixed_case_html_content_type() {
-        assert_eq!(
-            classify_response_route(
+            (
                 StatusCode::OK,
                 "Text/HTML; Charset=utf-8",
                 "gzip",
-                "example.com"
+                "example.com",
+                ResponseRoute::Stream,
             ),
-            ResponseRoute::Stream,
-            "HTML MIME type matching must be case-insensitive",
-        );
-    }
-
-    #[test]
-    fn route_streams_html_with_post_processors() {
-        assert_eq!(
-            classify_response_route(
+            (
                 StatusCode::OK,
-                "text/html; charset=utf-8",
+                "application/json",
                 "gzip",
-                "example.com"
+                "example.com",
+                ResponseRoute::Stream,
             ),
-            ResponseRoute::Stream,
-        );
-    }
-
-    #[test]
-    fn route_streams_non_html_even_with_post_processors_registered() {
-        assert_eq!(
-            classify_response_route(StatusCode::OK, "application/json", "gzip", "example.com"),
-            ResponseRoute::Stream,
-        );
-    }
-
-    #[test]
-    fn route_buffers_unmodified_on_unsupported_encoding() {
-        assert_eq!(
-            classify_response_route(StatusCode::OK, "text/html", "zstd", "example.com"),
-            ResponseRoute::BufferedUnmodified,
-        );
-    }
-
-    #[test]
-    fn route_passes_through_non_processable_2xx() {
-        assert_eq!(
-            classify_response_route(StatusCode::OK, "image/png", "", "example.com"),
-            ResponseRoute::PassThrough,
-        );
-    }
-
-    #[test]
-    fn route_buffers_non_processable_error_responses() {
-        assert_eq!(
-            classify_response_route(StatusCode::NOT_FOUND, "image/png", "", "example.com"),
-            ResponseRoute::BufferedUnmodified,
-        );
-    }
-
-    #[test]
-    fn route_excludes_204_from_pass_through() {
-        assert_eq!(
-            classify_response_route(StatusCode::NO_CONTENT, "image/png", "", "example.com"),
-            ResponseRoute::BufferedUnmodified,
-        );
-    }
-
-    #[test]
-    fn route_excludes_205_from_pass_through() {
-        assert_eq!(
-            classify_response_route(StatusCode::RESET_CONTENT, "image/png", "", "example.com"),
-            ResponseRoute::BufferedUnmodified,
-        );
-    }
-
-    #[test]
-    fn route_excludes_204_for_processable_content_types() {
-        assert_eq!(
-            classify_response_route(
+            (
+                StatusCode::OK,
+                "text/html",
+                "zstd",
+                "example.com",
+                ResponseRoute::BufferedUnmodified,
+            ),
+            (
+                StatusCode::OK,
+                "image/png",
+                "",
+                "example.com",
+                ResponseRoute::PassThrough,
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                "image/png",
+                "",
+                "example.com",
+                ResponseRoute::BufferedUnmodified,
+            ),
+            (
+                StatusCode::NO_CONTENT,
+                "image/png",
+                "",
+                "example.com",
+                ResponseRoute::BufferedUnmodified,
+            ),
+            (
+                StatusCode::RESET_CONTENT,
+                "image/png",
+                "",
+                "example.com",
+                ResponseRoute::BufferedUnmodified,
+            ),
+            (
                 StatusCode::NO_CONTENT,
                 "text/html; charset=utf-8",
                 "gzip",
-                "example.com"
+                "example.com",
+                ResponseRoute::BufferedUnmodified,
             ),
-            ResponseRoute::BufferedUnmodified,
-            "204 + HTML must not route to Stream",
-        );
-        assert_eq!(
-            classify_response_route(
-                StatusCode::NO_CONTENT,
-                "text/html; charset=utf-8",
-                "gzip",
-                "example.com"
-            ),
-            ResponseRoute::BufferedUnmodified,
-            "204 + HTML + post-processors must not route to Stream",
-        );
-    }
-
-    #[test]
-    fn route_excludes_205_for_processable_content_types() {
-        assert_eq!(
-            classify_response_route(
+            (
                 StatusCode::RESET_CONTENT,
                 "application/json",
                 "",
-                "example.com"
+                "example.com",
+                ResponseRoute::BufferedUnmodified,
             ),
-            ResponseRoute::BufferedUnmodified,
-            "205 + JSON must not route to Stream",
-        );
-    }
-
-    #[test]
-    fn route_streams_non_2xx_processable_content() {
-        assert_eq!(
-            classify_response_route(
+            (
                 StatusCode::NOT_FOUND,
                 "text/html; charset=utf-8",
                 "gzip",
-                "example.com"
+                "example.com",
+                ResponseRoute::Stream,
             ),
-            ResponseRoute::Stream,
-        );
-        assert_eq!(
-            classify_response_route(
+            (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "application/json",
                 "gzip",
-                "example.com"
+                "example.com",
+                ResponseRoute::Stream,
             ),
-            ResponseRoute::Stream,
-        );
-    }
-
-    #[test]
-    fn route_streams_non_2xx_html_with_post_processors() {
-        assert_eq!(
-            classify_response_route(
-                StatusCode::NOT_FOUND,
-                "text/html; charset=utf-8",
+            (
+                StatusCode::OK,
+                "image/png",
+                "",
+                "",
+                ResponseRoute::PassThrough,
+            ),
+            (
+                StatusCode::OK,
+                "text/html",
                 "gzip",
-                "example.com"
+                "",
+                ResponseRoute::BufferedUnmodified,
             ),
-            ResponseRoute::Stream,
-        );
-    }
-
-    #[test]
-    fn route_passes_through_non_processable_even_with_empty_request_host() {
-        assert_eq!(
-            classify_response_route(StatusCode::OK, "image/png", "", ""),
-            ResponseRoute::PassThrough,
-        );
-    }
-
-    #[test]
-    fn route_buffers_processable_content_with_empty_request_host() {
-        assert_eq!(
-            classify_response_route(StatusCode::OK, "text/html", "gzip", ""),
-            ResponseRoute::BufferedUnmodified,
-        );
-    }
-
-    #[test]
-    fn pass_through_preserves_body_and_content_length() {
-        let image_bytes: Vec<u8> = (0..=255).cycle().take(4096).collect();
-
-        let mut response = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "image/png")
-            .header(header::CONTENT_LENGTH, image_bytes.len() as u64)
-            .body(EdgeBody::from(image_bytes.clone()))
-            .expect("should build test response");
-
-        // Simulate PassThrough: take body then reattach
-        let body = std::mem::replace(response.body_mut(), EdgeBody::empty());
-        // Body is unmodified — Content-Length stays correct
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .expect("should have content-length"),
-            "4096",
-            "Content-Length should be preserved for pass-through"
-        );
-
-        // Reattach and verify body content
-        *response.body_mut() = body;
-        let (_, final_body) = response.into_parts();
-        let output = final_body.into_bytes().unwrap_or_default();
-        assert_eq!(
-            output, image_bytes,
-            "pass-through should preserve body byte-for-byte"
-        );
+        ] {
+            assert_eq!(
+                classify_response_route(status, content_type, encoding, host),
+                expected,
+                "{status}, {content_type}, encoding {encoding:?}, host {host:?}: should select the expected response path"
+            );
+        }
     }
 
     #[test]
@@ -20223,93 +22385,33 @@ mod tests {
     }
 
     #[test]
-    fn publisher_proxy_does_not_add_accept_encoding_when_absent() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        // No Accept-Encoding header set by the client.
-
-        restrict_accept_encoding(&mut req);
-
-        assert_eq!(
-            req.headers().get(header::ACCEPT_ENCODING),
-            None,
-            "publisher proxy should not inject Accept-Encoding when the client sent none"
-        );
-    }
-
-    #[test]
     fn publisher_proxy_limits_accept_encoding_to_supported_values() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        req.headers_mut().insert(
-            header::ACCEPT_ENCODING,
-            http::HeaderValue::from_static("gzip, deflate, br, zstd"),
-        );
-
-        restrict_accept_encoding(&mut req);
-
-        assert_eq!(
-            req.headers()
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|value| value.to_str().ok()),
-            Some("gzip, deflate, br"),
-            "publisher fallback should only advertise encodings the rewrite pipeline supports"
-        );
-    }
-
-    #[test]
-    fn publisher_proxy_preserves_identity_only_accept_encoding() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        req.headers_mut().insert(
-            header::ACCEPT_ENCODING,
-            http::HeaderValue::from_static("identity"),
-        );
-
-        restrict_accept_encoding(&mut req);
-
-        assert_eq!(
-            req.headers()
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|value| value.to_str().ok()),
-            Some("identity"),
-            "publisher fallback should preserve identity-only clients"
-        );
-    }
-
-    #[test]
-    fn publisher_proxy_respects_supported_client_subset() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        req.headers_mut().insert(
-            header::ACCEPT_ENCODING,
-            http::HeaderValue::from_static("br, gzip;q=0, zstd"),
-        );
-
-        restrict_accept_encoding(&mut req);
-
-        assert_eq!(
-            req.headers()
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|value| value.to_str().ok()),
-            Some("br"),
-            "publisher fallback should only advertise the supported encodings the client accepts"
-        );
-    }
-
-    #[test]
-    fn publisher_proxy_falls_back_to_identity_for_unsupported_client_encodings() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        req.headers_mut().insert(
-            header::ACCEPT_ENCODING,
-            http::HeaderValue::from_static("zstd"),
-        );
-
-        restrict_accept_encoding(&mut req);
-
-        assert_eq!(
-            req.headers()
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|value| value.to_str().ok()),
-            Some("identity"),
-            "publisher fallback should request identity when the client only accepts unsupported encodings"
-        );
+        for (label, inbound, expected) in [
+            ("not sent", None, None),
+            (
+                "unsupported member",
+                Some("gzip, deflate, br, zstd"),
+                Some("gzip, deflate, br"),
+            ),
+            ("identity only", Some("identity"), Some("identity")),
+            ("client subset", Some("br, gzip;q=0, zstd"), Some("br")),
+            ("no supported codecs", Some("zstd"), Some("identity")),
+        ] {
+            let mut request = build_request(Method::GET, "https://test.example.com/page");
+            if let Some(inbound) = inbound {
+                request.headers_mut().insert(
+                    header::ACCEPT_ENCODING,
+                    http::HeaderValue::from_static(inbound),
+                );
+            }
+            restrict_accept_encoding(&mut request);
+            let expected = expected.map(http::HeaderValue::from_static);
+            assert_eq!(
+                request.headers().get(header::ACCEPT_ENCODING),
+                expected.as_ref(),
+                "{label}: should preserve the supported client encodings or explicit absence"
+            );
+        }
     }
 
     #[test]
@@ -20681,19 +22783,24 @@ mod tests {
                 settings.publisher.origin_url = "https://origin.example.com".to_owned();
                 let registry = IntegrationRegistry::new(&settings)
                     .expect("should create integration registry");
-                let stub = Arc::new(StubHttpClient::new());
-                stub.push_response_with_headers(
+                let stub = PublisherUpstream::for_origin("origin.example.com");
+                stub.queue_origin(
                     200,
                     b"<html><head></head><body><a href=\"https://origin.example.com/article\">Article</a></body></html>".to_vec(),
                     vec![("content-type", "text/html; charset=utf-8")],
                 );
-                let services = build_services_with_http_client(
-                    Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-                );
+                // Unauthenticated forwarded fields no longer set the scheme, so
+                // HTTPS comes from the platform TLS facts.
+                let services = RuntimeServices {
+                    client_info: ClientInfo {
+                        tls_protocol: Some("TLSv1.3".to_owned()),
+                        ..ClientInfo::default()
+                    },
+                    ..stub.services()
+                };
                 let mut req = HttpRequest::builder()
                     .version(version)
                     .uri(uri)
-                    .header("x-forwarded-proto", "https")
                     .header("sec-fetch-dest", "document")
                     .body(EdgeBody::empty())
                     .expect("should build authority-only publisher request");
@@ -20715,18 +22822,21 @@ mod tests {
                     "should have no nonempty Host header"
                 );
 
-                let publisher_response = run_publisher_proxy(&settings, &services, req).await;
+                let (publisher_response, _owner) =
+                    run_publisher_proxy(&settings, &services, req).await;
                 let response = buffer_publisher_response_async(
                     publisher_response,
                     &Method::GET,
                     &settings,
                     &registry,
-                    &AuctionOrchestrator::new(settings.auction.clone()),
+                    &crate::auction::build_orchestrator(&settings)
+                        .expect("should build the auction orchestrator"),
                     &services,
+                    TEST_BUFFERED_INPUT_CAP,
                 )
                 .await
                 .expect("should buffer processed publisher response");
-                let html = response_body_string(response);
+                let html = response_body_string(response).await;
                 let case = format!("{version:?} {uri} (empty Host: {empty_host})");
 
                 assert!(
@@ -20745,117 +22855,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn publisher_request_sends_configured_host_header_override() {
-        let mut settings = create_test_settings();
-        settings.publisher.origin_host_header_override = Some("www.example.com".to_string());
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response(200, b"origin response".to_vec());
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
-        let req = HttpRequest::builder()
-            .method(Method::GET)
-            .uri("https://publisher.example/page")
-            .header(header::HOST, "publisher.example")
-            .body(EdgeBody::empty())
-            .expect("should build request");
-
-        let _ = run_publisher_proxy(&settings, &services, req).await;
-
-        let recorded_headers = stub.recorded_request_headers();
-        let outbound_headers = recorded_headers
-            .first()
-            .expect("should record one outbound request");
-        let outbound_host = outbound_headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("host"))
-            .map(|(_, value)| value.as_str());
-
-        assert_eq!(
-            outbound_host,
-            Some("www.example.com"),
-            "should send configured host override to outbound request"
-        );
-    }
-
-    #[test]
-    fn stream_publisher_body_preserves_gzip_round_trip() {
-        use flate2::write::GzEncoder;
-        use std::io::Write;
-
-        let settings = create_test_settings();
-        let registry = IntegrationRegistry::with_plan(
-            &settings,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings)
-                    .expect("should compile auction plan"),
-            ),
-        )
-        .expect("should create integration registry");
-
-        // Compress CSS containing an origin URL that should be rewritten.
-        // CSS uses the text URL replacer (not lol_html), so inline URLs are rewritten.
-        let html = b"body { background: url('https://origin.example.com/page'); }";
-        let mut compressed = Vec::new();
-        {
-            let mut encoder = GzEncoder::new(&mut compressed, flate2::Compression::default());
-            encoder.write_all(html).expect("should compress");
-            encoder.finish().expect("should finish compression");
-        }
-
-        let body = EdgeBody::from(compressed);
-        let params = OwnedProcessResponseParams {
-            response_status: StatusCode::OK,
-            range_associated: false,
-            csp_nonce_observed: None,
-            template_cache_key: None,
-            seam_ad_slots: None,
-            policy_headers: Vec::new(),
-            content_encoding: "gzip".to_string(),
-            origin_host: "origin.example.com".to_string(),
-            origin_url: "https://origin.example.com".to_string(),
-            request_host: "proxy.example.com".to_string(),
-            request_scheme: "https".to_string(),
-            content_type: "text/css".to_string(),
-            ad_slots_script: None,
-            ad_bids_state: AdBidsState::default(),
-            auction_observation: None,
-            auction_request: None,
-            dispatched_auction: None,
-            price_granularity: crate::price_bucket::PriceGranularity::default(),
-            gpt_diagnostics: None,
-            suppress_datadome_client_side_tag: false,
-        };
-
-        let mut output = Vec::new();
-        stream_publisher_body(body, &mut output, &params, &settings, &registry)
-            .expect("should process gzip CSS");
-
-        // Decompress output
-        use flate2::read::GzDecoder;
-        use std::io::Read;
-        let mut decoder = GzDecoder::new(&output[..]);
-        let mut decompressed = String::new();
-        decoder
-            .read_to_string(&mut decompressed)
-            .expect("should decompress output");
-
-        assert!(
-            decompressed.contains("proxy.example.com"),
-            "should rewrite origin to proxy. Got: {decompressed}"
-        );
-        assert!(
-            !decompressed.contains("origin.example.com"),
-            "should not contain original host. Got: {decompressed}"
-        );
-    }
-
-    /// Empty origin body on the streaming route must produce no output
-    /// without erroring. Exercises the `Ok(0)` branch of `process_chunks`
+    /// Empty origin stream on the streaming route must produce no output
+    /// without erroring. Exercises the source's end of stream before any chunk
     /// plus the processor's `is_last=true, chunk=[]` terminal call.
-    #[test]
-    fn stream_publisher_body_handles_empty_body() {
+    #[tokio::test]
+    async fn stream_publisher_body_async_handles_empty_body() {
         let settings = create_test_settings();
         let registry = IntegrationRegistry::with_plan(
             &settings,
@@ -20866,9 +22870,10 @@ mod tests {
         )
         .expect("should create integration registry");
 
-        let params = OwnedProcessResponseParams {
+        let mut params = OwnedProcessResponseParams {
             response_status: StatusCode::OK,
             range_associated: false,
+            input_cap: None,
             csp_nonce_observed: None,
             template_cache_key: None,
             seam_ad_slots: None,
@@ -20886,17 +22891,24 @@ mod tests {
             dispatched_auction: None,
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
 
         let mut output = Vec::new();
-        stream_publisher_body(
-            EdgeBody::empty(),
+        stream_publisher_body_async(
+            EdgeBody::stream(futures::stream::empty::<bytes::Bytes>()),
             &mut output,
-            &params,
+            &mut params,
             &settings,
             &registry,
+            &orchestrator,
+            &noop_services(),
         )
+        .await
         .expect("should succeed on empty body");
 
         assert!(
@@ -20906,7 +22918,75 @@ mod tests {
     }
 
     #[test]
-    fn stream_publisher_body_rejects_stream_body_in_sync_path() {
+    fn body_chunk_source_rejects_a_buffered_body() {
+        let Err(error) = BodyChunkSource::new(EdgeBody::from("<html><body>buffered</body></html>"))
+        else {
+            panic!("should reject a buffered origin body");
+        };
+
+        assert!(
+            format!("{error:?}").contains("publisher origin body is not a stream"),
+            "should say the origin body is not a stream: {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn body_chunk_source_preserves_stream_chunks() {
+        let body = EdgeBody::stream(futures::stream::iter(vec![
+            bytes::Bytes::from_static(b"first"),
+            bytes::Bytes::from_static(b"second"),
+        ]));
+        let mut source = BodyChunkSource::new(body)
+            .expect("should take the origin stream")
+            .with_max_bytes(16);
+
+        assert_eq!(
+            source.next_chunk().await.expect("should read").as_deref(),
+            Some(&b"first"[..]),
+            "stream chunks should pass through without re-chunking"
+        );
+        assert_eq!(
+            source.next_chunk().await.expect("should read").as_deref(),
+            Some(&b"second"[..]),
+            "stream chunks should preserve upstream boundaries"
+        );
+        assert!(
+            source.next_chunk().await.expect("should read").is_none(),
+            "should end after stream is exhausted"
+        );
+    }
+
+    #[tokio::test]
+    async fn body_chunk_source_enforces_cumulative_raw_cap() {
+        let body = EdgeBody::stream(futures::stream::iter(vec![
+            bytes::Bytes::from_static(b"1234"),
+            bytes::Bytes::from_static(b"5678"),
+        ]));
+        let mut source = BodyChunkSource::new(body)
+            .expect("should take the origin stream")
+            .with_max_bytes(6);
+
+        assert!(
+            source
+                .next_chunk()
+                .await
+                .expect("first chunk should pass")
+                .is_some(),
+            "first chunk should stay under cap"
+        );
+        let err = source
+            .next_chunk()
+            .await
+            .expect_err("second chunk should exceed cap");
+
+        assert!(
+            format!("{err:?}").contains("publisher origin body exceeded"),
+            "should report cumulative cap: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_publisher_body_rewrites_chunked_css_across_encodings() {
         let settings = create_test_settings();
         let registry = IntegrationRegistry::with_plan(
             &settings,
@@ -20916,162 +22996,28 @@ mod tests {
             ),
         )
         .expect("should create integration registry");
-        let params = OwnedProcessResponseParams {
-            response_status: StatusCode::OK,
-            range_associated: false,
-            csp_nonce_observed: None,
-            template_cache_key: None,
-            seam_ad_slots: None,
-            policy_headers: Vec::new(),
-            content_encoding: String::new(),
-            origin_host: "origin.example.com".to_string(),
-            origin_url: "https://origin.example.com".to_string(),
-            request_host: "proxy.example.com".to_string(),
-            request_scheme: "https".to_string(),
-            content_type: "text/html; charset=utf-8".to_string(),
-            ad_slots_script: None,
-            ad_bids_state: AdBidsState::default(),
-            auction_observation: None,
-            auction_request: None,
-            dispatched_auction: None,
-            price_granularity: crate::price_bucket::PriceGranularity::default(),
-            gpt_diagnostics: None,
-            suppress_datadome_client_side_tag: false,
-        };
-        let body = EdgeBody::from_stream(futures::stream::iter(vec![Ok::<_, io::Error>(
-            bytes::Bytes::from_static(b"<html><body>live</body></html>"),
-        )]));
-        let mut output = Vec::new();
-
-        let err = stream_publisher_body(body, &mut output, &params, &settings, &registry)
-            .expect_err("should reject stream body in sync path");
-
-        assert!(
-            format!("{err:?}").contains("streaming body"),
-            "should explain that Body::Stream is not supported by the sync path: {err:?}"
-        );
-    }
-
-    #[test]
-    fn body_chunk_source_yields_once_body_in_chunks() {
-        futures::executor::block_on(async {
-            let body = EdgeBody::from_bytes(bytes::Bytes::from_static(b"abcdef"));
-            let mut source = BodyChunkSource::new(body, 3).with_max_bytes(16);
-
-            assert_eq!(
-                source.next_chunk().await.expect("should read").as_deref(),
-                Some(&b"abc"[..]),
-                "should yield the first chunk"
-            );
-            assert_eq!(
-                source.next_chunk().await.expect("should read").as_deref(),
-                Some(&b"def"[..]),
-                "should yield the second chunk"
-            );
-            assert!(
-                source.next_chunk().await.expect("should read").is_none(),
-                "should end after buffered bytes are exhausted"
-            );
-        });
-    }
-
-    #[test]
-    fn body_chunk_source_preserves_stream_chunks() {
-        futures::executor::block_on(async {
-            let body = EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::from_static(b"first"),
-                bytes::Bytes::from_static(b"second"),
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
+        let services = noop_services();
+        let css = b"body{background:url('https://origin.example.com/asset.png')}";
+        for (encoding, encoded, decode, split) in [
+            (
+                "",
+                css.to_vec(),
+                <[u8]>::to_vec as fn(&[u8]) -> Vec<u8>,
+                Some(b"body{background:url('https://origin.example.com/".len()),
+            ),
+            ("gzip", gzip_encode(css), gzip_decode, None),
+            ("deflate", deflate_encode(css), deflate_decode, None),
+            ("br", brotli_encode(css), brotli_decode, None),
+        ] {
+            let split = split.unwrap_or(encoded.len() / 2);
+            let body = EdgeBody::stream(futures::stream::iter([
+                bytes::Bytes::copy_from_slice(&encoded[..split]),
+                bytes::Bytes::copy_from_slice(&encoded[split..]),
             ]));
-            let mut source = BodyChunkSource::new(body, 3).with_max_bytes(16);
-
-            assert_eq!(
-                source.next_chunk().await.expect("should read").as_deref(),
-                Some(&b"first"[..]),
-                "stream chunks should pass through without re-chunking"
-            );
-            assert_eq!(
-                source.next_chunk().await.expect("should read").as_deref(),
-                Some(&b"second"[..]),
-                "stream chunks should preserve upstream boundaries"
-            );
-            assert!(
-                source.next_chunk().await.expect("should read").is_none(),
-                "should end after stream is exhausted"
-            );
-        });
-    }
-
-    #[test]
-    fn body_chunk_source_enforces_cumulative_raw_cap() {
-        futures::executor::block_on(async {
-            let body = EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::from_static(b"1234"),
-                bytes::Bytes::from_static(b"5678"),
-            ]));
-            let mut source = BodyChunkSource::new(body, STREAM_CHUNK_SIZE).with_max_bytes(6);
-
-            assert!(
-                source
-                    .next_chunk()
-                    .await
-                    .expect("first chunk should pass")
-                    .is_some(),
-                "first chunk should stay under cap"
-            );
-            let err = source
-                .next_chunk()
-                .await
-                .expect_err("second chunk should exceed cap");
-
-            assert!(
-                format!("{err:?}").contains("publisher origin body exceeded"),
-                "should report cumulative cap: {err:?}"
-            );
-        });
-    }
-
-    #[test]
-    fn stream_publisher_body_async_processes_stream_without_auction() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            let services = noop_services();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: String::new(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/css".to_string(),
-                ad_slots_script: None,
-                ad_bids_state: AdBidsState::default(),
-                auction_observation: None,
-                auction_request: None,
-                dispatched_auction: None,
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                suppress_datadome_client_side_tag: false,
-            };
-            let body = EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::from_static(b"body{background:url('https://origin.example.com/"),
-                bytes::Bytes::from_static(b"asset.png')}"),
-            ]));
+            let mut params = non_html_stream_params(encoding);
             let mut output = Vec::new();
-
             stream_publisher_body_async(
                 body,
                 &mut output,
@@ -21082,68 +23028,48 @@ mod tests {
                 &services,
             )
             .await
-            .expect("stream body should process on async path");
-
-            let css = String::from_utf8(output).expect("should be valid UTF-8");
+            .expect("should process chunked CSS");
+            let rewritten = String::from_utf8(decode(&output)).expect("should decode UTF-8 CSS");
             assert!(
-                css.contains("proxy.example.com"),
-                "should rewrite origin host while streaming. Got: {css}"
+                rewritten.contains("proxy.example.com"),
+                "{encoding:?}: should rewrite the origin host: {rewritten}"
             );
             assert!(
-                !css.contains("origin.example.com"),
-                "should not leave origin host after rewrite. Got: {css}"
+                !rewritten.contains("origin.example.com"),
+                "{encoding:?}: should remove the original host: {rewritten}"
             );
-        });
+        }
     }
 
-    #[test]
-    fn stream_publisher_body_async_processes_gzip_stream_without_auction() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            let services = noop_services();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: "gzip".to_string(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/css".to_string(),
-                ad_slots_script: None,
-                ad_bids_state: AdBidsState::default(),
-                auction_observation: None,
-                auction_request: None,
-                dispatched_auction: None,
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                suppress_datadome_client_side_tag: false,
-            };
-            let compressed =
-                gzip_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-            let split_at = compressed.len() / 2;
-            let body = EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::copy_from_slice(&compressed[..split_at]),
-                bytes::Bytes::copy_from_slice(&compressed[split_at..]),
-            ]));
-            let mut output = Vec::new();
-
-            stream_publisher_body_async(
+    #[tokio::test]
+    async fn stream_publisher_body_rejects_truncated_encoded_css() {
+        let settings = create_test_settings();
+        let registry = IntegrationRegistry::with_plan(
+            &settings,
+            Arc::new(
+                crate::auction::compile_auction_plan(&settings)
+                    .expect("should compile auction plan"),
+            ),
+        )
+        .expect("should create integration registry");
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
+        let services = noop_services();
+        let css = b"body{background:url('https://origin.example.com/asset.png')}";
+        for (encoding, codec, encoded, removed) in [
+            ("br", "brotli", brotli_encode(css), Some(3)),
+            ("gzip", "gzip", gzip_encode(css), Some(3)),
+            ("deflate", "deflate", deflate_encode(css), None),
+        ] {
+            // For deflate, cut into the data itself rather than only the checksum.
+            let end = removed.map_or(encoded.len() / 2, |n| encoded.len() - n);
+            let body = EdgeBody::stream(futures::stream::iter([bytes::Bytes::copy_from_slice(
+                &encoded[..end],
+            )]));
+            let mut params = non_html_stream_params(encoding);
+            let error = stream_publisher_body_async(
                 body,
-                &mut output,
+                &mut Vec::new(),
                 &mut params,
                 &settings,
                 &registry,
@@ -21151,226 +23077,19 @@ mod tests {
                 &services,
             )
             .await
-            .expect("gzip stream body should process on async path");
-
-            let css = String::from_utf8(gzip_decode(&output)).expect("should be valid UTF-8");
+            .expect_err("should fail rather than drop truncated bytes silently");
             assert!(
-                css.contains("proxy.example.com"),
-                "should rewrite origin host while streaming gzip. Got: {css}"
+                format!("{error:?}").contains(codec),
+                "{codec}: should surface the decompression error: {error:?}"
             );
-            assert!(
-                !css.contains("origin.example.com"),
-                "should not leave origin host after gzip rewrite. Got: {css}"
-            );
-        });
-    }
-
-    #[test]
-    fn stream_publisher_body_async_processes_deflate_stream_without_auction() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            let services = noop_services();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: "deflate".to_string(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/css".to_string(),
-                ad_slots_script: None,
-                ad_bids_state: AdBidsState::default(),
-                auction_observation: None,
-                auction_request: None,
-                dispatched_auction: None,
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                suppress_datadome_client_side_tag: false,
-            };
-            let compressed =
-                deflate_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-            let split_at = compressed.len() / 2;
-            let body = EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::copy_from_slice(&compressed[..split_at]),
-                bytes::Bytes::copy_from_slice(&compressed[split_at..]),
-            ]));
-            let mut output = Vec::new();
-
-            stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect("deflate stream body should process on async path");
-
-            let css = String::from_utf8(deflate_decode(&output)).expect("should be valid UTF-8");
-            assert!(
-                css.contains("proxy.example.com"),
-                "should rewrite origin host while streaming deflate. Got: {css}"
-            );
-            assert!(
-                !css.contains("origin.example.com"),
-                "should not leave origin host after deflate rewrite. Got: {css}"
-            );
-        });
-    }
-
-    #[test]
-    fn stream_publisher_body_async_processes_brotli_stream_without_auction() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            let services = noop_services();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: "br".to_string(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/css".to_string(),
-                ad_slots_script: None,
-                ad_bids_state: AdBidsState::default(),
-                auction_observation: None,
-                auction_request: None,
-                dispatched_auction: None,
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                suppress_datadome_client_side_tag: false,
-            };
-            let compressed =
-                brotli_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-            let split_at = compressed.len() / 2;
-            let body = EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::copy_from_slice(&compressed[..split_at]),
-                bytes::Bytes::copy_from_slice(&compressed[split_at..]),
-            ]));
-            let mut output = Vec::new();
-
-            stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect("brotli stream body should process on async path");
-
-            let css = String::from_utf8(brotli_decode(&output)).expect("should be valid UTF-8");
-            assert!(
-                css.contains("proxy.example.com"),
-                "should rewrite origin host while streaming brotli. Got: {css}"
-            );
-            assert!(
-                !css.contains("origin.example.com"),
-                "should not leave origin host after brotli rewrite. Got: {css}"
-            );
-        });
-    }
-
-    #[test]
-    fn stream_publisher_body_async_rejects_truncated_brotli_stream() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            let services = noop_services();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: "br".to_string(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/css".to_string(),
-                ad_slots_script: None,
-                ad_bids_state: AdBidsState::default(),
-                auction_observation: None,
-                auction_request: None,
-                dispatched_auction: None,
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                suppress_datadome_client_side_tag: false,
-            };
-            let compressed =
-                brotli_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-            let truncated = &compressed[..compressed.len() - 3];
-            let body =
-                EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::copy_from_slice(
-                    truncated,
-                )]));
-            let mut output = Vec::new();
-
-            let err = stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect_err("truncated brotli stream must fail instead of truncating silently");
-
-            assert!(
-                format!("{err:?}").contains("brotli"),
-                "should surface the brotli finalization failure: {err:?}"
-            );
-        });
+        }
     }
 
     fn non_html_stream_params(content_encoding: &str) -> OwnedProcessResponseParams {
         OwnedProcessResponseParams {
             response_status: StatusCode::OK,
             range_associated: false,
+            input_cap: None,
             csp_nonce_observed: None,
             template_cache_key: None,
             seam_ad_slots: None,
@@ -21388,142 +23107,55 @@ mod tests {
             dispatched_auction: None,
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
 
-    #[test]
-    fn stream_publisher_body_async_rejects_truncated_gzip_stream() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            let services = noop_services();
-            let mut params = non_html_stream_params("gzip");
-            let compressed =
-                gzip_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-            let truncated = &compressed[..compressed.len() - 3];
-            let body =
-                EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::copy_from_slice(
-                    truncated,
-                )]));
-            let mut output = Vec::new();
+    #[tokio::test]
+    async fn stream_publisher_body_async_enforces_decoded_byte_cap() {
+        let mut settings = create_test_settings();
+        // Raw compressed input stays tiny (well under the cap); only the
+        // decoded expansion exceeds it — the decompression-bomb case the
+        // raw-byte cap alone cannot catch.
+        settings.publisher.max_buffered_body_bytes = 1024;
+        let registry = IntegrationRegistry::with_plan(
+            &settings,
+            Arc::new(
+                crate::auction::compile_auction_plan(&settings)
+                    .expect("should compile auction plan"),
+            ),
+        )
+        .expect("should create integration registry");
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
+        let services = noop_services();
+        let mut params = non_html_stream_params("gzip");
+        let compressed = gzip_encode(&vec![b'a'; 64 * 1024]);
+        assert!(
+            compressed.len() < 1024,
+            "test precondition: compressed input must stay under the raw cap"
+        );
+        let body = EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from(compressed)]));
+        let mut output = Vec::new();
 
-            let err = stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect_err("truncated gzip stream must fail instead of truncating silently");
+        let err = stream_publisher_body_async(
+            body,
+            &mut output,
+            &mut params,
+            &settings,
+            &registry,
+            &orchestrator,
+            &services,
+        )
+        .await
+        .expect_err("decoded expansion past the cap must fail");
 
-            assert!(
-                format!("{err:?}").contains("gzip"),
-                "should surface the gzip finalization failure: {err:?}"
-            );
-        });
-    }
-
-    #[test]
-    fn stream_publisher_body_async_rejects_truncated_deflate_stream() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            let services = noop_services();
-            let mut params = non_html_stream_params("deflate");
-            let compressed =
-                deflate_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-            // Cut into the deflate data itself, not just the adler32 trailer.
-            let truncated = &compressed[..compressed.len() / 2];
-            let body =
-                EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::copy_from_slice(
-                    truncated,
-                )]));
-            let mut output = Vec::new();
-
-            let err = stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect_err("truncated deflate stream must fail instead of truncating silently");
-
-            assert!(
-                format!("{err:?}").contains("deflate"),
-                "should surface the deflate finalization failure: {err:?}"
-            );
-        });
-    }
-
-    #[test]
-    fn stream_publisher_body_async_enforces_decoded_byte_cap() {
-        futures::executor::block_on(async {
-            let mut settings = create_test_settings();
-            // Raw compressed input stays tiny (well under the cap); only the
-            // decoded expansion exceeds it — the decompression-bomb case the
-            // raw-byte cap alone cannot catch.
-            settings.publisher.max_buffered_body_bytes = 1024;
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            let services = noop_services();
-            let mut params = non_html_stream_params("gzip");
-            let compressed = gzip_encode(&vec![b'a'; 64 * 1024]);
-            assert!(
-                compressed.len() < 1024,
-                "test precondition: compressed input must stay under the raw cap"
-            );
-            let body =
-                EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from(compressed)]));
-            let mut output = Vec::new();
-
-            let err = stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect_err("decoded expansion past the cap must fail");
-
-            assert!(
-                format!("{err:?}").contains("decoded size exceeded"),
-                "should report the cumulative decoded cap: {err:?}"
-            );
-        });
+        assert!(
+            format!("{err:?}").contains("decoded size exceeded"),
+            "should report the cumulative decoded cap: {err:?}"
+        );
     }
 
     #[test]
@@ -21545,8 +23177,8 @@ mod tests {
                     b"chunk",
                 ))))
             });
-            let body = EdgeBody::from_stream(stream);
-            let mut source = BodyChunkSource::new(body, STREAM_CHUNK_SIZE);
+            let body = EdgeBody::from_external_stream(stream);
+            let mut source = BodyChunkSource::new(body).expect("should take the origin stream");
 
             {
                 // Poll the pull future once (Pending), then drop it —
@@ -21572,232 +23204,242 @@ mod tests {
         });
     }
 
-    #[test]
-    fn stream_publisher_body_async_processes_stream_with_auction_hold() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            let services = noop_services();
-            let state = AdBidsState::default();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: String::new(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/html; charset=utf-8".to_string(),
-                ad_slots_script: Some(
-                    r#"<script>(window.tsjs=window.tsjs||{}).adSlots=JSON.parse("[]");</script>"#
-                        .to_string(),
-                ),
-                ad_bids_state: state,
-                auction_observation: None,
-                auction_request: Some(test_auction_request()),
-                dispatched_auction: Some(DispatchedAuction::empty_for_test(
-                    test_auction_request(),
-                    10,
-                )),
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                suppress_datadome_client_side_tag: false,
-            };
-            let body = EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::from_static(b"<html><head></head><body>hello"),
-                bytes::Bytes::from_static(b"</body></html>"),
-            ]));
-            let mut output = Vec::new();
+    #[tokio::test]
+    async fn stream_publisher_body_async_processes_stream_with_auction_hold() {
+        let settings = create_test_settings();
+        let registry = IntegrationRegistry::with_plan(
+            &settings,
+            Arc::new(
+                crate::auction::compile_auction_plan(&settings)
+                    .expect("should compile auction plan"),
+            ),
+        )
+        .expect("should create integration registry");
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
+        let services = noop_services();
+        let state = AdBidsState::default();
+        let mut params = OwnedProcessResponseParams {
+            response_status: StatusCode::OK,
+            range_associated: false,
+            input_cap: None,
+            csp_nonce_observed: None,
+            template_cache_key: None,
+            seam_ad_slots: None,
+            policy_headers: Vec::new(),
+            content_encoding: String::new(),
+            origin_host: "origin.example.com".to_string(),
+            origin_url: "https://origin.example.com".to_string(),
+            request_host: "proxy.example.com".to_string(),
+            request_scheme: "https".to_string(),
+            content_type: "text/html; charset=utf-8".to_string(),
+            ad_slots_script: Some(
+                r#"<script>(window.tsjs=window.tsjs||{}).adSlots=JSON.parse("[]");</script>"#
+                    .to_string(),
+            ),
+            ad_bids_state: state,
+            auction_observation: None,
+            auction_request: Some(test_auction_request()),
+            dispatched_auction: Some(DispatchedAuction::empty_for_test(
+                test_auction_request(),
+                10,
+            )),
+            price_granularity: crate::price_bucket::PriceGranularity::default(),
+            gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
+            suppress_datadome_client_side_tag: false,
+        };
+        let body = EdgeBody::stream(futures::stream::iter(vec![
+            bytes::Bytes::from_static(b"<html><head></head><body>hello"),
+            bytes::Bytes::from_static(b"</body></html>"),
+        ]));
+        let mut output = Vec::new();
 
-            stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect("stream body with auction should process on async path");
+        stream_publisher_body_async(
+            body,
+            &mut output,
+            &mut params,
+            &settings,
+            &registry,
+            &orchestrator,
+            &services,
+        )
+        .await
+        .expect("stream body with auction should process on async path");
 
-            let html = String::from_utf8(output).expect("should be valid UTF-8");
-            assert!(
-                html.contains("hello"),
-                "should preserve streamed HTML content. Got: {html}"
-            );
-            assert!(
-                html.contains(".adSlots=JSON.parse"),
-                "should still inject ad slots. Got: {html}"
-            );
-            assert!(
-                html.contains("var b=JSON.parse("),
-                "should collect auction and inject bids before body close. Got: {html}"
-            );
-        });
+        let html = String::from_utf8(output).expect("should be valid UTF-8");
+        assert!(
+            html.contains("hello"),
+            "should preserve streamed HTML content. Got: {html}"
+        );
+        assert!(
+            html.contains(".adSlots=JSON.parse"),
+            "should still inject ad slots. Got: {html}"
+        );
+        assert!(
+            html.contains("var b=JSON.parse("),
+            "should collect auction and inject bids before body close. Got: {html}"
+        );
     }
 
-    #[test]
-    fn stream_publisher_body_async_auction_hold_decodes_multi_member_gzip_buffered() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            let services = noop_services();
-            let state = AdBidsState::default();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: "gzip".to_string(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/html; charset=utf-8".to_string(),
-                ad_slots_script: Some(
-                    r#"<script>(window.tsjs=window.tsjs||{}).adSlots=JSON.parse("[]");</script>"#
-                        .to_string(),
-                ),
-                ad_bids_state: state,
-                auction_observation: None,
-                auction_request: Some(test_auction_request()),
-                dispatched_auction: Some(DispatchedAuction::empty_for_test(
-                    test_auction_request(),
-                    10,
-                )),
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                suppress_datadome_client_side_tag: false,
-            };
-            // The `</body>` that triggers bid injection lives in the SECOND gzip
-            // member. `flate2::read::GzDecoder` decodes only the first member, so
-            // this buffered `Body::Once` body (the non-stream auction arm) proves
-            // the multi-member decoder now reads every member.
-            let mut compressed = gzip_encode(b"<html><head></head><body>hello");
-            compressed.extend(gzip_encode(b"</body></html>"));
-            let body = EdgeBody::from(compressed);
-            let mut output = Vec::new();
+    #[tokio::test]
+    async fn stream_publisher_body_async_auction_hold_decodes_multi_member_gzip_stream() {
+        let settings = create_test_settings();
+        let registry = IntegrationRegistry::with_plan(
+            &settings,
+            Arc::new(
+                crate::auction::compile_auction_plan(&settings)
+                    .expect("should compile auction plan"),
+            ),
+        )
+        .expect("should create integration registry");
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
+        let services = noop_services();
+        let state = AdBidsState::default();
+        let mut params = OwnedProcessResponseParams {
+            response_status: StatusCode::OK,
+            range_associated: false,
+            input_cap: None,
+            csp_nonce_observed: None,
+            template_cache_key: None,
+            seam_ad_slots: None,
+            policy_headers: Vec::new(),
+            content_encoding: "gzip".to_string(),
+            origin_host: "origin.example.com".to_string(),
+            origin_url: "https://origin.example.com".to_string(),
+            request_host: "proxy.example.com".to_string(),
+            request_scheme: "https".to_string(),
+            content_type: "text/html; charset=utf-8".to_string(),
+            ad_slots_script: Some(
+                r#"<script>(window.tsjs=window.tsjs||{}).adSlots=JSON.parse("[]");</script>"#
+                    .to_string(),
+            ),
+            ad_bids_state: state,
+            auction_observation: None,
+            auction_request: Some(test_auction_request()),
+            dispatched_auction: Some(DispatchedAuction::empty_for_test(
+                test_auction_request(),
+                10,
+            )),
+            price_granularity: crate::price_bucket::PriceGranularity::default(),
+            gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
+            suppress_datadome_client_side_tag: false,
+        };
+        // The `</body>` that triggers bid injection lives in the SECOND gzip
+        // member. `flate2::read::GzDecoder` decodes only the first member, so
+        // this origin stream, cut into chunks that straddle the member
+        // boundary, proves the auction hold decodes every member.
+        let mut compressed = gzip_encode(b"<html><head></head><body>hello");
+        compressed.extend(gzip_encode(b"</body></html>"));
+        let chunks: Vec<_> = compressed
+            .chunks(7)
+            .map(bytes::Bytes::copy_from_slice)
+            .collect();
+        let body = EdgeBody::stream(futures::stream::iter(chunks));
+        let mut output = Vec::new();
 
-            stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect("buffered multi-member gzip auction body should process");
+        stream_publisher_body_async(
+            body,
+            &mut output,
+            &mut params,
+            &settings,
+            &registry,
+            &orchestrator,
+            &services,
+        )
+        .await
+        .expect("multi-member gzip auction stream should process");
 
-            let html = String::from_utf8(gzip_decode(&output)).expect("should be valid UTF-8");
-            assert!(
-                html.contains("hello"),
-                "should decode the first gzip member. Got: {html}"
-            );
-            assert!(
-                html.contains("</body></html>"),
-                "should decode the second gzip member that a single-member decoder drops. Got: {html}"
-            );
-            assert!(
-                html.contains("var b=JSON.parse("),
-                "should inject bids before the </body> carried in the second member. Got: {html}"
-            );
-        });
+        let html = String::from_utf8(gzip_decode(&output)).expect("should be valid UTF-8");
+        assert!(
+            html.contains("hello"),
+            "should decode the first gzip member. Got: {html}"
+        );
+        assert!(
+            html.contains("</body></html>"),
+            "should decode the second gzip member that a single-member decoder drops. Got: {html}"
+        );
+        assert!(
+            html.contains("var b=JSON.parse("),
+            "should inject bids before the </body> carried in the second member. Got: {html}"
+        );
     }
 
-    #[test]
-    fn stream_publisher_body_async_processes_non_html_stream_after_auction_collect() {
-        futures::executor::block_on(async {
-            let settings = create_test_settings();
-            let registry = IntegrationRegistry::with_plan(
-                &settings,
-                Arc::new(
-                    crate::auction::compile_auction_plan(&settings)
-                        .expect("should compile auction plan"),
-                ),
-            )
-            .expect("should create integration registry");
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            let services = noop_services();
-            let mut params = OwnedProcessResponseParams {
-                response_status: StatusCode::OK,
-                range_associated: false,
-                csp_nonce_observed: None,
-                template_cache_key: None,
-                seam_ad_slots: None,
-                policy_headers: Vec::new(),
-                content_encoding: String::new(),
-                origin_host: "origin.example.com".to_string(),
-                origin_url: "https://origin.example.com".to_string(),
-                request_host: "proxy.example.com".to_string(),
-                request_scheme: "https".to_string(),
-                content_type: "text/css".to_string(),
-                ad_slots_script: None,
-                ad_bids_state: AdBidsState::default(),
-                auction_observation: None,
-                auction_request: Some(test_auction_request()),
-                dispatched_auction: Some(DispatchedAuction::empty_for_test(
-                    test_auction_request(),
-                    10,
-                )),
-                price_granularity: crate::price_bucket::PriceGranularity::default(),
-                gpt_diagnostics: None,
-                suppress_datadome_client_side_tag: false,
-            };
-            let body = EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from_static(
-                b"body{background:url('https://origin.example.com/asset.png')}",
-            )]));
-            let mut output = Vec::new();
+    #[tokio::test]
+    async fn stream_publisher_body_async_processes_non_html_stream_after_auction_collect() {
+        let settings = create_test_settings();
+        let registry = IntegrationRegistry::with_plan(
+            &settings,
+            Arc::new(
+                crate::auction::compile_auction_plan(&settings)
+                    .expect("should compile auction plan"),
+            ),
+        )
+        .expect("should create integration registry");
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
+        let services = noop_services();
+        let mut params = OwnedProcessResponseParams {
+            response_status: StatusCode::OK,
+            range_associated: false,
+            input_cap: None,
+            csp_nonce_observed: None,
+            template_cache_key: None,
+            seam_ad_slots: None,
+            policy_headers: Vec::new(),
+            content_encoding: String::new(),
+            origin_host: "origin.example.com".to_string(),
+            origin_url: "https://origin.example.com".to_string(),
+            request_host: "proxy.example.com".to_string(),
+            request_scheme: "https".to_string(),
+            content_type: "text/css".to_string(),
+            ad_slots_script: None,
+            ad_bids_state: AdBidsState::default(),
+            auction_observation: None,
+            auction_request: Some(test_auction_request()),
+            dispatched_auction: Some(DispatchedAuction::empty_for_test(
+                test_auction_request(),
+                10,
+            )),
+            price_granularity: crate::price_bucket::PriceGranularity::default(),
+            gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
+            suppress_datadome_client_side_tag: false,
+        };
+        let body = EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from_static(
+            b"body{background:url('https://origin.example.com/asset.png')}",
+        )]));
+        let mut output = Vec::new();
 
-            stream_publisher_body_async(
-                body,
-                &mut output,
-                &mut params,
-                &settings,
-                &registry,
-                &orchestrator,
-                &services,
-            )
-            .await
-            .expect("non-html stream body should process after auction collection");
+        stream_publisher_body_async(
+            body,
+            &mut output,
+            &mut params,
+            &settings,
+            &registry,
+            &orchestrator,
+            &services,
+        )
+        .await
+        .expect("non-html stream body should process after auction collection");
 
-            let css = String::from_utf8(output).expect("should be valid UTF-8");
-            assert!(
-                css.contains("proxy.example.com"),
-                "should rewrite non-html stream after auction collection. Got: {css}"
-            );
-            assert!(
-                !css.contains("origin.example.com"),
-                "should not leave origin host after rewrite. Got: {css}"
-            );
-        });
+        let css = String::from_utf8(output).expect("should be valid UTF-8");
+        assert!(
+            css.contains("proxy.example.com"),
+            "should rewrite non-html stream after auction collection. Got: {css}"
+        );
+        assert!(
+            !css.contains("origin.example.com"),
+            "should not leave origin host after rewrite. Got: {css}"
+        );
     }
 
-    fn drain_streaming_finalize_body(content_encoding: &str, body: EdgeBody) -> Vec<u8> {
+    async fn drain_streaming_finalize_body(content_encoding: &str, body: EdgeBody) -> Vec<u8> {
         let settings = Arc::new(create_test_settings());
         let registry = Arc::new(
             IntegrationRegistry::with_plan(
@@ -21809,7 +23451,10 @@ mod tests {
             )
             .expect("should create integration registry"),
         );
-        let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
+        let orchestrator = Arc::new(
+            crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator"),
+        );
         let services = noop_services();
         let response = Response::builder()
             .status(StatusCode::OK)
@@ -21819,6 +23464,7 @@ mod tests {
         let params = OwnedProcessResponseParams {
             response_status: StatusCode::OK,
             range_associated: false,
+            input_cap: None,
             csp_nonce_observed: None,
             template_cache_key: None,
             seam_ad_slots: None,
@@ -21836,6 +23482,8 @@ mod tests {
             dispatched_auction: None,
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let publisher_response = PublisherResponse::Stream {
@@ -21844,38 +23492,39 @@ mod tests {
             params: Box::new(params),
         };
 
-        let response = futures::executor::block_on(publisher_response_into_streaming_response(
+        let response = publisher_response_into_streaming_response(
             publisher_response,
             &Method::GET,
             Arc::clone(&settings),
             registry.as_ref(),
             orchestrator,
             services,
-        ))
+        )
+        .await
         .expect("should build streaming response");
 
         assert!(
-            matches!(response.body(), EdgeBody::Stream(_)),
+            response.body().is_stream(),
             "streaming finalize should keep a lazy Body::Stream"
         );
 
-        futures::executor::block_on(
-            response
-                .into_body()
-                .into_bytes_bounded(settings.publisher.max_buffered_body_bytes),
-        )
-        .expect("streaming body should drain")
-        .to_vec()
+        response
+            .into_body()
+            .into_bytes_bounded(settings.publisher.max_buffered_body_bytes)
+            .await
+            .expect("streaming body should drain")
+            .to_vec()
     }
 
-    #[test]
-    fn publisher_response_streaming_finalize_keeps_stream_body_lazy() {
+    #[tokio::test]
+    async fn publisher_response_streaming_finalize_keeps_stream_body_lazy() {
         let body_bytes = drain_streaming_finalize_body(
             "",
             EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from_static(
                 b"body{background:url('https://origin.example.com/asset.png')}",
             )])),
-        );
+        )
+        .await;
         let css = String::from_utf8(body_bytes).expect("should be valid UTF-8");
         assert!(
             css.contains("proxy.example.com"),
@@ -21892,7 +23541,7 @@ mod tests {
     /// the document head but not yet finished the response.
     fn origin_chunk_then_pending(chunk: bytes::Bytes) -> EdgeBody {
         let mut sent = false;
-        EdgeBody::from_stream(futures::stream::poll_fn(move |_cx| {
+        EdgeBody::from_external_stream(futures::stream::poll_fn(move |_cx| {
             if sent {
                 return std::task::Poll::Pending;
             }
@@ -21980,8 +23629,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn async_eof_factory_mismatch_rejects_before_stream_reads() {
+    #[tokio::test]
+    async fn async_eof_factory_mismatch_rejects_before_stream_reads() {
         let settings = create_test_settings();
         let reads = Arc::new(AtomicUsize::new(0));
         let calls = Arc::new(AtomicUsize::new(0));
@@ -21995,15 +23644,17 @@ mod tests {
         }));
         let mut output = Vec::new();
         let mut params = html_stream_params("", None);
-        let _ = futures::executor::block_on(stream_publisher_body_async(
+        let _ = stream_publisher_body_async(
             body,
             &mut output,
             &mut params,
             &settings,
             &registry,
-            &AuctionOrchestrator::new(settings.auction.clone()),
+            &crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator"),
             &noop_services(),
-        ))
+        )
+        .await
         .expect_err("should reject inconsistent EOF declarations before input effects");
         assert_eq!(
             reads.load(Ordering::SeqCst),
@@ -22054,11 +23705,12 @@ mod tests {
             bytes: Arc::clone(&bytes),
             flushed: Arc::clone(&flushed),
         };
-        let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
         let mut params = html_stream_params("", None);
         let services = noop_services();
         let mut work = Box::pin(stream_publisher_body_async(
-            EdgeBody::from(&b"<html><head></head><body>Example probe</body></html>"[..]),
+            origin_stream(b"<html><head></head><body>Example probe</body></html>"),
             &mut writer,
             &mut params,
             &settings,
@@ -22091,8 +23743,8 @@ mod tests {
     }
 
     #[test]
-    fn async_eof_lazy_input_enforces_raw_and_decoded_limits_for_every_body_kind() {
-        for streamed in [false, true] {
+    fn async_eof_lazy_input_enforces_raw_and_decoded_limits_for_every_encoding() {
+        for split in [false, true] {
             for encoding in ["", "gzip", "deflate", "br"] {
                 let mut settings =
                     crate::publisher::allow_eof_test_settings(create_test_settings());
@@ -22112,10 +23764,10 @@ mod tests {
                     "br" => brotli_encode(html.as_bytes()),
                     _ => html.into_bytes(),
                 };
-                let body = if streamed {
-                    EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from(encoded)]))
+                let body = if split {
+                    origin_stream(&encoded)
                 } else {
-                    EdgeBody::from(encoded)
+                    EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from(encoded)]))
                 };
                 let publisher = PublisherResponse::Stream {
                     response: Response::builder()
@@ -22131,11 +23783,14 @@ mod tests {
                         &Method::GET,
                         Arc::clone(&settings),
                         &registry,
-                        Arc::new(AuctionOrchestrator::new(settings.auction.clone())),
+                        Arc::new(
+                            crate::auction::build_orchestrator(&settings)
+                                .expect("should build the auction orchestrator"),
+                        ),
                         noop_services(),
                     ))
                     .expect("should create lazy limited response");
-                let EdgeBody::Stream(mut stream) = response.into_body() else {
+                let Ok(mut stream) = response.into_body().into_stream() else {
                     panic!("should return lazy output")
                 };
                 let mut failed = false;
@@ -22156,7 +23811,7 @@ mod tests {
                 }
                 assert!(
                     failed,
-                    "should reject oversized {encoding:?} input (streamed={streamed})"
+                    "should reject oversized {encoding:?} input (split={split})"
                 );
                 assert_eq!(
                     calls.load(Ordering::SeqCst),
@@ -22169,81 +23824,77 @@ mod tests {
 
     #[test]
     fn async_eof_lazy_delivery_releases_page_before_pending_io() {
-        for streamed in [false, true] {
-            let settings = Arc::new(crate::publisher::allow_eof_test_settings(
-                create_test_settings(),
-            ));
-            let calls = Arc::new(AtomicUsize::new(0));
-            let registry = IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
-                AsyncTailFactory(Arc::clone(&calls)),
-            )]);
-            let html = b"<html><head></head><body><p>Example renderable page</p></body></html>";
-            let body = if streamed {
-                EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::copy_from_slice(
-                    html,
-                )]))
-            } else {
-                EdgeBody::from(html.to_vec())
-            };
-            let publisher = PublisherResponse::Stream {
-                response: Response::builder()
-                    .status(200)
-                    .header(header::CONTENT_TYPE, "text/html")
-                    .body(EdgeBody::empty())
-                    .expect("should build example response"),
-                body,
-                params: Box::new(html_stream_params("", None)),
-            };
-            let response = futures::executor::block_on(publisher_response_into_streaming_response(
-                publisher,
-                &Method::GET,
-                Arc::clone(&settings),
-                &registry,
-                Arc::new(AuctionOrchestrator::new(settings.auction.clone())),
-                noop_services(),
-            ))
-            .expect("should prepare lazy EOF output");
-            let EdgeBody::Stream(mut stream) = response.into_body() else {
-                panic!("should return a lazy body");
-            };
-            let first = futures::executor::block_on(stream.next())
-                .expect("should yield ready HTML")
-                .expect("should deliver prefix");
-            assert!(
-                String::from_utf8_lossy(&first).contains("Example renderable page"),
-                "should release the page before optional EOF I/O"
-            );
-            assert_eq!(
-                calls.load(Ordering::SeqCst),
-                0,
-                "should not start the callback before ready bytes are yielded"
-            );
-            let waker = futures::task::noop_waker();
-            let mut context = std::task::Context::from_waker(&waker);
-            let mut pending = false;
-            for _ in 0..16 {
-                let mut next = Box::pin(stream.next());
-                match core::future::Future::poll(next.as_mut(), &mut context) {
-                    std::task::Poll::Pending => {
-                        pending = true;
-                        break;
-                    }
-                    std::task::Poll::Ready(Some(Ok(_))) => {}
-                    _ => panic!("should reach pending optional EOF work after delivering the page"),
+        let settings = Arc::new(crate::publisher::allow_eof_test_settings(
+            create_test_settings(),
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
+            AsyncTailFactory(Arc::clone(&calls)),
+        )]);
+        let html = b"<html><head></head><body><p>Example renderable page</p></body></html>";
+        let body = origin_stream(html);
+        let publisher = PublisherResponse::Stream {
+            response: Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "text/html")
+                .body(EdgeBody::empty())
+                .expect("should build example response"),
+            body,
+            params: Box::new(html_stream_params("", None)),
+        };
+        // Use the Fastly executor here to exercise stream egress without a Tokio runtime.
+        let response = futures::executor::block_on(publisher_response_into_streaming_response(
+            publisher,
+            &Method::GET,
+            Arc::clone(&settings),
+            &registry,
+            Arc::new(
+                crate::auction::build_orchestrator(&settings)
+                    .expect("should build the auction orchestrator"),
+            ),
+            noop_services(),
+        ))
+        .expect("should prepare lazy EOF output");
+        let Ok(mut stream) = response.into_body().into_stream() else {
+            panic!("should return a lazy body");
+        };
+        let first = futures::executor::block_on(stream.next())
+            .expect("should yield ready HTML")
+            .expect("should deliver prefix");
+        assert!(
+            String::from_utf8_lossy(&first).contains("Example renderable page"),
+            "should release the page before optional EOF I/O"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "should not start the callback before ready bytes are yielded"
+        );
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        let mut pending = false;
+        for _ in 0..16 {
+            let mut next = Box::pin(stream.next());
+            match core::future::Future::poll(next.as_mut(), &mut context) {
+                std::task::Poll::Pending => {
+                    pending = true;
+                    break;
                 }
+                std::task::Poll::Ready(Some(Ok(_))) => {}
+                _ => panic!("should reach pending optional EOF work after delivering the page"),
             }
-            assert!(pending, "should wait only after ready output is delivered");
-            assert_eq!(calls.load(Ordering::SeqCst), 1, "should start EOF I/O once");
         }
+        assert!(pending, "should wait only after ready output is delivered");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "should start EOF I/O once");
     }
 
-    #[test]
-    fn html_finalization_applies_privacy_and_full_body_policy_without_an_auction() {
+    #[tokio::test]
+    async fn html_finalization_applies_privacy_and_full_body_policy_without_an_auction() {
         let settings = crate::publisher::allow_eof_test_settings(create_test_settings());
         let registry =
             IntegrationRegistry::from_html_stream_processors(vec![Arc::new(TerminalTestFactory)]);
-        let http = Arc::new(StubHttpClient::new());
-        http.push_response_with_headers(
+        let http = PublisherUpstream::new();
+        http.queue_origin(
             404,
             b"<html><body>Example missing article</body></html>".to_vec(),
             vec![
@@ -22252,10 +23903,9 @@ mod tests {
                 ("etag", "example-tag"),
             ],
         );
-        let services = build_services_with_http_client(
-            Arc::clone(&http) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
-        let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+        let services = http.services();
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
         let request = Request::builder()
             .method(Method::GET)
             .uri("https://proxy.example.com/article")
@@ -22268,7 +23918,7 @@ mod tests {
             .header(header::IF_MATCH, "example-precondition")
             .body(EdgeBody::empty())
             .expect("should build a navigation");
-        let result = futures::executor::block_on(handle_publisher_request(
+        let (result, _owner) = handle_publisher_request(
             &settings,
             &services,
             None,
@@ -22280,8 +23930,13 @@ mod tests {
                 integration_registry: &registry,
             },
             request,
-            EdgeCacheHeader::SurrogateControl,
-        ))
+            PublisherOriginOptions {
+                edge_header: EdgeCacheHeader::SurrogateControl,
+                input_cap: None,
+                response_decoding: ResponseDecoding::Original,
+            },
+        )
+        .await
         .expect("should fetch the origin");
         let PublisherResponse::Stream { response, .. } = result else {
             panic!("should select processable HTML");
@@ -22303,7 +23958,7 @@ mod tests {
             !response.headers().contains_key(header::ETAG),
             "should strip origin validators"
         );
-        let requests = http.recorded_request_headers();
+        let requests = http.origin_headers();
         let forwarded = &requests[0];
         for name in ["if-none-match", "if-modified-since", "range", "if-range"] {
             assert!(
@@ -22314,6 +23969,53 @@ mod tests {
         assert!(
             forwarded.iter().any(|(header, _)| header == "if-match"),
             "should preserve mutation preconditions"
+        );
+    }
+
+    #[tokio::test]
+    async fn async_eof_driver_keeps_trace_bootstrap() {
+        let settings = crate::publisher::allow_eof_test_settings(create_test_settings());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let registry = IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
+            CountingTerminalFactory(Arc::clone(&calls)),
+        )]);
+        let mut params = html_stream_params("", None);
+        params.content_type = "text/html".to_owned();
+        params.trace_bootstrap = Some("<script>window.__example_trace=1</script>".to_owned());
+        params.gpc_honored = true;
+        let body = EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from_static(
+            b"<html><head><title>Example</title></head><body>publisher</body></html>",
+        )]));
+        let mut output = Vec::new();
+
+        stream_publisher_body_async(
+            body,
+            &mut output,
+            &mut params,
+            &settings,
+            &registry,
+            &crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator"),
+            &noop_services(),
+        )
+        .await
+        .expect("should finish the document");
+
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "should use the async EOF driver"
+        );
+        let html = String::from_utf8(output).expect("should produce UTF-8");
+        assert!(
+            html.contains("window.__example_trace=1"),
+            "should keep the trace bootstrap on the async EOF path"
+        );
+        assert_eq!(
+            html.matches(crate::html_processor::GPC_HONORED_SCRIPT)
+                .count(),
+            1,
+            "should keep the GPC-honored decision on the async EOF path"
         );
     }
 
@@ -22364,8 +24066,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn html_finalization_preserves_range_associated_responses_on_both_sinks() {
+    #[tokio::test]
+    async fn html_finalization_preserves_range_associated_responses_on_both_sinks() {
         for (status, content_range) in [(206, true), (206, false), (200, true), (416, true)] {
             for streamed in [false, true] {
                 for buffered in [false, true] {
@@ -22431,28 +24133,31 @@ mod tests {
                                 body,
                                 params: Box::new(params),
                             };
-                            let orchestrator =
-                                Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
+                            let orchestrator = Arc::new(
+                                crate::auction::build_orchestrator(&settings)
+                                    .expect("should build the auction orchestrator"),
+                            );
                             let response = if buffered {
-                                futures::executor::block_on(buffer_publisher_response_async(
+                                buffer_publisher_response_async(
                                     publisher,
                                     &Method::GET,
                                     &settings,
                                     &registry,
                                     &orchestrator,
                                     &services,
-                                ))
-                            } else {
-                                futures::executor::block_on(
-                                    publisher_response_into_streaming_response(
-                                        publisher,
-                                        &Method::GET,
-                                        settings,
-                                        &registry,
-                                        orchestrator,
-                                        services,
-                                    ),
+                                    TEST_BUFFERED_INPUT_CAP,
                                 )
+                                .await
+                            } else {
+                                publisher_response_into_streaming_response(
+                                    publisher,
+                                    &Method::GET,
+                                    settings,
+                                    &registry,
+                                    orchestrator,
+                                    services,
+                                )
+                                .await
                             }
                             .expect("should preserve range-associated HTML");
                             assert_eq!(
@@ -22465,10 +24170,11 @@ mod tests {
                                 &headers,
                                 "should preserve range framing and policy"
                             );
-                            let actual = futures::executor::block_on(
-                                response.into_body().into_bytes_bounded(1024),
-                            )
-                            .expect("should drain the original range bytes");
+                            let actual = response
+                                .into_body()
+                                .into_bytes_bounded(1024)
+                                .await
+                                .expect("should drain the original range bytes");
                             assert_eq!(
                                 actual.as_ref(),
                                 encoded.as_slice(),
@@ -22509,8 +24215,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn html_finalization_bypasses_ranged_fetches_and_unsolicited_partial_origins() {
+    #[tokio::test]
+    async fn html_finalization_bypasses_ranged_fetches_and_unsolicited_partial_origins() {
         for destination in ["empty", "document"] {
             for (status, content_range) in [(206, false), (206, true), (200, true), (416, true)] {
                 let settings = Arc::new(crate::publisher::allow_eof_test_settings(
@@ -22520,15 +24226,18 @@ mod tests {
                 let registry = IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
                     CountingTerminalFactory(Arc::clone(&calls)),
                 )]);
-                let http = Arc::new(StubHttpClient::new());
+                let http = PublisherUpstream::new();
                 let raw = b"<p>Example fragment</p>";
                 let mut headers = vec![("content-type", "text/html")];
                 if content_range {
                     headers.push(("content-range", "bytes 0-22/100"));
                 }
-                http.push_response_with_headers(status, raw.to_vec(), headers);
-                let services = build_services_with_http_client(http.clone());
-                let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
+                http.queue_origin(status, raw.to_vec(), headers);
+                let services = http.services();
+                let orchestrator = Arc::new(
+                    crate::auction::build_orchestrator(&settings)
+                        .expect("should build the auction orchestrator"),
+                );
                 let request = Request::builder()
                     .method(Method::GET)
                     .uri("https://proxy.example.com/article")
@@ -22538,7 +24247,7 @@ mod tests {
                     .header(header::RANGE, "bytes=0-22")
                     .body(EdgeBody::empty())
                     .expect("should build a ranged fetch");
-                let publisher = futures::executor::block_on(handle_publisher_request(
+                let (publisher, _owner) = handle_publisher_request(
                     &settings,
                     &services,
                     None,
@@ -22550,22 +24259,29 @@ mod tests {
                         registry: None,
                     },
                     request,
-                    EdgeCacheHeader::SurrogateControl,
-                ))
+                    PublisherOriginOptions {
+                        edge_header: EdgeCacheHeader::SurrogateControl,
+                        input_cap: None,
+                        response_decoding: ResponseDecoding::Original,
+                    },
+                )
+                .await
                 .expect("should fetch a range-associated response");
-                let response =
-                    futures::executor::block_on(publisher_response_into_streaming_response(
-                        publisher,
-                        &Method::GET,
-                        settings,
-                        &registry,
-                        orchestrator,
-                        services,
-                    ))
-                    .expect("should bypass terminal work on partial origin HTML");
-                let actual =
-                    futures::executor::block_on(response.into_body().into_bytes_bounded(1024))
-                        .expect("should drain the range fragment");
+                let response = publisher_response_into_streaming_response(
+                    publisher,
+                    &Method::GET,
+                    settings,
+                    &registry,
+                    orchestrator,
+                    services,
+                )
+                .await
+                .expect("should bypass terminal work on partial origin HTML");
+                let actual = response
+                    .into_body()
+                    .into_bytes_bounded(1024)
+                    .await
+                    .expect("should drain the range fragment");
                 assert_eq!(
                     calls.load(Ordering::SeqCst),
                     0,
@@ -22573,7 +24289,7 @@ mod tests {
                 );
                 assert_eq!(actual.as_ref(), raw, "should preserve the origin fragment");
                 assert_eq!(
-                    http.recorded_request_headers()[0]
+                    http.origin_headers()[0]
                         .iter()
                         .any(|(name, _)| name == "range"),
                     destination == "empty",
@@ -22583,9 +24299,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn html_finalization_direct_helpers_copy_encoded_ranges_without_optional_work() {
-        for streamed in [false, true] {
+    #[tokio::test]
+    async fn html_finalization_direct_helpers_copy_encoded_ranges_without_optional_work() {
+        for partial_status in [true, false] {
             let mut settings = crate::publisher::allow_eof_test_settings(create_test_settings());
             settings.publisher.max_buffered_body_bytes = 4;
             let calls = Arc::new(AtomicUsize::new(0));
@@ -22597,25 +24313,22 @@ mod tests {
                 encoded.len() > settings.publisher.max_buffered_body_bytes,
                 "should exercise pass-through beyond the retained-body limit"
             );
-            let body = if streamed {
-                let chunks: Vec<_> = encoded
-                    .chunks(4)
-                    .map(bytes::Bytes::copy_from_slice)
-                    .collect();
-                EdgeBody::stream(futures::stream::iter(chunks))
-            } else {
-                EdgeBody::from(encoded.clone())
-            };
+            let chunks: Vec<_> = encoded
+                .chunks(4)
+                .map(bytes::Bytes::copy_from_slice)
+                .collect();
+            let body = EdgeBody::stream(futures::stream::iter(chunks));
             let mut params = html_stream_params("gzip", None);
-            params.response_status = if streamed {
-                StatusCode::OK
-            } else {
+            params.response_status = if partial_status {
                 StatusCode::PARTIAL_CONTENT
+            } else {
+                StatusCode::OK
             };
-            params.range_associated = streamed;
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            params.range_associated = !partial_status;
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let mut output = Vec::new();
-            futures::executor::block_on(stream_publisher_body_async(
+            stream_publisher_body_async(
                 body,
                 &mut output,
                 &mut params,
@@ -22623,7 +24336,8 @@ mod tests {
                 &registry,
                 &orchestrator,
                 &noop_services(),
-            ))
+            )
+            .await
             .expect("should copy an encoded partial representation");
             assert_eq!(
                 output, encoded,
@@ -22634,26 +24348,11 @@ mod tests {
                 0,
                 "should skip terminal I/O on direct range delivery"
             );
-            if !streamed {
-                output.clear();
-                stream_publisher_body(
-                    EdgeBody::from(encoded.clone()),
-                    &mut output,
-                    &params,
-                    &settings,
-                    &registry,
-                )
-                .expect("should copy an encoded range on the synchronous helper");
-                assert_eq!(
-                    output, encoded,
-                    "should preserve the direct synchronous range bytes"
-                );
-            }
         }
     }
 
-    #[test]
-    fn html_finalization_flushes_at_the_terminal_barrier_instead_of_each_replay_chunk() {
+    #[tokio::test]
+    async fn html_finalization_flushes_at_the_terminal_barrier_instead_of_each_replay_chunk() {
         struct FlushCounter {
             bytes: Vec<u8>,
             flushes: usize,
@@ -22676,20 +24375,22 @@ mod tests {
         let mut source = b"<html><head></head><body><p>".to_vec();
         source.extend(vec![b'x'; 5 * STREAM_CHUNK_SIZE]);
         source.extend_from_slice(b"</p></body></html>");
-        let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
         let mut output = FlushCounter {
             bytes: Vec::new(),
             flushes: 0,
         };
-        futures::executor::block_on(stream_publisher_body_async(
-            EdgeBody::from(source),
+        stream_publisher_body_async(
+            origin_stream(source),
             &mut output,
             &mut html_stream_params("", None),
             &settings,
             &registry,
             &orchestrator,
             &noop_services(),
-        ))
+        )
+        .await
         .expect("should replay a complete large HTML document");
         assert!(
             output.bytes.len() > 5 * STREAM_CHUNK_SIZE,
@@ -22740,15 +24441,14 @@ mod tests {
                 crate::auction::AuctionConfig::legacy_provider_map(&["seam-test"]);
             settings.auction.timeout_ms = 60_000;
             settings.auction.mediator = None;
-            let client = Arc::new(GatedAuctionHttpClient {
-                inner: StubHttpClient::new(),
-                released: AtomicBool::new(false),
-                collections: AtomicUsize::new(0),
-            });
-            client.inner.push_response(200, Vec::new());
-            let services = build_services_with_http_client(client.clone());
-            let mut orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            orchestrator.register_provider(Arc::new(GatedAuctionProvider));
+            let clock = TestClock::new();
+            let bidders = ScriptedHttpClient::new(&clock);
+            // The held bid keeps the auction unresolved until the test releases it.
+            let (bid, release) = ScriptedReply::status(StatusCode::NO_CONTENT).held();
+            bidders.respond_to(Method::POST, SEAM_TEST_BIDDER, bid);
+            let services = build_services_with_outbound_client(&bidders, &clock);
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let request = Request::new(EdgeBody::empty());
             let dispatched = futures::executor::block_on(orchestrator.dispatch_auction(
                 &test_auction_request(),
@@ -22756,7 +24456,6 @@ mod tests {
                     settings: &settings,
                     request: &request,
                     timeout_ms: 60_000,
-                    transport_timeout_ms: 60_000,
                     provider_responses: None,
                     services: &services,
                 },
@@ -22784,7 +24483,7 @@ mod tests {
             };
             let mut params = html_stream_params("", Some(dispatched));
             let mut work = Box::pin(stream_publisher_body_async(
-                EdgeBody::from(source),
+                origin_stream(source),
                 &mut writer,
                 &mut params,
                 &settings,
@@ -22818,12 +24517,7 @@ mod tests {
                 1,
                 "should use one pre-auction flush barrier"
             );
-            assert_eq!(
-                client.collections.load(Ordering::SeqCst),
-                1,
-                "should poll the pending auction once"
-            );
-            client.released.store(true, Ordering::SeqCst);
+            release.release();
             futures::executor::block_on(work)
                 .expect("should complete once the auction is released");
             assert_eq!(
@@ -22885,8 +24579,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn html_finalization_exposes_actual_success_and_error_status_on_both_sinks() {
+    #[tokio::test]
+    async fn html_finalization_exposes_actual_success_and_error_status_on_both_sinks() {
         for buffered in [false, true] {
             let statuses = Arc::new(Mutex::new(Vec::new()));
             let registry = IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
@@ -22896,21 +24590,24 @@ mod tests {
                 let settings = Arc::new(crate::publisher::allow_eof_test_settings(
                     create_test_settings(),
                 ));
-                let http = Arc::new(StubHttpClient::new());
-                http.push_response_with_headers(
+                let http = PublisherUpstream::new();
+                http.queue_origin(
                     status,
                     b"<html><head></head><body>Example complete response</body></html>".to_vec(),
                     vec![("content-type", "text/html")],
                 );
-                let services = build_services_with_http_client(http);
-                let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
+                let services = http.services();
+                let orchestrator = Arc::new(
+                    crate::auction::build_orchestrator(&settings)
+                        .expect("should build the auction orchestrator"),
+                );
                 let request = Request::builder()
                     .uri("https://proxy.example.com/article")
                     .header(header::HOST, "proxy.example.com")
                     .header(header::ACCEPT, "text/html")
                     .body(EdgeBody::empty())
                     .expect("should build a complete document request");
-                let mut publisher = futures::executor::block_on(handle_publisher_request(
+                let (mut publisher, _owner) = handle_publisher_request(
                     &settings,
                     &services,
                     None,
@@ -22922,30 +24619,38 @@ mod tests {
                         registry: None,
                     },
                     request,
-                    EdgeCacheHeader::SurrogateControl,
-                ))
+                    PublisherOriginOptions {
+                        edge_header: EdgeCacheHeader::SurrogateControl,
+                        input_cap: None,
+                        response_decoding: ResponseDecoding::Original,
+                    },
+                )
+                .await
                 .expect("should fetch complete success or error HTML");
                 if let PublisherResponse::Stream { response, .. } = &mut publisher {
                     response.headers_mut().remove(header::CACHE_CONTROL);
                 }
                 let response = if buffered {
-                    futures::executor::block_on(buffer_publisher_response_async(
+                    buffer_publisher_response_async(
                         publisher,
                         &Method::GET,
                         &settings,
                         &registry,
                         &orchestrator,
                         &services,
-                    ))
+                        TEST_BUFFERED_INPUT_CAP,
+                    )
+                    .await
                 } else {
-                    futures::executor::block_on(publisher_response_into_streaming_response(
+                    publisher_response_into_streaming_response(
                         publisher,
                         &Method::GET,
                         settings,
                         &registry,
                         orchestrator,
                         services,
-                    ))
+                    )
+                    .await
                 }
                 .expect("should finalize complete success or error HTML");
                 assert_eq!(
@@ -22958,10 +24663,11 @@ mod tests {
                     "no-store, private",
                     "should apply privacy in the finalizer for direct callers"
                 );
-                let _ = futures::executor::block_on(
-                    response.into_body().into_bytes_bounded(1024 * 1024),
-                )
-                .expect("should drive the complete terminal response");
+                let _ = response
+                    .into_body()
+                    .into_bytes_bounded(1024 * 1024)
+                    .await
+                    .expect("should drive the complete terminal response");
             }
             assert_eq!(
                 *statuses.lock().expect("should inspect observed statuses"),
@@ -22975,8 +24681,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn html_finalization_handles_eligible_and_excluded_responses() {
+    #[tokio::test]
+    async fn html_finalization_handles_eligible_and_excluded_responses() {
         for (method, status, content_type, encoding) in [
             (Method::GET, 200, "text/html", ""),
             (Method::HEAD, 200, "text/html", ""),
@@ -22993,8 +24699,8 @@ mod tests {
             let registry = IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
                 CountingTerminalFactory(Arc::clone(&calls)),
             )]);
-            let http = Arc::new(StubHttpClient::new());
-            http.push_response_with_headers(
+            let http = PublisherUpstream::new();
+            http.queue_origin(
                 status,
                 b"Example body".to_vec(),
                 vec![
@@ -23002,8 +24708,11 @@ mod tests {
                     ("content-encoding", encoding),
                 ],
             );
-            let services = build_services_with_http_client(http);
-            let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
+            let services = http.services();
+            let orchestrator = Arc::new(
+                crate::auction::build_orchestrator(&settings)
+                    .expect("should build the auction orchestrator"),
+            );
             let request = Request::builder()
                 .method(method.clone())
                 .uri("https://proxy.example.com/article")
@@ -23011,7 +24720,7 @@ mod tests {
                 .header(header::ACCEPT, "text/html")
                 .body(EdgeBody::empty())
                 .expect("should build a fixture request");
-            let response = futures::executor::block_on(handle_publisher_request(
+            let (response, _owner) = handle_publisher_request(
                 &settings,
                 &services,
                 None,
@@ -23023,21 +24732,29 @@ mod tests {
                     registry: None,
                 },
                 request,
-                EdgeCacheHeader::SurrogateControl,
-            ))
+                PublisherOriginOptions {
+                    edge_header: EdgeCacheHeader::SurrogateControl,
+                    input_cap: None,
+                    response_decoding: ResponseDecoding::Original,
+                },
+            )
+            .await
             .expect("should classify the origin response");
-            let response = futures::executor::block_on(publisher_response_into_streaming_response(
+            let response = publisher_response_into_streaming_response(
                 response,
                 &method,
                 Arc::clone(&settings),
                 &registry,
                 orchestrator,
                 services,
-            ))
+            )
+            .await
             .expect("should preserve excluded response behavior");
-            let _ =
-                futures::executor::block_on(response.into_body().into_bytes_bounded(1024 * 1024))
-                    .expect("should drain excluded output");
+            let _ = response
+                .into_body()
+                .into_bytes_bounded(1024 * 1024)
+                .await
+                .expect("should drain excluded output");
             let eligible = method == Method::GET
                 && status == 200
                 && content_type == "text/html"
@@ -23050,8 +24767,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn html_finalization_collection_overflow_replays_rewritten_expansion_and_stays_private() {
+    #[tokio::test]
+    async fn html_finalization_collection_overflow_replays_rewritten_expansion_and_stays_private() {
         let mut settings = crate::publisher::allow_eof_test_settings(create_test_settings());
         settings.publisher.max_buffered_body_bytes = 128;
         let settings = Arc::new(settings);
@@ -23074,15 +24791,19 @@ mod tests {
             )),
             params: Box::new(html_stream_params("", None)),
         };
-        let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
-        let response = futures::executor::block_on(publisher_response_into_streaming_response(
+        let orchestrator = Arc::new(
+            crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator"),
+        );
+        let response = publisher_response_into_streaming_response(
             response,
             &Method::GET,
             Arc::clone(&settings),
             &registry,
             orchestrator,
             noop_services(),
-        ))
+        )
+        .await
         .expect("should create lazy overflow output");
         assert_eq!(
             response
@@ -23092,9 +24813,11 @@ mod tests {
             crate::cache_policy::NO_STORE_PRIVATE_CACHE_CONTROL,
             "should prevent caching even when collection bypasses I/O"
         );
-        let body =
-            futures::executor::block_on(response.into_body().into_bytes_bounded(1024 * 1024))
-                .expect("should replay overflow output");
+        let body = response
+            .into_body()
+            .into_bytes_bounded(1024 * 1024)
+            .await
+            .expect("should replay overflow output");
         let control_registry = IntegrationRegistry::from_html_stream_processors(Vec::new());
         let mut processor = create_html_stream_processor(HtmlStreamProcessorParams {
             origin_host: "origin.example.com",
@@ -23106,6 +24829,8 @@ mod tests {
             ad_bids_state: Arc::new(Mutex::new(None)),
             suppress_datadome_client_side_tag: false,
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             shared_template_authorized: false,
             csp_nonce_observed: None,
             deferred_inline_marker: None,
@@ -23136,8 +24861,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn html_finalization_rejects_corrupt_codecs_without_starting_optional_io() {
+    #[tokio::test]
+    async fn html_finalization_rejects_corrupt_codecs_without_starting_optional_io() {
         let page = b"<html><head></head><body>Example</body></html>";
         for encoding in ["gzip", "deflate", "br"] {
             let mut encoded = match encoding {
@@ -23146,51 +24871,47 @@ mod tests {
                 _ => brotli_encode(page),
             };
             encoded.truncate(encoded.len() / 2);
-            for streamed in [false, true] {
-                let settings = Arc::new(crate::publisher::allow_eof_test_settings(
-                    create_test_settings(),
-                ));
-                let calls = Arc::new(AtomicUsize::new(0));
-                let registry = IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
-                    CountingTerminalFactory(Arc::clone(&calls)),
-                )]);
-                let body = if streamed {
-                    EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from(
-                        encoded.clone(),
-                    )]))
-                } else {
-                    EdgeBody::from(encoded.clone())
-                };
-                let response = PublisherResponse::Stream {
-                    response: Response::builder()
-                        .status(200)
-                        .header(header::CONTENT_TYPE, "text/html")
-                        .body(EdgeBody::empty())
-                        .expect("should build corrupt-codec response"),
-                    body,
-                    params: Box::new(html_stream_params(encoding, None)),
-                };
-                let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
-                let response =
-                    futures::executor::block_on(publisher_response_into_streaming_response(
-                        response,
-                        &Method::GET,
-                        settings,
-                        &registry,
-                        orchestrator,
-                        noop_services(),
-                    ))
-                    .expect("should create a lazy decode path");
-                let _ = futures::executor::block_on(
-                    response.into_body().into_bytes_bounded(1024 * 1024),
-                )
+            let settings = Arc::new(crate::publisher::allow_eof_test_settings(
+                create_test_settings(),
+            ));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let registry = IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
+                CountingTerminalFactory(Arc::clone(&calls)),
+            )]);
+            let body = origin_stream(&encoded);
+            let response = PublisherResponse::Stream {
+                response: Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "text/html")
+                    .body(EdgeBody::empty())
+                    .expect("should build corrupt-codec response"),
+                body,
+                params: Box::new(html_stream_params(encoding, None)),
+            };
+            let orchestrator = Arc::new(
+                crate::auction::build_orchestrator(&settings)
+                    .expect("should build the auction orchestrator"),
+            );
+            let response = publisher_response_into_streaming_response(
+                response,
+                &Method::GET,
+                settings,
+                &registry,
+                orchestrator,
+                noop_services(),
+            )
+            .await
+            .expect("should create a lazy decode path");
+            let _ = response
+                .into_body()
+                .into_bytes_bounded(1024 * 1024)
+                .await
                 .expect_err("should fail corrupt input before terminal EOF");
-                assert_eq!(
-                    calls.load(Ordering::SeqCst),
-                    0,
-                    "should validate {encoding} before outside work: streamed={streamed}"
-                );
-            }
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "should validate {encoding} before outside work"
+            );
         }
     }
 
@@ -23258,7 +24979,7 @@ mod tests {
 
     #[test]
     fn html_finalization_client_cancellation_drops_work_and_warns_for_auction_once() {
-        let warnings = crate::test_support::logging::WarningCapture::start();
+        let warnings = crate::test_support::logging::LogCapture::start();
         let settings = Arc::new(crate::publisher::allow_eof_test_settings(
             create_test_settings(),
         ));
@@ -23275,7 +24996,7 @@ mod tests {
                 .header(header::CONTENT_TYPE, "text/html")
                 .body(EdgeBody::empty())
                 .expect("should build the cancellation response"),
-            body: EdgeBody::from(&b"<html><head></head><body>Example</body></html>"[..]),
+            body: origin_stream(b"<html><head></head><body>Example</body></html>"),
             params: Box::new(html_stream_params(
                 "",
                 Some(DispatchedAuction::empty_for_test(
@@ -23284,7 +25005,10 @@ mod tests {
                 )),
             )),
         };
-        let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
+        let orchestrator = Arc::new(
+            crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator"),
+        );
         let response = futures::executor::block_on(publisher_response_into_streaming_response(
             response,
             &Method::GET,
@@ -23325,7 +25049,7 @@ mod tests {
             "should drop the callback when the reader disconnects"
         );
         let cancellation_warnings = warnings
-            .take()
+            .take_warnings()
             .into_iter()
             .filter(|warning| {
                 warning
@@ -23339,8 +25063,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn html_finalization_fatal_read_decode_and_sink_failures_abandon_auction_once() {
+    #[tokio::test]
+    async fn html_finalization_fatal_read_decode_and_sink_failures_abandon_auction_once() {
         struct TestWriter {
             write_fails: bool,
             flush_fails: bool,
@@ -23369,7 +25093,8 @@ mod tests {
             )]);
             let sink = Arc::new(RecordingTelemetrySink::default());
             let services = noop_services_with_telemetry_sink(Arc::clone(&sink) as _);
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let encoding = if failure == "decode" { "gzip" } else { "" };
             let mut params = html_stream_params(
                 encoding,
@@ -23388,23 +25113,24 @@ mod tests {
             ));
             let source = b"<html><head></head><body>Example</body></html>";
             let body = match failure {
-                "read" => {
-                    EdgeBody::from_stream(futures::stream::iter(vec![Err::<bytes::Bytes, _>(
-                        io::Error::other("example origin read failure"),
-                    )]))
-                }
+                "read" => EdgeBody::from_external_stream(futures::stream::iter(vec![Err::<
+                    bytes::Bytes,
+                    _,
+                >(
+                    io::Error::other("example origin read failure"),
+                )])),
                 "decode" => {
                     let mut encoded = gzip_encode(source);
                     encoded.truncate(encoded.len() / 2);
-                    EdgeBody::from(encoded)
+                    origin_stream(encoded)
                 }
-                _ => EdgeBody::from(&source[..]),
+                _ => origin_stream(source),
             };
             let mut writer = TestWriter {
                 write_fails: failure == "write",
                 flush_fails: failure == "flush",
             };
-            let _ = futures::executor::block_on(stream_publisher_body_async(
+            let _ = stream_publisher_body_async(
                 body,
                 &mut writer,
                 &mut params,
@@ -23412,7 +25138,8 @@ mod tests {
                 &registry,
                 &orchestrator,
                 &services,
-            ))
+            )
+            .await
             .expect_err("should preserve fatal pipeline errors");
             let batches = sink.batches.lock().expect("should lock terminal telemetry");
             let summaries: Vec<_> = batches
@@ -23438,8 +25165,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn async_eof_fatal_auction_suffix_overflow_abandons_once() {
+    #[tokio::test]
+    async fn async_eof_fatal_auction_suffix_overflow_abandons_once() {
         let mut settings = crate::publisher::allow_eof_test_settings(create_test_settings());
         settings.publisher.max_buffered_body_bytes = 256;
         let calls = Arc::new(AtomicUsize::new(0));
@@ -23448,7 +25175,8 @@ mod tests {
         )]);
         let sink = Arc::new(RecordingTelemetrySink::default());
         let services = noop_services_with_telemetry_sink(Arc::clone(&sink) as _);
-        let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
         let mut params = html_stream_params(
             "",
             Some(DispatchedAuction::empty_for_test(
@@ -23475,15 +25203,16 @@ mod tests {
             "should reach suffix growth before the raw input cap"
         );
         let mut output = Vec::new();
-        let error = futures::executor::block_on(stream_publisher_body_async(
-            EdgeBody::from(source.into_bytes()),
+        let error = stream_publisher_body_async(
+            origin_stream(source),
             &mut output,
             &mut params,
             &settings,
             &registry,
             &orchestrator,
             &services,
-        ))
+        )
+        .await
         .expect_err("should preserve fatal suffix overflow");
         assert!(
             format!("{error:?}").contains("HTML auction suffix exceeds its retained-byte limit"),
@@ -23584,8 +25313,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn html_finalization_runs_on_materialized_and_streamed_publishers() {
+    #[tokio::test]
+    async fn html_finalization_runs_on_whole_and_split_origin_streams() {
         for source in [
             &b"<html><head></head><body><p>Example article</p></body></html>"[..],
             &b"<html><head></head><body><p>Example article</p>"[..],
@@ -23606,7 +25335,7 @@ mod tests {
                 };
                 for auction in [false, true] {
                     for lazy in [false, true] {
-                        for streamed in [false, true] {
+                        for split in [false, true] {
                             let settings = Arc::new(crate::publisher::allow_eof_test_settings(
                                 create_test_settings(),
                             ));
@@ -23614,18 +25343,20 @@ mod tests {
                                 IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
                                     TerminalTestFactory,
                                 )]);
-                            let orchestrator =
-                                Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
-                            let body = if streamed {
+                            let orchestrator = Arc::new(
+                                crate::auction::build_orchestrator(&settings)
+                                    .expect("should build the auction orchestrator"),
+                            );
+                            let body = if split {
                                 let chunks: Vec<_> = encoded
                                     .chunks(7)
                                     .map(|chunk| {
                                         Ok::<_, io::Error>(bytes::Bytes::copy_from_slice(chunk))
                                     })
                                     .collect();
-                                EdgeBody::from_stream(futures::stream::iter(chunks))
+                                EdgeBody::from_external_stream(futures::stream::iter(chunks))
                             } else {
-                                EdgeBody::from(encoded.clone())
+                                origin_stream(&encoded)
                             };
                             let dispatched = auction.then(|| {
                                 DispatchedAuction::empty_for_test(test_auction_request(), 10)
@@ -23640,32 +25371,34 @@ mod tests {
                                 params: Box::new(html_stream_params(encoding, dispatched)),
                             };
                             let response = if lazy {
-                                futures::executor::block_on(
-                                    publisher_response_into_streaming_response(
-                                        response,
-                                        &Method::GET,
-                                        Arc::clone(&settings),
-                                        &registry,
-                                        Arc::clone(&orchestrator),
-                                        noop_services(),
-                                    ),
+                                publisher_response_into_streaming_response(
+                                    response,
+                                    &Method::GET,
+                                    Arc::clone(&settings),
+                                    &registry,
+                                    Arc::clone(&orchestrator),
+                                    noop_services(),
                                 )
+                                .await
                                 .expect("should build lazy response")
                             } else {
-                                futures::executor::block_on(buffer_publisher_response_async(
+                                buffer_publisher_response_async(
                                     response,
                                     &Method::GET,
                                     &settings,
                                     &registry,
                                     &orchestrator,
                                     &noop_services(),
-                                ))
+                                    TEST_BUFFERED_INPUT_CAP,
+                                )
+                                .await
                                 .expect("should build buffered response")
                             };
-                            let body = futures::executor::block_on(
-                                response.into_body().into_bytes_bounded(1024 * 1024),
-                            )
-                            .expect("should drain body");
+                            let body = response
+                                .into_body()
+                                .into_bytes_bounded(1024 * 1024)
+                                .await
+                                .expect("should drain body");
                             let decoded = match encoding {
                                 "gzip" => gzip_decode(&body),
                                 "deflate" => deflate_decode(&body),
@@ -23674,7 +25407,7 @@ mod tests {
                             };
                             assert!(
                                 decoded.ends_with(b"<!--example-finalized-->"),
-                                "should await finalization: encoding={encoding}, auction={auction}, lazy={lazy}, streamed={streamed}"
+                                "should await finalization: encoding={encoding}, auction={auction}, lazy={lazy}, split={split}"
                             );
                             assert!(
                                 !String::from_utf8_lossy(&decoded)
@@ -23688,15 +25421,19 @@ mod tests {
         }
     }
 
-    fn streaming_finalize_response(params: OwnedProcessResponseParams, body: EdgeBody) -> EdgeBody {
+    async fn streaming_finalize_response(
+        params: OwnedProcessResponseParams,
+        body: EdgeBody,
+    ) -> EdgeBody {
         streaming_finalize_response_with_settings(
             params,
             body,
             crate::publisher::allow_eof_test_settings(create_test_settings()),
         )
+        .await
     }
 
-    fn streaming_finalize_response_with_settings(
+    async fn streaming_finalize_response_with_settings(
         params: OwnedProcessResponseParams,
         body: EdgeBody,
         settings: Settings,
@@ -23712,7 +25449,10 @@ mod tests {
             )
             .expect("should create integration registry"),
         );
-        let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
+        let orchestrator = Arc::new(
+            crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator"),
+        );
         let services = noop_services();
         let response = Response::builder()
             .status(StatusCode::OK)
@@ -23724,14 +25464,15 @@ mod tests {
             body,
             params: Box::new(params),
         };
-        futures::executor::block_on(publisher_response_into_streaming_response(
+        publisher_response_into_streaming_response(
             publisher_response,
             &Method::GET,
             Arc::clone(&settings),
             registry.as_ref(),
             orchestrator,
             services,
-        ))
+        )
+        .await
         .expect("should build streaming response")
         .into_body()
     }
@@ -23743,6 +25484,7 @@ mod tests {
         OwnedProcessResponseParams {
             response_status: StatusCode::OK,
             range_associated: false,
+            input_cap: None,
             csp_nonce_observed: None,
             template_cache_key: None,
             seam_ad_slots: None,
@@ -23763,12 +25505,14 @@ mod tests {
             dispatched_auction,
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         }
     }
 
-    #[test]
-    fn streaming_finalize_emits_gam_attribution_head_before_origin_eof() {
+    #[tokio::test]
+    async fn streaming_finalize_emits_gam_attribution_head_before_origin_eof() {
         let mut settings = create_test_settings();
         settings
             .integrations
@@ -23787,7 +25531,8 @@ mod tests {
                 b"<html><head></head><body><p>origin remains pending</p>",
             )),
             settings,
-        );
+        )
+        .await;
         let html = String::from_utf8(first_lazy_body_chunk(body).to_vec())
             .expect("should emit UTF-8 HTML");
 
@@ -23801,8 +25546,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn streaming_finalize_emits_compressed_html_before_origin_eof() {
+    #[tokio::test]
+    async fn streaming_finalize_emits_compressed_html_before_origin_eof() {
         // The FCP regression from #849: the lazy body must emit its first
         // rewritten, browser-decodable chunk as soon as the origin delivers one
         // block — not buffer the whole (compressed) response until EOF. The
@@ -23819,7 +25564,8 @@ mod tests {
         let body = streaming_finalize_response(
             params,
             origin_chunk_then_pending(bytes::Bytes::from(gzip_encode(&page))),
-        );
+        )
+        .await;
 
         let first = first_lazy_body_chunk(body);
         assert!(
@@ -23841,8 +25587,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn streaming_finalize_auction_hold_emits_prefix_before_origin_eof() {
+    #[tokio::test]
+    async fn streaming_finalize_auction_hold_emits_prefix_before_origin_eof() {
         // A body-close literal in script data must not stop streaming. Only the
         // request token emitted by lol_html at the structural end is a seam.
         let page = br#"<html><head></head><body><script>self.__next_f.push([1,'{"href":"https://origin.example.com/app","text":"</body>"}'])</script><article>still streaming</article>"#;
@@ -23868,7 +25614,8 @@ mod tests {
             params,
             origin_chunk_then_pending(bytes::Bytes::from(&page[..])),
             settings,
-        );
+        )
+        .await;
 
         let first = first_lazy_body_chunk(body);
         let html = String::from_utf8(first.to_vec()).expect("should be valid UTF-8");
@@ -23890,8 +25637,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn streaming_finalize_auction_hold_emits_small_compressed_page_before_collection() {
+    #[tokio::test]
+    async fn streaming_finalize_auction_hold_emits_small_compressed_page_before_collection() {
         // A small gzip page arrives as one origin chunk whose whole expansion
         // fits inside `flate2`'s internal decode buffer, and its `</body>` lands
         // in that same chunk. Both stages that could withhold it must not: the
@@ -23910,7 +25657,8 @@ mod tests {
         let body = streaming_finalize_response(
             params,
             origin_chunk_then_pending(bytes::Bytes::from(gzip_encode(page))),
-        );
+        )
+        .await;
 
         let first = first_lazy_body_chunk(body);
         // Decode the flushed (not finished) prefix the way a browser decodes the
@@ -23932,97 +25680,11 @@ mod tests {
         );
     }
 
-    struct GatedAuctionHttpClient {
-        inner: StubHttpClient,
-        released: std::sync::atomic::AtomicBool,
-        collections: AtomicUsize,
-    }
+    /// Endpoint of the `seam-test` bidder that `legacy_provider_map` configures.
+    const SEAM_TEST_BIDDER: &str = "https://seam-test.example/openrtb2/auction";
 
-    #[async_trait::async_trait(?Send)]
-    impl crate::platform::PlatformHttpClient for GatedAuctionHttpClient {
-        async fn send(
-            &self,
-            request: crate::platform::PlatformHttpRequest,
-        ) -> Result<crate::platform::PlatformResponse, Report<crate::platform::PlatformError>>
-        {
-            self.inner.send(request).await
-        }
-
-        async fn send_async(
-            &self,
-            request: crate::platform::PlatformHttpRequest,
-        ) -> Result<crate::platform::PlatformPendingRequest, Report<crate::platform::PlatformError>>
-        {
-            self.inner.send_async(request).await
-        }
-
-        async fn select(
-            &self,
-            pending: Vec<crate::platform::PlatformPendingRequest>,
-        ) -> Result<crate::platform::PlatformSelectResult, Report<crate::platform::PlatformError>>
-        {
-            self.collections.fetch_add(1, Ordering::SeqCst);
-            futures::future::poll_fn(|_| {
-                if self.released.load(Ordering::SeqCst) {
-                    std::task::Poll::Ready(())
-                } else {
-                    std::task::Poll::Pending
-                }
-            })
-            .await;
-            self.inner.select(pending).await
-        }
-    }
-
-    struct GatedAuctionProvider;
-
-    #[async_trait::async_trait(?Send)]
-    impl AuctionProvider for GatedAuctionProvider {
-        fn provider_name(&self) -> &'static str {
-            "seam-test"
-        }
-
-        async fn request_bids(
-            &self,
-            _request: &AuctionRequest,
-            context: &AuctionContext<'_>,
-        ) -> Result<ProviderRequestOutcome, Report<TrustedServerError>> {
-            context
-                .services
-                .http_client()
-                .send_async(crate::platform::PlatformHttpRequest::new(
-                    Request::builder()
-                        .uri("https://bidder.example.com/bid")
-                        .body(EdgeBody::empty())
-                        .expect("should build test bid request"),
-                    "seam-test",
-                ))
-                .await
-                .change_context(TrustedServerError::Auction {
-                    message: "Failed to dispatch test auction".to_string(),
-                })
-                .map(ProviderRequestOutcome::pending)
-        }
-
-        async fn parse_response(
-            &self,
-            _response: crate::platform::PlatformResponse,
-            response_time_ms: u64,
-        ) -> Result<AuctionResponse, Report<TrustedServerError>> {
-            Ok(AuctionResponse::success(
-                "seam-test",
-                Vec::new(),
-                response_time_ms,
-            ))
-        }
-
-        fn timeout_ms(&self) -> u32 {
-            60_000
-        }
-    }
-
-    #[test]
-    fn parser_confirmed_auction_seam_streams_nextjs_for_every_encoding() {
+    #[tokio::test]
+    async fn parser_confirmed_auction_seam_streams_nextjs_for_every_encoding() {
         for encoding in ["", "gzip", "deflate", "br"] {
             let mut settings = create_test_settings();
             settings.auction.enabled = true;
@@ -24040,27 +25702,27 @@ mod tests {
                     }),
                 )
                 .expect("should enable Next.js");
-            let client = Arc::new(GatedAuctionHttpClient {
-                inner: StubHttpClient::new(),
-                released: std::sync::atomic::AtomicBool::new(false),
-                collections: AtomicUsize::new(0),
-            });
-            client.inner.push_response(200, Vec::new());
-            let services = build_services_with_http_client(Arc::clone(&client) as _);
-            let mut orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            orchestrator.register_provider(Arc::new(GatedAuctionProvider));
+            let clock = TestClock::new();
+            let bidders = ScriptedHttpClient::new(&clock);
+            // The held bid keeps the auction unresolved until the test releases it.
+            let (bid, release) = ScriptedReply::status(StatusCode::NO_CONTENT).held();
+            bidders.respond_to(Method::POST, SEAM_TEST_BIDDER, bid);
+            let services = build_services_with_outbound_client(&bidders, &clock);
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let request = Request::new(EdgeBody::empty());
-            let dispatched = futures::executor::block_on(orchestrator.dispatch_auction(
-                &test_auction_request(),
-                &AuctionContext {
-                    settings: &settings,
-                    request: &request,
-                    timeout_ms: 60_000,
-                    transport_timeout_ms: 60_000,
-                    provider_responses: None,
-                    services: &services,
-                },
-            ));
+            let dispatched = orchestrator
+                .dispatch_auction(
+                    &test_auction_request(),
+                    &AuctionContext {
+                        settings: &settings,
+                        request: &request,
+                        timeout_ms: 60_000,
+                        provider_responses: None,
+                        services: &services,
+                    },
+                )
+                .await;
             let crate::auction::orchestrator::DispatchAuctionOutcome::Dispatched(dispatched) =
                 dispatched
             else {
@@ -24094,7 +25756,7 @@ mod tests {
                 .header(header::CONTENT_TYPE, "text/html")
                 .body(EdgeBody::empty())
                 .expect("should build response");
-            let response = futures::executor::block_on(publisher_response_into_streaming_response(
+            let response = publisher_response_into_streaming_response(
                 PublisherResponse::Stream {
                     response,
                     body: EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from(
@@ -24107,7 +25769,8 @@ mod tests {
                 &registry,
                 Arc::new(orchestrator),
                 services,
-            ))
+            )
+            .await
             .expect("should create lazy response");
             let mut stream = response
                 .into_body()
@@ -24143,11 +25806,6 @@ mod tests {
                 !prefix.contains("var b=JSON.parse("),
                 "should hold bids until auction completes"
             );
-            assert_eq!(
-                client.collections.load(Ordering::SeqCst),
-                1,
-                "should begin collection at the real seam"
-            );
             assert!(
                 state
                     .script_cell()
@@ -24156,12 +25814,10 @@ mod tests {
                     .is_none(),
                 "should keep auction unresolved at seam"
             );
-            client.released.store(true, Ordering::SeqCst);
-            futures::executor::block_on(async {
-                while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
-                    output.extend_from_slice(&chunk.expect("should stream completed auction"));
-                }
-            });
+            release.release();
+            while let Some(chunk) = futures::StreamExt::next(&mut stream).await {
+                output.extend_from_slice(&chunk.expect("should stream completed auction"));
+            }
             let decoded = match encoding {
                 "gzip" => gzip_decode(&output),
                 "deflate" => deflate_decode(&output),
@@ -24188,33 +25844,46 @@ mod tests {
                 !html.contains("ts-inline-body-close-") && !html.contains("__ts_rsc_"),
                 "should remove internal markers for {encoding}: {html}"
             );
-            assert_eq!(
-                client.collections.load(Ordering::SeqCst),
-                1,
-                "should collect once"
-            );
         }
     }
 
-    // (method, status, expected Content-Length, expected Transfer-Encoding)
-    // after bodiless normalization. 204 forbids Content-Length (removed); 205
-    // must advertise a zero-length body; HEAD and 304 legitimately advertise the
-    // GET representation length. Chunked framing is stripped from 204 (forbidden
-    // by RFC 9112 §6.1) and 205 (would conflict with the inserted
-    // `Content-Length: 0`), but preserved for HEAD and 304, whose message length
-    // is fixed by the header section regardless of framing fields
-    // (RFC 9112 §6.3, rule 1).
+    // (method, status, origin Content-Length, expected Content-Length) after
+    // bodiless normalization. The origin heads are what `EdgeZero` hands over:
+    // no `Transfer-Encoding`, and no `Content-Length` on a 204. A 205 must
+    // advertise a zero-length body; HEAD and 304 legitimately advertise the GET
+    // representation length. `Trailer` goes in every case.
     const BODILESS_FRAMING_CASES: [(Method, StatusCode, Option<&str>, Option<&str>); 4] = [
-        (Method::HEAD, StatusCode::OK, Some("42"), Some("chunked")),
+        (Method::HEAD, StatusCode::OK, Some("42"), Some("42")),
         (Method::GET, StatusCode::NO_CONTENT, None, None),
-        (Method::GET, StatusCode::RESET_CONTENT, Some("0"), None),
+        (
+            Method::GET,
+            StatusCode::RESET_CONTENT,
+            Some("42"),
+            Some("0"),
+        ),
         (
             Method::GET,
             StatusCode::NOT_MODIFIED,
             Some("42"),
-            Some("chunked"),
+            Some("42"),
         ),
     ];
+
+    /// Builds a bodiless-case origin response with `body`, the origin
+    /// `Content-Length` when it has one, and a `Trailer`.
+    fn bodiless_case_response(
+        status: StatusCode,
+        origin_length: Option<&str>,
+        body: EdgeBody,
+    ) -> Response<EdgeBody> {
+        let mut builder = Response::builder()
+            .status(status)
+            .header(header::TRAILER, "expires");
+        if let Some(length) = origin_length {
+            builder = builder.header(header::CONTENT_LENGTH, length);
+        }
+        builder.body(body).expect("should build response")
+    }
 
     /// Assert the framing fields left on a normalized bodiless response.
     fn assert_bodiless_framing(
@@ -24222,7 +25891,6 @@ mod tests {
         method: &Method,
         status: StatusCode,
         expected_length: Option<&str>,
-        expected_transfer_encoding: Option<&str>,
     ) {
         let header_value = |name: header::HeaderName| {
             response
@@ -24237,21 +25905,44 @@ mod tests {
             "bodiless {method} {status} must carry the corrected Content-Length"
         );
         assert_eq!(
-            header_value(header::TRANSFER_ENCODING).as_deref(),
-            expected_transfer_encoding,
-            "bodiless {method} {status} must carry the corrected Transfer-Encoding"
-        );
-        assert_eq!(
-            header_value(header::TRAILER).as_deref(),
-            // `Trailer` only describes fields a chunked body can carry, so it
-            // survives exactly where chunked framing does.
-            expected_transfer_encoding.map(|_| "expires"),
-            "bodiless {method} {status} must drop Trailer with its chunked framing"
+            header_value(header::TRAILER),
+            None,
+            "bodiless {method} {status} must not carry Trailer"
         );
     }
 
     #[test]
-    fn publisher_response_streaming_finalize_normalizes_bodiless_framing() {
+    fn make_response_bodiless_removes_trailer_for_head_and_304() {
+        // A HEAD answer keeps its origin status, so 200 stands for HEAD here.
+        for status in [StatusCode::OK, StatusCode::NOT_MODIFIED] {
+            let mut response = Response::builder()
+                .status(status)
+                .header(header::CONTENT_LENGTH, "42")
+                .header(header::TRAILER, "expires")
+                .body(EdgeBody::from(b"origin body".to_vec()))
+                .expect("should build response");
+
+            make_response_bodiless(&mut response);
+
+            assert_eq!(
+                response.headers().get(header::TRAILER),
+                None,
+                "{status} must lose Trailer, which egress would refuse to send"
+            );
+            assert_eq!(
+                response.headers().get(header::CONTENT_LENGTH),
+                Some(&HeaderValue::from_static("42")),
+                "{status} must keep the GET representation length"
+            );
+            assert!(
+                response.body().as_bytes().is_some_and(<[u8]>::is_empty),
+                "{status} must carry no body"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn publisher_response_streaming_finalize_normalizes_bodiless_framing() {
         // Fastly requests the origin body as a stream before classification, so
         // a buffered-unmodified response can hold an `EdgeBody::Stream`. The
         // adapter streams any `EdgeBody::Stream` to the client, so bodiless
@@ -24267,50 +25958,44 @@ mod tests {
             )
             .expect("should create integration registry"),
         );
-        let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
+        let orchestrator = Arc::new(
+            crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator"),
+        );
 
-        for (method, status, expected_length, expected_transfer_encoding) in BODILESS_FRAMING_CASES
-        {
-            let response = Response::builder()
-                .status(status)
-                .header(header::CONTENT_LENGTH, "42")
-                .header(header::TRANSFER_ENCODING, "chunked")
-                .header(header::TRAILER, "expires")
-                .body(EdgeBody::stream(futures::stream::iter(vec![
-                    bytes::Bytes::from_static(b"origin body bytes that must not reach the client"),
-                ])))
-                .expect("should build response");
+        for (method, status, origin_length, expected_length) in BODILESS_FRAMING_CASES {
+            let response = bodiless_case_response(
+                status,
+                origin_length,
+                EdgeBody::stream(futures::stream::iter(vec![bytes::Bytes::from_static(
+                    b"origin body bytes that must not reach the client",
+                )])),
+            );
             let publisher_response = PublisherResponse::Buffered(response);
 
-            let response = futures::executor::block_on(publisher_response_into_streaming_response(
+            let response = publisher_response_into_streaming_response(
                 publisher_response,
                 &method,
                 Arc::clone(&settings),
                 registry.as_ref(),
                 Arc::clone(&orchestrator),
                 noop_services(),
-            ))
+            )
+            .await
             .expect("should finalize buffered response");
 
             assert!(
-                !matches!(response.body(), EdgeBody::Stream(_)),
+                !response.body().is_stream(),
                 "bodiless {method} {status} must not carry a streaming body"
             );
-            assert_bodiless_framing(
-                &response,
-                &method,
-                status,
-                expected_length,
-                expected_transfer_encoding,
-            );
+            assert_bodiless_framing(&response, &method, status, expected_length);
 
-            let drained = futures::executor::block_on(
-                response
-                    .into_body()
-                    .into_bytes_bounded(settings.publisher.max_buffered_body_bytes),
-            )
-            .expect("body should drain")
-            .to_vec();
+            let drained = response
+                .into_body()
+                .into_bytes_bounded(settings.publisher.max_buffered_body_bytes)
+                .await
+                .expect("body should drain")
+                .to_vec();
             assert!(
                 drained.is_empty(),
                 "bodiless {method} {status} must deliver zero body bytes, got {} bytes",
@@ -24319,8 +26004,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn buffer_publisher_response_normalizes_bodiless_framing() {
+    #[tokio::test]
+    async fn buffer_publisher_response_normalizes_bodiless_framing() {
         // The buffered finalizer (Axum/Cloudflare/Spin) must correct bodiless
         // framing identically to the streaming finalizer.
         let settings = create_test_settings();
@@ -24332,47 +26017,38 @@ mod tests {
             ),
         )
         .expect("should create integration registry");
-        let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+        let orchestrator = crate::auction::build_orchestrator(&settings)
+            .expect("should build the auction orchestrator");
         let services = noop_services();
 
-        for (method, status, expected_length, expected_transfer_encoding) in BODILESS_FRAMING_CASES
-        {
-            let response = Response::builder()
-                .status(status)
-                .header(header::CONTENT_LENGTH, "42")
-                .header(header::TRANSFER_ENCODING, "chunked")
-                .header(header::TRAILER, "expires")
-                .body(EdgeBody::from(
-                    b"origin body bytes that must not reach the client".to_vec(),
-                ))
-                .expect("should build response");
+        for (method, status, origin_length, expected_length) in BODILESS_FRAMING_CASES {
+            let response = bodiless_case_response(
+                status,
+                origin_length,
+                EdgeBody::from(b"origin body bytes that must not reach the client".to_vec()),
+            );
             let publisher_response = PublisherResponse::Buffered(response);
 
-            let response = futures::executor::block_on(buffer_publisher_response_async(
+            let response = buffer_publisher_response_async(
                 publisher_response,
                 &method,
                 &settings,
                 &registry,
                 &orchestrator,
                 &services,
-            ))
+                TEST_BUFFERED_INPUT_CAP,
+            )
+            .await
             .expect("should finalize buffered response");
 
-            assert_bodiless_framing(
-                &response,
-                &method,
-                status,
-                expected_length,
-                expected_transfer_encoding,
-            );
+            assert_bodiless_framing(&response, &method, status, expected_length);
 
-            let drained = futures::executor::block_on(
-                response
-                    .into_body()
-                    .into_bytes_bounded(settings.publisher.max_buffered_body_bytes),
-            )
-            .expect("body should drain")
-            .to_vec();
+            let drained = response
+                .into_body()
+                .into_bytes_bounded(settings.publisher.max_buffered_body_bytes)
+                .await
+                .expect("body should drain")
+                .to_vec();
             assert!(
                 drained.is_empty(),
                 "bodiless {method} {status} must deliver zero body bytes, got {} bytes",
@@ -24401,8 +26077,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn finalizers_emit_abandoned_auction_for_bodiless_dispatched_response() {
+    #[tokio::test]
+    async fn finalizers_emit_abandoned_auction_for_bodiless_dispatched_response() {
         // A conditional navigation can dispatch an auction and receive a
         // processable HTML 304 that classification routes to Stream. The
         // bodiless response has no `</body>` to inject into, so the dispatched
@@ -24418,7 +26094,10 @@ mod tests {
             ),
         )
         .expect("should create integration registry");
-        let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
+        let orchestrator = Arc::new(
+            crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator"),
+        );
 
         let make_params = || {
             let ec_context =
@@ -24426,6 +26105,7 @@ mod tests {
             OwnedProcessResponseParams {
                 response_status: StatusCode::OK,
                 range_associated: false,
+                input_cap: None,
                 csp_nonce_observed: None,
                 template_cache_key: None,
                 seam_ad_slots: None,
@@ -24453,6 +26133,8 @@ mod tests {
                 )),
                 price_granularity: PriceGranularity::default(),
                 gpt_diagnostics: None,
+                trace_bootstrap: None,
+                gpc_honored: false,
                 suppress_datadome_client_side_tag: false,
             }
         };
@@ -24488,14 +26170,15 @@ mod tests {
 
         // Streaming finalizer (Fastly).
         let streaming_sink = Arc::new(RecordingTelemetrySink::default());
-        let response = futures::executor::block_on(publisher_response_into_streaming_response(
+        let response = publisher_response_into_streaming_response(
             make_stream_response(),
             &Method::GET,
             Arc::clone(&settings),
             &registry,
             Arc::clone(&orchestrator),
             noop_services_with_telemetry_sink(Arc::clone(&streaming_sink) as _),
-        ))
+        )
+        .await
         .expect("streaming finalize should succeed");
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
         assert_bodiless_abandoned(&streaming_sink);
@@ -24503,93 +26186,56 @@ mod tests {
         // Buffered finalizer (Axum/Cloudflare/Spin).
         let buffered_sink = Arc::new(RecordingTelemetrySink::default());
         let buffered_services = noop_services_with_telemetry_sink(Arc::clone(&buffered_sink) as _);
-        let response = futures::executor::block_on(buffer_publisher_response_async(
+        let response = buffer_publisher_response_async(
             make_stream_response(),
             &Method::GET,
             settings.as_ref(),
             &registry,
             orchestrator.as_ref(),
             &buffered_services,
-        ))
+            TEST_BUFFERED_INPUT_CAP,
+        )
+        .await
         .expect("buffered finalize should succeed");
         assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
         assert_bodiless_abandoned(&buffered_sink);
     }
 
-    #[test]
-    fn publisher_response_streaming_finalize_processes_gzip_stream() {
-        let compressed =
-            gzip_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-        let split_at = compressed.len() / 2;
-        let output = drain_streaming_finalize_body(
-            "gzip",
-            EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::copy_from_slice(&compressed[..split_at]),
-                bytes::Bytes::copy_from_slice(&compressed[split_at..]),
-            ])),
-        );
-
-        let css = String::from_utf8(gzip_decode(&output)).expect("should be valid UTF-8");
-        assert!(
-            css.contains("proxy.example.com"),
-            "streaming response finalize should rewrite gzip body. Got: {css}"
-        );
-        assert!(
-            !css.contains("origin.example.com"),
-            "streaming response finalize should not leave gzip origin URLs. Got: {css}"
-        );
+    #[tokio::test]
+    async fn publisher_response_streaming_finalize_rewrites_encoded_css() {
+        let css = b"body{background:url('https://origin.example.com/asset.png')}";
+        for (encoding, encoded, decode) in [
+            (
+                "gzip",
+                gzip_encode(css),
+                gzip_decode as fn(&[u8]) -> Vec<u8>,
+            ),
+            ("deflate", deflate_encode(css), deflate_decode),
+            ("br", brotli_encode(css), brotli_decode),
+        ] {
+            let split = encoded.len() / 2;
+            let output = drain_streaming_finalize_body(
+                encoding,
+                EdgeBody::stream(futures::stream::iter([
+                    bytes::Bytes::copy_from_slice(&encoded[..split]),
+                    bytes::Bytes::copy_from_slice(&encoded[split..]),
+                ])),
+            )
+            .await;
+            let rewritten = String::from_utf8(decode(&output)).expect("should decode UTF-8 CSS");
+            assert!(
+                rewritten.contains("proxy.example.com"),
+                "{encoding}: should rewrite the origin host: {rewritten}"
+            );
+            assert!(
+                !rewritten.contains("origin.example.com"),
+                "{encoding}: should remove the original host: {rewritten}"
+            );
+        }
     }
 
-    #[test]
-    fn publisher_response_streaming_finalize_processes_deflate_stream() {
-        let compressed =
-            deflate_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-        let split_at = compressed.len() / 2;
-        let output = drain_streaming_finalize_body(
-            "deflate",
-            EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::copy_from_slice(&compressed[..split_at]),
-                bytes::Bytes::copy_from_slice(&compressed[split_at..]),
-            ])),
-        );
-
-        let css = String::from_utf8(deflate_decode(&output)).expect("should be valid UTF-8");
-        assert!(
-            css.contains("proxy.example.com"),
-            "streaming response finalize should rewrite deflate body. Got: {css}"
-        );
-        assert!(
-            !css.contains("origin.example.com"),
-            "streaming response finalize should not leave deflate origin URLs. Got: {css}"
-        );
-    }
-
-    #[test]
-    fn publisher_response_streaming_finalize_processes_brotli_stream() {
-        let compressed =
-            brotli_encode(b"body{background:url('https://origin.example.com/asset.png')}");
-        let split_at = compressed.len() / 2;
-        let output = drain_streaming_finalize_body(
-            "br",
-            EdgeBody::stream(futures::stream::iter(vec![
-                bytes::Bytes::copy_from_slice(&compressed[..split_at]),
-                bytes::Bytes::copy_from_slice(&compressed[split_at..]),
-            ])),
-        );
-
-        let css = String::from_utf8(brotli_decode(&output)).expect("should be valid UTF-8");
-        assert!(
-            css.contains("proxy.example.com"),
-            "streaming response finalize should rewrite brotli body. Got: {css}"
-        );
-        assert!(
-            !css.contains("origin.example.com"),
-            "streaming response finalize should not leave brotli origin URLs. Got: {css}"
-        );
-    }
-
-    #[test]
-    fn publisher_response_streaming_finalize_holds_auction_and_keeps_gzip_tail() {
+    #[tokio::test]
+    async fn publisher_response_streaming_finalize_holds_auction_and_keeps_gzip_tail() {
         let settings = Arc::new(create_test_settings());
         let registry = Arc::new(
             IntegrationRegistry::with_plan(
@@ -24601,7 +26247,10 @@ mod tests {
             )
             .expect("should create integration registry"),
         );
-        let orchestrator = Arc::new(AuctionOrchestrator::new(settings.auction.clone()));
+        let orchestrator = Arc::new(
+            crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator"),
+        );
         let services = noop_services();
         let response = Response::builder()
             .status(StatusCode::OK)
@@ -24623,6 +26272,7 @@ mod tests {
         let params = OwnedProcessResponseParams {
             response_status: StatusCode::OK,
             range_associated: false,
+            input_cap: None,
             csp_nonce_observed: None,
             template_cache_key: None,
             seam_ad_slots: None,
@@ -24646,6 +26296,8 @@ mod tests {
             )),
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let publisher_response = PublisherResponse::Stream {
@@ -24654,23 +26306,23 @@ mod tests {
             params: Box::new(params),
         };
 
-        let response = futures::executor::block_on(publisher_response_into_streaming_response(
+        let response = publisher_response_into_streaming_response(
             publisher_response,
             &Method::GET,
             Arc::clone(&settings),
             registry.as_ref(),
             orchestrator,
             services,
-        ))
+        )
+        .await
         .expect("should build streaming response");
 
-        let output = futures::executor::block_on(
-            response
-                .into_body()
-                .into_bytes_bounded(settings.publisher.max_buffered_body_bytes),
-        )
-        .expect("streaming body should drain")
-        .to_vec();
+        let output = response
+            .into_body()
+            .into_bytes_bounded(settings.publisher.max_buffered_body_bytes)
+            .await
+            .expect("streaming body should drain")
+            .to_vec();
 
         let html = String::from_utf8(gzip_decode(&output)).expect("should be valid UTF-8");
         assert!(
@@ -24689,8 +26341,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn stream_publisher_body_treats_mixed_case_html_as_html() {
+    #[tokio::test]
+    async fn stream_publisher_body_async_treats_mixed_case_html_as_html() {
         let settings = create_test_settings();
         let registry = IntegrationRegistry::with_plan(
             &settings,
@@ -24703,9 +26355,10 @@ mod tests {
         let bids_script =
             r#"<script>(window.tsjs=window.tsjs||{}).bids=JSON.parse("{}");</script>"#;
         let state = AdBidsState::with_script(bids_script);
-        let params = OwnedProcessResponseParams {
+        let mut params = OwnedProcessResponseParams {
             response_status: StatusCode::OK,
             range_associated: false,
+            input_cap: None,
             csp_nonce_observed: None,
             template_cache_key: None,
             seam_ad_slots: None,
@@ -24726,17 +26379,20 @@ mod tests {
             dispatched_auction: None,
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut output = Vec::new();
 
-        stream_publisher_body(
-            EdgeBody::from(b"<html><head></head><body>content</body></html>".to_vec()),
+        process_origin_body(
+            b"<html><head></head><body>content</body></html>",
             &mut output,
-            &params,
+            &mut params,
             &settings,
             &registry,
         )
+        .await
         .expect("should process mixed-case HTML content type");
 
         let html = String::from_utf8(output).expect("should be valid UTF-8");
@@ -24755,8 +26411,8 @@ mod tests {
     /// `StreamingBody` so the client sees a truncated response. If a decode
     /// failure silently emitted bytes, the client would see a malformed
     /// document instead.
-    #[test]
-    fn stream_publisher_body_surfaces_mid_stream_decode_error() {
+    #[tokio::test]
+    async fn stream_publisher_body_async_surfaces_mid_stream_decode_error() {
         let settings = create_test_settings();
         let registry = IntegrationRegistry::with_plan(
             &settings,
@@ -24767,11 +26423,12 @@ mod tests {
         )
         .expect("should create integration registry");
 
-        // Claim gzip encoding but feed non-gzip bytes. The GzDecoder will
+        // Claim gzip encoding but feed non-gzip bytes. The gzip decoder will
         // error as soon as it tries to read the gzip header.
-        let params = OwnedProcessResponseParams {
+        let mut params = OwnedProcessResponseParams {
             response_status: StatusCode::OK,
             range_associated: false,
+            input_cap: None,
             csp_nonce_observed: None,
             template_cache_key: None,
             seam_ad_slots: None,
@@ -24789,12 +26446,20 @@ mod tests {
             dispatched_auction: None,
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
 
-        let bogus_body = EdgeBody::from(b"<html>not gzip</html>".to_vec());
         let mut output = Vec::new();
-        let result = stream_publisher_body(bogus_body, &mut output, &params, &settings, &registry);
+        let result = process_origin_body(
+            b"<html>not gzip</html>",
+            &mut output,
+            &mut params,
+            &settings,
+            &registry,
+        )
+        .await;
 
         assert!(
             result.is_err(),
@@ -24802,51 +26467,10 @@ mod tests {
         );
     }
 
-    /// Pass-through dispatch contract: the adapter treats `PublisherResponse::PassThrough`
-    /// by reattaching the origin body unchanged and letting Fastly emit it.
-    /// Simulate that step and assert byte identity plus Content-Length
-    /// preservation. Distinct from `pass_through_preserves_body_and_content_length`
-    /// which only tests the header preservation; this one walks the full
-    /// take-then-reattach pattern the adapter uses.
-    #[test]
-    fn publisher_response_pass_through_reattach_preserves_bytes() {
-        // Simulate a 2xx image/png response: Body::from(bytes), take_body(),
-        // then set_body(body). `classify_response_route` already picks
-        // PassThrough for this combination; this covers the adapter's
-        // reattachment half of the contract.
-        let image_bytes: Vec<u8> = (0..=127).cycle().take(2048).collect();
-
-        let mut response = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "image/png")
-            .header(header::CONTENT_LENGTH, image_bytes.len() as u64)
-            .body(EdgeBody::from(image_bytes.clone()))
-            .expect("should build test response");
-
-        // Mirror adapter: take body, then reattach.
-        let body = std::mem::replace(response.body_mut(), EdgeBody::empty());
-        *response.body_mut() = body;
-
-        assert_eq!(
-            response
-                .headers()
-                .get(header::CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok())
-                .expect("content-length should survive"),
-            "2048"
-        );
-        let (_, final_body) = response.into_parts();
-        let round_trip = final_body.into_bytes().unwrap_or_default();
-        assert_eq!(
-            round_trip, image_bytes,
-            "pass-through reattach must preserve bytes exactly"
-        );
-    }
-
     /// Streaming dispatch contract: HTML with a registered stream processor
     /// routes through `Stream`, and the shared processor pipeline applies it.
-    #[test]
-    fn streaming_html_with_stream_processors_rewrites_body() {
+    #[tokio::test]
+    async fn streaming_html_with_stream_processors_rewrites_body() {
         // Configure nextjs so a stream processor is registered.
         let mut settings = create_test_settings();
         settings
@@ -24887,11 +26511,11 @@ mod tests {
         // Feed a small HTML body through the same pipeline the Stream arm uses.
         let html =
             b"<html><body><a href=\"https://origin.example.com/page\">link</a></body></html>";
-        let body = EdgeBody::from(html.to_vec());
 
-        let params = OwnedProcessResponseParams {
+        let mut params = OwnedProcessResponseParams {
             response_status: StatusCode::OK,
             range_associated: false,
+            input_cap: None,
             csp_nonce_observed: None,
             template_cache_key: None,
             seam_ad_slots: None,
@@ -24909,10 +26533,13 @@ mod tests {
             dispatched_auction: None,
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
         let mut output = Vec::new();
-        stream_publisher_body(body, &mut output, &params, &settings, &registry)
+        process_origin_body(html, &mut output, &mut params, &settings, &registry)
+            .await
             .expect("should process streaming HTML");
 
         assert!(
@@ -24934,8 +26561,8 @@ mod tests {
     /// `NextJsRscPlaceholderRewriter` writes into `IntegrationDocumentState`
     /// during parsing; the request-local stream processor reads it and substitutes.
     /// Regression test: placeholders must be inserted and removed from final output.
-    #[test]
-    fn document_state_placeholders_substitute_through_streaming_path() {
+    #[tokio::test]
+    async fn document_state_placeholders_substitute_through_streaming_path() {
         let mut settings = create_test_settings();
         settings
             .integrations
@@ -24958,9 +26585,10 @@ mod tests {
 
         // Small, single-fragment RSC script — placeholder path (not fallback).
         let html = br#"<html><body><script>self.__next_f.push([1,"1:{\"link\":\"https://origin.example.com/page\"}"])</script></body></html>"#;
-        let params = OwnedProcessResponseParams {
+        let mut params = OwnedProcessResponseParams {
             response_status: StatusCode::OK,
             range_associated: false,
+            input_cap: None,
             csp_nonce_observed: None,
             template_cache_key: None,
             seam_ad_slots: None,
@@ -24978,18 +26606,15 @@ mod tests {
             dispatched_auction: None,
             price_granularity: crate::price_bucket::PriceGranularity::default(),
             gpt_diagnostics: None,
+            trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         };
 
         let mut output = Vec::new();
-        stream_publisher_body(
-            EdgeBody::from(html.to_vec()),
-            &mut output,
-            &params,
-            &settings,
-            &registry,
-        )
-        .expect("should process RSC push");
+        process_origin_body(html, &mut output, &mut params, &settings, &registry)
+            .await
+            .expect("should process RSC push");
 
         let processed = String::from_utf8(output).expect("valid UTF-8");
         assert!(
@@ -25013,7 +26638,9 @@ mod tests {
             build_bid_map, build_bids_script, diagnostics_auction_id, html_escape_for_script,
             write_bids_to_state,
         };
-        use crate::auction::types::{ApsRendererV1, ApsTagType, Bid, BidRenderer, MediaType};
+        use crate::auction::types::{
+            ApsRendererV1, ApsTagType, AuctionRequest, Bid, BidRenderer, MediaType,
+        };
         use crate::consent::ConsentContext;
         use crate::creative_opportunities::{
             CreativeOpportunitiesConfig, CreativeOpportunityFormat, CreativeOpportunitySlot,
@@ -25171,61 +26798,30 @@ mod tests {
         }
 
         #[test]
-        fn build_slot_json_renders_section_from_request_path() {
-            let mut config = make_config();
-            config.gam_network_id = "99999".to_string();
-            config.section_root = Some("homepage".to_string());
+        fn build_slot_json_renders_default_and_configured_section_segments() {
             let mut slot = make_slot();
-            slot.gam_unit_path = Some("/{network_id}/example/{section}".to_string());
+            slot.gam_unit_path = Some("/{network_id}/example/{section}".to_owned());
             slot.compile_unit_template()
-                .expect("template should compile");
-
-            let news_section = config.section_for_path("/news/article-123");
-            let news = crate::publisher::build_slot_json(&slot, &config, &news_section)
-                .expect("should render slot");
-            assert_eq!(
-                news["gam_unit_path"], "/99999/example/news",
-                "section should derive from the first path segment"
-            );
-
-            let home_section = config.section_for_path("/");
-            let home = crate::publisher::build_slot_json(&slot, &config, &home_section)
-                .expect("should render slot");
-            assert_eq!(
-                home["gam_unit_path"], "/99999/example/homepage",
-                "root path should use section_root"
-            );
-        }
-
-        #[test]
-        fn build_slot_json_honours_configured_section_segment() {
-            // Locale-prefixed publisher: `/en/news/article` must resolve to the
-            // `news` unit, not `en`.
+                .expect("should compile template");
             let mut config = make_config();
-            config.gam_network_id = "99999".to_string();
-            config.section_root = Some("homepage".to_string());
-            config.section_segment = Some(1);
-            let mut slot = make_slot();
-            slot.gam_unit_path = Some("/{network_id}/example/{section}".to_string());
-            slot.compile_unit_template()
-                .expect("template should compile");
+            config.gam_network_id = "99999".to_owned();
+            config.section_root = Some("homepage".to_owned());
 
-            let news_section = config.section_for_path("/en/news/article-123");
-            let news = crate::publisher::build_slot_json(&slot, &config, &news_section)
-                .expect("should render slot");
-            assert_eq!(
-                news["gam_unit_path"], "/99999/example/news",
-                "section should derive from the configured segment index"
-            );
-
-            let locale_root_section = config.section_for_path("/en");
-            let locale_root =
-                crate::publisher::build_slot_json(&slot, &config, &locale_root_section)
+            for (path, segment, expected) in [
+                ("/news/article-123", None, "/99999/example/news"),
+                ("/", None, "/99999/example/homepage"),
+                ("/en/news/article-123", Some(1), "/99999/example/news"),
+                ("/en", Some(1), "/99999/example/homepage"),
+            ] {
+                config.section_segment = segment;
+                let section = config.section_for_path(path);
+                let json = crate::publisher::build_slot_json(&slot, &config, &section)
                     .expect("should render slot");
-            assert_eq!(
-                locale_root["gam_unit_path"], "/99999/example/homepage",
-                "a path with no segment at the configured index should use section_root"
-            );
+                assert_eq!(
+                    json["gam_unit_path"], expected,
+                    "{path} at index {segment:?}: should render the section or root fallback"
+                );
+            }
         }
 
         #[test]
@@ -25320,6 +26916,7 @@ mod tests {
             let mut auction_request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "publisher.example.com",
@@ -25414,77 +27011,51 @@ mod tests {
         }
 
         #[test]
-        fn bid_map_omits_zero_creative_dimensions() {
-            // Missing OpenRTB w/h parse to 0. Emitting w:0/h:0 would make the
-            // bridge (which nullish-coalesces) size the frame to 0 instead of
-            // falling back to the slot format, so a zero dimension must be omitted.
-            let mut winning_bids = HashMap::new();
-            let mut bid = make_bid(
-                "atf_sidebar_ad",
-                1.50,
-                "kargo",
-                "abc123",
-                "https://ssp/win",
-                "https://ssp/bill",
-            );
-            bid.width = 0;
-            bid.height = 0;
-            winning_bids.insert("atf_sidebar_ad".to_string(), bid);
-            let map = build_bid_map(
-                &winning_bids,
-                PriceGranularity::Dense,
-                &test_settings(),
-                "",
-                false,
-            );
-            let obj = map
-                .get("atf_sidebar_ad")
-                .expect("should have bid entry")
-                .as_object()
-                .expect("should be object");
-            assert!(obj.get("w").is_none(), "should omit zero width");
-            assert!(obj.get("h").is_none(), "should omit zero height");
-        }
-
-        #[test]
-        fn bid_map_includes_winning_creative_dimensions() {
-            // The bridge sizes the inline render from these dimensions; without
-            // them it falls back to the first configured slot format, which
-            // mis-sizes a multi-size slot whose winner is not the first format.
-            let mut winning_bids = HashMap::new();
-            let mut bid = make_bid(
-                "atf_sidebar_ad",
-                1.50,
-                "kargo",
-                "abc123",
-                "https://ssp/win",
-                "https://ssp/bill",
-            );
-            bid.width = 300;
-            bid.height = 600;
-            winning_bids.insert("atf_sidebar_ad".to_string(), bid);
-            let map = build_bid_map(
-                &winning_bids,
-                PriceGranularity::Dense,
-                &test_settings(),
-                "",
-                false,
-            );
-            let obj = map
-                .get("atf_sidebar_ad")
-                .expect("should have bid entry")
-                .as_object()
-                .expect("should be object");
-            assert_eq!(
-                obj.get("w").and_then(serde_json::Value::as_u64),
-                Some(300),
-                "should include winning creative width"
-            );
-            assert_eq!(
-                obj.get("h").and_then(serde_json::Value::as_u64),
-                Some(600),
-                "should include winning creative height"
-            );
+        fn bid_map_emits_dimensions_only_when_the_winner_supplies_them() {
+            // Width and height size the bridge's frame. Missing dimensions must
+            // not override the selected slot size with zero.
+            for (label, width, height, expected_width, expected_height) in [
+                (
+                    "winning size",
+                    300,
+                    600,
+                    Some(serde_json::json!(300)),
+                    Some(serde_json::json!(600)),
+                ),
+                ("no size", 0, 0, None, None),
+            ] {
+                let mut bid = make_bid(
+                    "atf_sidebar_ad",
+                    1.50,
+                    "bidder",
+                    "abc123",
+                    "https://ssp.example.com/win",
+                    "https://ssp.example.com/bill",
+                );
+                bid.width = width;
+                bid.height = height;
+                let map = build_bid_map(
+                    &HashMap::from([("atf_sidebar_ad".to_owned(), bid)]),
+                    PriceGranularity::Dense,
+                    &test_settings(),
+                    "",
+                    false,
+                );
+                let obj = map
+                    .get("atf_sidebar_ad")
+                    .and_then(serde_json::Value::as_object)
+                    .expect("should return an object for the winner");
+                assert_eq!(
+                    obj.get("w"),
+                    expected_width.as_ref(),
+                    "{label}: should preserve or omit the width"
+                );
+                assert_eq!(
+                    obj.get("h"),
+                    expected_height.as_ref(),
+                    "{label}: should preserve or omit the height"
+                );
+            }
         }
 
         #[test]
@@ -25811,6 +27382,59 @@ mod tests {
             );
             winning_bids.insert("atf_sidebar_ad".to_string(), bid);
 
+            for public_origin in [None, Some("https://ads.example.com:8443")] {
+                settings.publisher.public_origin = public_origin.map(str::to_owned);
+                let map =
+                    build_bid_map(&winning_bids, PriceGranularity::Dense, &settings, "", false);
+                let adm = map
+                    .get("atf_sidebar_ad")
+                    .and_then(|v| v.as_object())
+                    .and_then(|o| o.get("adm"))
+                    .and_then(|v| v.as_str())
+                    .expect("should include a rewritten adm");
+                let expected_origin = public_origin.unwrap_or("https://example.com");
+
+                assert!(
+                    adm.contains(&format!("{expected_origin}/first-party/proxy?tsurl=")),
+                    "should use the configured public origin or domain fallback: {adm}"
+                );
+                assert!(
+                    !adm.contains("src=\"/first-party/proxy"),
+                    "should not emit a root-relative proxy URL under GAM: {adm}"
+                );
+                assert!(
+                    !adm.contains("https://cdn.example.com/pixel.png"),
+                    "should proxy the original absolute CDN URL: {adm}"
+                );
+                assert!(
+                    !adm.contains("/static/tsjs="),
+                    "should not inject the tsjs bundle into the inline creative: {adm}"
+                );
+            }
+        }
+
+        #[test]
+        fn build_bid_map_keeps_inline_anchors_raw_when_clicks_are_off() {
+            let mut settings = test_settings();
+            settings.auction.rewrite_creatives = true;
+            settings.auction.rewrite_clicks = Some(false);
+            settings.publisher.domain = "example.com".to_string();
+
+            let mut winning_bids = HashMap::new();
+            let mut bid = make_bid(
+                "atf_sidebar_ad",
+                1.50,
+                "examplessp",
+                "abc123",
+                "https://ssp.example.com/win",
+                "https://ssp.example.com/bill",
+            );
+            bid.creative = Some(
+                "<html><body><a href=\"https://landing.example.com/page\"><img src=\"https://cdn.example.com/pixel.png\"></a></body></html>"
+                    .to_string(),
+            );
+            winning_bids.insert("atf_sidebar_ad".to_string(), bid);
+
             let map = build_bid_map(&winning_bids, PriceGranularity::Dense, &settings, "", false);
             let adm = map
                 .get("atf_sidebar_ad")
@@ -25821,19 +27445,15 @@ mod tests {
 
             assert!(
                 adm.contains("https://example.com/first-party/proxy?tsurl="),
-                "should emit an absolute first-party proxy URL for the foreign-origin render context, got: {adm}"
+                "should still proxy the image with an absolute URL, got: {adm}"
             );
             assert!(
-                !adm.contains("src=\"/first-party/proxy"),
-                "should not emit a root-relative proxy URL that 404s under GAM's origin, got: {adm}"
+                adm.contains("href=\"https://landing.example.com/page\""),
+                "should leave the landing link raw, got: {adm}"
             );
             assert!(
-                !adm.contains("https://cdn.example.com/pixel.png"),
-                "should proxy the original absolute CDN URL, got: {adm}"
-            );
-            assert!(
-                !adm.contains("/static/tsjs="),
-                "should not inject the tsjs bundle into a foreign-origin creative iframe, got: {adm}"
+                !adm.contains("data-tsclick") && !adm.contains("/first-party/click"),
+                "should not wrap the landing link, got: {adm}"
             );
         }
 
@@ -25841,10 +27461,11 @@ mod tests {
         fn build_bid_map_uses_request_origin_for_inline_urls() {
             // The inline adm's absolute first-party URLs must resolve against the
             // origin the visitor is on (here an HTTP dev host with a port), not the
-            // configured publisher domain.
+            // configured public origin or publisher domain.
             let mut settings = test_settings();
             settings.auction.rewrite_creatives = true;
             settings.publisher.domain = "example.com".to_string();
+            settings.publisher.public_origin = Some("https://ads.example.com:8443".to_string());
 
             let mut winning_bids = HashMap::new();
             let mut bid = make_bid(
@@ -26073,17 +27694,35 @@ mod tests {
         }
 
         #[test]
-        fn bid_map_uses_cache_id_for_hb_adid_when_present() {
-            let mut winning_bids = HashMap::new();
-            winning_bids.insert(
-                "atf_sidebar_ad".to_string(),
-                Bid {
+        fn bid_map_prefers_the_cache_id_and_omits_missing_cache_fields() {
+            for (label, bidder, ad_id, cache_id, cache_host, cache_path, expected_id) in [
+                (
+                    "cache ID wins",
+                    "standard-bidder",
+                    Some("bid-impression-id"),
+                    Some("cached-bid"),
+                    Some("cache.example.com"),
+                    Some("/cache"),
+                    Some("cached-bid"),
+                ),
+                (
+                    "ad ID fallback",
+                    "amazon-aps",
+                    Some("aps-bid-token"),
+                    None,
+                    None,
+                    None,
+                    Some("aps-bid-token"),
+                ),
+                ("neither ID", "amazon-aps", None, None, None, None, None),
+            ] {
+                let bid = Bid {
                     slot_id: "atf_sidebar_ad".to_string(),
                     price: Some(1.50),
                     currency: "USD".to_string(),
                     creative: None,
                     adomain: None,
-                    bidder: "thetradedesk".to_string(),
+                    bidder: bidder.to_owned(),
                     returned_seat: None,
                     width: 300,
                     height: 250,
@@ -26092,94 +27731,36 @@ mod tests {
                     bid_id: None,
                     creative_id: None,
                     renderer: None,
-                    ad_id: Some("bid-impression-id".to_string()),
-                    cache_id: Some("f47447a0-b759-4f2f-9887-af458b79b570".to_string()),
-                    cache_host: Some("openads.adsrvr.org".to_string()),
-                    cache_path: Some("/cache".to_string()),
+                    ad_id: ad_id.map(String::from),
+                    cache_id: cache_id.map(String::from),
+                    cache_host: cache_host.map(String::from),
+                    cache_path: cache_path.map(String::from),
                     metadata: Default::default(),
-                },
-            );
-            let map = build_bid_map(
-                &winning_bids,
-                PriceGranularity::Dense,
-                &test_settings(),
-                "",
-                false,
-            );
-            let obj = map
-                .get("atf_sidebar_ad")
-                .expect("should have bid entry")
-                .as_object()
-                .expect("should be object");
-            assert_eq!(
-                obj.get("hb_adid").and_then(|v| v.as_str()),
-                Some("f47447a0-b759-4f2f-9887-af458b79b570"),
-                "should use cache_id for hb_adid, not ad_id"
-            );
-            assert_eq!(
-                obj.get("hb_cache_host").and_then(|v| v.as_str()),
-                Some("openads.adsrvr.org"),
-                "should emit hb_cache_host"
-            );
-            assert_eq!(
-                obj.get("hb_cache_path").and_then(|v| v.as_str()),
-                Some("/cache"),
-                "should emit hb_cache_path"
-            );
-        }
-
-        #[test]
-        fn bid_map_falls_back_to_ad_id_when_cache_id_absent() {
-            let mut winning_bids = HashMap::new();
-            winning_bids.insert(
-                "atf_sidebar_ad".to_string(),
-                Bid {
-                    slot_id: "atf_sidebar_ad".to_string(),
-                    price: Some(0.50),
-                    currency: "USD".to_string(),
-                    creative: None,
-                    adomain: None,
-                    bidder: "amazon-aps".to_string(),
-                    returned_seat: None,
-                    width: 300,
-                    height: 250,
-                    nurl: None,
-                    burl: None,
-                    bid_id: None,
-                    ad_id: Some("aps-bid-token".to_string()),
-                    creative_id: None,
-                    renderer: None,
-                    cache_id: None,
-                    cache_host: None,
-                    cache_path: None,
-                    metadata: Default::default(),
-                },
-            );
-            let map = build_bid_map(
-                &winning_bids,
-                PriceGranularity::Dense,
-                &test_settings(),
-                "",
-                false,
-            );
-            let obj = map
-                .get("atf_sidebar_ad")
-                .expect("should have bid entry")
-                .as_object()
-                .expect("should be object");
-            assert_eq!(
-                obj.get("hb_adid").and_then(|v| v.as_str()),
-                Some("aps-bid-token"),
-                "should fall back to ad_id when cache_id absent"
-            );
-            assert!(
-                obj.get("hb_cache_host").is_none(),
-                "should not emit hb_cache_host when absent"
-            );
-            assert!(
-                obj.get("hb_cache_path").is_none(),
-                "should not emit hb_cache_path when absent"
-            );
+                };
+                let map = build_bid_map(
+                    &HashMap::from([("atf_sidebar_ad".to_owned(), bid)]),
+                    PriceGranularity::Dense,
+                    &test_settings(),
+                    "",
+                    false,
+                );
+                let obj = map
+                    .get("atf_sidebar_ad")
+                    .and_then(serde_json::Value::as_object)
+                    .expect("should return an object for the winner");
+                for (field, expected) in [
+                    ("hb_adid", expected_id),
+                    ("hb_cache_host", cache_host),
+                    ("hb_cache_path", cache_path),
+                ] {
+                    let expected = expected.map(|text| serde_json::Value::String(text.to_owned()));
+                    assert_eq!(
+                        obj.get(field),
+                        expected.as_ref(),
+                        "{label}: should preserve or omit {field}"
+                    );
+                }
+            }
         }
 
         #[test]
@@ -26238,51 +27819,6 @@ mod tests {
             assert!(
                 !map.contains_key("atf_sidebar_ad"),
                 "should omit a bid whose only creative was rejected"
-            );
-        }
-
-        #[test]
-        fn bid_map_omits_hb_adid_when_both_cache_id_and_ad_id_absent() {
-            let mut winning_bids = HashMap::new();
-            winning_bids.insert(
-                "atf_sidebar_ad".to_string(),
-                Bid {
-                    slot_id: "atf_sidebar_ad".to_string(),
-                    price: Some(0.50),
-                    currency: "USD".to_string(),
-                    creative: None,
-                    adomain: None,
-                    bidder: "amazon-aps".to_string(),
-                    returned_seat: None,
-                    width: 300,
-                    height: 250,
-                    nurl: None,
-                    burl: None,
-                    bid_id: None,
-                    creative_id: None,
-                    renderer: None,
-                    ad_id: None,
-                    cache_id: None,
-                    cache_host: None,
-                    cache_path: None,
-                    metadata: Default::default(),
-                },
-            );
-            let map = build_bid_map(
-                &winning_bids,
-                PriceGranularity::Dense,
-                &test_settings(),
-                "",
-                false,
-            );
-            let obj = map
-                .get("atf_sidebar_ad")
-                .expect("should have bid entry")
-                .as_object()
-                .expect("should be object");
-            assert!(
-                obj.get("hb_adid").is_none(),
-                "should omit hb_adid when no cache_id and no ad_id"
             );
         }
 
@@ -26423,6 +27959,7 @@ mod tests {
             let request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "publisher.example.com",
@@ -26457,6 +27994,7 @@ mod tests {
             let request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "www.example.com",
@@ -26503,6 +28041,7 @@ mod tests {
             let request = build_auction_request(
                 &slots_ctx,
                 None,
+                false,
                 &ConsentContext::default(),
                 &request_info,
                 "www.example.com",
@@ -26529,8 +28068,7 @@ mod tests {
             );
         }
 
-        #[test]
-        fn auction_request_with_ec_id_sets_user_id_and_ec_request_id() {
+        fn build_ec_auction_request(consent: &ConsentContext) -> AuctionRequest {
             let slot = make_slot();
             let slots = [slot];
             let slots_ctx = MatchedSlotsContext {
@@ -26542,23 +28080,49 @@ mod tests {
                 scheme: "https".to_string(),
             };
 
-            let request = build_auction_request(
+            build_auction_request(
                 &slots_ctx,
                 Some("ec-abc"),
-                &ConsentContext::default(),
+                true,
+                consent,
                 &request_info,
                 "publisher.example.com",
                 Some("Mozilla/5.0"),
+            )
+        }
+
+        #[test]
+        fn auction_request_with_eid_consent_sets_user_id_and_random_request_id() {
+            let request = build_ec_auction_request(
+                &crate::test_support::tests::purpose_one_and_four_consent(),
             );
 
             assert_eq!(
                 request.user.id.as_deref(),
                 Some("ec-abc"),
-                "should forward EC id when identity consent allows it"
+                "should forward the EC as user.id when Purposes 1 and 4 are granted"
             );
+            assert!(
+                request.id.starts_with("ts-req-") && !request.id.contains("ec-abc"),
+                "should never derive the request id from the EC, got {}",
+                request.id
+            );
+        }
+
+        #[test]
+        fn auction_request_without_purpose_four_omits_ec_everywhere() {
+            let request =
+                build_ec_auction_request(&crate::test_support::tests::purpose_one_only_consent());
+
             assert_eq!(
-                request.id, "ts-ec-abc",
-                "should preserve existing EC-derived request id when present"
+                request.user.id, None,
+                "should not forward the EC as user.id when Purpose 4 is refused"
+            );
+            let serialized =
+                serde_json::to_string(&request).expect("should serialize auction request");
+            assert!(
+                !serialized.contains("ec-abc"),
+                "should carry the EC nowhere in the auction request: {serialized}"
             );
         }
 
@@ -26609,108 +28173,59 @@ mod tests {
 
     mod page_bids_no_match_tests {
         use super::super::*;
-        use super::build_services_with_http_client;
         use crate::auction::AuctionOrchestrator;
-        use crate::auction::provider::{AuctionProvider, ProviderRequestOutcome};
-        use crate::auction::types::{AuctionRequest, AuctionResponse, Bid};
         use crate::creative_opportunities::{CreativeOpportunityFormat, CreativeOpportunitySlot};
-        use crate::platform::test_support::{StubHttpClient, noop_services};
-        use crate::platform::{PlatformHttpRequest, PlatformResponse};
+        use crate::platform::test_support::{build_services_with_outbound_client, noop_services};
+        use crate::test_support::scripted_client::{ScriptedHttpClient, ScriptedReply, TestClock};
         use crate::test_support::tests::crate_test_settings_str;
-        use error_stack::{Report, ResultExt};
+
         use http::Method;
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
 
-        const AUCTION_ID_TEST_PROVIDER: &str = "auction_id_test_provider";
-        const AUCTION_ID_TEST_BACKEND: &str = "auction-id-test-backend";
+        const AUCTION_ID_TEST_PROVIDER: &str = "auction-id-test";
+        /// Endpoint of the [`AUCTION_ID_TEST_PROVIDER`] that `legacy_provider_map` configures.
+        const AUCTION_ID_TEST_ENDPOINT: &str = "https://auction-id-test.example/openrtb2/auction";
 
-        struct AuctionIdTestProvider {
-            captured_request: Arc<Mutex<Option<AuctionRequest>>>,
+        /// The plan-backed orchestrator for `settings`, with services whose test bidder
+        /// answers one winning `atf` bid, or no bid.
+        fn auction_id_test_auction(
+            settings: &Settings,
             winning_bid: bool,
+            creative: &str,
+        ) -> (AuctionOrchestrator, RuntimeServices, ScriptedHttpClient) {
+            let clock = TestClock::new();
+            let bidder = ScriptedHttpClient::new(&clock);
+            let reply = if winning_bid {
+                ScriptedReply::status(StatusCode::OK).body(
+                    serde_json::to_vec(&serde_json::json!({
+                        "seatbid": [{"seat": AUCTION_ID_TEST_PROVIDER, "bid": [{
+                            "impid": "atf",
+                            "price": 1.50,
+                            "adid": "winner-123",
+                            "adm": creative,
+                            "w": 300,
+                            "h": 250
+                        }]}]
+                    }))
+                    .expect("should serialize the winning bid"),
+                )
+            } else {
+                ScriptedReply::status(StatusCode::NO_CONTENT)
+            };
+            bidder.respond_to(Method::POST, AUCTION_ID_TEST_ENDPOINT, reply);
+            let services = build_services_with_outbound_client(&bidder, &clock);
+            let orchestrator = crate::auction::build_orchestrator(settings)
+                .expect("should build the auction orchestrator");
+            (orchestrator, services, bidder)
         }
 
-        #[async_trait::async_trait(?Send)]
-        impl AuctionProvider for AuctionIdTestProvider {
-            fn provider_name(&self) -> &str {
-                AUCTION_ID_TEST_PROVIDER
-            }
-
-            async fn request_bids(
-                &self,
-                request: &AuctionRequest,
-                context: &AuctionContext<'_>,
-            ) -> Result<ProviderRequestOutcome, Report<TrustedServerError>> {
-                *self
-                    .captured_request
-                    .lock()
-                    .expect("should lock captured auction request") = Some(request.clone());
-                let request = PlatformHttpRequest::new(
-                    Request::builder()
-                        .method(Method::POST)
-                        .uri("https://bidder.example.test/bids")
-                        .body(EdgeBody::empty())
-                        .expect("should build test bidder request"),
-                    AUCTION_ID_TEST_BACKEND,
-                );
-                context
-                    .services
-                    .http_client()
-                    .send_async(request)
-                    .await
-                    .change_context(TrustedServerError::Auction {
-                        message: "test bidder launch failed".to_string(),
-                    })
-                    .map(ProviderRequestOutcome::pending)
-            }
-
-            async fn parse_response(
-                &self,
-                _response: PlatformResponse,
-                response_time_ms: u64,
-            ) -> Result<AuctionResponse, Report<TrustedServerError>> {
-                let bids = if self.winning_bid {
-                    vec![Bid {
-                        slot_id: "atf".to_string(),
-                        price: Some(1.50),
-                        currency: "USD".to_string(),
-                        creative: None,
-                        adomain: None,
-                        bidder: AUCTION_ID_TEST_PROVIDER.to_string(),
-                        returned_seat: None,
-                        width: 300,
-                        height: 250,
-                        nurl: None,
-                        burl: None,
-                        bid_id: None,
-                        creative_id: None,
-                        renderer: None,
-                        ad_id: Some("winner-123".to_string()),
-                        cache_id: None,
-                        cache_host: None,
-                        cache_path: None,
-                        metadata: Default::default(),
-                    }]
-                } else {
-                    Vec::new()
-                };
-                Ok(AuctionResponse::success(
-                    AUCTION_ID_TEST_PROVIDER,
-                    bids,
-                    response_time_ms,
-                ))
-            }
-
-            fn timeout_ms(&self) -> u32 {
-                100
-            }
-
-            fn backend_name(
-                &self,
-                _services: &RuntimeServices,
-                _timeout_ms: u32,
-            ) -> Option<String> {
-                Some(AUCTION_ID_TEST_BACKEND.to_string())
-            }
+        /// The `OpenRTB` request the test bidder received.
+        fn sent_auction(bidder: &ScriptedHttpClient) -> serde_json::Value {
+            let requests = bidder.requests();
+            let request = requests
+                .first()
+                .expect("should dispatch the auction request");
+            serde_json::from_slice(&request.body).expect("should send a JSON bid request")
         }
 
         fn settings_with_co() -> Settings {
@@ -26811,7 +28326,8 @@ mod tests {
         #[tokio::test]
         async fn page_bids_format_absent_or_json_returns_json() {
             let settings = settings_with_co();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             for path_and_format in ["/2024/article", "/2024/article&format=json"] {
                 let response = run_page_bids_response(
                     &settings,
@@ -26841,9 +28357,202 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn trace_transport_spa_aliases_bind_exact_slots_and_reuse_pre_dispatch_token() {
+            for endpoint in [PAGE_BIDS_PATH, PAGE_BIDS_LEGACY_PATH] {
+                for winning_bid in [false, true] {
+                    let config = format!(
+                        "{}\n[auction]\nenabled=true\n[auction.providers.bidder]\nprotocol=\"openrtb-2.6\"\nprofile=\"standard\"\nendpoint=\"https://bidder.example.com/auction\"\nrouting=\"all_eligible\"\n[creative_opportunities]\ngam_network_id=\"12345\"\n",
+                        crate_test_settings_str()
+                    );
+                    let mut settings =
+                        Settings::from_toml(&config).expect("should configure production bidder");
+                    settings
+                        .integrations
+                        .insert_config(
+                            "gpt_diagnostics",
+                            &serde_json::json!({"enabled":true,"trace_page_enabled":true}),
+                        )
+                        .expect("should enable active trace");
+                    let settings = Arc::new(settings);
+                    let plan = Arc::new(
+                        crate::auction::compile_auction_plan(&settings)
+                            .expect("should compile actual provider plan"),
+                    );
+                    let orchestrator = AuctionOrchestrator::from_plan(plan, None);
+                    let clock = TestClock::new();
+                    let bidder = ScriptedHttpClient::new(&clock);
+                    let reply = if winning_bid {
+                        ScriptedReply::status(StatusCode::OK).body(
+                            serde_json::to_vec(&serde_json::json!({"seatbid":[{"seat":"bidder","bid":[{"id":"bid","impid":"atf","price":1.5,"w":300,"h":250,"adm":"<div>Example creative</div>"}]}]}))
+                                .expect("should encode actual winning response"),
+                        )
+                    } else {
+                        ScriptedReply::status(StatusCode::NO_CONTENT)
+                    };
+                    bidder.respond_to(Method::POST, "https://bidder.example.com/auction", reply);
+                    let services = build_services_with_outbound_client(&bidder, &clock);
+                    let mut request = make_page_bids_request_on(endpoint, "/2024/article");
+                    set_test_header(&mut request, "cookie", "__Host-ts-console=1");
+                    let hook = crate::trace::TracePreDispatchHook::new(
+                        Arc::clone(&settings),
+                        Arc::new(|_| panic!("should not load SPA setup metadata")),
+                    );
+                    let request = crate::test_support::tests::run_pre_dispatch_hook(hook, request)
+                        .await
+                        .expect("should freeze SPA gate");
+                    let mut ec_context = consent_allowing_ec_context();
+                    let slots = article_slot();
+                    let response = handle_page_bids(
+                        &settings,
+                        &services,
+                        None,
+                        AuctionDispatch {
+                            integration_registry: &IntegrationRegistry::empty_for_tests(),
+                            orchestrator: &orchestrator,
+                            slots: &slots,
+                            registry: None,
+                        },
+                        &mut ec_context,
+                        request,
+                    )
+                    .await
+                    .expect("should execute SPA auction");
+                    assert!(
+                        response
+                            .extensions()
+                            .get::<crate::response_privacy::TerminalPrivateResponse>()
+                            .is_some(),
+                        "should keep both aliases private"
+                    );
+                    let carry = response
+                        .extensions()
+                        .get::<TraceAuctionCarry>()
+                        .expect("should retain request carry");
+                    let token = carry.token().to_string();
+                    let value: serde_json::Value = serde_json::from_slice(
+                        &response
+                            .into_body()
+                            .into_bytes()
+                            .expect("should collect SPA JSON"),
+                    )
+                    .expect("should decode JSON");
+                    let evidence = &value["trace_auction"]["evidence"];
+                    assert_eq!(
+                        evidence["diagnostic_auction_id"], token,
+                        "should reuse original token"
+                    );
+                    assert_eq!(
+                        evidence["source"], "spa_page_bids",
+                        "should preserve actual source"
+                    );
+                    assert_eq!(
+                        evidence["terminal_status"], "completed",
+                        "should preserve completed zero bids and winners"
+                    );
+                    assert_eq!(
+                        evidence["slots"][0]["slot_ref"],
+                        value["slots"][0]["ext"]["trusted_server"]["trace_slot_ref"],
+                        "should bind exact emitted slot occurrence"
+                    );
+                    assert_eq!(
+                        evidence["slots"][0]["candidate"],
+                        if winning_bid {
+                            "selected"
+                        } else {
+                            "no_candidate"
+                        },
+                        "should project actual delivered map"
+                    );
+                    if winning_bid {
+                        assert_eq!(
+                            value["bids"]["atf"]["hb_auction_id"], token,
+                            "should share opportunity and evidence token"
+                        );
+                    }
+                    let sent = bidder.requests();
+                    assert_eq!(sent.len(), 1, "should execute one real provider launch");
+                    let source = String::from_utf8(sent[0].body.to_vec())
+                        .expect("should serialize ordinary provider JSON");
+                    assert!(
+                        !source.contains("trace_slot_ref") && !source.contains(&token),
+                        "should keep trace carry out of provider request"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn trace_transport_spa_frozen_gate_delivers_empty_slots_without_telemetry() {
+            for active in [false, true] {
+                let mut settings = settings_with_co();
+                settings
+                    .integrations
+                    .insert_config(
+                        "gpt_diagnostics",
+                        &serde_json::json!({"enabled":true,"trace_page_enabled":true}),
+                    )
+                    .expect("should enable request-local trace evidence");
+                let settings = Arc::new(settings);
+                let orchestrator = crate::auction::build_orchestrator(&settings)
+                    .expect("should build the auction orchestrator");
+                let mut request = make_page_bids_request("/2024/article");
+                if active {
+                    set_test_header(&mut request, "cookie", "__Host-ts-console=1");
+                }
+                let hook = crate::trace::TracePreDispatchHook::new(
+                    Arc::clone(&settings),
+                    Arc::new(|_| panic!("should not load setup metadata on SPA capture")),
+                );
+                let request = crate::test_support::tests::run_pre_dispatch_hook(hook, request)
+                    .await
+                    .expect("should keep ordinary SPA routing");
+
+                let response = run_page_bids_response(&settings, &orchestrator, &[], request).await;
+
+                let carry = response
+                    .extensions()
+                    .get::<crate::trace::TraceAuctionCarry>();
+                assert_eq!(
+                    carry.is_some(),
+                    active,
+                    "should capture only the frozen valid session"
+                );
+                let expected = if let Some(carry) = carry {
+                    let facts = serde_json::to_value(
+                        carry.transport().expect("should finish without dispatch"),
+                    )
+                    .expect("should serialize bounded facts");
+                    assert_eq!(
+                        facts["evidence"]["source"], "spa_page_bids",
+                        "should preserve the SPA source"
+                    );
+                    assert_eq!(
+                        facts["evidence"]["terminal_reason"], "no_eligible_slots",
+                        "should preserve the definitive empty slot list"
+                    );
+                    Some(facts)
+                } else {
+                    None
+                };
+                let bytes = response
+                    .into_body()
+                    .into_bytes()
+                    .expect("should keep ordinary JSON");
+                let value: serde_json::Value =
+                    serde_json::from_slice(&bytes).expect("should decode SPA envelope");
+                assert_eq!(
+                    value.get("trace_auction"),
+                    expected.as_ref(),
+                    "should deliver checked transport only for the frozen base gate"
+                );
+            }
+        }
+
+        #[tokio::test]
         async fn page_bids_format_rejects_removed_unknown_and_empty_values() {
             let settings = settings_with_co();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             for format in ["fragment", "scrpit", ""] {
                 let response = run_page_bids_response(
                     &settings,
@@ -26918,22 +28627,106 @@ mod tests {
             .expect("should return ok response")
         }
 
-        fn auction_id_test_orchestrator(
-            settings: &Settings,
-            captured_request: Arc<Mutex<Option<AuctionRequest>>>,
-            winning_bid: bool,
-        ) -> AuctionOrchestrator {
-            let mut orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            orchestrator.register_provider(Arc::new(AuctionIdTestProvider {
-                captured_request,
-                winning_bid,
-            }));
-            orchestrator
+        #[tokio::test]
+        async fn public_origin_spa_creatives_use_public_port_and_preserve_publisher_identity() {
+            let mut settings = settings_with_co();
+            settings.publisher.domain = "publisher.example.com".to_owned();
+            settings.proxy.allowed_domains = vec!["*.example.com".to_owned()];
+            settings.auction.providers =
+                crate::auction::AuctionConfig::legacy_provider_map(&[AUCTION_ID_TEST_PROVIDER]);
+            settings.auction.rewrite_creatives = true;
+            settings.trusted_forwarder = Some(crate::settings::TrustedForwarderConfig {
+                auth_header: crate::forwarder::FORWARDER_AUTH_HEADER.to_owned(),
+                shared_secret: crate::redacted::Redacted::new(
+                    "fictional-forwarder-secret-0123456789".to_owned(),
+                ),
+            });
+            for endpoint in [PAGE_BIDS_PATH, PAGE_BIDS_LEGACY_PATH] {
+                let (orchestrator, services, bidder) = auction_id_test_auction(
+                    &settings,
+                    true,
+                    "<a href=\"https://ads.example.com/click\"><img src=\"https://ads.example.com/banner.png\"></a>",
+                );
+                let mut request = Request::builder()
+                    .uri(format!(
+                        "http://internal.example.com{endpoint}?path=/2024/article"
+                    ))
+                    .header(header::HOST, "internal.example.com")
+                    .header("sec-fetch-site", "same-origin")
+                    .header(
+                        crate::forwarder::FORWARDER_AUTH_HEADER,
+                        "fictional-forwarder-secret-0123456789",
+                    )
+                    .header("x-forwarded-host", "reader.publisher.example.com:8443")
+                    .header("x-forwarded-proto", "https")
+                    .body(EdgeBody::empty())
+                    .expect("should construct SPA request");
+                crate::test_support::tests::with_request_parts(&mut request, |parts| {
+                    crate::forwarder::prepare_trusted_forwarder(parts, &settings)
+                });
+                let mut ec_context = EcContext::new_for_test(
+                    None,
+                    crate::consent::ConsentContext {
+                        jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+                        ..Default::default()
+                    },
+                );
+                let response = handle_page_bids(
+                    &settings,
+                    &services,
+                    None,
+                    AuctionDispatch {
+                        integration_registry: &IntegrationRegistry::empty_for_tests(),
+                        orchestrator: &orchestrator,
+                        slots: &article_slot(),
+                        registry: None,
+                    },
+                    &mut ec_context,
+                    request,
+                )
+                .await
+                .expect("should serve SPA bids");
+                let json: serde_json::Value = serde_json::from_slice(
+                    &response
+                        .into_body()
+                        .into_bytes()
+                        .expect("should read SPA bids"),
+                )
+                .expect("should decode SPA bids JSON");
+                let creative = json["bids"]["atf"]["adm"]
+                    .as_str()
+                    .expect("should return rewritten winning creative");
+                assert!(
+                    creative
+                        .contains("https://reader.publisher.example.com:8443/first-party/proxy?"),
+                    "should proxy assets through authenticated public authority: {creative}"
+                );
+                assert!(
+                    creative
+                        .contains("https://reader.publisher.example.com:8443/first-party/click?"),
+                    "should proxy clicks through authenticated public authority: {creative}"
+                );
+                assert!(
+                    !creative.contains("internal.example.com"),
+                    "should not leak transport authority into SPA creative"
+                );
+                let auction = sent_auction(&bidder);
+                assert_eq!(
+                    auction["site"]["publisher"]["domain"], "publisher.example.com",
+                    "should retain configured publisher identity"
+                );
+                assert_eq!(
+                    auction["site"]["page"].as_str(),
+                    Some("https://publisher.example.com/2024/article"),
+                    "should use public scheme with configured publisher page identity"
+                );
+            }
         }
 
         #[tokio::test]
         async fn page_bids_response_includes_auction_id_only_for_winning_bids() {
             let mut settings = settings_with_co();
+            settings.ec.send_to_bidders = true;
             settings.auction.providers =
                 crate::auction::AuctionConfig::legacy_provider_map(&[AUCTION_ID_TEST_PROVIDER]);
             settings
@@ -26941,14 +28734,8 @@ mod tests {
                 .insert_config("gpt_diagnostics", &serde_json::json!({ "enabled": true }))
                 .expect("should enable diagnostics");
             let slots = article_slot();
-            let winning_stub = Arc::new(StubHttpClient::new());
-            winning_stub.push_response(200, b"winner".to_vec());
-            let winning_services = build_services_with_http_client(
-                Arc::clone(&winning_stub) as Arc<dyn crate::platform::PlatformHttpClient>
-            );
-            let winning_request = Arc::new(Mutex::new(None));
-            let winning_orchestrator =
-                auction_id_test_orchestrator(&settings, Arc::clone(&winning_request), true);
+            let (winning_orchestrator, winning_services, winning_bidder) =
+                auction_id_test_auction(&settings, true, "<div>winner</div>");
             let mut ec_context = EcContext::new_for_test(
                 Some("page-auction-example-123".to_string()),
                 crate::consent::ConsentContext {
@@ -26979,15 +28766,20 @@ mod tests {
                     .expect("should read winning page-bids response body"),
             )
             .expect("should serialize winning page-bids response as JSON");
-            let auction_request = winning_request
-                .lock()
-                .expect("should lock captured winning request")
-                .clone()
-                .expect("should dispatch a winning auction request");
+            let auction_request = sent_auction(&winning_bidder);
+            let auction_request_id = auction_request["id"]
+                .as_str()
+                .expect("should send the auction request ID");
 
+            assert!(
+                auction_request_id.starts_with("ts-req-")
+                    && !auction_request_id.contains("page-auction-example-123"),
+                "auction request ID should be random, not EC-derived, got `{auction_request_id}`"
+            );
             assert_eq!(
-                auction_request.id, "ts-page-auction-example-123",
-                "test EC ID should produce a deterministic auction request ID"
+                auction_request["user"]["id"].as_str(),
+                Some("page-auction-example-123"),
+                "non-regulated consent should still send the EC as user.id"
             );
             let winning_auction_id = winning_body["bids"]["atf"]["hb_auction_id"]
                 .as_str()
@@ -26998,21 +28790,16 @@ mod tests {
                 "page-bids should expose a freshly minted diagnostics token, got `{winning_auction_id}`"
             );
             assert_ne!(
-                winning_auction_id, auction_request.id,
-                "browser-visible auction ID must not be the EC-derived request ID"
+                winning_auction_id, auction_request_id,
+                "browser-visible auction ID must not be the outbound request ID"
             );
             assert!(
                 !winning_auction_id.contains("page-auction-example-123"),
                 "browser-visible auction ID must not embed the EC ID"
             );
 
-            let no_winner_stub = Arc::new(StubHttpClient::new());
-            no_winner_stub.push_response(200, b"no-bid".to_vec());
-            let no_winner_services = build_services_with_http_client(
-                Arc::clone(&no_winner_stub) as Arc<dyn crate::platform::PlatformHttpClient>
-            );
-            let no_winner_orchestrator =
-                auction_id_test_orchestrator(&settings, Arc::new(Mutex::new(None)), false);
+            let (no_winner_orchestrator, no_winner_services, _no_winner_bidder) =
+                auction_id_test_auction(&settings, false, "<div>winner</div>");
             let no_winner_response = handle_page_bids(
                 &settings,
                 &no_winner_services,
@@ -27052,13 +28839,8 @@ mod tests {
         async fn page_bids_auction_id_is_per_auction_and_gated_on_diagnostics() {
             async fn winning_auction_id(settings: &Settings) -> Option<String> {
                 let slots = article_slot();
-                let stub = Arc::new(StubHttpClient::new());
-                stub.push_response(200, b"winner".to_vec());
-                let services = build_services_with_http_client(
-                    Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-                );
-                let orchestrator =
-                    auction_id_test_orchestrator(settings, Arc::new(Mutex::new(None)), true);
+                let (orchestrator, services, _bidder) =
+                    auction_id_test_auction(settings, true, "<div>winner</div>");
                 let mut ec_context = EcContext::new_for_test(
                     Some("page-auction-example-123".to_string()),
                     crate::consent::ConsentContext {
@@ -27134,7 +28916,8 @@ mod tests {
         #[tokio::test]
         async fn deprecated_alias_response_matches_canonical_path() {
             let settings = settings_with_co();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
 
             let canonical = run_page_bids_response(
                 &settings,
@@ -27171,7 +28954,8 @@ mod tests {
         #[tokio::test]
         async fn deprecated_alias_response_is_marked_deprecated() {
             let settings = settings_with_co();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
 
             let canonical = run_page_bids_response(
                 &settings,
@@ -27215,7 +28999,8 @@ mod tests {
                 settings.creative_opportunities.is_none(),
                 "test settings should have no creative opportunities configured"
             );
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
 
             let response = run_page_bids_response(
                 &settings,
@@ -27242,7 +29027,8 @@ mod tests {
         #[tokio::test]
         async fn cross_site_request_is_denied_before_configuration_is_revealed() {
             let settings = settings_without_co();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let mut req = Request::builder()
                 .method(Method::GET)
                 .uri(format!("https://test-publisher.com{PAGE_BIDS_PATH}?path=/"))
@@ -27262,7 +29048,8 @@ mod tests {
         #[tokio::test]
         async fn cross_site_fetch_metadata_is_rejected() {
             let settings = settings_with_co();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let mut req = make_page_bids_request("/2024/01/my-article/");
             set_test_header(&mut req, "sec-fetch-site", "cross-site");
 
@@ -27279,7 +29066,8 @@ mod tests {
         #[tokio::test]
         async fn missing_fetch_metadata_without_tsjs_header_is_rejected() {
             let settings = settings_with_co();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let mut req = make_page_bids_request("/2024/01/my-article/");
             req.headers_mut().remove("sec-fetch-site");
 
@@ -27296,7 +29084,8 @@ mod tests {
         #[tokio::test]
         async fn missing_fetch_metadata_with_tsjs_header_is_allowed() {
             let settings = settings_with_co();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let mut req = make_page_bids_request("/2024/01/my-article/");
             req.headers_mut().remove("sec-fetch-site");
             set_test_header(&mut req, "x-tsjs-page-bids", "1");
@@ -27314,7 +29103,8 @@ mod tests {
         #[tokio::test]
         async fn same_site_fetch_metadata_is_rejected() {
             let settings = settings_with_co();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let mut req = make_page_bids_request("/2024/01/my-article/");
             // `same-site` admits sibling origins under the same registrable
             // domain — not trusted to spend SSP quota.
@@ -27335,7 +29125,8 @@ mod tests {
             // Spec §8 kill-switch: creative-opportunities.toml with zero slots disables
             // all server-side auction activity and injection.
             let settings = settings_with_co();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let req = make_page_bids_request("/2024/01/my-article/");
 
             let body = run_page_bids(&settings, &orchestrator, &[], req).await;
@@ -27364,7 +29155,8 @@ mod tests {
             // but the server must not burn SSP request quota running a real auction
             // for them. Same gate the publisher path applies.
             let settings = settings_with_co();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let slots = article_slot();
             let mut req = make_page_bids_request("/2024/01/my-article/");
             set_test_header(
@@ -27398,7 +29190,8 @@ mod tests {
             // Navigations triggered by Sec-Purpose=prefetch should not fire real
             // SSP auctions — the user has not yet visited the page.
             let settings = settings_with_co();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let slots = article_slot();
             let mut req = make_page_bids_request("/2024/01/my-article/");
             set_test_header(&mut req, "sec-purpose", "prefetch");
@@ -27426,7 +29219,8 @@ mod tests {
         #[tokio::test]
         async fn page_bids_omits_only_over_limit_dynamic_slot() {
             let settings = settings_with_co();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let mut over_limit = article_slot()
                 .into_iter()
                 .next()
@@ -27467,7 +29261,8 @@ mod tests {
         async fn url_not_matching_any_pattern_returns_empty_response() {
             // Slots exist but request path does not match — no auction, no injection.
             let settings = settings_with_co();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let slots = article_slot(); // slot matches /20** only
             let req = make_page_bids_request("/about"); // does not match
 
@@ -27521,134 +29316,92 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn disabled_auction_returns_no_slots_or_bids() {
-            // [auction].enabled = false is a global kill switch: it must disable
-            // the entire server-side ad stack, not just SSP calls. Returning slot
-            // definitions would let the SPA hook assign `ts.adSlots` and call
-            // `adInit()`, creating/refreshing GPT slots client-side even though
-            // the auction is off. Consent is allowed here so the test isolates
-            // the kill switch.
-            let settings = settings_with_co_auction_disabled();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            let slots = article_slot();
-            let req = make_page_bids_request("/2024/01/my-article/");
-
-            let body = run_page_bids_consent_allowed(&settings, &orchestrator, &slots, req).await;
-
-            assert_eq!(
-                body["slots"]
-                    .as_array()
-                    .expect("slots should be array")
-                    .len(),
-                0,
-                "disabled auction must not return slot definitions (kill switch stops the ad stack)"
-            );
-            assert_eq!(
-                body["bids"]
-                    .as_object()
-                    .expect("bids should be object")
-                    .len(),
-                0,
-                "disabled auction must not produce bids"
-            );
-        }
-
-        #[tokio::test]
-        async fn disabled_server_side_ad_templates_return_no_slots_or_bids() {
-            // The dedicated template switch must suppress publisher/page-bids
-            // delivery without using the global auction switch.
-            let settings = settings_with_co_templates_disabled();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            let slots = article_slot();
-            let req = make_page_bids_request("/2024/01/my-article/");
-
-            let body = run_page_bids_consent_allowed(&settings, &orchestrator, &slots, req).await;
-
-            assert_eq!(
-                body["slots"]
-                    .as_array()
-                    .expect("slots should be array")
-                    .len(),
-                0,
-                "disabled server-side ad templates must not return slot definitions"
-            );
-            assert_eq!(
-                body["bids"]
-                    .as_object()
-                    .expect("bids should be object")
-                    .len(),
-                0,
-                "disabled server-side ad templates must not produce bids"
-            );
-        }
-
-        #[tokio::test]
-        async fn consent_denied_returns_no_slots_or_bids() {
-            // When consent denies the server-side auction (here: Jurisdiction
-            // Unknown fails closed), the endpoint must return no slots so the SPA
-            // hook does not create GPT slots client-side — matching the publisher
-            // navigation path's shared `evaluate_ad_stack_gate` gate.
-            let settings = settings_with_co();
-            let orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            let slots = article_slot();
-            let req = make_page_bids_request("/2024/01/my-article/");
-
-            // run_page_bids uses the default EC context, which resolves to
-            // Jurisdiction::Unknown (consent denied).
-            let body = run_page_bids(&settings, &orchestrator, &slots, req).await;
-
-            assert_eq!(
-                body["slots"]
-                    .as_array()
-                    .expect("slots should be array")
-                    .len(),
-                0,
-                "consent denial must suppress slot definitions"
-            );
-            assert_eq!(
-                body["bids"]
-                    .as_object()
-                    .expect("bids should be object")
-                    .len(),
-                0,
-                "consent denial must produce no bids"
-            );
+        async fn page_bids_does_not_emit_slots_or_bids_when_a_gate_denies() {
+            // Rows that test a switch allow consent so each isolates its own gate.
+            for (label, settings, consent_allowed) in [
+                // `[auction].enabled = false` is a kill switch for the whole ad stack:
+                // returning slots would let the SPA hook call `adInit()` and create GPT slots.
+                (
+                    "auction disabled",
+                    settings_with_co_auction_disabled(),
+                    true,
+                ),
+                // The dedicated template switch suppresses page-bids delivery
+                // without using the global auction switch.
+                (
+                    "server ad templates disabled",
+                    settings_with_co_templates_disabled(),
+                    true,
+                ),
+                // Without `consent_allowed`, the default EC context resolves to
+                // `Jurisdiction::Unknown`, which fails the consent gate closed.
+                ("unknown jurisdiction", settings_with_co(), false),
+            ] {
+                let orchestrator = crate::auction::build_orchestrator(&settings)
+                    .expect("should build auction orchestrator");
+                let slots = article_slot();
+                let request = make_page_bids_request("/2024/01/my-article/");
+                let body = if consent_allowed {
+                    run_page_bids_consent_allowed(&settings, &orchestrator, &slots, request).await
+                } else {
+                    run_page_bids(&settings, &orchestrator, &slots, request).await
+                };
+                assert!(
+                    body["slots"].as_array().is_some_and(Vec::is_empty),
+                    "{label}: should return an empty slot array so the SPA cannot create slots"
+                );
+                assert!(
+                    body["bids"]
+                        .as_object()
+                        .is_some_and(serde_json::Map::is_empty),
+                    "{label}: should return an empty bid object"
+                );
+            }
         }
     }
 
     #[test]
-    fn bounded_writer_accepts_writes_within_limit() {
-        let mut writer = BoundedWriter::new(10);
-
-        writer
-            .write_all(b"12345")
-            .expect("should accept write within limit");
-        writer
-            .write_all(b"67890")
-            .expect("should accept write up to exact limit");
-
-        assert_eq!(
-            writer.into_inner(),
-            b"1234567890",
-            "should preserve all written bytes"
-        );
-    }
-
-    #[test]
-    fn bounded_writer_rejects_writes_exceeding_limit() {
-        let mut writer = BoundedWriter::new(8);
-
-        writer
-            .write_all(b"12345")
-            .expect("should accept write within limit");
-        let err = writer
-            .write_all(b"6789")
-            .expect_err("should reject write that exceeds the limit");
-
-        assert!(
-            err.to_string().contains("maximum buffered size"),
-            "should report the buffer cap in the error message"
-        );
+    fn bounded_writer_preserves_bytes_at_the_limit_and_after_rejection() {
+        for (label, capacity, extra, rejects, expected) in [
+            (
+                "exact boundary",
+                10,
+                b"67890".as_slice(),
+                false,
+                b"1234567890".as_slice(),
+            ),
+            (
+                "one past the limit",
+                8,
+                b"6789".as_slice(),
+                true,
+                b"12345".as_slice(),
+            ),
+        ] {
+            let mut writer = BoundedWriter::new(capacity);
+            writer
+                .write_all(b"12345")
+                .expect("should accept the first write");
+            let result = writer.write_all(extra);
+            if rejects {
+                let Err(error) = result else {
+                    panic!("{label}: should reject the oversized write");
+                };
+                assert!(
+                    error.to_string().contains("maximum buffered size"),
+                    "{label}: should explain the cap"
+                );
+            } else {
+                result.unwrap_or_else(|error| {
+                    panic!("{label}: should accept the write at the cap: {error:?}")
+                });
+            }
+            assert_eq!(
+                writer.into_inner(),
+                expected,
+                "{label}: should preserve exactly the accepted bytes"
+            );
+        }
     }
 
     /// Handler-level coverage that both navigation paths take the publisher
@@ -27661,17 +29414,17 @@ mod tests {
     /// the handler emitted.
     mod navigation_publisher_domain_tests {
         use super::*;
-        use crate::auction::provider::{AuctionProvider, ProviderRequestOutcome};
-        use crate::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
-        use crate::auction::types::AuctionRequest;
-        use crate::auction::{AuctionContext, AuctionOrchestrator};
-        use crate::creative_opportunities::{CreativeOpportunityFormat, CreativeOpportunitySlot};
-        use crate::platform::test_support::{
-            NoopConfigStore, NoopGeo, NoopSecretStore, StubBackend,
-        };
-        use crate::platform::{ClientInfo, PlatformResponse};
-        use crate::test_support::tests::crate_test_settings_str;
+
+        use std::collections::HashMap;
         use std::sync::Mutex;
+
+        use edgezero_core::error::BadGatewayReason;
+        use edgezero_core::{FastlyFailureCause, ProviderFailureDetail, ProviderFailurePhase};
+
+        use crate::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
+        use crate::auction::test_support::assert_launch_failure_telemetry;
+        use crate::creative_opportunities::{CreativeOpportunityFormat, CreativeOpportunitySlot};
+        use crate::test_support::tests::crate_test_settings_str;
 
         /// Trusted-server edge host the browser addresses on the SSAT proxy
         /// path — deliberately different from the configured publisher domain.
@@ -27682,49 +29435,21 @@ mod tests {
 
         const CAPTURING_PROVIDER: &str = "request-capturing-provider";
 
-        /// Records the [`AuctionRequest`] the orchestrator dispatched, then
-        /// fails its launch so no real transport handle is needed.
-        struct RequestCapturingProvider {
-            captured: Arc<Mutex<Option<AuctionRequest>>>,
-        }
+        /// Endpoint of the [`CAPTURING_PROVIDER`] in [`settings_with_capturing_provider`].
+        const CAPTURING_ENDPOINT: &str = "https://capture.example/openrtb2/auction";
 
-        #[async_trait::async_trait(?Send)]
-        impl AuctionProvider for RequestCapturingProvider {
-            fn provider_name(&self) -> &str {
-                CAPTURING_PROVIDER
-            }
-
-            async fn request_bids(
-                &self,
-                request: &AuctionRequest,
-                _context: &AuctionContext<'_>,
-            ) -> Result<ProviderRequestOutcome, Report<TrustedServerError>> {
-                *self.captured.lock().expect("should lock captured request") =
-                    Some(request.clone());
-                Err(Report::new(TrustedServerError::Auction {
-                    message: "capture only".to_string(),
-                }))
-            }
-
-            async fn parse_response(
-                &self,
-                _response: PlatformResponse,
-                _response_time_ms: u64,
-            ) -> Result<AuctionResponse, Report<TrustedServerError>> {
-                panic!("parse_response must not run when the launch fails");
-            }
-
-            fn timeout_ms(&self) -> u32 {
-                100
-            }
-
-            fn backend_name(
-                &self,
-                _services: &RuntimeServices,
-                _timeout_ms: u32,
-            ) -> Option<String> {
-                Some("capture-backend".to_string())
-            }
+        /// The `OpenRTB` request the capturing provider's bidder received.
+        fn sent_auction(bidder: &ScriptedHttpClient) -> serde_json::Value {
+            let requests = bidder.requests();
+            let mut captures = requests
+                .iter()
+                .filter(|request| request.uri == CAPTURING_ENDPOINT);
+            let capture = captures.next().expect("should dispatch an auction request");
+            assert!(
+                captures.next().is_none(),
+                "should dispatch only one auction request"
+            );
+            serde_json::from_slice(&capture.body).expect("should send a JSON bid request")
         }
 
         #[derive(Default)]
@@ -27795,15 +29520,14 @@ mod tests {
             vec![over_limit, valid_static]
         }
 
-        fn assert_only_renderable_slot_was_auctioned(
-            captured: &Arc<Mutex<Option<AuctionRequest>>>,
-        ) {
-            let request = captured
-                .lock()
-                .expect("should lock captured request")
-                .clone()
-                .expect("should dispatch an auction request");
-            let slot_ids: Vec<_> = request.slots.iter().map(|slot| slot.id.as_str()).collect();
+        fn assert_only_renderable_slot_was_auctioned(bidder: &ScriptedHttpClient) {
+            let request = sent_auction(bidder);
+            let slot_ids: Vec<_> = request["imp"]
+                .as_array()
+                .expect("should send impressions")
+                .iter()
+                .filter_map(|imp| imp["id"].as_str())
+                .collect();
             assert_eq!(slot_ids, vec!["valid_static_sibling"]);
         }
 
@@ -27816,63 +29540,46 @@ mod tests {
             EcContext::new_for_test(None, consent)
         }
 
+        /// Services on `upstream` whose capturing bidder answers no bid, returned with
+        /// the script that records the bid request.
         fn services_with(
-            http_client: Arc<dyn crate::platform::PlatformHttpClient>,
+            upstream: &PublisherUpstream,
             telemetry_sink: Arc<RecordingTelemetrySink>,
-        ) -> RuntimeServices {
-            let telemetry_sink: Arc<dyn AuctionTelemetrySink> = telemetry_sink;
-            RuntimeServices::builder()
-                .config_store(Arc::new(NoopConfigStore))
-                .secret_store(Arc::new(NoopSecretStore))
-                .kv_store(Arc::new(edgezero_core::key_value_store::NoopKvStore))
-                .backend(Arc::new(StubBackend))
-                .http_client(http_client)
-                .geo(Arc::new(NoopGeo))
-                .auction_telemetry_sink(telemetry_sink)
-                .client_info(ClientInfo::default())
-                .build()
-        }
-
-        fn orchestrator_capturing_request(
-            settings: &Settings,
-            captured: &Arc<Mutex<Option<AuctionRequest>>>,
-        ) -> AuctionOrchestrator {
-            let mut orchestrator = AuctionOrchestrator::new(settings.auction.clone());
-            orchestrator.register_provider(Arc::new(RequestCapturingProvider {
-                captured: Arc::clone(captured),
-            }));
-            orchestrator
+        ) -> (RuntimeServices, ScriptedHttpClient) {
+            upstream.client.respond_to(
+                Method::POST,
+                CAPTURING_ENDPOINT,
+                ScriptedReply::status(StatusCode::NO_CONTENT),
+            );
+            let services = RuntimeServices {
+                auction_telemetry_sink: telemetry_sink,
+                ..upstream.services()
+            };
+            (services, upstream.client.clone())
         }
 
         /// Assert the dispatched request and every emitted telemetry row carry
         /// the configured publisher domain rather than the edge host.
         fn assert_configured_domain(
-            captured: &Arc<Mutex<Option<AuctionRequest>>>,
+            bidder: &ScriptedHttpClient,
             telemetry_sink: &RecordingTelemetrySink,
         ) {
-            let request = captured
-                .lock()
-                .expect("should lock captured request")
-                .clone()
-                .expect("should dispatch an auction request");
+            let request = sent_auction(bidder);
             assert_eq!(
-                request.publisher.domain, CONFIGURED_DOMAIN,
+                request["site"]["publisher"]["domain"], CONFIGURED_DOMAIN,
                 "publisher.domain should be the configured publisher domain, not the edge host"
             );
-            let site = request.site.expect("should populate site metadata");
             assert_eq!(
-                site.domain, CONFIGURED_DOMAIN,
+                request["site"]["domain"], CONFIGURED_DOMAIN,
                 "site.domain should be the configured publisher domain, not the edge host"
             );
             // Only the host is asserted: the two `AuctionRequest` builders still
             // disagree on where the scheme comes from (edge-detected here,
             // canonical `https` in `convert_tsjs_to_auction_request`), which is
             // tracked separately.
-            let page_url = request
-                .publisher
-                .page_url
-                .as_deref()
-                .expect("should populate page_url");
+            let page_url = request["site"]["page"]
+                .as_str()
+                .expect("should populate site.page");
             let page_url_host = url::Url::parse(page_url)
                 .expect("should build a parseable page_url")
                 .host_str()
@@ -27881,10 +29588,6 @@ mod tests {
             assert_eq!(
                 page_url_host, CONFIGURED_DOMAIN,
                 "page_url host should be the configured publisher domain, not the edge host"
-            );
-            assert_eq!(
-                site.page, page_url,
-                "site.page should mirror page_url, so it carries the configured publisher domain too"
             );
 
             let batches = telemetry_sink
@@ -27904,15 +29607,16 @@ mod tests {
         #[tokio::test]
         async fn initial_navigation_advertises_configured_publisher_domain() {
             let settings = settings_with_capturing_provider();
-            let captured = Arc::new(Mutex::new(None));
-            let orchestrator = orchestrator_capturing_request(&settings, &captured);
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
-            let stub = Arc::new(StubHttpClient::new());
-            stub.push_response(200, b"<html><head></head><body>ok</body></html>".to_vec());
-            let services = services_with(
-                Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>,
-                Arc::clone(&telemetry_sink),
+            let stub = PublisherUpstream::new();
+            stub.queue_origin(
+                200,
+                b"<html><head></head><body>ok</body></html>".to_vec(),
+                Vec::new(),
             );
+            let (services, bidder) = services_with(&stub, Arc::clone(&telemetry_sink));
             let mut ec_context = consent_allowing_ec_context();
             let req = HttpRequest::builder()
                 .method(Method::GET)
@@ -27922,7 +29626,7 @@ mod tests {
                 .body(EdgeBody::empty())
                 .expect("should build test request");
 
-            let _ = handle_publisher_request(
+            let (_, _owner) = handle_publisher_request(
                 &settings,
                 &services,
                 None,
@@ -27934,24 +29638,26 @@ mod tests {
                     registry: None,
                 },
                 req,
-                EdgeCacheHeader::SMaxageFallback,
+                PublisherOriginOptions {
+                    edge_header: EdgeCacheHeader::SMaxageFallback,
+                    input_cap: None,
+                    response_decoding: ResponseDecoding::Original,
+                },
             )
             .await
             .expect("should proxy publisher request");
 
-            assert_configured_domain(&captured, &telemetry_sink);
+            assert_configured_domain(&bidder, &telemetry_sink);
         }
 
         #[tokio::test]
         async fn page_bids_advertises_configured_publisher_domain() {
             let settings = settings_with_capturing_provider();
-            let captured = Arc::new(Mutex::new(None));
-            let orchestrator = orchestrator_capturing_request(&settings, &captured);
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
-            let services = services_with(
-                Arc::new(crate::platform::test_support::NoopHttpClient),
-                Arc::clone(&telemetry_sink),
-            );
+            let (services, bidder) =
+                services_with(&PublisherUpstream::new(), Arc::clone(&telemetry_sink));
             let mut ec_context = consent_allowing_ec_context();
             let mut req = HttpRequest::builder()
                 .method(Method::GET)
@@ -27982,21 +29688,654 @@ mod tests {
             .await
             .expect("should return ok response");
 
-            assert_configured_domain(&captured, &telemetry_sink);
+            assert_configured_domain(&bidder, &telemetry_sink);
+        }
+
+        #[tokio::test]
+        async fn page_bids_all_launch_failures_keep_slots_and_attributed_telemetry() {
+            let settings = settings_with_capturing_provider();
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
+            let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
+            let upstream = PublisherUpstream::new();
+            upstream.client.respond_to(
+                Method::POST,
+                CAPTURING_ENDPOINT,
+                ScriptedReply::error(EdgeError::bad_gateway_with_detail(
+                    "Fastly failed to register a dynamic backend",
+                    BadGatewayReason::Unspecified,
+                    ProviderFailureDetail::Fastly {
+                        phase: ProviderFailurePhase::BackendRegistration,
+                        cause: FastlyFailureCause::BackendHostError { status: 1 },
+                    },
+                )),
+            );
+            let services = RuntimeServices {
+                auction_telemetry_sink: Arc::clone(&telemetry_sink) as Arc<_>,
+                ..upstream.services()
+            };
+            let mut ec_context = consent_allowing_ec_context();
+            let req = HttpRequest::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "https://{EDGE_HOST}/_ts/page-bids?path=/2024/01/my-article/"
+                ))
+                .header(header::HOST, EDGE_HOST)
+                .header("sec-fetch-site", "same-origin")
+                .body(EdgeBody::empty())
+                .expect("should build page-bids request");
+
+            let response = handle_page_bids(
+                &settings,
+                &services,
+                None,
+                AuctionDispatch {
+                    integration_registry: &IntegrationRegistry::empty_for_tests(),
+                    orchestrator: &orchestrator,
+                    slots: &article_slot(),
+                    registry: None,
+                },
+                &mut ec_context,
+                req,
+            )
+            .await
+            .expect("should return the page-bids fallback");
+
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "should preserve HTTP 200"
+            );
+            let body: serde_json::Value = serde_json::from_slice(
+                &response
+                    .into_body()
+                    .into_bytes()
+                    .expect("should read page-bids body"),
+            )
+            .expect("should return JSON");
+            let slots = body["slots"].as_array().expect("should return slots");
+            assert_eq!(slots.len(), 1, "should keep the renderable slot");
+            assert_eq!(slots[0]["id"], "atf", "should keep the requested slot");
+            assert_eq!(body["bids"], serde_json::json!({}), "should return no bids");
+            let requests = upstream.client.requests();
+            assert_eq!(requests.len(), 1, "should attempt one bidder request");
+            assert_eq!(
+                requests[0].uri, CAPTURING_ENDPOINT,
+                "should reach the configured bidder"
+            );
+
+            let batches = telemetry_sink
+                .batches
+                .lock()
+                .expect("should lock telemetry batches");
+            assert_launch_failure_telemetry(&batches, "spa_navigation", &[CAPTURING_PROVIDER]);
+        }
+
+        /// [`EcContext`] permitting the auction, carrying `ec_id` as a cookie EC.
+        fn cookie_ec_context(ec_id: &str) -> EcContext {
+            let consent = crate::consent::ConsentContext {
+                jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+                ..Default::default()
+            };
+            EcContext::new_for_test(Some(ec_id.to_owned()), consent)
+        }
+
+        /// An EC store holding a consented row for `ec_id` when `with_row`.
+        async fn graph_for(ec_id: &str, with_row: bool) -> KvIdentityGraph {
+            let graph = KvIdentityGraph::in_memory("test_store");
+            if with_row {
+                let mut live = crate::ec::kv_types::KvEntry::tombstone(1000);
+                live.consent.ok = true;
+                live.ids.insert(
+                    "stored.example.com".to_owned(),
+                    crate::ec::kv_types::KvPartnerId::single("stored-uid"),
+                );
+                graph
+                    .create(ec_id, &live)
+                    .await
+                    .expect("should seed live row");
+            }
+            graph
+        }
+
+        #[tokio::test]
+        async fn auction_routes_expire_remembered_mirrors_through_shared_finalization() {
+            for path in ["/auction", "/_ts/page-bids?path=/2024/01/my-article/"] {
+                for active in [false, true] {
+                    let mut settings = settings_with_capturing_provider();
+                    settings.ec.partners = vec![
+                        serde_json::from_value(serde_json::json!({
+                            "name":"ID fixture","source_domain":"ids.example.com",
+                            "bidstream_enabled":true,"mirror_enabled":true
+                        }))
+                        .expect("should configure mirrored partner"),
+                    ];
+                    settings.ec.identity_providers = vec![
+                        serde_json::from_value(serde_json::json!({
+                            "id":"example-provider","kind":"test","sources":["ids.example.com"]
+                        }))
+                        .expect("should configure owner policy"),
+                    ];
+                    let registry = Arc::new(
+                        PartnerRegistry::from_ec_with_kinds(&settings.ec, |_| true)
+                            .expect("should build owner registry"),
+                    );
+                    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let store = Arc::new(crate::ec::kv_backend::test_support::CountingEcKv::new(
+                        "route-mirror",
+                        Arc::clone(&reads),
+                    ));
+                    let settings = Arc::new(settings);
+                    let app = crate::ec::app::IdentityApp::build(
+                        Arc::clone(&settings),
+                        crate::ec::app::IdentityPlatform {
+                            record_store: Some(store),
+                            rate_limiter: Some(Arc::new(crate::ec::rate_limiter::NoRateLimit)),
+                            providers: Some(crate::ec::app::IdentityProviders {
+                                partners: Arc::clone(&registry),
+                                page: None,
+                                after_response: None,
+                            }),
+                        },
+                    )
+                    .expect("should build actual shared finalizer");
+                    let graph = app.identity_graph().expect("should have shared graph");
+                    let ec_id = format!("{}.mirr01", "a".repeat(64));
+                    let uid = "11111111-1111-4111-8111-111111111111";
+                    let mut row = crate::ec::kv_types::KvEntry::tombstone(1000);
+                    row.consent.ok = true;
+                    row.ids.insert(
+                        "ids.example.com".to_owned(),
+                        crate::ec::kv_types::KvPartnerId::from_eids(
+                            vec![crate::ec::kv_types::KvEid::new(
+                                crate::ec::eid_types::EidFields::default(),
+                                vec![crate::ec::kv_types::KvUid::new(
+                                    crate::ec::eid_types::UidValue::try_from(uid)
+                                        .expect("should build valid UUID"),
+                                    crate::ec::eid_types::AgentType::try_from(1)
+                                        .expect("should build agent type"),
+                                    None,
+                                    Some(crate::ec::eid_types::ProviderId::new("example-provider")),
+                                    crate::ec::eid_types::Expiry::Never,
+                                )],
+                            )],
+                            crate::ec::eid_types::UnixSeconds::new(1000),
+                        )
+                        .expect("should build live provider record"),
+                    );
+                    row.opt_outs.insert(
+                        crate::ec::eid_types::ProviderId::new("example-provider"),
+                        if active { u64::MAX } else { 0 },
+                    );
+                    graph
+                        .create(&ec_id, &row)
+                        .await
+                        .expect("should seed the policy row");
+                    reads.store(0, std::sync::atomic::Ordering::Relaxed);
+                    let mirror=base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                        serde_json::to_vec(&serde_json::json!({"v":1,"eids":[{"source":"ids.example.com","uids":[{"id":uid,"atype":1,"exp":u64::MAX}]}]}))
+                            .expect("should encode carried mirror"));
+                    let mut context = cookie_ec_context(&ec_id);
+                    context.set_mirror_cookie_for_test(Some(&mirror));
+                    assert!(
+                        !context.has_navigation_permit(),
+                        "should exercise actual nonnavigation time selection"
+                    );
+                    let orchestrator = crate::auction::build_orchestrator(&settings)
+                        .expect("should build orchestrator");
+                    let (services, bidder) = services_with(
+                        &PublisherUpstream::new(),
+                        Arc::new(RecordingTelemetrySink::default()),
+                    );
+                    let body = if path == "/auction" {
+                        EdgeBody::from(serde_json::to_vec(&serde_json::json!({
+                        "adUnits":[{"code":"fixture-slot","mediaTypes":{"banner":{"sizes":[[300,250]]}}}]
+                    })).expect("should encode auction with no client EIDs"))
+                    } else {
+                        EdgeBody::empty()
+                    };
+                    let request = HttpRequest::builder()
+                        .method(if path == "/auction" {
+                            Method::POST
+                        } else {
+                            Method::GET
+                        })
+                        .uri(format!("https://{EDGE_HOST}{path}"))
+                        .header(header::HOST, EDGE_HOST)
+                        .header("sec-fetch-site", "same-origin")
+                        .header(
+                            header::COOKIE,
+                            format!("ts-ec={ec_id}; __Host-ts-eids-mirror={mirror}"),
+                        )
+                        .body(body)
+                        .expect("should build mirror-only request");
+                    let mut response = if path == "/auction" {
+                        crate::auction::endpoints::handle_auction(
+                            &settings,
+                            &orchestrator,
+                            crate::auction::endpoints::AuctionIdentity {
+                                graph: Some(&graph),
+                                registry: Some(&registry),
+                                persist_body: true,
+                            },
+                            &mut context,
+                            &services,
+                            request,
+                        )
+                        .await
+                        .expect("should complete actual auction route")
+                    } else {
+                        handle_page_bids(
+                            &settings,
+                            &services,
+                            Some(&graph),
+                            AuctionDispatch {
+                                integration_registry: &IntegrationRegistry::empty_for_tests(),
+                                orchestrator: &orchestrator,
+                                slots: &article_slot(),
+                                registry: Some(&registry),
+                            },
+                            &mut context,
+                            request,
+                        )
+                        .await
+                        .expect("should complete actual page-bids route")
+                    };
+                    assert_eq!(
+                        reads.load(std::sync::atomic::Ordering::Relaxed),
+                        1,
+                        "should read the row once on {path}"
+                    );
+                    let sent = sent_auction(&bidder);
+                    let delivered = sent["user"]["eids"].as_array().is_some_and(|eids| {
+                        eids.iter().any(|eid| eid["source"] == "ids.example.com")
+                    });
+                    assert_eq!(
+                        delivered, !active,
+                        "should prove positive delivery and remembered suppression on {path}"
+                    );
+                    response.headers_mut().insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=600, s-maxage=600"),
+                    );
+
+                    // This calls the real lifecycle, which supplies now=None without a permit.
+                    app.finalize(
+                        &mut context,
+                        None,
+                        &crate::ec::sharedid::SharedIdRequest::default(),
+                        true,
+                        &mut response,
+                    )
+                    .await;
+
+                    let cookies: Vec<_> = response
+                        .headers()
+                        .get_all(header::SET_COOKIE)
+                        .iter()
+                        .filter_map(|value| value.to_str().ok())
+                        .collect();
+                    assert_eq!(
+                        cookies.len(),
+                        usize::from(active),
+                        "should emit only a needed mirror expiry on {path}"
+                    );
+                    if active {
+                        assert!(
+                            cookies[0].starts_with("__Host-ts-eids-mirror=;")
+                                && cookies[0].contains("Max-Age=0"),
+                            "should expire the stale mirror on {path}"
+                        );
+                        assert!(
+                            response.headers()[header::CACHE_CONTROL]
+                                .to_str()
+                                .expect("should read cache policy")
+                                .contains("private"),
+                            "should keep mirror expiry private on {path}"
+                        );
+                    }
+                    assert_eq!(
+                        reads.load(std::sync::atomic::Ordering::Relaxed),
+                        1,
+                        "should finalize without another KV read on {path}"
+                    );
+                    let (after, _) = graph
+                        .get(&ec_id)
+                        .await
+                        .expect("should inspect row")
+                        .expect("should retain row");
+                    assert_eq!(after, row, "should not rewrite or delete the row on {path}");
+                }
+            }
+        }
+
+        fn bidder_identity_settings(profile: &str, send_to_bidders: Option<bool>) -> Arc<Settings> {
+            let mut base = crate_test_settings_str();
+            if let Some(send_to_bidders) = send_to_bidders {
+                base = base.replace(
+                    "[ec]",
+                    &format!("[ec]\nsend_to_bidders = {send_to_bidders}"),
+                );
+            }
+            let (routing, profile_config, bidders) = match profile {
+                "prebid-server" => (
+                    "explicit",
+                    "{}",
+                    format!("[auction.bidders.exampleBidder]\nprovider = \"{CAPTURING_PROVIDER}\""),
+                ),
+                "aps" => (
+                    "all_eligible",
+                    r#"{ account_id = "example-account" }"#,
+                    String::new(),
+                ),
+                _ => ("all_eligible", "{}", String::new()),
+            };
+            let config = format!(
+                r#"
+                {base}
+
+                [[ec.partners]]
+                name = "Stored identity"
+                source_domain = "stored.example.com"
+                openrtb_atype = 1
+                bidstream_enabled = true
+
+                [auction]
+                enabled = true
+
+                [auction.providers.{CAPTURING_PROVIDER}]
+                protocol = "openrtb-2.6"
+                profile = "{profile}"
+                endpoint = "{CAPTURING_ENDPOINT}"
+                routing = "{routing}"
+                profile_config = {profile_config}
+
+                {bidders}
+
+                [creative_opportunities]
+                gam_network_id = "12345"
+
+                [integrations.gpt_diagnostics]
+                enabled = true
+                trace_page_enabled = true
+                "#,
+            );
+            Arc::new(Settings::from_toml(&config).expect("should parse bidder identity settings"))
+        }
+
+        const ARTICLE_PATH: &str = "/2024/01/my-article/";
+        const PAGE_BIDS_ARTICLE_PATH: &str = "/_ts/page-bids?path=/2024/01/my-article/";
+
+        /// Captures the bid request on a navigation or page-bids with a browser EID.
+        async fn identity_bid_request(
+            settings: &Arc<Settings>,
+            path: &str,
+            graph: Option<&KvIdentityGraph>,
+            ec_context: &mut EcContext,
+            trace: bool,
+        ) -> serde_json::Value {
+            let orchestrator = crate::auction::build_orchestrator(settings)
+                .expect("should build the auction orchestrator");
+            let stub = PublisherUpstream::new();
+            let (services, bidder) =
+                services_with(&stub, Arc::new(RecordingTelemetrySink::default()));
+            let partners = PartnerRegistry::from_ec(&settings.ec)
+                .expect("should build the auction partner registry");
+            let integrations = IntegrationRegistry::empty_for_tests();
+            let mut slots = article_slot();
+            slots[0].providers.prebid = Some(crate::creative_opportunities::PrebidSlotParams {
+                bidders: HashMap::from([(
+                    "exampleBidder".to_owned(),
+                    serde_json::json!({"placement": "example-placement"}),
+                )]),
+            });
+            let auction = AuctionDispatch {
+                integration_registry: &integrations,
+                orchestrator: &orchestrator,
+                slots: &slots,
+                registry: Some(&partners),
+            };
+            let browser_eids = serde_json::json!([
+                {"source": "browser.example.com", "uids": [{"id": "browser-uid", "atype": 1}]}
+            ]);
+            let encoded =
+                base64::engine::general_purpose::STANDARD.encode(browser_eids.to_string());
+            let ec_id = ec_context.ec_value().expect("should have a cookie EC");
+            let mut cookie = format!("ts-ec={ec_id}; ts-eids={encoded}");
+            if trace {
+                cookie.push_str("; __Host-ts-console=1");
+            }
+            let mut request = HttpRequest::builder()
+                .method(Method::GET)
+                .uri(format!("https://{EDGE_HOST}{path}"))
+                .header(header::HOST, EDGE_HOST)
+                .header(header::COOKIE, cookie)
+                .header("sec-fetch-site", "same-origin")
+                .body(EdgeBody::empty())
+                .expect("should build an auction request");
+            if trace {
+                let hook = crate::trace::TracePreDispatchHook::new(
+                    Arc::clone(settings),
+                    Arc::new(|_| panic!("should not load trace setup metadata")),
+                );
+                request = crate::test_support::tests::run_pre_dispatch_hook(hook, request)
+                    .await
+                    .expect("should freeze the trace gate");
+                assert!(
+                    request
+                        .extensions()
+                        .get::<TraceCaptureGate>()
+                        .is_some_and(TraceCaptureGate::base_active),
+                    "should activate the trace gate before dispatch"
+                );
+            }
+            if path == PAGE_BIDS_ARTICLE_PATH {
+                let response =
+                    handle_page_bids(settings, &services, graph, auction, ec_context, request)
+                        .await
+                        .expect("should complete page-bids");
+                assert_eq!(
+                    response.extensions().get::<TraceAuctionCarry>().is_some(),
+                    trace,
+                    "should retain the pre-dispatch trace on the traced SPA route"
+                );
+            } else {
+                stub.queue_origin(
+                    200,
+                    b"<html><head></head><body>ok</body></html>".to_vec(),
+                    Vec::new(),
+                );
+                request
+                    .headers_mut()
+                    .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+                if trace {
+                    let decision = crate::integrations::gpt_diagnostics::prepare_request(
+                        settings,
+                        &mut request,
+                    )
+                    .expect("should prepare document diagnostics");
+                    assert!(
+                        request
+                            .extensions()
+                            .get::<TraceCaptureGate>()
+                            .is_some_and(|gate| gate.document_eligible(&decision)),
+                        "should make the navigation document trace-eligible before dispatch"
+                    );
+                }
+                let (_, _owner) = handle_publisher_request(
+                    settings,
+                    &services,
+                    graph,
+                    ec_context,
+                    auction,
+                    request,
+                    PublisherOriginOptions {
+                        edge_header: EdgeCacheHeader::SMaxageFallback,
+                        input_cap: None,
+                        response_decoding: ResponseDecoding::Original,
+                    },
+                )
+                .await
+                .expect("should proxy publisher request");
+            }
+            sent_auction(&bidder)
+        }
+
+        fn assert_no_ec_identity(request: &serde_json::Value, ec_id: &str, case: &str) {
+            assert!(
+                request["user"].get("id").is_none(),
+                "{case} should omit the user.id key: {request}"
+            );
+            assert!(
+                !request.to_string().contains(ec_id),
+                "{case} should omit the EC from the bid request"
+            );
+        }
+
+        fn assert_ec_identity(request: &serde_json::Value, ec_id: &str, case: &str) {
+            assert_eq!(
+                request["user"]["id"].as_str(),
+                Some(ec_id),
+                "{case} should send the exact EC as user.id"
+            );
+            let request_id = request["id"].as_str().expect("should send a request ID");
+            assert!(
+                request_id.starts_with("ts-req-") && !request_id.contains(ec_id),
+                "{case} should use a random request ID, got {request_id}"
+            );
+            assert_eq!(
+                request.to_string().matches(ec_id).count(),
+                1,
+                "{case} should send the EC only as user.id"
+            );
+        }
+
+        #[tokio::test]
+        async fn navigation_bidder_ec_is_opt_in_across_openrtb_profiles() {
+            let ec_id = format!("{}.navrw1", "a".repeat(64));
+            let graph = graph_for(&ec_id, true).await;
+            for path in [ARTICLE_PATH, PAGE_BIDS_ARTICLE_PATH] {
+                for profile in ["prebid-server", "aps", "standard"] {
+                    for enabled in [None, Some(false), Some(true)] {
+                        let case = format!("{path}, {profile}, send_to_bidders = {enabled:?}");
+                        let settings = bidder_identity_settings(profile, enabled);
+                        let mut context = EcContext::new_for_test(
+                            Some(ec_id.clone()),
+                            crate::test_support::tests::purpose_one_and_four_consent(),
+                        );
+
+                        let sent = identity_bid_request(
+                            &settings,
+                            path,
+                            Some(&graph),
+                            &mut context,
+                            false,
+                        )
+                        .await;
+
+                        if enabled == Some(true) {
+                            assert_ec_identity(&sent, &ec_id, &case);
+                        } else {
+                            assert_no_ec_identity(&sent, &ec_id, &case);
+                            let eids = serde_json::json!([
+                                {"source": "stored.example.com", "uids": [{"id": "stored-uid", "atype": 1}]},
+                                {"source": "browser.example.com", "uids": [{"id": "browser-uid", "atype": 1}]}
+                            ]);
+                            assert_eq!(
+                                sent["user"]["eids"], eids,
+                                "{case} should still send the stored and browser EIDs"
+                            );
+                            if profile == "aps" {
+                                assert_eq!(
+                                    sent["user"]["ext"]["eids"], eids,
+                                    "{case} should preserve the APS EID extension"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn navigation_bidder_ec_opt_in_keeps_row_and_consent_checks() {
+            let ec_id = format!("{}.navctl", "a".repeat(64));
+            let empty = graph_for(&ec_id, false).await;
+            let live = graph_for(&ec_id, true).await;
+            let withdrawn = graph_for(&ec_id, false).await;
+            withdrawn
+                .create(&ec_id, &crate::ec::kv_types::KvEntry::tombstone(1000))
+                .await
+                .expect("should seed the prior withdrawal");
+            let settings = bidder_identity_settings("standard", Some(true));
+            for path in [ARTICLE_PATH, PAGE_BIDS_ARTICLE_PATH] {
+                for (graph, granted, expected, control) in [
+                    (Some(&empty), true, false, "missing row"),
+                    (Some(&withdrawn), true, false, "withdrawal tombstone"),
+                    (Some(&live), false, false, "Purpose 4 refused"),
+                    (None, true, true, "no store"),
+                ] {
+                    let consent = if granted {
+                        crate::test_support::tests::purpose_one_and_four_consent()
+                    } else {
+                        crate::test_support::tests::purpose_one_only_consent()
+                    };
+                    let mut context = EcContext::new_for_test(Some(ec_id.clone()), consent);
+                    let case = format!("{path}, {control}");
+
+                    let sent =
+                        identity_bid_request(&settings, path, graph, &mut context, false).await;
+
+                    if expected {
+                        assert_ec_identity(&sent, &ec_id, &case);
+                    } else {
+                        assert_no_ec_identity(&sent, &ec_id, &case);
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn traced_requests_apply_bidder_ec_opt_in_after_reading_row() {
+            let ec_id = format!("{}.pbtrc1", "a".repeat(64));
+            let live = graph_for(&ec_id, true).await;
+            let empty = graph_for(&ec_id, false).await;
+            for path in [ARTICLE_PATH, PAGE_BIDS_ARTICLE_PATH] {
+                for (enabled, graph, expected, control) in [
+                    (false, &live, false, "opted out"),
+                    (true, &live, true, "opted in"),
+                    (true, &empty, false, "without a row"),
+                ] {
+                    let settings = bidder_identity_settings("standard", Some(enabled));
+                    let mut context = cookie_ec_context(&ec_id);
+                    let case = format!("traced {path}, {control}");
+
+                    let sent =
+                        identity_bid_request(&settings, path, Some(graph), &mut context, true)
+                            .await;
+
+                    if expected {
+                        assert_ec_identity(&sent, &ec_id, &case);
+                    } else {
+                        assert_no_ec_identity(&sent, &ec_id, &case);
+                    }
+                }
+            }
         }
 
         #[tokio::test]
         async fn initial_navigation_auctions_only_renderable_slots() {
             let settings = settings_with_capturing_provider();
-            let captured = Arc::new(Mutex::new(None));
-            let orchestrator = orchestrator_capturing_request(&settings, &captured);
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
-            let stub = Arc::new(StubHttpClient::new());
-            stub.push_response(200, b"<html><head></head><body>ok</body></html>".to_vec());
-            let services = services_with(
-                Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>,
-                telemetry_sink,
+            let stub = PublisherUpstream::new();
+            stub.queue_origin(
+                200,
+                b"<html><head></head><body>ok</body></html>".to_vec(),
+                Vec::new(),
             );
+            let (services, bidder) = services_with(&stub, telemetry_sink);
             let mut ec_context = consent_allowing_ec_context();
             let request_path = format!("/{}", "a".repeat(60));
             let req = HttpRequest::builder()
@@ -28008,7 +30347,7 @@ mod tests {
                 .expect("should build test request");
             let slots = slots_with_over_limit_dynamic_sibling();
 
-            let _ = handle_publisher_request(
+            let (_, _owner) = handle_publisher_request(
                 &settings,
                 &services,
                 None,
@@ -28020,24 +30359,25 @@ mod tests {
                     registry: None,
                 },
                 req,
-                EdgeCacheHeader::SMaxageFallback,
+                PublisherOriginOptions {
+                    edge_header: EdgeCacheHeader::SMaxageFallback,
+                    input_cap: None,
+                    response_decoding: ResponseDecoding::Original,
+                },
             )
             .await
             .expect("should proxy publisher request");
 
-            assert_only_renderable_slot_was_auctioned(&captured);
+            assert_only_renderable_slot_was_auctioned(&bidder);
         }
 
         #[tokio::test]
         async fn page_bids_auctions_only_renderable_slots() {
             let settings = settings_with_capturing_provider();
-            let captured = Arc::new(Mutex::new(None));
-            let orchestrator = orchestrator_capturing_request(&settings, &captured);
+            let orchestrator = crate::auction::build_orchestrator(&settings)
+                .expect("should build the auction orchestrator");
             let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
-            let services = services_with(
-                Arc::new(crate::platform::test_support::NoopHttpClient),
-                telemetry_sink,
-            );
+            let (services, bidder) = services_with(&PublisherUpstream::new(), telemetry_sink);
             let mut ec_context = consent_allowing_ec_context();
             let request_path = format!("/{}", "a".repeat(60));
             let mut req = HttpRequest::builder()
@@ -28070,7 +30410,843 @@ mod tests {
             .await
             .expect("should return ok response");
 
-            assert_only_renderable_slot_was_auctioned(&captured);
+            assert_only_renderable_slot_was_auctioned(&bidder);
+        }
+    }
+
+    /// The publisher origin fetched through `EdgeZero`'s client inside the response scope.
+    mod publisher_origin_tests {
+        use super::*;
+
+        use edgezero_core::outbound::{
+            HttpClient, OutboundCachePolicy, OutboundRequest, OutboundSendMode, ResponseDecoding,
+            ResponseMode,
+        };
+
+        use crate::outbound::{PUBLISHER_UPLOAD_BYTES, STREAMED_TIMEOUT, streamed};
+        use crate::test_support::logging::LogCapture;
+        use crate::test_support::scripted_client::ExpectedTransport;
+
+        /// Origin of the scope control, which uses no publisher settings.
+        const CONTROL_ORIGIN: &str = "https://origin.example.com";
+
+        /// Host the reader addresses.
+        const EDGE_HOST: &str = "ts.example.com";
+
+        /// Input cap the buffered cases pass, the Cloudflare default.
+        const CAP: u64 = 10 * 1024 * 1024;
+
+        /// One publisher setup: settings, the scripted origin, and the services that reach it.
+        struct OriginFixture {
+            settings: Arc<Settings>,
+            origin: ScriptedHttpClient,
+            services: RuntimeServices,
+            orchestrator: Arc<AuctionOrchestrator>,
+            registry: IntegrationRegistry,
+        }
+
+        impl OriginFixture {
+            fn new(settings: Settings) -> Self {
+                Self::with_registry(settings, IntegrationRegistry::empty_for_tests())
+            }
+
+            fn with_registry(settings: Settings, registry: IntegrationRegistry) -> Self {
+                let clock = TestClock::new();
+                let origin = ScriptedHttpClient::new(&clock);
+                let services = build_services_with_outbound_client(&origin, &clock);
+                let orchestrator = Arc::new(
+                    crate::auction::build_orchestrator(&settings)
+                        .expect("should build the auction orchestrator"),
+                );
+                Self {
+                    settings: Arc::new(settings),
+                    origin,
+                    services,
+                    orchestrator,
+                    registry,
+                }
+            }
+
+            /// Scripts the origin's answer to one `method` request for `path`.
+            fn reply(&self, method: Method, path: &str, reply: ScriptedReply) {
+                self.origin.respond_to(
+                    method,
+                    &format!("{}{path}", self.settings.publisher.origin_url),
+                    reply,
+                );
+            }
+
+            fn dispatch(&self) -> AuctionDispatch<'_> {
+                AuctionDispatch {
+                    integration_registry: &self.registry,
+                    orchestrator: &self.orchestrator,
+                    slots: &[],
+                    registry: None,
+                }
+            }
+
+            /// Sends `request` through the publisher handler, which takes the plain path.
+            async fn publish(
+                &self,
+                request: Request<EdgeBody>,
+                input_cap: Option<u64>,
+            ) -> Result<(PublisherResponse, OutboundScopeOwner), Report<TrustedServerError>>
+            {
+                let mut ec_context =
+                    EcContext::new_for_test(None, crate::consent::ConsentContext::default());
+                handle_publisher_request(
+                    &self.settings,
+                    &self.services,
+                    None,
+                    &mut ec_context,
+                    self.dispatch(),
+                    request,
+                    PublisherOriginOptions {
+                        edge_header: EdgeCacheHeader::SMaxageFallback,
+                        input_cap,
+                        response_decoding: ResponseDecoding::Original,
+                    },
+                )
+                .await
+            }
+
+            /// Sends a navigation that preloads an EC snapshot, which takes the overlapped path.
+            async fn publish_overlapped(
+                &self,
+                request: Request<EdgeBody>,
+            ) -> Result<(PublisherResponse, OutboundScopeOwner), Report<TrustedServerError>>
+            {
+                let graph = KvIdentityGraph::new(InMemoryEcKv::new("origin-tests"));
+                let mut ec_context = EcContext::new_for_test_with_ip(
+                    Some(format!("{}.CkId01", "c".repeat(64))),
+                    crate::consent::ConsentContext {
+                        jurisdiction: crate::consent::jurisdiction::Jurisdiction::NonRegulated,
+                        ..Default::default()
+                    },
+                    Some("203.0.113.9".to_owned()),
+                );
+                // Only a navigation that may write its row preloads the
+                // snapshot, which is what overlaps the origin request.
+                ec_context
+                    .set_navigation_permit(crate::ec::page_load::NavigationPermit::for_test());
+                handle_publisher_request(
+                    &self.settings,
+                    &self.services,
+                    Some(&graph),
+                    &mut ec_context,
+                    self.dispatch(),
+                    request,
+                    PublisherOriginOptions {
+                        edge_header: EdgeCacheHeader::SurrogateControl,
+                        input_cap: None,
+                        response_decoding: ResponseDecoding::Original,
+                    },
+                )
+                .await
+            }
+
+            /// Buffers a publisher response as Axum, Cloudflare, and Spin do, then attaches its owner.
+            async fn buffer(
+                &self,
+                published: (PublisherResponse, OutboundScopeOwner),
+                method: &Method,
+                input_cap: u64,
+            ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
+                let (response, owner) = published;
+                let response = buffer_publisher_response_async(
+                    response,
+                    method,
+                    &self.settings,
+                    &self.registry,
+                    &self.orchestrator,
+                    &self.services,
+                    Some(input_cap),
+                )
+                .await?;
+                owner.attach(response).map_err(publisher_owner_error)
+            }
+
+            /// Streams a publisher response as Fastly does, then attaches its owner.
+            async fn stream(
+                &self,
+                published: (PublisherResponse, OutboundScopeOwner),
+                method: &Method,
+            ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
+                let (response, owner) = published;
+                let response = publisher_response_into_streaming_response(
+                    response,
+                    method,
+                    Arc::clone(&self.settings),
+                    &self.registry,
+                    Arc::clone(&self.orchestrator),
+                    self.services.clone(),
+                )
+                .await?;
+                owner.attach(response).map_err(publisher_owner_error)
+            }
+
+            /// Sends `request` on the plain path and buffers the response under `input_cap`.
+            async fn buffered(
+                &self,
+                request: Request<EdgeBody>,
+                input_cap: u64,
+            ) -> Result<Response<EdgeBody>, Report<TrustedServerError>> {
+                let method = request.method().clone();
+                let published = self.publish(request, Some(input_cap)).await?;
+                self.buffer(published, &method, input_cap).await
+            }
+        }
+
+        fn request(method: Method, path: &str) -> Request<EdgeBody> {
+            HttpRequest::builder()
+                .method(method)
+                .uri(format!("https://{EDGE_HOST}{path}"))
+                .header(header::HOST, EDGE_HOST)
+                .body(EdgeBody::empty())
+                .expect("should build the publisher request")
+        }
+
+        fn navigation(path: &str) -> Request<EdgeBody> {
+            let mut request = request(Method::GET, path);
+            request
+                .headers_mut()
+                .insert("sec-fetch-dest", HeaderValue::from_static("document"));
+            request
+                .headers_mut()
+                .insert("sec-fetch-mode", HeaderValue::from_static("navigate"));
+            request
+        }
+
+        fn post(path: &str, body: EdgeBody) -> Request<EdgeBody> {
+            let mut request = request(Method::POST, path);
+            request.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            *request.body_mut() = body;
+            request
+        }
+
+        async fn body_bytes(response: Response<EdgeBody>) -> Vec<u8> {
+            response
+                .into_body()
+                .into_bytes_bounded(64 * 1024 * 1024)
+                .await
+                .expect("should read the response body")
+                .to_vec()
+        }
+
+        fn chunked(bytes: &[u8], chunk: usize) -> EdgeBody {
+            EdgeBody::stream(futures::stream::iter(
+                bytes
+                    .chunks(chunk)
+                    .map(bytes::Bytes::copy_from_slice)
+                    .collect::<Vec<_>>(),
+            ))
+        }
+
+        fn only_request(
+            origin: &ScriptedHttpClient,
+        ) -> crate::test_support::scripted_client::RecordedRequest {
+            let mut requests = origin.requests();
+            assert_eq!(requests.len(), 1, "should send exactly one origin request");
+            requests.remove(0)
+        }
+
+        fn status_of(report: &Report<TrustedServerError>) -> StatusCode {
+            crate::error::IntoHttpResponse::status_code(report.current_context())
+        }
+
+        /// The raw variants test 20 covers: origin path, status, content type, bytes.
+        const RAW_VARIANTS: [(&str, StatusCode, &str, &[u8]); 3] = [
+            (
+                "/pass-through.png",
+                StatusCode::OK,
+                "image/png",
+                b"example pass-through bytes",
+            ),
+            (
+                "/buffered.png",
+                StatusCode::NOT_FOUND,
+                "image/png",
+                b"example buffered bytes",
+            ),
+            (
+                "/range.html",
+                StatusCode::PARTIAL_CONTENT,
+                "text/html",
+                b"<html><body>example range</body></html>",
+            ),
+        ];
+
+        #[tokio::test]
+        async fn raw_buffered_passthrough_and_range_attach_owner_once_when_origin_call_is_inside_scope()
+         {
+            for overlapped in [false, true] {
+                for buffered_finalizer in [false, true] {
+                    let fixture = OriginFixture::with_registry(
+                        crate::publisher::allow_eof_test_settings(create_test_settings()),
+                        IntegrationRegistry::from_html_stream_processors(vec![Arc::new(
+                            super::TerminalTestFactory,
+                        )]),
+                    );
+                    for (path, status, content_type, bytes) in RAW_VARIANTS {
+                        let mut reply =
+                            ScriptedReply::status(status).header("content-type", content_type);
+                        if status == StatusCode::PARTIAL_CONTENT {
+                            reply = reply.header("content-range", "bytes 0-38/100");
+                        }
+                        fixture.reply(Method::GET, path, reply.body(bytes));
+                        let published = if overlapped {
+                            fixture.publish_overlapped(navigation(path)).await
+                        } else {
+                            fixture.publish(navigation(path), Some(CAP)).await
+                        }
+                        .expect("should fetch the raw origin response");
+                        assert!(
+                            matches!(published.0, PublisherResponse::Buffered(_)),
+                            "should classify {path} as a raw variant"
+                        );
+
+                        let response = if buffered_finalizer {
+                            fixture.buffer(published, &Method::GET, CAP).await
+                        } else {
+                            fixture.stream(published, &Method::GET).await
+                        }
+                        .expect("should attach the owner once to the raw response");
+
+                        assert_eq!(response.status(), status, "should keep the {path} status");
+                        assert_eq!(
+                            body_bytes(response).await,
+                            bytes,
+                            "should keep every {path} byte through the attached owner"
+                        );
+                    }
+                    let expected_mode = if overlapped {
+                        OutboundSendMode::Begin
+                    } else {
+                        OutboundSendMode::Send
+                    };
+                    assert!(
+                        fixture
+                            .origin
+                            .requests()
+                            .iter()
+                            .all(|request| request.mode == expected_mode),
+                        "should fetch every raw variant with {expected_mode:?}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn partial_html_without_async_finish_keeps_bytes_matching_content_range() {
+            let fixture = OriginFixture::new(create_test_settings());
+            let origin_url = fixture.settings.publisher.origin_url.clone();
+            let bytes = format!(
+                "<html><head></head><body><a href=\"{origin_url}/next\">next</a></body></html>"
+            );
+            let content_range = format!("bytes 0-{}/4096", bytes.len() - 1);
+            fixture.reply(
+                Method::GET,
+                "/range.html",
+                ScriptedReply::status(StatusCode::PARTIAL_CONTENT)
+                    .header("content-type", "text/html")
+                    .header("content-range", &content_range)
+                    .body(bytes.clone()),
+            );
+            let mut request = request(Method::GET, "/range.html");
+            request.headers_mut().insert(
+                header::RANGE,
+                HeaderValue::from_str(&format!("bytes=0-{}", bytes.len() - 1))
+                    .expect("should build the range header"),
+            );
+
+            let response = fixture
+                .buffered(request, CAP)
+                .await
+                .expect("should serve the partial origin response");
+
+            let kept_range = response.headers().get(header::CONTENT_RANGE).cloned();
+            let body = body_bytes(response).await;
+            assert!(
+                kept_range.is_none() || body == bytes.as_bytes(),
+                "should relay a partial response unmodified while it keeps the origin Content-Range {kept_range:?}, got body {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        #[tokio::test]
+        async fn origin_call_outside_scope_fails_attach_with_already_owns_scope() {
+            let clock = TestClock::new();
+            let origin = ScriptedHttpClient::new(&clock);
+            let client: HttpClient = origin.http_client();
+            for begin in [false, true] {
+                origin.respond_to(
+                    Method::GET,
+                    &format!("{CONTROL_ORIGIN}/control.png"),
+                    ScriptedReply::status(StatusCode::OK)
+                        .header("content-type", "image/png")
+                        .body("example control bytes"),
+                );
+                let request = streamed(
+                    OutboundRequest::get(format!("{CONTROL_ORIGIN}/control.png"))
+                        .expect("should build the control request"),
+                    STREAMED_TIMEOUT,
+                );
+                let owner = OutboundScopeOwner::response_body();
+
+                // The call is made before `run` activates the owner, so it captures no
+                // response-body scope and head finishing gives the body an owner of its own.
+                let response = if begin {
+                    owner
+                        .run(client.begin(request))
+                        .await
+                        .expect("should begin the control request")
+                        .collect()
+                        .await
+                } else {
+                    owner.run(client.send(request)).await
+                }
+                .expect("should fetch the control response")
+                .into_response()
+                .expect("should convert the control response");
+                let error = owner
+                    .attach(response)
+                    .expect_err("should refuse a body that already owns an outbound scope");
+
+                assert!(
+                    error.inner().is_some_and(|inner| inner
+                        .to_string()
+                        .contains("response body already owns an outbound scope")),
+                    "should name the second owner when begin is {begin}, got {error:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn origin_request_carries_inbound_body_and_upload_cap() {
+            let fixture = OriginFixture::new(create_test_settings());
+            fixture.reply(
+                Method::POST,
+                "/form",
+                ScriptedReply::status(StatusCode::OK)
+                    .header("content-type", "application/octet-stream")
+                    .body("example accepted"),
+            );
+            let sent: Vec<u8> = (0..=u8::MAX).cycle().take(4096).collect();
+
+            let response = fixture
+                .buffered(post("/form", chunked(&sent, 1000)), CAP)
+                .await
+                .expect("should forward the publisher POST");
+
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "should answer from the origin"
+            );
+            let forwarded = only_request(&fixture.origin);
+            assert_eq!(
+                (forwarded.method.clone(), forwarded.uri.to_string()),
+                (
+                    Method::POST,
+                    format!("{}/form", fixture.settings.publisher.origin_url)
+                ),
+                "should forward the POST to the origin path"
+            );
+            assert_eq!(
+                forwarded.body.as_ref(),
+                sent.as_slice(),
+                "should forward every inbound body byte"
+            );
+            assert_eq!(
+                forwarded.max_request_body_bytes, PUBLISHER_UPLOAD_BYTES,
+                "should cap the upload at the publisher upload cap"
+            );
+            assert_eq!(
+                PUBLISHER_UPLOAD_BYTES,
+                16 * 1024 * 1024,
+                "should keep the publisher upload cap at 16 MiB"
+            );
+            assert_eq!(
+                forwarded.max_encoded_response_bytes,
+                Some(CAP),
+                "should bound the origin body at the adapter's input cap"
+            );
+            forwarded.assert_transport(ExpectedTransport {
+                timeout: STREAMED_TIMEOUT,
+                response_mode: ResponseMode::Streamed,
+                response_decoding: ResponseDecoding::Original,
+                cache_policy: OutboundCachePolicy::PlatformDefault,
+            });
+        }
+
+        #[tokio::test]
+        async fn unrouted_trusted_server_paths_are_answered_locally() {
+            let fixture = OriginFixture::new(create_test_settings());
+
+            for path in [
+                "/_ts",
+                "/_ts/",
+                "/_ts/api/v1/batch-sync",
+                "/_ts/api/v1/unknown",
+                "/%5Fts/api/v1/unknown",
+                "/%5fts/api/v1/unknown",
+                "/_ts%2Fapi/v1/unknown",
+                "/_ts%2fapi/v1/unknown",
+                "/_ts%252Fapi/v1/unknown",
+                "/%255Fts/api/v1/unknown",
+                "/%5Fts/api/v1/unknown%FF",
+                "/_ts%2Fapi/v1/unknown%FF",
+                "/x/../_ts/api/v1/unknown",
+                "/./_ts/api/v1/unknown",
+                "/x/%2e%2e/_ts/api/v1/unknown",
+                "/x/%2E%2E/_ts/api/v1/unknown",
+                "/x/.%2e/_ts/api/v1/unknown",
+                "/x/y/../../_ts",
+                "//_ts/api/v1/unknown",
+                "///_ts/api/v1/unknown",
+                "/%2F_ts/api/v1/unknown",
+            ] {
+                let response = fixture
+                    .buffered(post(path, EdgeBody::from(r#"{"mappings":[]}"#)), CAP)
+                    .await
+                    .unwrap_or_else(|error| panic!("should answer {path} locally: {error:?}"));
+
+                assert_eq!(
+                    (
+                        response.status(),
+                        response.headers().get(header::CONTENT_TYPE).cloned(),
+                        response.headers().get(header::CACHE_CONTROL).cloned(),
+                    ),
+                    (
+                        StatusCode::NOT_FOUND,
+                        Some(HeaderValue::from_static("application/json")),
+                        Some(HeaderValue::from_static("no-store, private")),
+                    ),
+                    "should answer {path} with a private JSON 404"
+                );
+            }
+            fixture.origin.assert_no_requests();
+        }
+
+        #[tokio::test]
+        async fn trusted_server_paths_with_path_parameters_are_answered_locally() {
+            let fixture = OriginFixture::new(create_test_settings());
+
+            // Servlet-style origins drop `;` path parameters, so each of these
+            // reaches `/_ts/api/v1/unknown` there.
+            for path in [
+                "/_ts;p/api/v1/unknown",
+                "/_ts;p",
+                "/x/..;/_ts/api/v1/unknown",
+            ] {
+                let response = fixture
+                    .buffered(post(path, EdgeBody::from(r#"{"mappings":[]}"#)), CAP)
+                    .await
+                    .unwrap_or_else(|error| panic!("should answer {path} locally: {error:?}"));
+
+                assert_eq!(
+                    response.status(),
+                    StatusCode::NOT_FOUND,
+                    "should answer {path} with the local namespace 404"
+                );
+            }
+            fixture.origin.assert_no_requests();
+        }
+
+        #[tokio::test]
+        async fn trusted_server_namespace_look_alikes_reach_the_publisher_origin() {
+            let fixture = OriginFixture::new(create_test_settings());
+            let paths = ["/_tsx", "/_ts-foo", "/articles/_ts/x", "/%5Ftsx"];
+
+            for path in paths {
+                fixture.reply(
+                    Method::GET,
+                    path,
+                    ScriptedReply::status(StatusCode::OK)
+                        .header("content-type", "text/plain")
+                        .body("served by origin"),
+                );
+                let response = fixture
+                    .buffered(request(Method::GET, path), CAP)
+                    .await
+                    .unwrap_or_else(|error| panic!("should forward {path}: {error:?}"));
+
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "should answer {path} from the publisher origin"
+                );
+            }
+            assert_eq!(
+                fixture
+                    .origin
+                    .requests()
+                    .iter()
+                    .map(RecordedRequest::method_and_path)
+                    .collect::<Vec<_>>(),
+                paths.map(|path| format!("GET {path}")),
+                "should forward every publisher look-alike to the origin"
+            );
+        }
+
+        #[tokio::test]
+        async fn upload_over_16_mib_returns_413() {
+            let fixture = OriginFixture::new(create_test_settings());
+            fixture.reply(
+                Method::POST,
+                "/upload",
+                ScriptedReply::status(StatusCode::OK),
+            );
+            let limit = usize::try_from(PUBLISHER_UPLOAD_BYTES)
+                .expect("should fit the upload cap in usize");
+            let upload = vec![b'x'; limit + 1];
+
+            let error = fixture
+                .publish(post("/upload", chunked(&upload, 64 * 1024)), None)
+                .await
+                .err()
+                .expect("should refuse an upload over the publisher cap");
+
+            assert_eq!(
+                status_of(&error),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "should answer an oversized upload with 413"
+            );
+        }
+
+        #[tokio::test]
+        async fn origin_host_override_only_changes_different_authorities() {
+            for (override_host, expected_host, expected_override) in [
+                ("www.example.com", "www.example.com", true),
+                ("Example.COM", "example.com", false),
+                ("example.com:443", "example.com", false),
+            ] {
+                let mut settings = create_test_settings();
+                settings.publisher.origin_url = "https://example.com".to_owned();
+                settings.publisher.origin_host_header_override = Some(override_host.to_owned());
+                let fixture = OriginFixture::new(settings);
+                fixture.reply(
+                    Method::GET,
+                    "/page",
+                    ScriptedReply::status(StatusCode::OK).header("content-type", "image/png"),
+                );
+                fixture
+                    .buffered(request(Method::GET, "/page"), CAP)
+                    .await
+                    .expect("should fetch the origin");
+                let forwarded = only_request(&fixture.origin);
+                assert_eq!(
+                    forwarded.uri.to_string(),
+                    "https://example.com/page",
+                    "{override_host}: should still connect to the origin URI"
+                );
+                assert_eq!(
+                    (
+                        forwarded.host_authority.as_str(),
+                        forwarded.has_host_authority_override
+                    ),
+                    (expected_host, expected_override),
+                    "{override_host}: should override only when the authority differs"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn non_utf8_cookie_is_dropped_and_request_forwarded() {
+            let fixture = OriginFixture::new(create_test_settings());
+            fixture.reply(
+                Method::GET,
+                "/page",
+                ScriptedReply::status(StatusCode::OK).header("content-type", "image/png"),
+            );
+            let mut request = request(Method::GET, "/page");
+            request.headers_mut().insert(
+                header::COOKIE,
+                HeaderValue::from_bytes(b"session=example-caf\xe9")
+                    .expect("should build a non-UTF-8 cookie value"),
+            );
+            let capture = LogCapture::start();
+
+            let response = fixture
+                .buffered(request, CAP)
+                .await
+                .expect("should forward a request whose cookie is not UTF-8");
+
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "should answer from the origin"
+            );
+            let forwarded = only_request(&fixture.origin);
+            assert!(
+                !forwarded.headers.contains_key(header::COOKIE),
+                "should reach the origin with no Cookie field"
+            );
+            let warnings = capture.take_all();
+            assert!(
+                warnings.iter().any(|warning| {
+                    warning.level == log::Level::Warn && warning.message.contains("cookie")
+                }),
+                "should warn that the cookie field was dropped"
+            );
+            assert!(
+                warnings
+                    .iter()
+                    .all(|warning| !warning.message.contains("example-caf")),
+                "should never log the cookie value"
+            );
+        }
+
+        #[tokio::test]
+        async fn runtime_treats_readthrough_as_false() {
+            let mut settings = create_test_settings();
+            settings.creative_opportunities = Some(
+                serde_json::from_value(serde_json::json!({
+                    "gam_network_id": "12345",
+                    "origin_readthrough_enabled": true,
+                }))
+                .expect("should build a readthrough creative opportunities config"),
+            );
+            let fixture = OriginFixture::new(settings);
+            fixture.reply(
+                Method::GET,
+                "/article",
+                ScriptedReply::status(StatusCode::OK)
+                    .header("content-type", "text/html")
+                    .header("cache-control", "public, max-age=300")
+                    .body("<html><body>example</body></html>"),
+            );
+
+            fixture
+                .buffered(navigation("/article"), CAP)
+                .await
+                .expect("should serve the page without readthrough");
+
+            assert_eq!(
+                only_request(&fixture.origin).cache_policy,
+                OutboundCachePolicy::PlatformDefault,
+                "should fetch a shareable document with the platform default, never a shared cache"
+            );
+        }
+
+        #[tokio::test]
+        async fn source_error_mid_raw_body_fails_502_before_egress() {
+            let fixture = OriginFixture::new(create_test_settings());
+            fixture.reply(
+                Method::GET,
+                "/broken.png",
+                ScriptedReply::status(StatusCode::OK)
+                    .header("content-type", "image/png")
+                    .body("example partial bytes")
+                    .body_error(EdgeError::bad_gateway("example origin reset")),
+            );
+
+            let error = fixture
+                .buffered(request(Method::GET, "/broken.png"), CAP)
+                .await
+                .expect_err("should fail a raw body whose source fails");
+
+            assert_eq!(
+                status_of(&error),
+                StatusCode::BAD_GATEWAY,
+                "should answer a failed raw body with the publisher's 502"
+            );
+            only_request(&fixture.origin);
+        }
+
+        #[tokio::test]
+        async fn gzip_html_under_cap_encoded_over_cap_decoded_fails_502() {
+            let cap: u64 = 1024 * 1024;
+            let decoded_len = usize::try_from(cap).expect("should fit the cap in usize") + 1;
+            let mut document = b"<html><body>".to_vec();
+            document.resize(decoded_len - b"</body></html>".len(), b'a');
+            document.extend_from_slice(b"</body></html>");
+            let mut encoder = GzEncoder::new(Vec::new(), flate2::Compression::best());
+            std::io::Write::write_all(&mut encoder, &document)
+                .expect("should compress the document");
+            let encoded = encoder.finish().expect("should finish the gzip stream");
+            assert!(
+                (encoded.len() as u64) < cap && (document.len() as u64) > cap,
+                "should build gzip HTML under the cap encoded and over it decoded"
+            );
+            let fixture = OriginFixture::new(create_test_settings());
+            fixture.reply(
+                Method::GET,
+                "/article",
+                ScriptedReply::status(StatusCode::OK)
+                    .header("content-type", "text/html")
+                    .header("content-encoding", "gzip")
+                    .body(encoded),
+            );
+            let mut request = navigation("/article");
+            request
+                .headers_mut()
+                .insert(header::ACCEPT_ENCODING, HeaderValue::from_static("gzip"));
+
+            let error = fixture
+                .buffered(request, cap)
+                .await
+                .expect_err("should fail HTML whose decoded size exceeds the input cap");
+
+            assert_eq!(
+                status_of(&error),
+                StatusCode::BAD_GATEWAY,
+                "should answer decoded HTML over the input cap with the publisher's 502"
+            );
+            only_request(&fixture.origin);
+        }
+
+        #[tokio::test]
+        async fn rewrite_growing_past_output_cap_fails() {
+            let mut settings = create_test_settings();
+            settings.publisher.max_buffered_body_bytes = 4096;
+            let mut document = b"<html><head></head><body>".to_vec();
+            document.resize(4096 - b"</body></html>".len(), b'a');
+            document.extend_from_slice(b"</body></html>");
+            let fixture = OriginFixture::new(settings);
+            fixture.reply(
+                Method::GET,
+                "/article",
+                ScriptedReply::status(StatusCode::OK)
+                    .header("content-type", "text/html")
+                    .body(document),
+            );
+
+            let error = fixture
+                .buffered(navigation("/article"), 4096)
+                .await
+                .expect_err("should fail output that grows past the output cap");
+
+            assert_eq!(
+                status_of(&error),
+                StatusCode::BAD_GATEWAY,
+                "should answer output over its cap with the publisher's 502"
+            );
+            only_request(&fixture.origin);
+        }
+
+        #[tokio::test]
+        async fn origin_url_with_userinfo_answers_400() {
+            let mut settings = create_test_settings();
+            settings.publisher.origin_url =
+                "https://example-user:example-pass@origin.example.com".to_owned();
+            let fixture = OriginFixture::new(settings);
+
+            let error = fixture
+                .publish(request(Method::GET, "/page"), Some(CAP))
+                .await
+                .err()
+                .expect("should refuse an origin URL with userinfo");
+
+            assert_eq!(
+                status_of(&error),
+                StatusCode::BAD_REQUEST,
+                "should answer a publisher forward to an origin with userinfo with 400"
+            );
+            fixture.origin.assert_no_requests();
         }
     }
 }

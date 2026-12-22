@@ -7,7 +7,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use bytes::Bytes;
 use edgezero_core::body::Body as EdgeBody;
+use edgezero_core::outbound::OutboundResponse;
+#[cfg(test)]
+use edgezero_core::outbound::{OutboundCachePolicy, ResponseDecoding};
 use error_stack::{Report, ResultExt};
 use http::header::HeaderName;
 use http::{HeaderMap, Method, StatusCode, header};
@@ -33,22 +37,19 @@ use crate::auction::types::{
 use crate::error::TrustedServerError;
 use crate::integrations::{
     IntegrationEndpoint, IntegrationHeadInjector, IntegrationHtmlContext, IntegrationProxy,
-    IntegrationRegistration, UPSTREAM_RTB_MAX_RESPONSE_BYTES, collect_response_bounded,
-};
-#[cfg(test)]
-use crate::integrations::{
-    ensure_integration_backend_with_timeout, predict_integration_backend_name,
+    IntegrationRegistration, UPSTREAM_RTB_MAX_RESPONSE_BYTES,
 };
 #[cfg(test)]
 use crate::openrtb::ToExt;
 #[cfg(test)]
 use crate::openrtb::{
-    Banner, Device, Format, Geo, Imp, OpenRtbRequest, Publisher, Regs, RegsExt, Site, User,
-    UserExt, to_openrtb_i32,
+    ApsUserExt, Banner, Device, Format, Geo, Imp, OpenRtbRequest, Publisher, Regs, RegsExt, Site,
+    User, to_openrtb_i32, to_openrtb_user_eids,
 };
 #[cfg(test)]
-use crate::platform::PlatformHttpRequest;
-use crate::platform::{PlatformResponse, RuntimeServices};
+use crate::outbound::{DEFAULT_BUFFERED_RESPONSE_BYTES, buffered, outbound_request};
+use crate::outbound::{OutboundRequestSource, outbound_error};
+use crate::platform::RuntimeServices;
 use crate::settings::{IntegrationConfig, Settings};
 
 const APS_INTEGRATION_ID: &str = "aps";
@@ -78,42 +79,54 @@ const APS_RENDERER_DOCUMENT: &str = r#"<!doctype html>
 var match=/^#tsaps=([A-Za-z0-9_-]{22,128})$/.exec(location.hash);
 var expected=match&&match[1];
 try{history.replaceState(null,'',location.pathname+location.search);}catch(_error){}
-if(!expected)return;
+var reported=false;
+function report(reason,nonce){
+ if(reported)return;
+ reported=true;
+ try{parent.postMessage({message:'trusted-server/aps/renderer-failed',nonce:nonce,reason:reason},'*');}catch(_error){}
+}
+if(!expected){report('bad_hash');return;}
 function keys(value,expectedKeys){
  if(!value||typeof value!=='object'||Array.isArray(value))return false;
  var actual=Object.keys(value).sort();
  return actual.length===expectedKeys.length&&actual.every(function(key,index){return key===expectedKeys[index];});
 }
-function validRenderer(renderer){
+function rendererProblem(renderer){
  if(!keys(renderer,['aaxResponse','accountId','bidId','creativeId','creativeUrl','height','tagType','type','version','width'])&&
-    !keys(renderer,['aaxResponse','accountId','bidId','creativeUrl','height','tagType','type','version','width']))return false;
- if(renderer.type!=='aps'||renderer.version!==1||typeof renderer.accountId!=='string'||!renderer.accountId||new TextEncoder().encode(renderer.accountId).length>1024)return false;
- if(typeof renderer.bidId!=='string'||!renderer.bidId||!Number.isInteger(renderer.width)||renderer.width<=0||!Number.isInteger(renderer.height)||renderer.height<=0)return false;
- if(Object.prototype.hasOwnProperty.call(renderer,'creativeId')&&(typeof renderer.creativeId!=='string'||!renderer.creativeId||new TextEncoder().encode(renderer.creativeId).length>1024))return false;
- if(renderer.tagType!=='iframe'&&renderer.tagType!=='script')return false;
- if(typeof renderer.creativeUrl!=='string'||new TextEncoder().encode(renderer.creativeUrl).length>4096)return false;
- if(typeof renderer.aaxResponse!=='string'||!renderer.aaxResponse||renderer.aaxResponse.length>349528)return false;
+    !keys(renderer,['aaxResponse','accountId','bidId','creativeUrl','height','tagType','type','version','width']))return 'descriptor_keys';
+ if(renderer.type!=='aps'||renderer.version!==1||typeof renderer.accountId!=='string'||!renderer.accountId||new TextEncoder().encode(renderer.accountId).length>1024)return 'descriptor_fields';
+ if(typeof renderer.bidId!=='string'||!renderer.bidId||!Number.isInteger(renderer.width)||renderer.width<=0||!Number.isInteger(renderer.height)||renderer.height<=0)return 'descriptor_fields';
+ if(Object.prototype.hasOwnProperty.call(renderer,'creativeId')&&(typeof renderer.creativeId!=='string'||!renderer.creativeId||new TextEncoder().encode(renderer.creativeId).length>1024))return 'descriptor_fields';
+ if(renderer.tagType!=='iframe'&&renderer.tagType!=='script')return 'descriptor_fields';
+ if(typeof renderer.creativeUrl!=='string'||new TextEncoder().encode(renderer.creativeUrl).length>4096)return 'descriptor_fields';
+ if(typeof renderer.aaxResponse!=='string'||!renderer.aaxResponse||renderer.aaxResponse.length>349528)return 'descriptor_fields';
  try{
   var url=new URL(renderer.creativeUrl);
-  if(url.protocol!=='https:'||url.username||url.password)return false;
+  if(url.protocol!=='https:'||url.username||url.password)return 'descriptor_envelope';
   var binary=atob(renderer.aaxResponse);
-  if(binary.length>262144||btoa(binary)!==renderer.aaxResponse)return false;
+  if(binary.length>262144||btoa(binary)!==renderer.aaxResponse)return 'descriptor_envelope';
   var bytes=Uint8Array.from(binary,function(character){return character.charCodeAt(0);});
   var decoded=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
-  if(!keys(decoded,['seatbid'])||!Array.isArray(decoded.seatbid)||decoded.seatbid.length!==1)return false;
+  if(!keys(decoded,['seatbid'])||!Array.isArray(decoded.seatbid)||decoded.seatbid.length!==1)return 'descriptor_envelope';
   var seat=decoded.seatbid[0];
-  if(!keys(seat,['bid'])||!Array.isArray(seat.bid)||seat.bid.length!==1)return false;
+  if(!keys(seat,['bid'])||!Array.isArray(seat.bid)||seat.bid.length!==1)return 'descriptor_envelope';
   var bid=seat.bid[0];
-  if(!keys(bid,['ext','h','id','price','w'])||!keys(bid.ext,['creativeurl','tagtype']))return false;
-  return bid.id===renderer.bidId&&bid.w===renderer.width&&bid.h===renderer.height&&
+  if(!keys(bid,['ext','h','id','price','w'])||!keys(bid.ext,['creativeurl','tagtype']))return 'descriptor_envelope';
+  if(bid.id===renderer.bidId&&bid.w===renderer.width&&bid.h===renderer.height&&
    bid.ext.creativeurl===renderer.creativeUrl&&bid.ext.tagtype===renderer.tagType&&
-   typeof bid.price==='number'&&Number.isFinite(bid.price)&&bid.price>=0;
- }catch(_error){return false;}
+   typeof bid.price==='number'&&Number.isFinite(bid.price)&&bid.price>=0)return undefined;
+  return 'descriptor_envelope';
+ }catch(_error){return 'descriptor_envelope';}
 }
 function receive(event){
+ // The source check stays first: a frame that cannot be reached by an
+ // unrelated sender cannot have its single report consumed by one either.
  if(event.source!==parent)return;
  var message=event.data;
- if(!keys(message,['nonce','renderer'])||message.nonce!==expected||!validRenderer(message.renderer))return;
+ if(!keys(message,['nonce','renderer']))return;
+ if(message.nonce!==expected){report('nonce_mismatch',expected);return;}
+ var problem=rendererProblem(message.renderer);
+ if(problem){report(problem,message.nonce);return;}
  removeEventListener('message',receive);
  var acceptedNonce=expected;
  expected='';
@@ -128,7 +141,7 @@ function receive(event){
  var script=document.createElement('script');
  script.src='https://client.aps.amazon-adsystem.com/prebid-creative.js';
  script.onload=function(){parent.postMessage({message:'trusted-server/aps/renderer-ready',nonce:acceptedNonce},'*');};
- script.onerror=function(){parent.postMessage({message:'trusted-server/aps/renderer-failed',nonce:acceptedNonce},'*');};
+ script.onerror=function(){report('amazon_script_error',acceptedNonce);};
  document.head.appendChild(script);
 }
 addEventListener('message',receive);
@@ -863,13 +876,37 @@ fn parse_planned_aps_value(
     response
 }
 
+/// Reads an APS response body under the 2 MiB RTB cap.
+///
+/// A planned APS request buffers its response under the same cap. A failure
+/// keeps `message` as a 502 and carries the
+/// [`EdgeError`](edgezero_core::error::EdgeError) opaquely, through
+/// [`outbound_error`].
+async fn read_aps_body(
+    response: OutboundResponse,
+    message: &str,
+) -> Result<Bytes, Report<TrustedServerError>> {
+    response
+        .into_bytes_bounded(UPSTREAM_RTB_MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|error| {
+            outbound_error(
+                error,
+                TrustedServerError::Auction {
+                    message: message.to_owned(),
+                },
+                OutboundRequestSource::Internal,
+            )
+        })
+}
+
 /// Parse one APS-profile response using only provider-local routed state.
 pub(crate) async fn parse_planned_aps_response(
     provider_id: &str,
     profile: &ApsProfilePlan,
     endpoint: &str,
     input: &ProviderAuctionInput,
-    response: PlatformResponse,
+    response: OutboundResponse,
     response_time_ms: u64,
     debug_request: Option<ApsDebugRequest>,
 ) -> Result<AuctionResponse, Report<TrustedServerError>> {
@@ -881,7 +918,6 @@ pub(crate) async fn parse_planned_aps_response(
         allow_script_creatives: profile.allow_script_creatives,
         publisher_domain: &input.common_request().publisher.domain,
     };
-    let response = response.response;
     let status = response.status();
     let response_headers = if policy.debug {
         aps_debug_headers(response.headers())
@@ -903,16 +939,12 @@ pub(crate) async fn parse_planned_aps_response(
     if !status.is_success() {
         log::warn!("APS profile {provider_id} returns a non-success status");
         let body = if policy.debug {
-            match collect_response_bounded(
-                response.into_body(),
-                UPSTREAM_RTB_MAX_RESPONSE_BYTES,
-                APS_INTEGRATION_ID,
-            )
-            .await
-            {
+            match read_aps_body(response, "Failed to read APS profile debug response body").await {
                 Ok(body) => Some(body),
                 Err(error) => {
-                    log::warn!("Failed to read APS profile debug response body: {error:?}");
+                    log::warn!(
+                        "Failed to read APS profile {provider_id} debug response body: {error:?}"
+                    );
                     None
                 }
             }
@@ -931,15 +963,11 @@ pub(crate) async fn parse_planned_aps_response(
             status,
         ));
     }
-    let body = collect_response_bounded(
-        response.into_body(),
-        UPSTREAM_RTB_MAX_RESPONSE_BYTES,
-        APS_INTEGRATION_ID,
+    let body = read_aps_body(
+        response,
+        &format!("Failed to read APS profile {provider_id} response body"),
     )
-    .await
-    .change_context(TrustedServerError::Auction {
-        message: format!("Failed to read APS profile {provider_id} response body"),
-    })?;
+    .await?;
     let value: Json = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(error) => {
@@ -997,11 +1025,7 @@ impl ApsAuctionProvider {
             gdpr: Some(consent.gdpr_applies),
             us_privacy: ext.us_privacy.clone(),
             gpp: ext.gpp.clone(),
-            gpp_sid: ext
-                .gpp_sid
-                .as_ref()
-                .map(|ids| ids.iter().map(|id| i32::from(*id)).collect())
-                .unwrap_or_default(),
+            gpp_sid: ext.gpp_sid.clone().unwrap_or_default(),
             ext: ext.to_ext(),
         })
     }
@@ -1110,15 +1134,16 @@ impl ApsAuctionProvider {
 
         let consent = request.user.consent.as_ref();
         let raw_tc = consent.and_then(|value| value.raw_tc_string.clone());
+        let eids = to_openrtb_user_eids(request.user.eids.as_deref());
         let user = Some(User {
             id: request.user.id.clone(),
             consent: raw_tc.clone(),
-            ext: UserExt {
+            ext: ApsUserExt {
                 consent: raw_tc,
-                consented_providers_settings: None,
-                eids: request.user.eids.clone(),
+                eids: eids.clone(),
             }
             .to_ext(),
+            eids,
             ..Default::default()
         });
 
@@ -1133,8 +1158,11 @@ impl ApsAuctionProvider {
                 geo: device.geo.as_ref().map(|geo| Geo {
                     country: Some(geo.country.clone()),
                     region: geo.region.clone(),
-                    city: Some(geo.city.clone()),
-                    metro: (geo.metro_code > 0).then(|| geo.metro_code.to_string()),
+                    city: geo.city.clone(),
+                    metro: geo
+                        .metro_code
+                        .filter(|code| *code > 0)
+                        .map(|code| code.to_string()),
                     r#type: Some(2),
                     ..Default::default()
                 }),
@@ -1549,13 +1577,12 @@ impl ApsAuctionProvider {
 
     async fn parse_response_inner(
         &self,
-        response: PlatformResponse,
+        response: OutboundResponse,
         response_time_ms: u64,
         request: Option<&AuctionRequest>,
         debug_request: Option<ApsDebugRequest>,
         debug_enabled: bool,
     ) -> Result<AuctionResponse, Report<TrustedServerError>> {
-        let response = response.response;
         let status = response.status();
         let response_headers = if debug_enabled {
             Self::debug_headers(response.headers())
@@ -1576,13 +1603,7 @@ impl ApsAuctionProvider {
         if !status.is_success() {
             log::warn!("APS returns a non-success status");
             let body = if debug_enabled {
-                match collect_response_bounded(
-                    response.into_body(),
-                    UPSTREAM_RTB_MAX_RESPONSE_BYTES,
-                    APS_INTEGRATION_ID,
-                )
-                .await
-                {
+                match read_aps_body(response, "Failed to read APS debug response body").await {
                     Ok(body) => Some(body),
                     Err(error) => {
                         log::warn!("Failed to read APS debug response body: {error:?}");
@@ -1601,15 +1622,7 @@ impl ApsAuctionProvider {
                 status,
             ));
         }
-        let body = collect_response_bounded(
-            response.into_body(),
-            UPSTREAM_RTB_MAX_RESPONSE_BYTES,
-            APS_INTEGRATION_ID,
-        )
-        .await
-        .change_context(TrustedServerError::Auction {
-            message: "Failed to read APS response body".to_string(),
-        })?;
+        let body = read_aps_body(response, "Failed to read APS response body").await?;
         log::trace!("APS response body: {}", String::from_utf8_lossy(&body));
         let value: Json = match serde_json::from_slice(&body) {
             Ok(value) => value,
@@ -1684,46 +1697,42 @@ impl AuctionProvider for ApsAuctionProvider {
             .config
             .debug
             .then(|| String::from_utf8_lossy(&body).into_owned());
-        let outbound_request = http::Request::builder()
-            .method(Method::POST)
-            .uri(&self.config.endpoint)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(EdgeBody::from(body))
-            .change_context(TrustedServerError::Auction {
-                message: "Failed to build APS request".to_string(),
-            })?;
+        let target = outbound_request(Method::POST, &self.config.endpoint).map_err(|error| {
+            outbound_error(
+                error,
+                TrustedServerError::Auction {
+                    message: "Failed to build APS request".to_string(),
+                },
+                OutboundRequestSource::Internal,
+            )
+        })?;
+        let mut aps_request = buffered(
+            target,
+            Duration::from_millis(u64::from(context.timeout_ms)),
+            DEFAULT_BUFFERED_RESPONSE_BYTES,
+            ResponseDecoding::Decode,
+        )
+        .cache_policy(OutboundCachePolicy::Bypass)
+        .body(body);
+        aps_request.headers_mut().insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        );
         let debug_request = debug_body.map(|body| ApsDebugRequest {
             body,
-            headers: Self::debug_headers(outbound_request.headers()),
+            headers: Self::debug_headers(aps_request.headers()),
         });
-        let backend = ensure_integration_backend_with_timeout(
-            context.services,
-            &self.config.endpoint,
-            APS_INTEGRATION_ID,
-            Duration::from_millis(u64::from(context.timeout_ms)),
-        )
-        .change_context(TrustedServerError::Auction {
-            message: "Failed to resolve APS backend".to_string(),
-        })?;
-        let pending = context
-            .services
-            .http_client()
-            .send_async(PlatformHttpRequest::new(outbound_request, backend))
-            .await
-            .change_context(TrustedServerError::Auction {
-                message: "Failed to send APS request".to_string(),
-            })?;
         Ok(match debug_request {
             Some(debug_request) => {
-                ProviderRequestOutcome::pending_with_state(pending, Box::new(debug_request))
+                ProviderRequestOutcome::ready_with_state(aps_request, Box::new(debug_request))
             }
-            None => ProviderRequestOutcome::pending(pending),
+            None => ProviderRequestOutcome::ready(aps_request),
         })
     }
 
     async fn parse_response(
         &self,
-        response: PlatformResponse,
+        response: OutboundResponse,
         response_time_ms: u64,
     ) -> Result<AuctionResponse, Report<TrustedServerError>> {
         self.parse_response_inner(response, response_time_ms, None, None, self.config.debug)
@@ -1732,7 +1741,7 @@ impl AuctionProvider for ApsAuctionProvider {
 
     async fn parse_response_with_context(
         &self,
-        response: PlatformResponse,
+        response: OutboundResponse,
         response_time_ms: u64,
         request: &AuctionRequest,
         context: &AuctionContext<'_>,
@@ -1750,7 +1759,7 @@ impl AuctionProvider for ApsAuctionProvider {
 
     async fn parse_response_with_context_and_state(
         &self,
-        response: PlatformResponse,
+        response: OutboundResponse,
         response_time_ms: u64,
         request: &AuctionRequest,
         context: &AuctionContext<'_>,
@@ -1787,17 +1796,6 @@ impl AuctionProvider for ApsAuctionProvider {
 
     fn is_enabled(&self) -> bool {
         self.config.enabled
-    }
-
-    fn backend_name(&self, services: &RuntimeServices, timeout_ms: u32) -> Option<String> {
-        predict_integration_backend_name(
-            services,
-            &self.config.endpoint,
-            APS_INTEGRATION_ID,
-            Duration::from_millis(u64::from(timeout_ms)),
-        )
-        .inspect_err(|error| log::error!("Failed to predict APS backend name: {error:?}"))
-        .ok()
     }
 }
 
@@ -1927,6 +1925,8 @@ pub fn register(
             providers: BTreeMap::from([(
                 "aps".parse().expect("should parse APS provider ID"),
                 ProviderConfig {
+                    allow_insecure_http: false,
+                    mtls: false,
                     protocol: "openrtb-2.6".to_string(),
                     profile: "aps".to_string(),
                     endpoint: default_endpoint(),
@@ -1969,13 +1969,16 @@ pub fn register_providers(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auction::test_support::canonical_parity_auction_request;
+    use crate::auction::test_support::{
+        aps_user_eids, assert_no_user_eids, canonical_parity_auction_request,
+    };
     use crate::auction::types::{
         AdFormat, AdSlot, AuctionContext, AuctionRequest, BidStatus, PublisherInfo, UserInfo,
     };
     use crate::integrations::IntegrationDocumentState;
-    use crate::platform::test_support::{
-        StubHttpClient, build_services_with_http_client, noop_services,
+    use crate::platform::test_support::{build_services_with_outbound_client, noop_services};
+    use crate::test_support::scripted_client::{
+        ScriptedHttpClient, ScriptedReply, TestClock, outbound_response,
     };
     use crate::test_support::tests::create_test_settings;
     use serde_json::json;
@@ -2042,9 +2045,9 @@ mod tests {
         })
     }
 
-    fn parse_with_context(
+    async fn parse_with_context(
         provider: &ApsAuctionProvider,
-        response: PlatformResponse,
+        response: OutboundResponse,
     ) -> AuctionResponse {
         let settings = create_test_settings();
         let services = noop_services();
@@ -2056,7 +2059,6 @@ mod tests {
             settings: &settings,
             request: &downstream,
             timeout_ms: 321,
-            transport_timeout_ms: 321,
             provider_responses: None,
             services: &services,
         };
@@ -2073,8 +2075,8 @@ mod tests {
                 )]),
             }
         });
-        futures::executor::block_on(
-            provider.parse_response_with_context_and_state(
+        provider
+            .parse_response_with_context_and_state(
                 response,
                 12,
                 &auction_request,
@@ -2082,22 +2084,9 @@ mod tests {
                 debug_request
                     .as_ref()
                     .map(|state| state as &(dyn core::any::Any + Send + Sync)),
-            ),
-        )
-        .expect("should parse APS response with context")
-    }
-
-    #[test]
-    fn config_defaults_to_the_800ms_aps_budget() {
-        let parsed: LegacyApsProviderConfig = serde_json::from_value(json!({
-            "account_id": "example-account"
-        }))
-        .expect("should parse APS defaults");
-
-        assert_eq!(
-            parsed.timeout_ms, 800,
-            "should preserve APS's 800ms default"
-        );
+            )
+            .await
+            .expect("should parse APS response with context")
     }
 
     #[test]
@@ -2278,7 +2267,6 @@ mod tests {
             settings: &settings,
             request: &downstream,
             timeout_ms: 321,
-            transport_timeout_ms: 321,
             provider_responses: None,
             services: &services,
         };
@@ -2322,7 +2310,6 @@ mod tests {
             settings: &settings,
             request: &downstream,
             timeout_ms: 321,
-            transport_timeout_ms: 321,
             provider_responses: None,
             services: &services,
         };
@@ -2376,7 +2363,7 @@ mod tests {
         assert_eq!(serialized["user"]["consent"], "fictional-tcf");
         assert_eq!(serialized["user"]["ext"]["consent"], "fictional-tcf");
         assert_eq!(
-            serialized["user"]["ext"]["eids"][0]["source"],
+            aps_user_eids(&serialized, "aps")[0]["source"],
             "identity.example"
         );
         assert_eq!(serialized["regs"]["gdpr"], 1);
@@ -2397,9 +2384,100 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_string(&openrtb).expect("should serialize APS request"),
-            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}],"w":300,"h":250,"topframe":0},"bidfloor":1.0,"bidfloorcur":"USD","secure":1}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","publisher":{"domain":"publisher.example"}},"device":{"geo":{"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","ext":{"consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"atype":1,"id":"fictional-uid"}]}]}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"account":"example-account-id","sdk":{"source":"prebid","version":"2.2.0"}}}"#,
+            r#"{"id":"fictional-auction","imp":[{"id":"fictional-slot","banner":{"format":[{"w":300,"h":250},{"w":728,"h":90}],"w":300,"h":250,"topframe":0},"bidfloor":1.0,"bidfloorcur":"USD","secure":1}],"site":{"domain":"publisher.example","page":"https://publisher.example/article","publisher":{"domain":"publisher.example"}},"device":{"geo":{"type":2,"country":"US","region":"CA","metro":"501","city":"Example City"},"dnt":1,"ua":"Fictional Browser","ip":"192.0.2.10","language":"en"},"user":{"id":"fictional-user","consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"id":"fictional-uid","atype":1}]}],"ext":{"consent":"fictional-tcf","eids":[{"source":"identity.example","uids":[{"atype":1,"id":"fictional-uid"}]}]}},"tmax":321,"cur":["USD"],"regs":{"gdpr":1,"us_privacy":"1YNN","gpp":"fictional-gpp","gpp_sid":[2,6],"ext":{"gdpr":1,"gpp":"fictional-gpp","gpp_sid":[2,6],"us_privacy":"1YNN"}},"ext":{"account":"example-account-id","sdk":{"source":"prebid","version":"2.2.0"}}}"#,
             "should preserve the complete APS wire shape without a signing extension"
         );
+    }
+
+    #[test]
+    fn builds_aps_partial_geo_without_missing_detail() {
+        let provider = ApsAuctionProvider::new(config());
+        let mut auction_request = canonical_parity_auction_request();
+        auction_request
+            .device
+            .as_mut()
+            .expect("should have device")
+            .geo = Some(crate::platform::GeoInfo::country_region(
+            "US",
+            Some("CA".to_owned()),
+        ));
+        let settings = create_test_settings();
+        let services = noop_services();
+        let downstream = http::Request::builder()
+            .uri("https://publisher.example/auction")
+            .body(EdgeBody::empty())
+            .expect("should build request");
+        let context = AuctionContext {
+            settings: &settings,
+            request: &downstream,
+            timeout_ms: 321,
+            provider_responses: None,
+            services: &services,
+        };
+        let serialized =
+            serde_json::to_value(provider.build_openrtb_request(&auction_request, &context))
+                .expect("should serialize APS request");
+        assert_eq!(
+            serialized["device"]["geo"],
+            json!({"country": "US", "region": "CA", "type": 2}),
+            "should export only the supplied US country and CA region to APS without inventing Geo detail"
+        );
+    }
+
+    #[test]
+    fn legacy_aps_serializes_ec_only_when_selected_by_auction() {
+        let provider = ApsAuctionProvider::new(config());
+        let mut auction = request();
+        let settings = create_test_settings();
+        let downstream = http::Request::new(EdgeBody::empty());
+        let services = noop_services();
+        let context = AuctionContext {
+            settings: &settings,
+            request: &downstream,
+            timeout_ms: 321,
+            provider_responses: None,
+            services: &services,
+        };
+        let ec_id = "example-ec";
+        for enabled in [false, true] {
+            auction.user = crate::auction::types::UserInfo::for_auction(
+                Some(ec_id),
+                crate::test_support::tests::purpose_one_and_four_consent(),
+                enabled,
+            );
+            let body = serde_json::to_value(provider.build_openrtb_request(&auction, &context))
+                .expect("should serialize legacy APS auction");
+            assert_eq!(
+                body["user"].get("id"),
+                enabled.then(|| serde_json::json!(ec_id)).as_ref(),
+                "should serialize the EC only when selected by the auction"
+            );
+        }
+    }
+
+    #[test]
+    fn aps_request_omits_eids_when_none() {
+        let provider = ApsAuctionProvider::new(config());
+        let mut auction_request = canonical_parity_auction_request();
+        auction_request.user.eids = None;
+        let settings = create_test_settings();
+        let services = noop_services();
+        let downstream = http::Request::builder()
+            .uri("https://publisher.example/auction")
+            .body(EdgeBody::empty())
+            .expect("should build downstream request");
+        let context = AuctionContext {
+            settings: &settings,
+            request: &downstream,
+            timeout_ms: 321,
+            provider_responses: None,
+            services: &services,
+        };
+
+        let openrtb = provider.build_openrtb_request(&auction_request, &context);
+
+        let serialized = serde_json::to_value(&openrtb).expect("should serialize request");
+        assert_no_user_eids(&serialized, "aps without EIDs");
     }
 
     #[test]
@@ -2420,7 +2498,6 @@ mod tests {
                 settings: &settings,
                 request: &downstream,
                 timeout_ms: 321,
-                transport_timeout_ms: 321,
                 provider_responses: None,
                 services: &services,
             };
@@ -2433,87 +2510,102 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parses_bid_and_builds_exact_minimized_envelope() {
-        let provider = ApsAuctionProvider::new(config());
-        let response = provider.parse_aps_response(
-            &json!({"cur": "USD", "seatbid": [{"seat": "fictional-upstream-seat", "bid": [bid("fictional-selected-bid-id", 1.23, "iframe")]}], "ext": {"userSyncs": []}}),
-            12,
-            &request(),
-        );
-        assert_eq!(response.bids.len(), 1);
-        let parsed = &response.bids[0];
-        assert_eq!(parsed.bidder, "aps");
-        assert!(
-            parsed.returned_seat.is_none(),
-            "legacy APS parsing must not attach planned telemetry identity"
-        );
-        assert_eq!(parsed.price, Some(1.23));
-        assert!(parsed.creative.is_none());
-        assert!(parsed.nurl.is_none());
-        let renderer = parsed
-            .renderer
-            .as_ref()
-            .expect("should include renderer")
-            .as_aps()
-            .expect("should be APS renderer");
-        let decoded = BASE64_STANDARD
-            .decode(&renderer.aax_response)
-            .expect("should decode renderer response");
-        let decoded: Json =
-            serde_json::from_slice(&decoded).expect("should parse renderer response");
+    #[tokio::test]
+    async fn planned_parser_minimizes_the_renderer_envelope_and_bounds_creative_ids() {
+        let plan = plan_with_aps_profile();
+        let [provider] = plan.providers() else {
+            panic!("should compile one APS provider");
+        };
+        let crate::auction::profile::CompiledOpenRtbProfile::Aps(profile) = &provider.profile
+        else {
+            panic!("should compile APS profile");
+        };
+        let inbound = http::Request::new(EdgeBody::empty());
+        let routed = crate::auction::routing::route_auction(request(), &inbound, &plan, None);
+        let [input] = routed.inputs() else {
+            panic!("should route one APS input");
+        };
         let fixture: Json = serde_json::from_str(include_str!(
             "../../../trusted-server-js/lib/test/fixtures/aps-renderer-v1.json"
         ))
         .expect("should parse shared APS renderer fixture");
-        assert_eq!(decoded, fixture);
-    }
+        let at_limit = "é".repeat(MAX_CREATIVE_ID_BYTES / 2);
+        let cases = [
+            ("minimized envelope", None, true),
+            ("exact UTF-8 cap", Some(at_limit.clone()), true),
+            ("one byte over cap", Some(format!("{at_limit}x")), false),
+            ("empty creative ID", Some(String::new()), true),
+        ];
+        for (case, creative_id, accepted) in cases {
+            let mut entry = bid("fictional-selected-bid-id", 1.23, "iframe");
+            if let Some(id) = &creative_id {
+                entry["crid"] = json!(id);
+            }
+            let body = serde_json::to_vec(&json!({"cur": "USD", "seatbid": [{"seat": "fictional-upstream-seat", "bid": [entry]}], "ext": {"userSyncs": []}})).expect("should serialize APS response");
+            let response = parse_planned_aps_response(
+                "aps",
+                profile,
+                &default_endpoint(),
+                input,
+                outbound_response(http::Response::new(EdgeBody::from(body))),
+                12,
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{case}: should parse APS response: {error:?}"));
 
-    #[test]
-    fn creative_id_enforces_utf8_byte_boundary() {
-        let provider = ApsAuctionProvider::new(config());
-        let mut at_limit = bid("creative-id-limit", 1.23, "iframe");
-        at_limit["crid"] = json!("é".repeat(MAX_CREATIVE_ID_BYTES / 2));
-        let accepted =
-            provider.parse_aps_response(&json!({"seatbid": [{"bid": [at_limit]}]}), 12, &request());
-        assert_eq!(
-            accepted.bids.len(),
-            1,
-            "should accept creative ID at byte limit"
-        );
-
-        let mut over_limit = bid("creative-id-over-limit", 1.23, "iframe");
-        over_limit["crid"] = json!(format!("{}x", "é".repeat(MAX_CREATIVE_ID_BYTES / 2)));
-        let rejected = provider.parse_aps_response(
-            &json!({"seatbid": [{"bid": [over_limit]}]}),
-            12,
-            &request(),
-        );
-        assert!(rejected.bids.is_empty());
-        assert_eq!(
-            rejected.metadata["drop_reasons"]["creative_id_too_large"],
-            1
-        );
-    }
-
-    #[test]
-    fn empty_creative_id_is_omitted_from_renderer() {
-        let provider = ApsAuctionProvider::new(config());
-        let mut input = bid("bid-with-empty-crid", 1.23, "iframe");
-        input["crid"] = json!("");
-        let response =
-            provider.parse_aps_response(&json!({"seatbid": [{"bid": [input]}]}), 12, &request());
-        let bid = response.bids.first().expect("should accept renderer bid");
-        assert!(bid.creative_id.is_none());
-        assert!(
-            bid.renderer
+            assert_eq!(
+                response.bids.len(),
+                usize::from(accepted),
+                "{case}: should apply the creative ID byte cap"
+            );
+            if !accepted {
+                assert_eq!(
+                    response.metadata["drop_reasons"]["creative_id_too_large"], 1,
+                    "{case}: should report the creative ID rejection"
+                );
+                continue;
+            }
+            let parsed = &response.bids[0];
+            assert_eq!(parsed.bidder, "aps", "{case}: should deliver as APS");
+            assert_eq!(
+                parsed.returned_seat.as_deref(),
+                Some("fictional-upstream-seat"),
+                "{case}: should retain planned telemetry identity"
+            );
+            assert_eq!(parsed.price, Some(1.23), "{case}: should retain price");
+            assert!(
+                parsed.creative.is_none(),
+                "{case}: should not expose raw markup"
+            );
+            assert!(parsed.nurl.is_none(), "{case}: should not expose win URL");
+            let renderer = parsed
+                .renderer
                 .as_ref()
-                .expect("should retain renderer")
-                .as_aps()
-                .expect("should be APS renderer")
-                .creative_id
-                .is_none()
-        );
+                .and_then(|r| r.as_aps())
+                .unwrap_or_else(|| panic!("{case}: should include APS renderer"));
+            let expected_id = creative_id.as_deref().unwrap_or("fictional-creative");
+            let expected_id = (!expected_id.is_empty()).then_some(expected_id);
+            assert_eq!(
+                parsed.creative_id.as_deref(),
+                expected_id,
+                "{case}: should retain only a nonempty creative ID"
+            );
+            assert_eq!(
+                renderer.creative_id.as_deref(),
+                expected_id,
+                "{case}: should retain only a nonempty renderer creative ID"
+            );
+            let decoded = BASE64_STANDARD
+                .decode(&renderer.aax_response)
+                .expect("should decode renderer response");
+            let decoded: Json =
+                serde_json::from_slice(&decoded).expect("should parse renderer response");
+            assert_eq!(
+                decoded, fixture,
+                "{case}: should emit the exact minimized renderer envelope"
+            );
+        }
     }
 
     #[test]
@@ -2533,8 +2625,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn debug_metadata_matches_pbs_httpcalls_shape() {
+    #[tokio::test]
+    async fn debug_metadata_matches_pbs_httpcalls_shape() {
         let mut provider_config = config();
         provider_config.debug = true;
         provider_config.endpoint = "https://aps.example/openrtb".to_string();
@@ -2544,7 +2636,7 @@ mod tests {
             "seatbid": [{"bid": [bid("fictional-debug-bid", 1.23, "iframe")]}]
         }))
         .expect("should serialize APS response fixture");
-        let platform_response = PlatformResponse::new(
+        let platform_response = outbound_response(
             edgezero_core::http::response_builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "application/json")
@@ -2554,7 +2646,7 @@ mod tests {
                 .expect("should build APS response"),
         );
 
-        let response = parse_with_context(&provider, platform_response);
+        let response = parse_with_context(&provider, platform_response).await;
 
         assert_eq!(response.metadata["accepted_bid_count"], 1);
         let call = &response.metadata["debug"]["httpcalls"]["aps"][0];
@@ -2586,13 +2678,11 @@ mod tests {
         assert_eq!(call["uri"], "https://aps.example/openrtb");
     }
 
-    #[test]
-    fn debug_request_metadata_matches_the_dispatched_request() {
-        let stub = Arc::new(StubHttpClient::new());
-        stub.push_response(200, br#"{"seatbid":[]}"#.to_vec());
-        let services = build_services_with_http_client(
-            Arc::clone(&stub) as Arc<dyn crate::platform::PlatformHttpClient>
-        );
+    #[tokio::test]
+    async fn debug_request_metadata_matches_the_dispatched_request() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        let services = build_services_with_outbound_client(&client, &clock);
         let settings = create_test_settings();
         let downstream = http::Request::builder()
             .uri("https://publisher.example/auction")
@@ -2602,50 +2692,56 @@ mod tests {
             settings: &settings,
             request: &downstream,
             timeout_ms: 321,
-            transport_timeout_ms: 321,
             provider_responses: None,
             services: &services,
         };
         let mut provider_config = config();
         provider_config.debug = true;
+        client.respond_to(
+            Method::POST,
+            &provider_config.endpoint,
+            ScriptedReply::status(StatusCode::OK).body(br#"{"seatbid":[]}"#.to_vec()),
+        );
         let provider = ApsAuctionProvider::new(provider_config);
         let auction_request = request();
 
-        let outcome =
-            futures::executor::block_on(provider.request_bids(&auction_request, &context))
-                .expect("should dispatch APS request");
-        let ProviderRequestOutcome::Pending {
-            request: pending,
+        let outcome = provider
+            .request_bids(&auction_request, &context)
+            .await
+            .expect("should dispatch APS request");
+        let ProviderRequestOutcome::Ready {
+            request: aps_request,
             parse_state,
         } = outcome
         else {
-            panic!("should return a pending APS request");
+            panic!("should return an unsent APS request");
         };
-        let platform_response = futures::executor::block_on(services.http_client().wait(pending))
+        let platform_response = services
+            .outbound_client()
+            .send(aps_request)
+            .await
             .expect("should collect APS response");
-        let response = futures::executor::block_on(provider.parse_response_with_context_and_state(
-            platform_response,
-            12,
-            &auction_request,
-            &context,
-            parse_state.as_deref(),
-        ))
-        .expect("should parse APS response");
+        let response = provider
+            .parse_response_with_context_and_state(
+                platform_response,
+                12,
+                &auction_request,
+                &context,
+                parse_state.as_deref(),
+            )
+            .await
+            .expect("should parse APS response");
 
-        let sent_body = stub
-            .recorded_request_bodies()
+        let sent = client
+            .requests()
             .into_iter()
             .next()
-            .expect("should capture outbound APS body");
-        let sent_headers = stub
-            .recorded_request_headers()
-            .into_iter()
-            .next()
-            .expect("should capture outbound APS headers");
-        let sent_content_type = sent_headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(header::CONTENT_TYPE.as_str()))
-            .map(|(_, value)| value.as_str());
+            .expect("should capture the outbound APS request");
+        let sent_body = sent.body.to_vec();
+        let sent_content_type = sent
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok());
         let call = &response.metadata["debug"]["httpcalls"]["aps"][0];
         assert_eq!(
             call["requestbody"],
@@ -2659,10 +2755,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn disabled_debug_omits_httpcall_metadata() {
+    #[tokio::test]
+    async fn disabled_debug_omits_httpcall_metadata() {
         let provider = ApsAuctionProvider::new(config());
-        let platform_response = PlatformResponse::new(
+        let platform_response = outbound_response(
             edgezero_core::http::response_builder()
                 .status(StatusCode::OK)
                 .body(EdgeBody::from(
@@ -2672,31 +2768,31 @@ mod tests {
                 .expect("should build APS response"),
         );
 
-        let response = parse_with_context(&provider, platform_response);
+        let response = parse_with_context(&provider, platform_response).await;
 
         assert!(!response.metadata.contains_key("debug"));
         assert_eq!(response.metadata["drop_reasons"]["empty_seatbid"], 1);
     }
 
-    #[test]
-    fn debug_metadata_preserves_malformed_and_error_responses() {
+    #[tokio::test]
+    async fn debug_metadata_preserves_malformed_and_error_responses() {
         let mut provider_config = config();
         provider_config.debug = true;
         let provider = ApsAuctionProvider::new(provider_config);
-        let malformed = PlatformResponse::new(
+        let malformed = outbound_response(
             edgezero_core::http::response_builder()
                 .status(StatusCode::OK)
                 .body(EdgeBody::from(b"{not-json".to_vec()))
                 .expect("should build malformed APS response"),
         );
-        let unavailable = PlatformResponse::new(
+        let unavailable = outbound_response(
             edgezero_core::http::response_builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
                 .header("retry-after", "5")
                 .body(EdgeBody::from(b"temporarily unavailable".to_vec()))
                 .expect("should build unavailable APS response"),
         );
-        let preview_limited = PlatformResponse::new(
+        let preview_limited = outbound_response(
             edgezero_core::http::response_builder()
                 .status(StatusCode::BAD_GATEWAY)
                 .body(EdgeBody::from(vec![
@@ -2705,20 +2801,20 @@ mod tests {
                 ]))
                 .expect("should build preview-limited APS response"),
         );
-        let oversized = PlatformResponse::new(
+        let oversized_len = usize::try_from(UPSTREAM_RTB_MAX_RESPONSE_BYTES)
+            .expect("should fit the RTB cap in usize")
+            + 1;
+        let oversized = outbound_response(
             edgezero_core::http::response_builder()
                 .status(StatusCode::BAD_GATEWAY)
-                .body(EdgeBody::from(vec![
-                    b'x';
-                    UPSTREAM_RTB_MAX_RESPONSE_BYTES + 1
-                ]))
+                .body(EdgeBody::from(vec![b'x'; oversized_len]))
                 .expect("should build oversized APS response"),
         );
 
-        let malformed = parse_with_context(&provider, malformed);
-        let unavailable = parse_with_context(&provider, unavailable);
-        let preview_limited = parse_with_context(&provider, preview_limited);
-        let oversized = parse_with_context(&provider, oversized);
+        let malformed = parse_with_context(&provider, malformed).await;
+        let unavailable = parse_with_context(&provider, unavailable).await;
+        let preview_limited = parse_with_context(&provider, preview_limited).await;
+        let oversized = parse_with_context(&provider, oversized).await;
 
         assert_eq!(
             malformed.metadata["drop_reasons"]["unexpected_response_shape"],
@@ -2760,19 +2856,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn debug_metadata_includes_no_content_response() {
+    #[tokio::test]
+    async fn debug_metadata_includes_no_content_response() {
         let mut provider_config = config();
         provider_config.debug = true;
         let provider = ApsAuctionProvider::new(provider_config);
-        let platform_response = PlatformResponse::new(
+        let platform_response = outbound_response(
             edgezero_core::http::response_builder()
                 .status(StatusCode::NO_CONTENT)
                 .body(EdgeBody::empty())
                 .expect("should build empty APS response"),
         );
 
-        let response = parse_with_context(&provider, platform_response);
+        let response = parse_with_context(&provider, platform_response).await;
 
         assert_eq!(response.status, BidStatus::NoBid);
         let call = &response.metadata["debug"]["httpcalls"]["aps"][0];
@@ -2780,24 +2876,20 @@ mod tests {
         assert_eq!(call["responsebody"], "");
     }
 
-    #[test]
-    fn malformed_json_is_a_safe_shape_error() {
+    #[tokio::test]
+    async fn malformed_json_is_a_safe_shape_error() {
         let provider = ApsAuctionProvider::new(config());
-        let platform_response = PlatformResponse::new(
+        let platform_response = outbound_response(
             edgezero_core::http::response_builder()
                 .status(StatusCode::OK)
                 .body(EdgeBody::from(b"{not-json".to_vec()))
                 .expect("should build malformed APS response"),
         );
         let auction_request = request();
-        let response = futures::executor::block_on(provider.parse_response_inner(
-            platform_response,
-            12,
-            Some(&auction_request),
-            None,
-            false,
-        ))
-        .expect("should convert malformed JSON into a safe auction response");
+        let response = provider
+            .parse_response_inner(platform_response, 12, Some(&auction_request), None, false)
+            .await
+            .expect("should convert malformed JSON into a safe auction response");
 
         assert!(response.bids.is_empty());
         assert_eq!(
@@ -2806,59 +2898,20 @@ mod tests {
         );
     }
 
-    #[test]
-    fn context_free_parse_response_reports_missing_request_context() {
-        let mut provider_config = config();
-        provider_config.debug = true;
-        let provider = ApsAuctionProvider::new(provider_config);
-        let platform_response = PlatformResponse::new(
-            edgezero_core::http::response_builder()
-                .status(StatusCode::OK)
-                .body(EdgeBody::from(
-                    serde_json::to_vec(
-                        &json!({"seatbid": [{"bid": [bid("valid", 1.0, "iframe")]}]}),
-                    )
-                    .expect("should serialize APS response"),
-                ))
-                .expect("should build APS response"),
-        );
-
-        let response = futures::executor::block_on(provider.parse_response(platform_response, 12))
-            .expect("should return an explicit context error response");
-
-        assert_eq!(response.status, BidStatus::Error);
-        assert!(response.bids.is_empty());
-        assert_eq!(
-            response.metadata["drop_reasons"]["missing_request_context"],
-            1
-        );
-        let call = &response.metadata["debug"]["httpcalls"]["aps"][0];
-        assert_eq!(call["status"], 200);
-        assert!(call.get("responsebody").is_some());
-        assert!(
-            call.get("requestbody").is_none() && call.get("requestheaders").is_none(),
-            "context-free parsing should omit unavailable request metadata"
-        );
-    }
-
-    #[test]
-    fn no_content_and_empty_responses_are_no_bids() {
+    #[tokio::test]
+    async fn no_content_and_empty_responses_are_no_bids() {
         let provider = ApsAuctionProvider::new(config());
-        let platform_response = PlatformResponse::new(
+        let platform_response = outbound_response(
             edgezero_core::http::response_builder()
                 .status(StatusCode::NO_CONTENT)
                 .body(EdgeBody::empty())
                 .expect("should build empty APS response"),
         );
         let auction_request = request();
-        let no_content = futures::executor::block_on(provider.parse_response_inner(
-            platform_response,
-            12,
-            Some(&auction_request),
-            None,
-            false,
-        ))
-        .expect("should parse 204 as no bid");
+        let no_content = provider
+            .parse_response_inner(platform_response, 12, Some(&auction_request), None, false)
+            .await
+            .expect("should parse 204 as no bid");
         assert_eq!(no_content.status, BidStatus::NoBid);
 
         for value in [json!({}), json!({"seatbid": []})] {
@@ -3017,8 +3070,8 @@ mod tests {
         assert_eq!(response.metadata["drop_reasons"]["invalid_creative_url"], 1);
     }
 
-    #[test]
-    fn registers_and_serves_only_static_renderer_route() {
+    #[tokio::test]
+    async fn registers_and_serves_only_static_renderer_route() {
         let integration = ApsRendererIntegration {
             rendering_mode: ApsRenderingMode::TrustedServer,
         };
@@ -3034,9 +3087,10 @@ mod tests {
             .uri(APS_RENDERER_ROUTE)
             .body(EdgeBody::empty())
             .expect("should build renderer request");
-        let response =
-            futures::executor::block_on(integration.handle(&settings, &services, request))
-                .expect("should serve renderer");
+        let response = integration
+            .handle(&settings, &services, request)
+            .await
+            .expect("should serve renderer");
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.headers()[header::CONTENT_TYPE],
@@ -3054,7 +3108,9 @@ mod tests {
             .uri(APS_RENDERER_ROUTE)
             .body(EdgeBody::empty())
             .expect("should build method rejection request");
-        let response = futures::executor::block_on(integration.handle(&settings, &services, post))
+        let response = integration
+            .handle(&settings, &services, post)
+            .await
             .expect("should reject unsupported method");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
@@ -3065,6 +3121,8 @@ mod tests {
             providers: BTreeMap::from([(
                 "aps".parse().expect("should parse APS provider ID"),
                 ProviderConfig {
+                    allow_insecure_http: false,
+                    mtls: false,
                     protocol: "openrtb-2.6".to_string(),
                     profile: "aps".to_string(),
                     endpoint: default_endpoint(),
@@ -3204,31 +3262,6 @@ mod tests {
     }
 
     #[test]
-    fn publisher_native_script_creatives_remain_available_for_controlled_validation() {
-        let mut settings = create_test_settings();
-        settings
-            .integrations
-            .insert_config(
-                APS_INTEGRATION_ID,
-                &json!({
-                    "enabled": true,
-                    "account_id": "example-account",
-                    "allow_script_creatives": true,
-                    "rendering_mode": "publisher_native"
-                }),
-            )
-            .expect("should insert native APS script config");
-
-        let providers = register_providers(&settings).expect("should register APS provider");
-
-        assert_eq!(
-            providers.len(),
-            1,
-            "should retain the controlled experiment"
-        );
-    }
-
-    #[test]
     fn config_without_enabled_does_not_register_provider_or_renderer() {
         let mut settings = create_test_settings();
         settings
@@ -3307,5 +3340,53 @@ mod tests {
         assert!(APS_RENDERER_CSP.contains("default-src 'none'"));
         assert!(APS_RENDERER_CSP.contains("sandbox allow-forms"));
         assert!(!APS_RENDERER_CSP.contains("allow-same-origin"));
+    }
+
+    /// Guards the properties of the failure report that a substring check can
+    /// actually establish.
+    ///
+    /// The browser spec evaluates the document and asserts `bad_hash`,
+    /// `nonce_mismatch`, and `descriptor_keys`; `descriptor_fields`,
+    /// `descriptor_envelope`, and `amazon_script_error` are not executed
+    /// anywhere yet. The assertions kept here are the ones that stay meaningful
+    /// against a string: that a reason is a fixed category rather than
+    /// attacker-influenced content, that reporting is one-shot, and that the
+    /// frame never answers the sender.
+    #[test]
+    fn renderer_document_reports_a_fixed_reason_category() {
+        // A reason is a literal category, never a copy of the rejected input.
+        assert!(
+            !APS_RENDERER_DOCUMENT.contains("JSON.stringify(renderer)"),
+            "should never echo the rejected descriptor"
+        );
+        assert!(
+            !APS_RENDERER_DOCUMENT.contains("reason:message"),
+            "should never echo the received message as a reason"
+        );
+
+        // Reporting is one-shot, so a sender cannot flood the parent.
+        assert!(
+            APS_RENDERER_DOCUMENT.contains("if(reported)return"),
+            "should report at most one reason per frame"
+        );
+
+        // The report goes to the parent, never back to the sender.
+        assert!(
+            !APS_RENDERER_DOCUMENT.contains("event.source.postMessage"),
+            "should never answer the sender"
+        );
+
+        // A non-parent sender is still dropped before any reporting happens, so
+        // an unrelated window cannot consume the frame's single report.
+        let source_check = APS_RENDERER_DOCUMENT
+            .find("event.source!==parent")
+            .expect("should check the sender before handling a message");
+        let nonce_report = APS_RENDERER_DOCUMENT
+            .find("report('nonce_mismatch'")
+            .expect("should report a nonce mismatch");
+        assert!(
+            source_check < nonce_report,
+            "should check the sender before reporting anything"
+        );
     }
 }

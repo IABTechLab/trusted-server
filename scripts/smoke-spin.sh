@@ -9,7 +9,7 @@ REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 
 smoke_require_command cargo
 smoke_require_command curl
-smoke_require_command python3
+smoke_require_command node
 smoke_require_command spin
 smoke_require_command pgrep
 smoke_require_spin_version
@@ -17,21 +17,27 @@ smoke_require_spin_version
 WORKSPACE=$(smoke_make_workspace spin)
 ORIGIN_PORT=${SPIN_SMOKE_ORIGIN_PORT:-19189}
 BASE_PORT=${SPIN_SMOKE_PORT:-19180}
+POSITIVE_PORT=$((BASE_PORT + 4))
 ORIGIN_PID=""
 APP_PID=""
 CONFIG_PUSHED=false
 
 cleanup() {
+    local status=$?
+    trap - EXIT INT TERM
     smoke_stop_process "$APP_PID"
     smoke_stop_process "$ORIGIN_PID"
-    smoke_remove_workspace "$WORKSPACE"
+    smoke_finish_workspace "$WORKSPACE" "$status" || status=$?
+    exit "$status"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 smoke_resolve_ts_binary "$REPO_ROOT"
 SPIN_WASM=${SPIN_WASM_PATH:-$REPO_ROOT/target/wasm32-wasip1/release/trusted_server_adapter_spin.wasm}
-if [ ! -f "$SPIN_WASM" ]; then
-    cargo build \
+if [ -z "${SPIN_WASM_PATH:-}" ]; then
+    cargo build --locked \
         --manifest-path "$REPO_ROOT/Cargo.toml" \
         --package trusted-server-adapter-spin \
         --target wasm32-wasip1 \
@@ -42,18 +48,17 @@ fi
 
 smoke_start_origin "$WORKSPACE" "$ORIGIN_PORT"
 ORIGIN_PID=$SMOKE_ORIGIN_PID
-smoke_initialize_config "$REPO_ROOT" "$WORKSPACE" "$ORIGIN_PORT"
+# The positive case uses the final listener in the case sequence.
+smoke_initialize_config "$REPO_ROOT" "$WORKSPACE" "$ORIGIN_PORT" "$POSITIVE_PORT" "spin"
 
-SPIN_WORK="$WORKSPACE/spin"
+# EdgeZero `config push --local` needs project-relative adapter paths with the
+# manifest inside its crate, so mirror the repository layout in the workspace.
+SPIN_WORK="$WORKSPACE/crates/trusted-server-adapter-spin"
 mkdir -p "$SPIN_WORK"
 sed \
     "s|source = \"../../target/wasm32-wasip1/release/trusted_server_adapter_spin.wasm\"|source = \"$SPIN_WASM\"|" \
     "$REPO_ROOT/crates/trusted-server-adapter-spin/spin.toml" >"$SPIN_WORK/spin.toml"
-sed \
-    -e "s|= \"crates/|= \"$REPO_ROOT/crates/|g" \
-    -e "s|manifest = \"fastly.toml\"|manifest = \"$REPO_ROOT/fastly.toml\"|" \
-    -e "s|manifest = \"$REPO_ROOT/crates/trusted-server-adapter-spin/spin.toml\"|manifest = \"$SPIN_WORK/spin.toml\"|" \
-    "$REPO_ROOT/edgezero.toml" >"$WORKSPACE/edgezero.toml"
+cp "$REPO_ROOT/edgezero.toml" "$WORKSPACE/edgezero.toml"
 
 SPIN_HANDLER_VAR=v_trusted_x5fserver_x5fsecrets_v_handler_x5fpassword
 SPIN_PROXY_VAR=v_trusted_x5fserver_x5fsecrets_v_publisher_x5fproxy_x5fsecret
@@ -66,11 +71,10 @@ run_case() {
     local expected_status="$4"
     local expected_diagnostic="${5:-}"
     local log_path="$WORKSPACE/$case_name.log"
-    local body_path="$WORKSPACE/$case_name.body"
-    local headers_path="$WORKSPACE/$case_name.headers"
     local component_log_dir="$WORKSPACE/$case_name-component-logs"
     local spin_args=(
         spin up
+        --env "EDGEZERO__LOGGING__LEVEL=${SMOKE_LOGGING_LEVEL:-info}"
         --from "$SPIN_WORK"
         --listen "127.0.0.1:$port"
         --log-dir "$component_log_dir"
@@ -89,8 +93,7 @@ run_case() {
 
     "${spin_args[@]}" >"$log_path" 2>&1 &
     APP_PID=$!
-    smoke_wait_http "http://127.0.0.1:$port/" "$expected_status" \
-        "$body_path" "$headers_path"
+    smoke_assert_http_case "$WORKSPACE" "$case_name" "$port" "$expected_status" "$ORIGIN_PORT"
     smoke_assert_process_alive "$APP_PID" "Spin" "$log_path"
     smoke_assert_process_alive "$ORIGIN_PID" "stub origin" "$WORKSPACE/origin.log"
     smoke_stop_process "$APP_PID"
@@ -110,9 +113,9 @@ run_case() {
             "$expected_status" \
             "$expected_diagnostic" \
             "$component_log_dir/trusted-server_stderr.txt"
-    else
-        smoke_assert_success "$body_path" "$ORIGIN_PORT" "$port"
     fi
+    smoke_assert_log_filter "$case_name" "$component_log_dir/trusted-server_stderr.txt"
+    echo "spin startup case passed: $case_name"
 }
 
 run_case missing-config "$BASE_PORT" "" 503 \
@@ -134,6 +137,31 @@ run_case missing-proxy "$((BASE_PORT + 2))" "$SPIN_PROXY_VAR" 503 \
     "resolved secret at \`publisher.proxy_secret\` must not be empty"
 run_case missing-ec "$((BASE_PORT + 3))" "$SPIN_EC_VAR" 503 \
     "resolved secret at \`ec.passphrase\` must not be empty"
-run_case positive "$((BASE_PORT + 4))" "" 200
+# Preserve the CLI-produced blob and replace only its genuine local KV entry.
+SPIN_DATABASE="$SPIN_WORK/.spin/sqlite_key_value.db"
+ENVELOPE=$(node --disable-warning=ExperimentalWarning "$SMOKE_FIXTURES" \
+    spin-read-envelope "$SPIN_DATABASE")
+write_runtime_envelope() {
+    SMOKE_ENVELOPE="$1" node --disable-warning=ExperimentalWarning "$SMOKE_FIXTURES" \
+        spin-write-envelope "$SPIN_DATABASE"
+}
+INVALID_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" invalid)
+HOSTILE_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" hostile)
+write_runtime_envelope '{'
+run_case malformed-envelope "$((BASE_PORT + 5))" "" 503 \
+    'failed to parse Trusted Server app-config blob envelope'
+SMOKE_LOGGING_LEVEL=off run_case malformed-envelope-off "$((BASE_PORT + 7))" "" 503 \
+    'failed to parse Trusted Server app-config blob envelope'
+write_runtime_envelope "$INVALID_ENVELOPE"
+run_case invalid-settings "$((BASE_PORT + 6))" "" 503 'invalid_publisher_domain'
+write_runtime_envelope "$HOSTILE_ENVELOPE"
+run_case hostile "$POSITIVE_PORT" "" 200
+write_runtime_envelope "$ENVELOPE"
+run_case positive "$POSITIVE_PORT" "" 200
+
+LEGACY_ENVELOPE=$(smoke_mutate_envelope "$ENVELOPE" legacy-tls)
+write_runtime_envelope "$LEGACY_ENVELOPE"
+run_case logging-info "$POSITIVE_PORT" "" 200
+SMOKE_LOGGING_LEVEL=off run_case logging-off "$POSITIVE_PORT" "" 200
 
 echo "Spin first-success smoke passed"

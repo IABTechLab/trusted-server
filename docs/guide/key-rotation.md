@@ -193,7 +193,7 @@ Verify your setup is correct:
 
 ```bash
 # Test local development
-fastly compute serve
+fastly compute serve -C crates/trusted-server-adapter-fastly
 
 # Check that stores are accessible
 curl http://localhost:7676/.well-known/trusted-server.json
@@ -244,7 +244,34 @@ You should see a JWKS response with your public keys.
 
 ## Rotating Keys
 
-### Using the Rotation Endpoint
+### Using the `ts` CLI (Recommended)
+
+`ts keys rotate` calls the rotation endpoint for you. It reads the admin
+password from `TRUSTED_SERVER_ADMIN_PASSWORD`, never from a flag, so the
+password stays out of shell history and `ps` output. `--service` must be an
+HTTPS base URL (plain HTTP is accepted only for loopback development), and
+`--username` defaults to `admin`.
+
+```bash
+# Read the password without echoing it
+read -rs TRUSTED_SERVER_ADMIN_PASSWORD && export TRUSTED_SERVER_ADMIN_PASSWORD
+
+# Let Trusted Server generate a date-based key ID
+ts keys rotate --service https://edge.example.com
+
+# Or supply a custom key ID
+ts keys rotate --service https://edge.example.com --kid production-2024-q1
+```
+
+The command prints the new kid, the previous kid and the active kids. A
+refused rotation (for example an invalid kid) exits non-zero and prints the
+server's `error` field.
+
+### Using the Rotation Endpoint with curl
+
+Use curl only when the `ts` CLI is unavailable. Add your admin Basic-auth
+credentials to each request; prefer a `--netrc-file` over `-u user:password`
+so the password does not land in shell history.
 
 **Endpoint**: `POST /_ts/admin/keys/rotate`
 
@@ -305,18 +332,21 @@ curl -X POST https://your-domain/_ts/admin/keys/rotate \
 ```rust
 use trusted_server_core::request_signing::KeyRotationManager;
 
-// Initialize rotation manager
-let manager = KeyRotationManager::new("jwks_store", "signing_keys")?;
+// `services` is the request's `&RuntimeServices`. The two arguments are the
+// management API IDs of the JWKS config store and the signing secret store.
+let manager = KeyRotationManager::new("example-config-store-id", "example-secret-store-id");
 
 // Rotate with automatic kid
-let result = manager.rotate_key(None)?;
+let result = manager.rotate_key(services, None).await?;
 
 println!("New key: {}", result.new_kid);
 println!("Previous key: {:?}", result.previous_kid);
 println!("Active keys: {:?}", result.active_kids);
 
 // Or rotate with custom kid
-let custom_result = manager.rotate_key(Some("my-custom-key".to_string()))?;
+let custom_result = manager
+    .rotate_key(services, Some("my-custom-key".to_string()))
+    .await?;
 ```
 
 ## Managing Active Keys
@@ -326,8 +356,8 @@ let custom_result = manager.rotate_key(Some("my-custom-key".to_string()))?;
 **Rust API**:
 
 ```rust
-let manager = KeyRotationManager::new("jwks_store", "signing_keys")?;
-let active_keys = manager.list_active_keys()?;
+let manager = KeyRotationManager::new("example-config-store-id", "example-secret-store-id");
+let active_keys = manager.list_active_keys(services)?;
 
 for kid in active_keys {
     println!("Active key: {}", kid);
@@ -360,7 +390,25 @@ Deactivate old keys after:
 3. No more requests using the old key
 4. Old signatures no longer need verification
 
-### Deactivation Endpoint
+### Using the `ts` CLI (Recommended)
+
+```bash
+# Remove from active rotation but keep in storage
+ts keys deactivate --service https://edge.example.com --kid ts-2024-01-15
+
+# Delete permanently; asks for confirmation first
+ts keys deactivate --service https://edge.example.com --kid ts-2024-01-15 --delete
+```
+
+`--delete` removes the key from storage for good, so the command asks before
+sending. A run whose stdin or stderr is not a terminal (CI, cron, or stderr
+redirected to a log) must pass `--yes` alongside `--delete`, or the command
+refuses. The command prints the deactivated kid,
+whether it was deleted and the remaining active kids. The server's refusals —
+an invalid kid, deactivating the current kid, deactivating the last active key
+— exit non-zero with the server's `error` message.
+
+### Deactivation Endpoint with curl
 
 **Endpoint**: `POST /_ts/admin/keys/deactivate`
 
@@ -417,13 +465,13 @@ curl -X POST https://your-domain/_ts/admin/keys/deactivate \
 ### Using the Rust API
 
 ```rust
-let manager = KeyRotationManager::new("jwks_store", "signing_keys")?;
+let manager = KeyRotationManager::new("example-config-store-id", "example-secret-store-id");
 
 // Deactivate (keep in storage)
-manager.deactivate_key("ts-2024-01-15")?;
+manager.deactivate_key(services, "ts-2024-01-15").await?;
 
 // Delete completely
-manager.delete_key("ts-2024-01-15")?;
+manager.delete_key(services, "ts-2024-01-15").await?;
 ```
 
 ### Safety Checks
@@ -481,16 +529,18 @@ Regular rotation on a fixed schedule:
 
 ```bash
 #!/bin/bash
+# TRUSTED_SERVER_ADMIN_PASSWORD comes from the job's environment, not the command line
+set -euo pipefail
+
 # Rotate signing keys
-curl -X POST https://your-domain/_ts/admin/keys/rotate
+ts keys rotate --service https://edge.example.com
 
 # Wait 30 days grace period
 sleep $((30 * 24 * 60 * 60))
 
-# Deactivate old key
+# Delete the old key; --yes because cron has no terminal to confirm on
 OLD_KEY=$(date -d '90 days ago' +ts-%Y-%m-%d)
-curl -X POST https://your-domain/_ts/admin/keys/deactivate \
-  -d "{\"kid\": \"$OLD_KEY\", \"delete\": true}"
+ts keys deactivate --service https://edge.example.com --kid "$OLD_KEY" --delete --yes
 ```
 
 ### Strategy 2: On-Demand Rotation
@@ -599,7 +649,11 @@ Test rotation in staging first:
 
 ### Rotation Failed
 
-**Error**: `Failed to create KeyRotationManager`
+**Error**: the rotate endpoint answers 500 with `"message": "Key rotation failed"`
+and `"error": "Configuration error: failed to store private key '<kid>'"`.
+
+The first store write failed, so nothing was rotated. The usual causes are a
+missing Fastly API token and a Fastly API call that the API refused.
 
 **Solutions**:
 
@@ -653,14 +707,13 @@ If a key is compromised:
 1. **Immediate**: Rotate to new key
 
 ```bash
-curl -X POST /_ts/admin/keys/rotate
+ts keys rotate --service https://edge.example.com
 ```
 
 2. **Urgent**: Deactivate compromised key
 
 ```bash
-curl -X POST /_ts/admin/keys/deactivate \
-  -d '{"kid": "compromised-key", "delete": false}'
+ts keys deactivate --service https://edge.example.com --kid compromised-key
 ```
 
 3. **Investigation**: Review logs for misuse
@@ -670,8 +723,7 @@ curl -X POST /_ts/admin/keys/deactivate \
 5. **Cleanup**: Delete compromised key after investigation
 
 ```bash
-curl -X POST /_ts/admin/keys/deactivate \
-  -d '{"kid": "compromised-key", "delete": true}'
+ts keys deactivate --service https://edge.example.com --kid compromised-key --delete
 ```
 
 ### Access Control

@@ -8,19 +8,16 @@ pub fn tsjs_script_src(module_ids: &[&str]) -> String {
     format!("/static/tsjs=tsjs-unified.min.js?v={hash}")
 }
 
-/// `<script>` tag for injecting the tsjs bundle.
+/// Runtime tag with the configured origin used to recognize existing proxy URLs.
+///
+/// Dynamic source and origin values are escaped independently of trusted static attributes.
 #[must_use]
-pub fn tsjs_script_tag(module_ids: &[&str]) -> String {
-    tsjs_script_tag_with_attributes(module_ids, &[])
-}
-
-/// Publisher `<script>` tag for the tsjs bundle with trusted static attributes.
-#[must_use]
-pub fn tsjs_script_tag_with_attributes(
-    module_ids: &[&str],
+pub(crate) fn tsjs_script_tag_with_public_origin(
+    src: &str,
     attributes: &[(&'static str, &'static str)],
+    public_origin: &str,
 ) -> String {
-    let attributes = attributes
+    let mut attributes = attributes
         .iter()
         .map(|(name, value)| {
             debug_assert!(
@@ -40,10 +37,23 @@ pub fn tsjs_script_tag_with_attributes(
         })
         .collect::<String>();
 
+    attributes.push_str(&format!(
+        " data-ts-public-origin=\"{}\"",
+        escape_attribute_value(public_origin)
+    ));
+
     format!(
         "<script src=\"{}\" id=\"trustedserver-js\"{attributes}></script>",
-        tsjs_script_src(module_ids),
+        escape_attribute_value(src),
     )
+}
+
+fn escape_attribute_value(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// `/static` URL for the unified bundle when exact module IDs are unavailable.
@@ -57,17 +67,6 @@ pub fn tsjs_script_tag_with_attributes(
 #[must_use]
 pub fn tsjs_unified_script_src() -> String {
     "/static/tsjs=tsjs-unified.min.js".to_string()
-}
-
-/// `<script>` tag for the unified bundle when exact module IDs are unavailable.
-///
-/// See [`tsjs_unified_script_src`] for details.
-#[must_use]
-pub fn tsjs_unified_script_tag() -> String {
-    format!(
-        "<script src=\"{}\" id=\"trustedserver-js\"></script>",
-        tsjs_unified_script_src()
-    )
 }
 
 /// `/static` URL for one module with its own cache-busting hash.
@@ -113,111 +112,113 @@ mod tests {
             .expect("should contain cache-busting hash query")
     }
 
-    fn assert_sha256_hex_hash(value: &str) {
-        assert_eq!(value.len(), 64, "should be a SHA-256 hex digest");
+    fn assert_sha256_hex_hash(case: &str, value: &str) {
+        assert_eq!(value.len(), 64, "{case}: should be a SHA-256 hex digest");
         assert!(
             value.chars().all(|ch| ch.is_ascii_hexdigit()),
-            "should contain only ASCII hex digits"
+            "{case}: should contain only ASCII hex digits"
         );
     }
 
     #[test]
     fn tsjs_script_src_formats_unified_bundle_url_with_hash() {
-        let src = tsjs_script_src(&["creative"]);
-
-        assert!(
-            src.starts_with("/static/tsjs=tsjs-unified.min.js?v="),
-            "should use unified static bundle path"
-        );
-        assert_sha256_hex_hash(hash_query_value(&src));
-    }
-
-    #[test]
-    fn tsjs_script_src_empty_module_list_matches_core_only_bundle() {
-        let empty_src = tsjs_script_src(&[]);
-
-        assert!(
-            empty_src.starts_with("/static/tsjs=tsjs-unified.min.js?v="),
-            "should use unified static bundle path"
-        );
-        assert_sha256_hex_hash(hash_query_value(&empty_src));
-        assert_eq!(
-            empty_src,
-            tsjs_script_src(&["core"]),
-            "should include core exactly once for an empty module list"
-        );
-    }
-
-    #[test]
-    fn tsjs_script_src_hash_changes_with_module_set() {
-        let creative_src = tsjs_script_src(&["creative"]);
-        let creative_datadome_src = tsjs_script_src(&["creative", "datadome"]);
-
-        assert_ne!(
-            creative_src, creative_datadome_src,
-            "should include requested modules in cache-busting hash"
-        );
-    }
-
-    #[test]
-    fn tsjs_script_src_hash_depends_on_module_order() {
-        assert_ne!(
-            tsjs_script_src(&["creative", "datadome"]),
-            tsjs_script_src(&["datadome", "creative"]),
-            "should include module order in cache-busting hash"
-        );
-    }
-
-    #[test]
-    fn tsjs_script_src_deduplicates_core_module() {
-        assert_eq!(
-            tsjs_script_src(&["core", "datadome"]),
-            tsjs_script_src(&["datadome"]),
-            "should not hash core twice when requested explicitly"
-        );
-    }
-
-    #[test]
-    fn tsjs_script_src_is_stable_for_identical_module_ids() {
-        let module_ids = ["core", "lockr", "permutive"];
-        let src = tsjs_script_src(&module_ids);
-
-        assert_sha256_hex_hash(hash_query_value(&src));
-        assert_eq!(
-            src,
-            tsjs_script_src(&module_ids),
-            "should produce a stable URL for identical module IDs"
-        );
-    }
-
-    #[test]
-    fn tsjs_script_tag_wraps_source_in_single_trustedserver_tag() {
-        let module_ids = ["creative"];
-        let src = tsjs_script_src(&module_ids);
-
-        assert_eq!(
-            tsjs_script_tag(&module_ids),
-            format!("<script src=\"{src}\" id=\"trustedserver-js\"></script>"),
-            "should generate exactly one trusted server script tag"
-        );
-    }
-
-    #[test]
-    fn publisher_tsjs_script_tag_renders_static_attributes() {
-        let module_ids = ["gpt"];
-        let src = tsjs_script_src(&module_ids);
-
-        assert_eq!(
-            tsjs_script_tag_with_attributes(&module_ids, &[("data-ts-gam-attribution", "true")]),
-            format!(
-                "<script src=\"{src}\" id=\"trustedserver-js\" data-ts-gam-attribution=\"true\"></script>"
+        let cases: [(&str, &[&str], &[&str]); 4] = [
+            ("creative", &["creative"], &["creative"]),
+            ("empty bundle includes core", &[], &["core"]),
+            (
+                "explicit core is deduplicated",
+                &["core", "datadome"],
+                &["datadome"],
             ),
-            "should render trusted static attributes on the publisher bundle tag"
-        );
+            (
+                "stable composite bundle",
+                &["core", "lockr", "permutive"],
+                &["core", "lockr", "permutive"],
+            ),
+        ];
+        for (case, modules, equivalent) in cases {
+            let src = tsjs_script_src(modules);
+            assert!(
+                src.starts_with("/static/tsjs=tsjs-unified.min.js?v="),
+                "{case}: should use unified static bundle path"
+            );
+            assert_sha256_hex_hash(case, hash_query_value(&src));
+            assert_eq!(
+                src,
+                tsjs_script_src(equivalent),
+                "{case}: should produce the same versioned URL"
+            );
+        }
+    }
+
+    #[test]
+    fn tsjs_script_src_hash_depends_on_modules_and_order() {
+        let cases: [(&str, &[&str], &[&str]); 3] = [
+            ("adding DataDome", &["creative"], &["creative", "datadome"]),
+            (
+                "reordering modules",
+                &["creative", "datadome"],
+                &["datadome", "creative"],
+            ),
+            ("adding Permutive", &["lockr"], &["lockr", "permutive"]),
+        ];
+        for (case, first, second) in cases {
+            assert_ne!(
+                tsjs_script_src(first),
+                tsjs_script_src(second),
+                "{case}: should change the cache-busting URL"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_metadata_wraps_source_in_single_trustedserver_tag() {
+        let attribution = [("data-ts-gam-attribution", "true")];
+        let cases: [(&str, &[&str], &[_], &str, &str); 3] = [
+            (
+                "creative",
+                &["creative"],
+                &[],
+                "https://ads.publisher.example",
+                "",
+            ),
+            (
+                "GPT with static attribution",
+                &["gpt"],
+                &attribution,
+                "https://ads.publisher.example",
+                " data-ts-gam-attribution=\"true\"",
+            ),
+            (
+                "GPT and creative on a custom port",
+                &["gpt", "creative"],
+                &attribution,
+                "https://ads.publisher.example:8443",
+                " data-ts-gam-attribution=\"true\"",
+            ),
+        ];
+        for (case, modules, attributes, origin, expected_attributes) in cases {
+            let src = tsjs_script_src(modules);
+            assert_eq!(
+                tsjs_script_tag_with_public_origin(&src, attributes, origin),
+                format!(
+                    "<script src=\"{src}\" id=\"trustedserver-js\"{expected_attributes} data-ts-public-origin=\"{origin}\"></script>"
+                ),
+                "{case}: should emit one tag with the source hash, origin and static attributes"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_metadata_escapes_dynamic_values() {
         assert_eq!(
-            tsjs_script_tag(&module_ids),
-            format!("<script src=\"{src}\" id=\"trustedserver-js\"></script>"),
-            "should keep the generic tag byte-for-byte unmarked"
+            tsjs_script_tag_with_public_origin(
+                "/static/test?v=a&b=\"<x>\"",
+                &[],
+                "https://example.com/\"<&>"
+            ),
+            "<script src=\"/static/test?v=a&amp;b=&quot;&lt;x&gt;&quot;\" id=\"trustedserver-js\" data-ts-public-origin=\"https://example.com/&quot;&lt;&amp;&gt;\"></script>",
+            "should escape dynamic source and origin without introducing attributes or markup"
         );
     }
 
@@ -226,7 +227,11 @@ mod tests {
         expected = "attribute name should contain only lowercase ASCII letters, digits, and hyphens"
     )]
     fn publisher_tsjs_script_tag_rejects_invalid_attribute_name() {
-        let _ = tsjs_script_tag_with_attributes(&["gpt"], &[("data-bad_name", "true")]);
+        let _ = tsjs_script_tag_with_public_origin(
+            "/static/test",
+            &[("data-bad_name", "true")],
+            "https://example.com",
+        );
     }
 
     #[test]
@@ -234,31 +239,51 @@ mod tests {
         expected = "attribute name should contain only lowercase ASCII letters, digits, and hyphens"
     )]
     fn publisher_tsjs_script_tag_rejects_empty_attribute_name() {
-        let _ = tsjs_script_tag_with_attributes(&["gpt"], &[("", "true")]);
+        let _ = tsjs_script_tag_with_public_origin(
+            "/static/test",
+            &[("", "true")],
+            "https://example.com",
+        );
     }
 
     #[test]
     #[should_panic(expected = "attribute value should not contain HTML-sensitive characters")]
     fn publisher_tsjs_script_tag_rejects_double_quote_in_attribute_value() {
-        let _ = tsjs_script_tag_with_attributes(&["gpt"], &[("data-safe-name", "bad\"value")]);
+        let _ = tsjs_script_tag_with_public_origin(
+            "/static/test",
+            &[("data-safe-name", "bad\"value")],
+            "https://example.com",
+        );
     }
 
     #[test]
     #[should_panic(expected = "attribute value should not contain HTML-sensitive characters")]
     fn publisher_tsjs_script_tag_rejects_ampersand_in_attribute_value() {
-        let _ = tsjs_script_tag_with_attributes(&["gpt"], &[("data-safe-name", "bad&value")]);
+        let _ = tsjs_script_tag_with_public_origin(
+            "/static/test",
+            &[("data-safe-name", "bad&value")],
+            "https://example.com",
+        );
     }
 
     #[test]
     #[should_panic(expected = "attribute value should not contain HTML-sensitive characters")]
     fn publisher_tsjs_script_tag_rejects_less_than_in_attribute_value() {
-        let _ = tsjs_script_tag_with_attributes(&["gpt"], &[("data-safe-name", "bad<value")]);
+        let _ = tsjs_script_tag_with_public_origin(
+            "/static/test",
+            &[("data-safe-name", "bad<value")],
+            "https://example.com",
+        );
     }
 
     #[test]
     #[should_panic(expected = "attribute value should not contain HTML-sensitive characters")]
     fn publisher_tsjs_script_tag_rejects_greater_than_in_attribute_value() {
-        let _ = tsjs_script_tag_with_attributes(&["gpt"], &[("data-safe-name", "bad>value")]);
+        let _ = tsjs_script_tag_with_public_origin(
+            "/static/test",
+            &[("data-safe-name", "bad>value")],
+            "https://example.com",
+        );
     }
 
     #[test]
@@ -268,11 +293,6 @@ mod tests {
         assert_eq!(
             src, "/static/tsjs=tsjs-unified.min.js",
             "registry-free unified helper should not emit an unverifiable hash"
-        );
-        assert_eq!(
-            tsjs_unified_script_tag(),
-            format!(r#"<script src="{src}" id="trustedserver-js"></script>"#),
-            "should wrap the registry-free unified source"
         );
     }
 
@@ -284,7 +304,7 @@ mod tests {
             src.starts_with("/static/tsjs=tsjs-creative.min.js?v="),
             "should use per-module static bundle path"
         );
-        assert_sha256_hex_hash(hash_query_value(&src));
+        assert_sha256_hex_hash("creative module", hash_query_value(&src));
     }
 
     #[test]
@@ -294,7 +314,7 @@ mod tests {
             prebid_src.starts_with("/static/tsjs=tsjs-prebid.min.js?v="),
             "prebid shim should be served from the deferred tsjs route"
         );
-        assert_sha256_hex_hash(hash_query_value(&prebid_src));
+        assert_sha256_hex_hash("prebid shim", hash_query_value(&prebid_src));
         assert_eq!(
             tsjs_deferred_script_src("unknown-module"),
             "/static/tsjs=tsjs-unknown-module.min.js?v=",
@@ -332,39 +352,6 @@ mod tests {
                 tsjs_deferred_script_tag("creative")
             ),
             "should preserve caller-provided deferred module order"
-        );
-    }
-
-    #[test]
-    fn tsjs_unified_script_src_and_tag_omit_unverifiable_cache_busting_hash() {
-        let src = tsjs_unified_script_src();
-
-        assert_eq!(
-            src, "/static/tsjs=tsjs-unified.min.js",
-            "should use the unified script URL without an unverifiable hash"
-        );
-        assert_eq!(
-            tsjs_unified_script_tag(),
-            format!(r#"<script src="{src}" id="trustedserver-js"></script>"#),
-            "should wrap the unified source in a trusted server script tag"
-        );
-    }
-
-    #[test]
-    fn tsjs_script_src_differs_for_different_module_sets() {
-        assert_ne!(
-            tsjs_script_src(&["lockr"]),
-            tsjs_script_src(&["lockr", "permutive"]),
-            "should bust the cache when the module set content changes"
-        );
-    }
-
-    #[test]
-    fn tsjs_deferred_script_src_has_empty_hash_for_unknown_module() {
-        assert_eq!(
-            tsjs_deferred_script_src("does-not-exist"),
-            "/static/tsjs=tsjs-does-not-exist.min.js?v=",
-            "should fall back to an empty cache-busting hash for an unknown module"
         );
     }
 }

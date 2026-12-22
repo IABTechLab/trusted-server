@@ -62,11 +62,12 @@ pub(crate) const INSTANCE_ID_UNAVAILABLE: &str = "unavailable";
 /// names the application-specific payload it retains.
 pub(crate) type Sandbox = edgezero_adapter_fastly::lifecycle::Sandbox<RetainedApp>;
 
-/// The application state a retained sandbox carries.
+/// The application a retained sandbox carries: the assembled app and its state.
 ///
-/// Only ever reachable after a successful build: a failed build returns the
-/// error router as the `initialize` error instead, so it is served for the
-/// current request and dropped rather than retained.
+/// Only ever reachable after a successful assembly. A failed assembly returns
+/// its error from `initialize` instead, which the entry point answers with
+/// `EdgeZero`'s assembly-error response for the current request only, so the
+/// next request retries.
 pub(crate) struct RetainedApp {
     pub(crate) app: App,
     pub(crate) state: Arc<AppState>,
@@ -146,10 +147,12 @@ impl RetirementCounters {
     }
 }
 
-/// Counter values captured for one response.
+/// Counter values captured for one request.
 ///
 /// An owned snapshot rather than a borrow of [`Sandbox`], so attaching counters
-/// never competes with the mutable borrow the request path holds.
+/// never competes with the mutable borrow the request path holds. Every
+/// request captures them, because every delivery failure log carries them.
+/// They reach a response only when [`metrics_enabled`] says so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SandboxCounters {
     pub(crate) ordinal: u64,
@@ -158,24 +161,62 @@ pub(crate) struct SandboxCounters {
 }
 
 impl SandboxCounters {
-    /// Captures the current counters, or `None` when metrics are disabled.
-    ///
-    /// Returning `None` is what keeps the counters off every response in the
-    /// default configuration, including the correlation id.
-    pub(crate) fn capture(
-        sandbox: &Sandbox,
-        ordinal: u64,
-        request_id: &str,
-        settings: Option<&Settings>,
-    ) -> Option<Self> {
-        settings
-            .filter(|settings| metrics_enabled(settings))
-            .map(|_| Self {
-                ordinal,
-                builds: sandbox.initialization_attempts(),
-                request_id: request_id.to_owned(),
-            })
+    /// Captures the current counters.
+    pub(crate) fn capture(sandbox: &Sandbox, ordinal: u64, request_id: &str) -> Self {
+        Self {
+            ordinal,
+            builds: sandbox.initialization_attempts(),
+            request_id: request_id.to_owned(),
+        }
     }
+
+    /// The ` [instance=.. ordinal=.. request=..]` suffix of a delivery failure log.
+    ///
+    /// It matches the counters a committed response carries, so a failure
+    /// after commitment can be reconciled with that response.
+    pub(crate) fn log_context(&self) -> LogContext<'_> {
+        LogContext::new(self.ordinal, &self.request_id)
+    }
+}
+
+/// The ` [instance=.. ordinal=.. request=..]` suffix of a failure log.
+///
+/// It is formatted only when a log writes it, so a request that logs no
+/// failure pays nothing for it. The entry point builds one before the
+/// counters are captured, so the assembly failure log matches
+/// [`SandboxCounters::log_context`].
+#[derive(Debug, Clone, Copy, derive_more::Display)]
+#[display(" [instance={} ordinal={ordinal} request={request_id}]", instance_id())]
+pub(crate) struct LogContext<'a> {
+    ordinal: u64,
+    request_id: &'a str,
+}
+
+impl<'a> LogContext<'a> {
+    /// The suffix for request `ordinal`, identified by `request_id`.
+    pub(crate) fn new(ordinal: u64, request_id: &'a str) -> Self {
+        Self {
+            ordinal,
+            request_id,
+        }
+    }
+}
+
+/// Guest-instance identifier used to attribute requests to a sandbox.
+///
+/// `FASTLY_TRACE_ID` describes the sandbox, which is exactly what is wanted
+/// here and exactly why it must not be used as a request id. An absent value
+/// is reported rather than synthesized, so a measurement run cannot silently
+/// claim reuse it never observed.
+pub(crate) fn instance_id() -> String {
+    // The SDK documents this as the per-sandbox identifier; on wasm32-wasip1
+    // it resolves to `FASTLY_TRACE_ID`, which is why that value must never be
+    // used as a request id.
+    let id = fastly::compute_runtime::sandbox_id();
+    if id.is_empty() {
+        return INSTANCE_ID_UNAVAILABLE.to_owned();
+    }
+    id.to_owned()
 }
 
 /// Whether the counters endpoint and response counters are enabled.
@@ -367,116 +408,61 @@ mod tests {
     }
 
     #[test]
-    fn absent_configuration_stays_single_request() {
-        assert_eq!(
-            resolve_mode(RawLimits::default()),
-            ServeMode::Single,
-            "an unconfigured sandbox should behave as it does today"
-        );
-    }
-
-    #[test]
-    fn zero_request_limit_normalizes_to_single_not_unlimited() {
-        assert_eq!(
-            resolve_mode(full(0)),
-            ServeMode::Single,
-            "0 should mean one request, never the SDK's unlimited"
-        );
-    }
-
-    #[test]
-    fn one_request_limit_stays_single_request() {
-        assert_eq!(
-            resolve_mode(full(1)),
-            ServeMode::Single,
-            "a limit of 1 should not enter the serving loop"
-        );
-    }
-
-    #[test]
-    fn partial_configuration_refuses_to_reuse() {
-        let raw = RawLimits {
-            max_requests: Some(10),
-            max_memory_mib: Some(128),
-            max_lifetime_ms: None,
-            timeout_ms: Some(500),
-        };
-
-        assert_eq!(
-            resolve_mode(raw),
-            ServeMode::Single,
-            "a missing bound should not fall back to the SDK's unbounded default"
-        );
-    }
-
-    #[test]
-    fn zero_lifetime_or_timeout_refuses_to_reuse() {
-        assert_eq!(
-            resolve_mode(RawLimits {
-                max_lifetime_ms: Some(0),
+    fn sandbox_mode_requires_all_finite_nonzero_bounds() {
+        for (case, raw) in [
+            // An unconfigured sandbox should behave as it does today.
+            ("absent config", RawLimits::default()),
+            // 0 should mean one request, never the SDK's unlimited.
+            ("zero requests", full(0)),
+            // A limit of 1 should not enter the serving loop.
+            ("one request", full(1)),
+            // A missing bound should not fall back to the SDK's unbounded default.
+            (
+                "missing lifetime",
+                RawLimits {
+                    max_lifetime_ms: None,
+                    ..full(10)
+                },
+            ),
+            // A zero lifetime should not mean unlimited.
+            (
+                "zero lifetime",
+                RawLimits {
+                    max_lifetime_ms: Some(0),
+                    ..full(10)
+                },
+            ),
+            // A zero wait timeout should not mean unlimited.
+            (
+                "zero timeout",
+                RawLimits {
+                    timeout_ms: Some(0),
+                    ..full(10)
+                },
+            ),
+        ] {
+            assert_eq!(
+                resolve_mode(raw),
+                ServeMode::Single,
+                "{case}: should not enable reuse"
+            );
+        }
+        for memory in [1, 128, u32::MAX - 1] {
+            let mode = resolve_mode(RawLimits {
+                max_memory_mib: Some(u64::from(memory)),
                 ..full(10)
-            }),
-            ServeMode::Single,
-            "a zero lifetime should not mean unlimited"
-        );
-        assert_eq!(
-            resolve_mode(RawLimits {
-                timeout_ms: Some(0),
-                ..full(10)
-            }),
-            ServeMode::Single,
-            "a zero wait timeout should not mean unlimited"
-        );
-    }
-
-    #[test]
-    fn complete_configuration_enables_reuse() {
-        assert_eq!(
-            resolve_mode(full(10)),
-            ServeMode::Reuse(SandboxLimits {
-                max_requests: 10,
-                max_memory_mib: 128,
-                max_lifetime: Duration::from_millis(30_000),
-                timeout: Duration::from_millis(500),
-            }),
-            "all four bounds present should enter the serving loop"
-        );
-    }
-
-    #[test]
-    fn setup_runs_once_on_success_and_retries_after_failure() {
-        let mut sandbox = Sandbox::default();
-        let attempts = Cell::new(0_u32);
-
-        // A failed install must leave setup eligible for retry.
-        let failed = sandbox.setup_once(|| {
-            attempts.set(attempts.get() + 1);
-            Err::<(), &str>("install failed")
-        });
-        assert_eq!(
-            failed.err(),
-            Some("install failed"),
-            "the error should surface"
-        );
-
-        // The retry runs, because setup was never marked complete.
-        sandbox
-            .setup_once(|| {
-                attempts.set(attempts.get() + 1);
-                Ok::<(), &str>(())
-            })
-            .expect("the retry should succeed");
-        assert_eq!(attempts.get(), 2, "a failed install should be retried");
-
-        // Once successful, it never runs again. Reinstalling the global logger
-        // panics inside `fern`, which is the failure this guards.
-        sandbox
-            .setup_once(|| -> Result<(), &str> {
-                attempts.set(attempts.get() + 1);
-                panic!("setup must not run again after success")
-            })
-            .expect("a completed setup should be skipped");
-        assert_eq!(attempts.get(), 2, "setup should stay complete");
+            });
+            assert_eq!(
+                mode,
+                ServeMode::Reuse(SandboxLimits {
+                    max_requests: 10,
+                    max_memory_mib: memory,
+                    max_lifetime: Duration::from_millis(30_000),
+                    timeout: Duration::from_millis(500),
+                }),
+                "{memory} MiB: should preserve all four bounds"
+            );
+        }
     }
 
     /// Minimal settings sufficient to build real application state.
@@ -496,6 +482,7 @@ mod tests {
 
             [ec]
             passphrase = "test-secret-key-32-bytes-minimum"
+            ec_store = "trusted_server_kv"
             "#,
         )
         .expect("should parse sandbox test settings")
@@ -532,70 +519,56 @@ mod tests {
     struct LookupFailed;
 
     #[test]
-    fn a_failed_lookup_degrades_to_single_request_instead_of_panicking() {
-        // `ConfigStore::get` panics on a lookup error and runs before the
-        // health probe, so the fallible path must absorb the error.
-        let (limits, diagnostics) = collect_raw_limits::<LookupFailed, _>(|_key| Err(LookupFailed));
-
-        assert_eq!(
-            limits,
-            RawLimits::default(),
-            "a failed lookup should read as absent"
-        );
-        assert_eq!(
-            resolve_mode(limits),
-            ServeMode::Single,
-            "a failed lookup should leave the sandbox single-request"
-        );
-        assert_eq!(
-            diagnostics.len(),
-            4,
-            "each failed key should report why reuse was declined"
-        );
-        assert!(
-            diagnostics[0].contains("lookup failed"),
-            "the diagnostic should name the failure, got: {}",
-            diagnostics[0]
-        );
-    }
-
-    #[test]
-    fn an_unparseable_value_degrades_to_single_request() {
-        let (limits, diagnostics) = collect_raw_limits::<LookupFailed, _>(|key| {
-            Ok(Some(if key.ends_with(KEY_MAX_REQUESTS) {
-                "ten".to_owned()
-            } else {
-                "500".to_owned()
-            }))
-        });
-
-        assert_eq!(
-            limits.max_requests, None,
-            "an unparseable limit should read as absent"
-        );
-        assert_eq!(
-            resolve_mode(limits),
-            ServeMode::Single,
-            "an unparseable request limit should not enable reuse"
-        );
-        assert!(
-            diagnostics
-                .iter()
-                .any(|d| d.contains("not a non-negative integer")),
-            "should explain the rejected value, got: {diagnostics:?}"
-        );
-    }
-
-    #[test]
-    fn positive_memory_limits_are_preserved_without_truncation() {
-        for memory in [1, 128, u32::MAX - 1] {
-            let mode = resolve_mode(RawLimits {
-                max_memory_mib: Some(u64::from(memory)),
-                ..full(10)
+    fn failed_lookup_or_parse_refuses_reuse() {
+        for (case, lookup_fails, reason) in [
+            // `ConfigStore::get` panics on a lookup error and runs before the health
+            // probe, so the fallible path must absorb the error.
+            ("lookup failure", true, "lookup failed"),
+            ("unparseable bound", false, "not a non-negative integer"),
+        ] {
+            let (limits, diagnostics) = collect_raw_limits::<LookupFailed, _>(|key| {
+                if lookup_fails {
+                    Err(LookupFailed)
+                } else {
+                    Ok(Some(
+                        if key == KEY_MAX_REQUESTS {
+                            "ten"
+                        } else {
+                            "500"
+                        }
+                        .to_owned(),
+                    ))
+                }
             });
+
+            assert_eq!(
+                limits.max_requests, None,
+                "{case}: should read the missing bound as absent"
+            );
+            if lookup_fails {
+                assert_eq!(
+                    limits,
+                    RawLimits::default(),
+                    "{case}: should read all failed lookups as absent"
+                );
+                assert_eq!(
+                    diagnostics.len(),
+                    4,
+                    "{case}: should report one diagnostic per key"
+                );
+                assert!(
+                    diagnostics[0].contains(reason),
+                    "{case}: should describe the lookup failure"
+                );
+            }
+            assert_eq!(
+                resolve_mode(limits),
+                ServeMode::Single,
+                "{case}: should stay single-request"
+            );
             assert!(
-                matches!(mode, ServeMode::Reuse(limits) if limits.max_memory_mib == memory),
-                "should pass a valid memory bound unchanged to the SDK"
+                diagnostics.iter().any(|message| message.contains(reason)),
+                "{case}: should explain the failure: {diagnostics:?}"
             );
         }
     }
@@ -636,7 +609,7 @@ mod tests {
         // slip past them. Capture the exact keys requested instead.
         let requested = RefCell::new(Vec::new());
 
-        let (_limits, _diagnostics) = collect_raw_limits::<LookupFailed, _>(|key| {
+        let (limits, diagnostics) = collect_raw_limits::<LookupFailed, _>(|key| {
             requested.borrow_mut().push(key.to_owned());
             Ok(None)
         });
@@ -651,20 +624,10 @@ mod tests {
             ],
             "should look up each sandbox bound by its unscoped app-config key"
         );
-    }
-
-    #[test]
-    fn absent_keys_report_nothing_and_stay_single_request() {
-        let (limits, diagnostics) = collect_raw_limits::<LookupFailed, _>(|_key| Ok(None));
-
-        assert_eq!(
-            limits,
-            RawLimits::default(),
-            "absent keys should read absent"
-        );
+        assert_eq!(limits, RawLimits::default(), "should keep absent limits");
         assert!(
             diagnostics.is_empty(),
-            "an unconfigured sandbox is the normal case, not a diagnostic"
+            "should not warn about normal missing keys"
         );
     }
 
@@ -719,17 +682,77 @@ mod tests {
     }
 
     #[test]
-    fn a_sandbox_starts_with_no_retained_application() {
-        let sandbox = Sandbox::default();
-
+    fn probes_preserve_lazy_initialization_retry_and_reuse() {
+        let mut sandbox = Sandbox::default();
         assert!(
             sandbox.state().is_none(),
-            "construction must be lazy so the health probe never pays for it"
+            "should start without a retained application"
         );
         assert_eq!(
             sandbox.initialization_attempts(),
             0,
-            "a sandbox that has served nothing should report no build attempts"
+            "should start without build attempts"
+        );
+        let request = fastly::Request::get("https://example.com/health");
+        assert!(
+            crate::health_response(&request).is_some(),
+            "should answer liveness before initialization"
+        );
+        assert_eq!(
+            sandbox.initialization_attempts(),
+            0,
+            "should leave liveness independent of initialization"
+        );
+
+        let result = crate::initialize_dispatch(
+            &mut sandbox,
+            &edgezero_core::http::Method::GET,
+            "/ready",
+            || {
+                Err(edgezero_core::error::EdgeError::service_unavailable(
+                    "fictional startup failure",
+                ))
+            },
+        );
+        let crate::ApplicationDispatch::Operational(response) = result else {
+            panic!("should return failed readiness");
+        };
+        assert_eq!(
+            response.status().as_u16(),
+            503,
+            "should reflect initialization failure"
+        );
+        assert!(
+            sandbox.state().is_none(),
+            "should discard failed construction"
+        );
+
+        for attempt in 0..2 {
+            let result = crate::initialize_dispatch(
+                &mut sandbox,
+                &edgezero_core::http::Method::GET,
+                "/ready",
+                || {
+                    assert_eq!(
+                        attempt, 0,
+                        "should reuse successful application on later readiness"
+                    );
+                    Ok(test_retained())
+                },
+            );
+            let crate::ApplicationDispatch::Operational(response) = result else {
+                panic!("should return readiness");
+            };
+            assert_eq!(
+                response.status().as_u16(),
+                200,
+                "should report recovered readiness"
+            );
+        }
+        assert_eq!(
+            sandbox.initialization_attempts(),
+            2,
+            "should attempt one failure and one success, then reuse"
         );
     }
 
@@ -746,6 +769,13 @@ mod tests {
             .expect("the first build should succeed");
         assert_eq!(builds.get(), 1, "the first request should build");
 
+        let first_identity = Arc::clone(
+            &sandbox
+                .state()
+                .expect("should retain the first build")
+                .state
+                .identity,
+        );
         for attempt in 2..=4_u32 {
             sandbox
                 .initialize(|| -> Result<RetainedApp, &str> {
@@ -753,6 +783,11 @@ mod tests {
                     panic!("request {attempt} must not rebuild a retained application")
                 })
                 .expect("a retained application should be reused");
+            let state = sandbox.state().expect("should keep the retained build");
+            assert!(
+                Arc::ptr_eq(&first_identity, &state.state.identity),
+                "request {attempt}: should reuse the identity app"
+            );
         }
 
         assert_eq!(
@@ -773,14 +808,14 @@ mod tests {
         let builds = Cell::new(0_u32);
 
         // Request 1: the build fails. The error payload stands in for the
-        // error router `build_app_with_state` returns when state is `None`.
+        // assembly error the entry point answers the request with.
         let failed = sandbox.initialize(|| {
             builds.set(builds.get() + 1);
-            Err::<RetainedApp, &str>("error router")
+            Err::<RetainedApp, &str>("assembly error")
         });
         assert_eq!(
             failed.err(),
-            Some("error router"),
+            Some("assembly error"),
             "a failed build must be handed back for this request only"
         );
         assert!(
@@ -827,57 +862,43 @@ mod tests {
     /// instead of on exit silently loses it.
     #[test]
     fn retirement_counters_include_a_build_from_the_final_callback() {
-        let mut sandbox = Sandbox::default();
-        let mut counters = RetirementCounters::default();
+        for (case, succeeds) in [("successful build", true), ("failed build", false)] {
+            let mut sandbox = Sandbox::default();
+            let mut counters = RetirementCounters::default();
 
-        // Callback 1 builds nothing, so nothing is attempted yet.
-        counters.observe(&mut sandbox, |_sandbox| {});
-        assert_eq!(
-            counters.attempts(),
-            0,
-            "a callback that never initializes should report no attempts"
-        );
-
-        // Callback 2 succeeds. The build happens DURING this callback, so it
-        // only shows up if the count is read on the way out.
-        counters.observe(&mut sandbox, |sandbox| {
-            sandbox
-                .initialize(|| Ok::<_, &str>(test_retained()))
-                .expect("the build should succeed");
-        });
-        assert_eq!(
-            counters.attempts(),
-            1,
-            "a successful build on the final callback must be reported"
-        );
-    }
-
-    #[test]
-    fn retirement_counters_include_a_failed_build_from_the_final_callback() {
-        let mut sandbox = Sandbox::default();
-        let mut counters = RetirementCounters::default();
-
-        // The application state is not retained, but the attempt itself stays
-        // in `initialization_attempts()` until the sandbox is dropped. What a
-        // stale snapshot loses is the report, not the count.
-        counters.observe(&mut sandbox, |sandbox| {
-            let failed = sandbox.initialize(|| Err::<RetainedApp, &str>("error router"));
+            counters.observe(&mut sandbox, |_sandbox| {});
             assert_eq!(
-                failed.err(),
-                Some("error router"),
-                "the failed build should be handed back"
+                counters.attempts(),
+                0,
+                "{case}: callback without initialization should not count"
             );
-        });
 
-        assert_eq!(
-            counters.attempts(),
-            1,
-            "a failed build on the final callback must still be reported"
-        );
-        assert!(
-            sandbox.state().is_none(),
-            "a failed build must not be retained"
-        );
+            counters.observe(&mut sandbox, |sandbox| {
+                let result = sandbox.initialize(|| {
+                    if succeeds {
+                        Ok(test_retained())
+                    } else {
+                        Err("assembly error")
+                    }
+                });
+                assert_eq!(
+                    result.err(),
+                    (!succeeds).then_some("assembly error"),
+                    "{case}: should report the initialization result"
+                );
+            });
+
+            assert_eq!(
+                counters.attempts(),
+                1,
+                "{case}: should count the last callback's build"
+            );
+            assert_eq!(
+                sandbox.state().is_some(),
+                succeeds,
+                "{case}: should retain only the successful build"
+            );
+        }
     }
 
     #[test]
@@ -907,32 +928,42 @@ mod tests {
     }
 
     #[test]
-    fn counters_are_captured_only_when_metrics_are_enabled() {
-        let sandbox = Sandbox::default();
-        let mut settings = Settings::default();
+    fn counters_capture_the_ordinal_builds_and_request_id() {
+        let mut sandbox = Sandbox::default();
+        sandbox
+            .initialize(|| Ok::<_, &str>(test_retained()))
+            .expect("should build the app");
+
+        let counters = SandboxCounters::capture(&sandbox, 7, "req-7");
 
         assert_eq!(
-            SandboxCounters::capture(&sandbox, 1, "req-1", None),
-            None,
-            "no settings should mean no counters"
+            counters,
+            SandboxCounters {
+                ordinal: 7,
+                builds: 1,
+                request_id: "req-7".to_owned(),
+            },
+            "should capture the current counters whatever the metrics setting"
         );
-
-        settings.debug.sandbox_metrics_enabled = false;
         assert_eq!(
-            SandboxCounters::capture(&sandbox, 1, "req-1", Some(&settings)),
-            None,
-            "counters must stay off in the default configuration"
+            counters.log_context().to_string(),
+            format!(" [instance={} ordinal=7 request=req-7]", instance_id()),
+            "should name the instance, ordinal, and request in failure logs"
+        );
+    }
+
+    #[test]
+    fn metrics_follow_the_debug_setting() {
+        let mut settings = Settings::default();
+        assert!(
+            !metrics_enabled(&settings),
+            "counters must stay off responses in the default configuration"
         );
 
         settings.debug.sandbox_metrics_enabled = true;
-        assert_eq!(
-            SandboxCounters::capture(&sandbox, 7, "req-7", Some(&settings)),
-            Some(SandboxCounters {
-                ordinal: 7,
-                builds: 0,
-                request_id: "req-7".to_owned(),
-            }),
-            "enabling the flag should capture the current counters"
+        assert!(
+            metrics_enabled(&settings),
+            "enabling the flag should put counters on responses"
         );
     }
 

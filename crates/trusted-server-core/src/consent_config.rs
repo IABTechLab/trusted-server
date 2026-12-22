@@ -69,8 +69,10 @@ pub struct ConsentConfig {
     #[serde(default)]
     pub us_privacy_defaults: UsPrivacyDefaultsConfig,
 
-    /// How to resolve conflicts when both TCF and GPP strings are present
-    /// but disagree on consent status.
+    /// How to resolve conflicts when both a standalone TC string and a GPP EU
+    /// TCF section are present but disagree on storage (Purpose 1) or EID
+    /// transmission (Purposes 1 and 4). Expired strings are dropped before
+    /// conflict resolution runs.
     #[serde(default)]
     pub conflict_resolution: ConflictResolutionConfig,
 }
@@ -125,14 +127,16 @@ pub enum ConsentMode {
 
 /// How consent signals are forwarded to a specific partner integration.
 ///
-/// Controls whether consent travels through the `OpenRTB` body, raw `Cookie`
-/// headers, or both. The default (`Both`) preserves backward compatibility.
+/// Controls whether consent travels through the `OpenRTB` body, consent
+/// cookies, or both. PBS permits only allowlisted consent cookies and omits
+/// the entire `Cookie` header in [`Self::OpenrtbOnly`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ConsentForwardingMode {
-    /// Forward consent in the `OpenRTB` body only; strip consent cookies.
+    /// Forward consent in the `OpenRTB` body only; PBS sends no `Cookie` header.
     OpenrtbOnly,
-    /// Forward consent cookies only; omit consent fields from the body.
+    /// Prefer consent cookies; omit cookie-sourced body consent when cookies
+    /// can carry it safely. Policy-sourced signals retain a body fallback.
     CookiesOnly,
     /// Forward consent in both cookies and body (default).
     #[default]
@@ -140,15 +144,6 @@ pub enum ConsentForwardingMode {
 }
 
 impl ConsentForwardingMode {
-    /// Whether consent cookies should be stripped from forwarded requests.
-    ///
-    /// Returns `true` for [`OpenrtbOnly`](Self::OpenrtbOnly) since consent
-    /// travels exclusively through the request body in that mode.
-    #[must_use]
-    pub const fn strips_consent_cookies(self) -> bool {
-        matches!(self, Self::OpenrtbOnly)
-    }
-
     /// Whether consent fields should be included in the request body.
     ///
     /// Returns `true` for [`OpenrtbOnly`](Self::OpenrtbOnly) and
@@ -195,6 +190,12 @@ impl Default for GdprConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct UsStatesConfig {
+    /// Apply US state rules to every US reader, including unresolved regions.
+    ///
+    /// Defaults to `false`, using [`Self::privacy_states`] to select regions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_states: bool,
+
     /// US state codes with active comprehensive privacy laws.
     #[serde(default = "default_us_privacy_states")]
     pub privacy_states: Vec<String>,
@@ -203,6 +204,7 @@ pub struct UsStatesConfig {
 impl Default for UsStatesConfig {
     fn default() -> Self {
         Self {
+            all_states: false,
             privacy_states: str_vec(US_PRIVACY_STATES),
         }
     }
@@ -277,11 +279,14 @@ impl Default for ConflictResolutionConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConflictMode {
-    /// Deny consent when signals disagree (most restrictive).
+    /// Use the signal that grants less when signals disagree (most
+    /// restrictive).
     Restrictive,
-    /// Use the newer signal based on timestamps.
+    /// Use the signal newer by more than the freshness threshold, otherwise
+    /// fall back to `Restrictive`.
     Newest,
-    /// Grant consent when signals disagree (least restrictive).
+    /// Use the signal that grants more when signals disagree (least
+    /// restrictive).
     Permissive,
 }
 
@@ -323,95 +328,126 @@ fn default_us_privacy_states() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConflictMode, ConsentConfig, ConsentMode};
+    use super::{ConflictMode, ConsentConfig, ConsentMode, UsStatesConfig};
 
-    #[test]
-    fn default_config_uses_interpreter_mode() {
-        let config = ConsentConfig::default();
-        assert_eq!(
-            config.mode,
-            ConsentMode::Interpreter,
-            "default mode should be interpreter"
-        );
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct LegacyUsStatesConfig {
+        privacy_states: Vec<String>,
     }
 
     #[test]
-    fn default_config_enables_expiration_checking() {
-        let config = ConsentConfig::default();
-        assert!(
-            config.check_expiration,
-            "expiration checking should be enabled by default"
-        );
-        assert_eq!(
-            config.max_consent_age_days, 395,
-            "default max age should be 395 days"
-        );
+    fn us_all_states_wire_format_preserves_legacy_defaults() {
+        for (case, all_states) in [("disabled", false), ("enabled", true)] {
+            let config = UsStatesConfig {
+                all_states,
+                ..UsStatesConfig::default()
+            };
+            let value = serde_json::to_value(&config).expect("should serialize US state policy");
+            let legacy = serde_json::from_value::<LegacyUsStatesConfig>(value.clone());
+
+            if all_states {
+                assert_eq!(
+                    value["all_states"],
+                    serde_json::json!(true),
+                    "{case}: should serialize switch"
+                );
+                let error = legacy.expect_err("should require a new reader");
+                assert!(
+                    error.to_string().contains("all_states"),
+                    "{case}: should identify the unsupported key"
+                );
+            } else {
+                assert!(
+                    value.get("all_states").is_none(),
+                    "{case}: should omit switch for legacy readers"
+                );
+                assert_eq!(
+                    legacy.expect("should decode legacy schema").privacy_states,
+                    config.privacy_states,
+                    "{case}: should preserve configured states"
+                );
+            }
+            let decoded: UsStatesConfig =
+                serde_json::from_value(value).expect("should decode US state policy");
+            assert_eq!(
+                decoded.all_states, all_states,
+                "{case}: should preserve the switch"
+            );
+        }
     }
 
     #[test]
-    fn default_gdpr_countries_includes_eu_eea_uk() {
-        let config = ConsentConfig::default();
-        let countries = &config.gdpr.applies_in;
-        assert!(
-            countries.contains(&"DE".to_owned()),
-            "should include Germany"
-        );
-        assert!(
-            countries.contains(&"NO".to_owned()),
-            "should include Norway (EEA)"
-        );
-        assert!(countries.contains(&"GB".to_owned()), "should include UK");
-        assert_eq!(
-            countries.len(),
-            31,
-            "should have 31 countries (27 EU + 3 EEA + 1 UK)"
-        );
-    }
+    fn empty_json_and_rust_defaults_share_a_policy() {
+        let empty_json: ConsentConfig =
+            serde_json::from_value(serde_json::json!({})).expect("should decode defaults");
+        for (case, config) in [
+            ("Default", ConsentConfig::default()),
+            ("empty JSON", empty_json),
+        ] {
+            assert_eq!(
+                config.mode,
+                ConsentMode::Interpreter,
+                "{case}: default mode should be interpreter"
+            );
 
-    #[test]
-    fn default_us_privacy_states_includes_california() {
-        let config = ConsentConfig::default();
-        assert!(
-            config.us_states.privacy_states.contains(&"CA".to_owned()),
-            "should include California"
-        );
-    }
+            assert!(
+                config.check_expiration,
+                "{case}: expiration checking should be enabled by default"
+            );
+            assert_eq!(
+                config.max_consent_age_days, 395,
+                "{case}: default max age should be 395 days"
+            );
 
-    #[test]
-    fn default_us_privacy_defaults_reflect_common_posture() {
-        let config = ConsentConfig::default();
-        let defaults = &config.us_privacy_defaults;
-        assert!(defaults.notice_given, "notice_given should default to true");
-        assert!(
-            !defaults.lspa_covered,
-            "lspa_covered should default to false"
-        );
-        assert!(
-            defaults.gpc_implies_optout,
-            "gpc_implies_optout should default to true"
-        );
-    }
+            let countries = &config.gdpr.applies_in;
+            assert!(
+                countries.contains(&"DE".to_owned()),
+                "{case}: should include Germany"
+            );
+            assert!(
+                countries.contains(&"NO".to_owned()),
+                "{case}: should include Norway (EEA)"
+            );
+            assert!(
+                countries.contains(&"GB".to_owned()),
+                "{case}: should include UK"
+            );
+            assert_eq!(
+                countries.len(),
+                31,
+                "{case}: should have 31 countries (27 EU + 3 EEA + 1 UK)"
+            );
 
-    #[test]
-    fn default_conflict_resolution_is_restrictive() {
-        let config = ConsentConfig::default();
-        assert_eq!(
-            config.conflict_resolution.mode,
-            ConflictMode::Restrictive,
-            "default conflict mode should be restrictive"
-        );
-        assert_eq!(
-            config.conflict_resolution.freshness_threshold_days, 30,
-            "default freshness threshold should be 30 days"
-        );
-    }
+            assert!(
+                config.us_states.privacy_states.contains(&"CA".to_owned()),
+                "{case}: should include California"
+            );
 
-    #[test]
-    fn deserializes_from_empty_json() {
-        let config: ConsentConfig =
-            serde_json::from_str("{}").expect("should deserialize empty JSON with defaults");
-        assert_eq!(config.mode, ConsentMode::Interpreter);
-        assert!(config.check_expiration);
+            let defaults = &config.us_privacy_defaults;
+            assert!(
+                defaults.notice_given,
+                "{case}: notice_given should default to true"
+            );
+            assert!(
+                !defaults.lspa_covered,
+                "{case}: lspa_covered should default to false"
+            );
+            assert!(
+                defaults.gpc_implies_optout,
+                "{case}: gpc_implies_optout should default to true"
+            );
+
+            assert_eq!(
+                config.conflict_resolution.mode,
+                ConflictMode::Restrictive,
+                "{case}: default conflict mode should be restrictive"
+            );
+            assert_eq!(
+                config.conflict_resolution.freshness_threshold_days, 30,
+                "{case}: default freshness threshold should be 30 days"
+            );
+        }
     }
 
     #[test]
@@ -419,24 +455,6 @@ mod tests {
         let config: ConsentConfig =
             serde_json::from_str(r#"{"mode": "proxy"}"#).expect("should deserialize proxy mode");
         assert_eq!(config.mode, ConsentMode::Proxy, "should parse proxy mode");
-    }
-
-    #[test]
-    fn consent_forwarding_mode_strips_cookies_only_for_openrtb() {
-        use super::ConsentForwardingMode;
-
-        assert!(
-            ConsentForwardingMode::OpenrtbOnly.strips_consent_cookies(),
-            "openrtb_only should strip consent cookies"
-        );
-        assert!(
-            !ConsentForwardingMode::CookiesOnly.strips_consent_cookies(),
-            "cookies_only should not strip consent cookies"
-        );
-        assert!(
-            !ConsentForwardingMode::Both.strips_consent_cookies(),
-            "both should not strip consent cookies"
-        );
     }
 
     #[test]

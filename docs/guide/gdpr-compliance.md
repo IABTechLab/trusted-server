@@ -100,6 +100,8 @@ max_consent_age_days = 365     # expiration check for dated signals
 applies_in = ["DE", "FR"]      # countries mapped to the GDPR rules
 
 [consent.us_states]
+# Apply US state rules to every US reader, even without a resolved region.
+all_states = false
 privacy_states = ["CA", "CO"]  # US states mapped to the US state rules
 
 [consent.us_privacy_defaults]
@@ -117,10 +119,96 @@ gates and their fail-closed defaults are built in.
 - Consent checks run before consent-gated activities (EC creation,
   EID forwarding).
 - Missing signals fail closed in regulated and unknown jurisdictions.
-  Resolution of conflicting signals is configurable (restrictive,
-  newest, or permissive).
+  When a request carries both a standalone TC string and a GPP EU TCF
+  section, they conflict if they disagree on storage (Purpose 1) or on EID
+  transmission (Purposes 1 and 4). Resolution of conflicting signals is
+  configurable (restrictive, newest, or permissive). An expired string never
+  takes part: it is dropped first, so a fresh string always beats it.
+- A request with country `US` and a missing or unreadable region uses the
+  strict US rules (`UsState("US")`). Without a consent signal, no new EC is
+  created. A valid US GPP non-opt-out signal can permit creation; GPC and
+  explicit US opt-outs block it. The fallback does not assert a particular
+  state, change GDPR applicability, or invent a GPP section ID.
+- On Fastly, an empty or malformed subdivision (`?`, `NO REGION`, empty, or
+  one that fails the subdivision syntax check) is dropped and the country kept,
+  so a US request uses the strict US rules and a GDPR country keeps GDPR.
+  Axum's protected CloudFront Geo rejects the whole location for the same
+  input, so the jurisdiction is unknown there and EC creation fails closed.
+- Readable US regions outside `consent.us_states.privacy_states` retain the
+  non-regulated rules. With no geolocation data, jurisdiction remains unknown
+  and EC creation fails closed.
 - Audit logging records the consent decision per gated activity.
-- Regional rules are applied per detected jurisdiction.
+- Regional rules are applied per detected jurisdiction. Set
+  `consent.us_states.all_states = true` to apply the US rules to all US readers,
+  including those outside `privacy_states` or without a resolved region.
+- Non-regulated readers can receive an EC without a signal. A decoded Purpose 1
+  refusal, GPC, decoded GPP US opt-out, or US Privacy sale opt-out blocks EC
+  creation and expires a held EC there. These explicit refusals also withdraw a
+  held EC when jurisdiction is unknown; missing signals alone do not.
+- TCF refusals use the effective decoded consent after expiration checks and
+  conflict resolution: expired strings are dropped first, then conflict
+  resolution chooses between the fresh ones. Proxy mode skips decoding, so
+  these decoded refusals cannot be inferred from raw strings in that mode; GPC
+  remains directly available.
+
+### Showing that GPC was honored
+
+California requires a business to display whether it processed a reader's
+opt-out preference signal as a valid opt-out of sale or sharing
+(11 CCR §7025(c)(6)). Trusted Server exposes that decision on each HTML
+document it rewrites:
+
+```js
+window.tsjs.privacy.gpcHonored // true when Sec-GPC: 1 was honored
+```
+
+The value is `true` only when the request sent `Sec-GPC: 1`, its jurisdiction
+is a US state (including an unresolved US state), and
+`consent.us_privacy_defaults.gpc_implies_optout` is `true`. Otherwise
+`window.tsjs.privacy` is left undefined, so check it with optional chaining:
+
+```js
+if (window.tsjs?.privacy?.gpcHonored === true) {
+  showOptOutHonoredNotice()
+}
+```
+
+Inline documents set the value at the start of `<head>`. A document served
+from a shared template receives it just before `</body>`, so read it after
+`DOMContentLoaded`. A document carrying the value is served
+`Cache-Control: private, no-store`, so a shared cache cannot replay one
+reader's decision to another. A `GET` document request from a reader whose
+signal was honored is sent to the origin without its `If-None-Match` and
+`If-Modified-Since` headers. The origin then returns a full document that
+carries the value, rather than a `304` that would make the browser reuse a copy
+stored before the signal was honored. The request keeps any `Range` header,
+and other methods keep their preconditions. A non-HTML document, such as a PDF
+opened in a tab, cannot be told apart before the origin answers, so its
+revalidation also returns the full file rather than a `304`.
+
+Responses Trusted Server does not rewrite carry no value. These include
+non-HTML responses, `HEAD`, `204`/`205`, range responses, a `304` to a request
+that is not a `GET` document request, unsupported content encodings and an
+inline document without a `<head>` element. A document served from a shared
+template needs no `<head>`: it receives the value before `</body>`, or at the
+end of the document when there is no `</body>`. Non-HTML responses keep the origin's caching policy, so an
+image's `304` stays cacheable for a reader whose signal was honored.
+
+The value is an inline script without a nonce, like Trusted Server's other
+injected scripts, so a Content Security Policy that blocks inline scripts also
+hides it.
+
+The value reports the edge's own handling of GPC: no new Edge Cookie, a held
+Edge Cookie withdrawn, no EC disclosure, and a constructed US Privacy opt-out.
+Two cases construct no opt-out string, and bidders receive only the signals the
+request already carried:
+
+- A request that already carries a US Privacy string keeps that string.
+- Consent proxy mode (`consent.mode = "proxy"`) forwards raw signals without
+  decoding them.
+
+Check those cases before showing a notice that promises more than the edge
+handling.
 
 ## Best Practices
 

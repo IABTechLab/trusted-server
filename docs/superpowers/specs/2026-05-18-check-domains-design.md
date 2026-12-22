@@ -295,6 +295,7 @@ Integration proxies and loopback. Subdomains are **not** allowed
 | Integration proxies (permutive)                      | `api.permutive.com`, `secure-signals.permutive.app`, `cdn.permutive.com`       |
 | Integration proxies (Google Tag Manager / Analytics) | `www.googletagmanager.com`, `www.google-analytics.com`, `analytics.google.com` |
 | Integration proxies (adserver mock)                  | `securepubads.g.doubleclick.net`, `origin-mocktioneer.cdintel.com`             |
+| Identity provider kind defaults (id5, liveintent)    | `api.id5-sync.com`, `idx.liadm.com`                                            |
 | Integration proxies (Prebid CDN)                     | `cdn.prebid.org`                                                               |
 | Integration proxies (Fastly platform)                | `api.fastly.com`                                                               |
 
@@ -1837,6 +1838,14 @@ delta-only enforcement, unbypassable. Requirements:
   `$GITHUB_BASE_REF`).
 - Reuse the host-target CI lane introduced by PR #669 (since `ts`
   binary is host-target only).
+
+As implemented in #1254, Stage 2 differs from the plan above. It is
+its own `lint-domains` job rather than a step in the host-target lane,
+so branch protection can require it by name. It runs
+`--changed-vs HEAD^1` on a `fetch-depth: 2` checkout rather than
+`$GITHUB_BASE_REF` on a full clone: a PR checkout is GitHub's merge
+commit, so its first parent is the exact base commit, and depth 1
+fails closed (exit 2).
 
 **Stage 3 (optional, deferred):** Either (a) clean existing violations
 and add full-repo audit as a CI gate, or (b) snapshot a baseline file

@@ -1,4 +1,4 @@
-use crate::common::config::cloudflare_config_json;
+use crate::common::config::{cloudflare_config_json, cloudflare_config_with_public_origin};
 use crate::common::runtime::{
     RuntimeEnvironment, RuntimeProcess, RuntimeProcessHandle, TestError, TestResult, origin_port,
 };
@@ -66,21 +66,37 @@ impl RuntimeEnvironment for CloudflareWorkers {
     }
 
     fn spawn(&self, _wasm_path: &Path) -> TestResult<RuntimeProcess> {
-        let wrangler_dir = self.wrangler_dir();
-        let config = if std::env::var("CI").is_ok() {
-            write_generated_ci_config(&wrangler_dir, &cloudflare_config_json(origin_port())?)?
-        } else {
-            "wrangler.toml".to_string()
-        };
-        self.spawn_wrangler(&wrangler_dir, &config)
-    }
-
-    fn health_check_path(&self) -> &str {
-        "/.well-known/trusted-server.json"
+        self.spawn_with_readiness(super::wait_for_ready)
     }
 }
 
 impl CloudflareWorkers {
+    /// Start an isolated fixture with an explicit readiness probe.
+    ///
+    /// The standard [`RuntimeEnvironment::spawn`] uses the local `/ready` probe.
+    ///
+    /// # Errors
+    ///
+    /// Returns the existing spawn failure or the supplied readiness-probe error.
+    pub(crate) fn spawn_with_readiness(
+        &self,
+        ready: impl FnOnce(&str) -> TestResult<()>,
+    ) -> TestResult<RuntimeProcess> {
+        let port = super::find_available_port().unwrap_or(CLOUDFLARE_DEFAULT_PORT);
+        let public_origin = format!("http://127.0.0.1:{port}");
+        let wrangler_dir = self.wrangler_dir();
+        let config = if std::env::var("CI").is_ok() {
+            let config_json = cloudflare_config_with_public_origin(
+                &cloudflare_config_json(origin_port())?,
+                &public_origin,
+            )?;
+            write_generated_ci_config(&wrangler_dir, &config_json)?
+        } else {
+            "wrangler.toml".to_string()
+        };
+        self.spawn_wrangler(&wrangler_dir, &config, port, ready)
+    }
+
     /// Start `wrangler dev` with a test-specific `TRUSTED_SERVER_CONFIG` binding.
     ///
     /// Unlike [`RuntimeEnvironment::spawn`], this always renders the CI
@@ -91,16 +107,25 @@ impl CloudflareWorkers {
     ///
     /// Returns [`TestError::RuntimeSpawn`] if the wrangler config cannot be
     /// written or `wrangler dev` cannot be started, and
-    /// [`TestError::RuntimeNotReady`] if the health check times out.
+    /// [`TestError::RuntimeNotReady`] if the readiness check times out.
     pub fn spawn_with_config_json(&self, config_json: &str) -> TestResult<RuntimeProcess> {
+        let port = super::find_available_port().unwrap_or(CLOUDFLARE_DEFAULT_PORT);
+        let public_origin = format!("http://127.0.0.1:{port}");
+        let config_json = cloudflare_config_with_public_origin(config_json, &public_origin)?;
         let wrangler_dir = self.wrangler_dir();
-        let config = write_generated_ci_config(&wrangler_dir, config_json)?;
-        self.spawn_wrangler(&wrangler_dir, &config)
+        let config = write_generated_ci_config(&wrangler_dir, &config_json)?;
+        self.spawn_wrangler(&wrangler_dir, &config, port, |base_url| {
+            super::wait_for_ready(base_url)
+        })
     }
 
-    fn spawn_wrangler(&self, wrangler_dir: &Path, config: &str) -> TestResult<RuntimeProcess> {
-        let port = super::find_available_port().unwrap_or(CLOUDFLARE_DEFAULT_PORT);
-
+    fn spawn_wrangler(
+        &self,
+        wrangler_dir: &Path,
+        config: &str,
+        port: u16,
+        ready: impl FnOnce(&str) -> TestResult<()>,
+    ) -> TestResult<RuntimeProcess> {
         #[cfg(unix)]
         let child = {
             use std::os::unix::process::CommandExt as _;
@@ -166,7 +191,7 @@ impl CloudflareWorkers {
         let handle = CloudflareHandle { child };
         let base_url = format!("http://127.0.0.1:{port}");
 
-        super::wait_for_ready(&base_url, self.health_check_path(), true)?;
+        ready(&base_url)?;
 
         Ok(RuntimeProcess {
             inner: Box::new(handle),
@@ -219,37 +244,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inject_cloudflare_config_replaces_single_placeholder() {
+    fn inject_cloudflare_config_requires_exactly_one_placeholder() {
+        let config = r#"{"app_config":"blob"}"#;
         let template = format!("[vars]\n{TRUSTED_SERVER_CONFIG_PLACEHOLDER}\n");
-
-        let generated = inject_cloudflare_config(&template, r#"{"app_config":"blob"}"#)
-            .expect("should inject Cloudflare config");
+        let generated =
+            inject_cloudflare_config(&template, config).expect("should inject Cloudflare config");
 
         assert!(
             generated.contains("TRUSTED_SERVER_CONFIG = '''{\"app_config\":\"blob\"}'''"),
-            "should inject generated config JSON"
+            "single placeholder: should inject generated config JSON"
         );
         assert!(
             !generated.contains(TRUSTED_SERVER_CONFIG_PLACEHOLDER),
-            "should remove placeholder"
-        );
-    }
-
-    #[test]
-    fn inject_cloudflare_config_rejects_missing_placeholder() {
-        let result = inject_cloudflare_config("[vars]\n", r#"{"app_config":"blob"}"#);
-
-        assert!(result.is_err(), "should reject missing placeholder");
-    }
-
-    #[test]
-    fn inject_cloudflare_config_rejects_duplicate_placeholders() {
-        let template = format!(
-            "[vars]\n{TRUSTED_SERVER_CONFIG_PLACEHOLDER}\n{TRUSTED_SERVER_CONFIG_PLACEHOLDER}\n"
+            "single placeholder: should remove placeholder"
         );
 
-        let result = inject_cloudflare_config(&template, r#"{"app_config":"blob"}"#);
-
-        assert!(result.is_err(), "should reject duplicate placeholders");
+        let duplicate = format!("{template}{TRUSTED_SERVER_CONFIG_PLACEHOLDER}\n");
+        for (case, template) in [("missing", "[vars]\n"), ("duplicate", duplicate.as_str())] {
+            assert!(
+                inject_cloudflare_config(template, config).is_err(),
+                "{case} placeholder: should reject the template"
+            );
+        }
     }
 }

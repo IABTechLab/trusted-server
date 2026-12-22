@@ -1,8 +1,12 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use bytes::Bytes;
 use chacha20poly1305::{XChaCha20Poly1305, XNonce, aead::Aead as _, aead::KeyInit as _};
-use edgezero_core::body::Body as EdgeBody;
+use edgezero_core::body::{Body as EdgeBody, BodyPayload};
+use edgezero_core::error::EdgeError;
+use edgezero_core::http::RequestParts;
+use edgezero_core::ingress::{InboundOrigin, RequestIngress};
 use error_stack::Report;
-use http::{Request, Response, StatusCode, header};
+use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, header};
 use sha2::{Digest as _, Sha256};
 use std::net::Ipv6Addr;
 use std::time::Duration;
@@ -11,7 +15,9 @@ use subtle::ConstantTimeEq as _;
 use crate::cache_policy::{CachePolicy, EdgeCacheHeader};
 use crate::constants::INTERNAL_HEADERS;
 use crate::error::TrustedServerError;
+use crate::forwarder::public_origin;
 use crate::platform::ClientInfo;
+use crate::response_privacy::enforce_terminal_private_cache_privacy;
 use crate::settings::{Settings, TrustedClientIpConfig};
 
 /// Copy `X-*` custom headers from one request to another, skipping TS-internal headers.
@@ -52,17 +58,154 @@ pub const SPOOFABLE_FORWARDED_HEADERS: &[&str] = &[
 
 /// Remove the configured client-IP trust headers before routing.
 ///
-/// Only the Fastly adapter consumes these values, but every adapter removes
-/// them so a shared configuration cannot expose an authentication secret to
-/// publisher or integration request handling.
+/// Fastly request handling and trace metadata across adapters consume these
+/// values before sanitation. Every adapter removes them so a shared configuration
+/// cannot expose an authentication secret to publisher or integration handling.
 pub fn sanitize_trusted_client_ip_headers(
-    req: &mut Request<EdgeBody>,
+    req: &mut RequestParts,
     config: Option<&TrustedClientIpConfig>,
 ) {
     if let Some(config) = config {
-        req.headers_mut().remove(config.ip_header.as_str());
-        req.headers_mut().remove(config.auth_header.as_str());
+        req.headers.remove(config.ip_header.as_str());
+        req.headers.remove(config.auth_header.as_str());
     }
+}
+
+/// Split a body into buffered bytes or a stream without releasing a streamed body's scope.
+///
+/// A streaming [`EdgeBody`] becomes a [`BodyPayload::Stream`] that keeps any
+/// outbound scope owner and closes it at end of stream, on error, or on drop.
+/// A buffered body becomes [`BodyPayload::Once`] and releases its owner,
+/// because its bytes no longer depend on the scope. A streaming body is never
+/// returned as empty bytes, unlike [`EdgeBody::into_bytes`].
+#[must_use]
+pub(crate) fn into_body_payload(body: EdgeBody) -> BodyPayload {
+    match body.into_stream() {
+        Ok(stream) => BodyPayload::Stream(stream),
+        Err(buffered) => buffered.into_parts().0,
+    }
+}
+
+/// Wraps a buffered body for the proxy's synchronous rewrite pipeline.
+///
+/// The proxy buffers the responses it rewrites, so a streamed body here is a
+/// bug. It fails instead of reading as empty.
+///
+/// # Errors
+///
+/// Returns [`TrustedServerError::Proxy`] for a streamed body.
+pub(crate) fn body_as_reader(
+    body: EdgeBody,
+) -> Result<std::io::Cursor<Bytes>, Report<TrustedServerError>> {
+    match into_body_payload(body) {
+        BodyPayload::Once(bytes) => Ok(std::io::Cursor::new(bytes)),
+        BodyPayload::Stream(_) => Err(Report::new(TrustedServerError::Proxy {
+            message: "streaming body cannot be processed by the sync proxy pipeline".to_owned(),
+        })),
+    }
+}
+
+/// Read an inbound request body into memory, accepting at most `max` bytes.
+///
+/// When `headers` carry exactly one `Content-Length` field whose value is a
+/// decimal number above `max`, the body is rejected without being polled.
+/// Otherwise the body is read with [`EdgeBody::into_bytes_bounded`], which
+/// stops at the first chunk that would cross `max`, so a duplicate or
+/// malformed `Content-Length` never decides the outcome on its own. The
+/// read also ends with an error once the inbound read deadline passes.
+///
+/// This function does not log. The report names the limit or carries the
+/// read error, and [`http_error`](crate::error::http_error) logs it at the
+/// level its status calls for. Body bytes never reach the report.
+///
+/// # Errors
+///
+/// - [`TrustedServerError::RequestTooLarge`] (413) when the declared length or
+///   the bytes read exceed `max`.
+/// - [`TrustedServerError::RequestTimeout`] (408) when the read passes the
+///   inbound read deadline.
+/// - [`TrustedServerError::BadRequest`] (400) for any other client error the
+///   body stream reports.
+/// - [`TrustedServerError::Proxy`] (502) when the host fails to read the body.
+///
+/// # Examples
+///
+/// ```
+/// use edgezero_core::body::Body;
+/// use http::{HeaderMap, HeaderValue, header};
+/// use trusted_server_core::error::{IntoHttpResponse as _, TrustedServerError};
+/// use trusted_server_core::http_util::read_request_body;
+///
+/// let bytes = futures::executor::block_on(read_request_body(
+///     &HeaderMap::new(),
+///     Body::from(r#"{"example":true}"#),
+///     64,
+/// ))
+/// .expect("should read a body under the cap");
+/// assert_eq!(bytes.as_ref(), br#"{"example":true}"#);
+///
+/// let mut headers = HeaderMap::new();
+/// headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("65"));
+/// let report = futures::executor::block_on(read_request_body(&headers, Body::empty(), 64))
+///     .expect_err("should reject a declared length over the cap");
+/// assert!(matches!(
+///     report.current_context(),
+///     TrustedServerError::RequestTooLarge { .. }
+/// ));
+/// assert_eq!(report.current_context().status_code().as_u16(), 413);
+/// ```
+pub async fn read_request_body(
+    headers: &HeaderMap,
+    body: EdgeBody,
+    max: usize,
+) -> Result<Bytes, Report<TrustedServerError>> {
+    if let Some(declared) = single_declared_content_length(headers)
+        && declared > u64::try_from(max).unwrap_or(u64::MAX)
+    {
+        return Err(Report::new(TrustedServerError::RequestTooLarge {
+            message: format!("declared Content-Length {declared} exceeds the {max} byte limit"),
+        }));
+    }
+
+    body.into_bytes_bounded(max)
+        .await
+        .map_err(|error| request_body_read_error(&error, max))
+}
+
+/// Returns the `Content-Length` when `headers` carry exactly one field whose
+/// value is a decimal number that fits in a `u64`.
+fn single_declared_content_length(headers: &HeaderMap) -> Option<u64> {
+    let mut values = headers.get_all(header::CONTENT_LENGTH).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let value = value.to_str().ok()?;
+    // `u64::from_str` also accepts a leading `+`, which `Content-Length` does not.
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// Maps a failed bounded body read onto the Trusted Server error for its status.
+fn request_body_read_error(error: &EdgeError, max: usize) -> Report<TrustedServerError> {
+    let status = error.status();
+    let context = match status {
+        StatusCode::PAYLOAD_TOO_LARGE => TrustedServerError::RequestTooLarge {
+            message: format!("request body exceeds the {max} byte limit"),
+        },
+        StatusCode::REQUEST_TIMEOUT => TrustedServerError::RequestTimeout {
+            message: "request body was not read before the read deadline".to_string(),
+        },
+        status if status.is_client_error() => TrustedServerError::BadRequest {
+            message: "request body could not be read".to_string(),
+        },
+        _ => TrustedServerError::Proxy {
+            message: "failed to read request body".to_string(),
+        },
+    };
+    Report::new(context).attach(format!("body read failed with {status}: {error}"))
 }
 
 /// Strip forwarded headers that clients can spoof.
@@ -70,11 +213,10 @@ pub fn sanitize_trusted_client_ip_headers(
 /// Call this at the edge entry point (before routing) to prevent
 /// `X-Forwarded-Host: evil.com` from hijacking all URL rewriting.
 /// See <https://github.com/IABTechLab/trusted-server/issues/409>.
-pub fn sanitize_forwarded_headers(req: &mut Request<EdgeBody>) {
+pub fn sanitize_forwarded_headers(headers: &mut HeaderMap) {
     for header in SPOOFABLE_FORWARDED_HEADERS {
-        if req.headers().contains_key(*header) {
+        if headers.remove(*header).is_some() {
             log::debug!("Stripped spoofable header: {header}");
-            req.headers_mut().remove(*header);
         }
     }
 }
@@ -118,116 +260,178 @@ pub fn is_navigation_request(req: &Request<EdgeBody>) -> bool {
         })
 }
 
-/// Extracted request information for host rewriting.
+/// Validated adapter runtime origin used when immutable ingress has no origin.
 ///
-/// This struct captures the effective host and scheme from an incoming request.
-/// The parser checks forwarded headers (`Forwarded`, `X-Forwarded-Host`,
-/// `X-Forwarded-Proto`) as fallbacks, but on the Fastly edge
-/// [`sanitize_forwarded_headers`] strips those headers before this method is
-/// called. The `Host` header and Fastly SDK TLS detection are the normal sources
-/// in production. URI authority fills in only when no usable `Host` arrives
-/// (absolute-form HTTP/1.1, or HTTP/2 without `Host`).
+/// Adapters construct this only from trusted runtime metadata. It supplies a
+/// fallback for [`RequestInfo`] without changing [`RequestIngress`] or granting
+/// origin trust to trace actions.
+#[derive(Clone)]
+pub struct RuntimeRequestOrigin(InboundOrigin);
+
+impl RuntimeRequestOrigin {
+    /// Wrap an origin already validated by [`InboundOrigin::parse`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use edgezero_core::ingress::{InboundOrigin, OriginSource};
+    /// use trusted_server_core::http_util::RuntimeRequestOrigin;
+    /// let origin = InboundOrigin::parse(
+    ///     "https", "publisher.example.com:8443", OriginSource::RuntimeUri,
+    /// )?;
+    /// let runtime_origin = RuntimeRequestOrigin::new(origin);
+    /// # Ok::<(), edgezero_core::error::EdgeError>(())
+    /// ```
+    #[must_use]
+    pub fn new(origin: InboundOrigin) -> Self {
+        Self(origin)
+    }
+}
+
+/// The input that supplied the origin [`RequestInfo::from_request`] selected.
+///
+/// Diagnostics read it to explain a same-origin rejection. It never changes
+/// which origin is selected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, derive_more::Display)]
+pub(crate) enum RequestOriginSource {
+    /// An authenticated `[trusted_forwarder]` public origin.
+    #[display("forwarder")]
+    AuthenticatedForwarder,
+    /// The immutable runtime ingress origin.
+    #[display("ingress")]
+    Ingress,
+    /// An adapter-supplied [`RuntimeRequestOrigin`].
+    #[display("runtime")]
+    AdapterRuntime,
+    /// The `Host` header or the request URI authority.
+    #[display("host")]
+    HostOrUri,
+}
+
+/// Effective public request information for URL rewriting.
+///
+/// Authenticated forwarding takes precedence over transport origin. Without
+/// authenticated metadata, immutable ingress, adapter runtime origin, Host,
+/// URI authority and platform TLS facts remain the sources; raw forwarding
+/// headers never grant origin trust.
 #[derive(Debug, Clone)]
 pub struct RequestInfo {
-    /// The effective host for URL rewriting (`Host` or URI authority after edge sanitization).
+    /// The effective public authority, including a non-default port.
     pub host: String,
-    /// The effective scheme (typically from Fastly SDK TLS detection after edge sanitization).
+    /// The effective public HTTP or HTTPS scheme.
     pub scheme: String,
 }
 
 impl RequestInfo {
-    /// Extract the validated effective request host and scheme.
+    /// Extract the validated public origin information from a prepared request.
     ///
-    /// Host fallback order (first present wins, except an empty `Host`):
-    /// 1. `Forwarded` header (`host=...`)
-    /// 2. `X-Forwarded-Host`
+    /// Host selection order:
+    /// 1. Authenticated trusted-forwarder public origin
+    /// 2. Immutable ingress origin, then adapter runtime origin
     /// 3. Nonempty `Host` header
     /// 4. Request URI authority (host and port only, excluding userinfo)
     ///
-    /// Scheme fallback order:
-    /// 1. Fastly SDK TLS detection
-    /// 2. `Forwarded` header (`proto=...`)
-    /// 3. `X-Forwarded-Proto`
-    /// 4. `Fastly-SSL`
-    /// 5. Default `http`
+    /// Every selected host except the authenticated forwarder origin, which is
+    /// validated more strictly when it is parsed, must be an ASCII hostname
+    /// (including underscores for local service names), IPv4 address, or
+    /// bracketed IPv6 address, optionally followed by a numeric port. Requests
+    /// without any host source retain an empty host.
     ///
-    /// Fastly and Spin strip [`SPOOFABLE_FORWARDED_HEADERS`] before routing.
-    /// On those paths, `Host` and [`ClientInfo`] TLS detection are the
-    /// effective sources. Other adapters retain their existing policy.
+    /// # Examples
     ///
-    /// The selected host must be an ASCII hostname (including underscores for
-    /// local service names), IPv4 address, or bracketed IPv6 address, optionally
-    /// followed by a numeric port. Forwarded-header
-    /// precedence is unchanged. URI authority is a fallback for absolute-form
-    /// HTTP/1.1 or HTTP/2 requests without a nonempty `Host`. Requests without
-    /// any host source retain an empty host.
+    /// ```ignore
+    /// let info = RequestInfo::from_request(&request, &client_info)?;
+    /// let origin = format!("{}://{}", info.scheme, info.host);
+    /// ```
     ///
     /// # Errors
     ///
     /// Returns [`TrustedServerError::BadRequest`] when the selected host is
-    /// malformed, rather than falling back to a lower-priority header.
+    /// malformed or the `Host` header is not text, rather than falling back to
+    /// a lower-priority source.
     pub fn from_request(
         req: &Request<EdgeBody>,
         client_info: &ClientInfo,
     ) -> Result<Self, Report<TrustedServerError>> {
-        let host = extract_request_host(req)?;
-        let scheme = detect_request_scheme(
-            req,
-            client_info.tls_protocol.as_deref(),
-            client_info.tls_cipher.as_deref(),
-        );
+        Self::from_request_with_source(req, client_info).map(|(info, _)| info)
+    }
 
-        Ok(Self { host, scheme })
+    /// Resolve [`RequestInfo::from_request`] and report which input supplied it.
+    ///
+    /// The selection, validation and errors are exactly those of
+    /// [`RequestInfo::from_request`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrustedServerError::BadRequest`] under the same conditions as
+    /// [`RequestInfo::from_request`].
+    pub(crate) fn from_request_with_source(
+        req: &Request<EdgeBody>,
+        client_info: &ClientInfo,
+    ) -> Result<(Self, RequestOriginSource), Report<TrustedServerError>> {
+        if let Some(origin) = public_origin(req.extensions()) {
+            return Ok((
+                Self {
+                    host: origin.authority.clone(),
+                    scheme: origin.scheme.clone(),
+                },
+                RequestOriginSource::AuthenticatedForwarder,
+            ));
+        }
+        let ingress_origin = req
+            .extensions()
+            .get::<RequestIngress>()
+            .and_then(RequestIngress::origin);
+        let (runtime_origin, source) = match ingress_origin {
+            Some(origin) => (Some(origin), RequestOriginSource::Ingress),
+            None => match req.extensions().get::<RuntimeRequestOrigin>() {
+                Some(origin) => (Some(&origin.0), RequestOriginSource::AdapterRuntime),
+                None => (None, RequestOriginSource::HostOrUri),
+            },
+        };
+        let host = match runtime_origin {
+            Some(origin) => origin.authority().to_owned(),
+            None => header_or_uri_host(req)?,
+        };
+        if !host.is_empty() && !is_valid_request_host(&host) {
+            return Err(invalid_request_host());
+        }
+        let scheme = runtime_origin
+            .map(|origin| origin.scheme().to_owned())
+            .unwrap_or_else(|| detect_request_scheme(req, client_info));
+        Ok((Self { host, scheme }, source))
     }
 }
 
-/// Select the effective host without allowing malformed input into rewrite data.
+fn invalid_request_host() -> Report<TrustedServerError> {
+    Report::new(TrustedServerError::BadRequest {
+        message: "Invalid request host".to_owned(),
+    })
+}
+
+/// Select a nonempty `Host` header, then the URI authority without userinfo.
 ///
 /// # Errors
 ///
-/// Returns a bad-request error for a malformed selected host or a non-text host header.
-fn extract_request_host(req: &Request<EdgeBody>) -> Result<String, Report<TrustedServerError>> {
-    let invalid_host = || {
-        Report::new(TrustedServerError::BadRequest {
-            message: "Invalid request host".to_owned(),
-        })
-    };
-    let forwarded_host = req
+/// Returns a bad-request error for a non-text `Host` header.
+fn header_or_uri_host(req: &Request<EdgeBody>) -> Result<String, Report<TrustedServerError>> {
+    let header_host = req
         .headers()
-        .get("forwarded")
-        .map(|value| value.to_str().map_err(|_| invalid_host()))
+        .get(header::HOST)
+        .map(|value| value.to_str().map_err(|_| invalid_request_host()))
         .transpose()?
-        .and_then(|value| parse_forwarded_param(value, "host"));
-    let host = if let Some(host) = forwarded_host {
-        host
-    } else if let Some(value) = req.headers().get("x-forwarded-host") {
-        parse_list_header_value(value.to_str().map_err(|_| invalid_host())?)
-            .ok_or_else(invalid_host)?
-    } else {
-        let header_host = req
-            .headers()
-            .get(header::HOST)
-            .map(|value| value.to_str().map_err(|_| invalid_host()))
-            .transpose()?
-            .filter(|host| !host.is_empty());
-        let Some(host) = header_host.or_else(|| {
-            // Absolute-form HTTP/1.1 and HTTP/2 may carry the host only in the URI.
-            // Drop userinfo so credentials never reach rewritten URLs.
-            req.uri().authority().map(|authority| {
-                let authority = authority.as_str();
-                authority
-                    .rsplit_once('@')
-                    .map_or(authority, |(_, host_and_port)| host_and_port)
-            })
-        }) else {
-            return Ok(String::new());
-        };
-        host
-    };
-    if !is_valid_request_host(host) {
-        return Err(invalid_host());
-    }
-    Ok(host.to_owned())
+        .filter(|host| !host.is_empty());
+    let host = header_host.or_else(|| {
+        // Absolute-form HTTP/1.1 and HTTP/2 may carry the host only in the URI.
+        // Drop userinfo so credentials never reach rewritten URLs.
+        req.uri().authority().map(|authority| {
+            let authority = authority.as_str();
+            authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host_and_port)| host_and_port)
+        })
+    });
+    Ok(host.unwrap_or_default().to_owned())
 }
 
 /// Accept only literal host syntax that is safe to insert into script source.
@@ -274,110 +478,21 @@ fn is_valid_request_host(value: &str) -> bool {
     })
 }
 
-fn parse_forwarded_param<'a>(forwarded: &'a str, param: &str) -> Option<&'a str> {
-    for entry in forwarded.split(',') {
-        for part in entry.split(';') {
-            let mut iter = part.splitn(2, '=');
-            let key = iter.next().unwrap_or("").trim();
-            let value = iter.next().unwrap_or("").trim();
-            if key.eq_ignore_ascii_case(param) {
-                let value = strip_quotes(value);
-                // A present but empty host must fail validation, not select a
-                // lower-priority host. Keep the existing empty-proto behavior.
-                if !value.is_empty() || param.eq_ignore_ascii_case("host") {
-                    return Some(value);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn parse_list_header_value(value: &str) -> Option<&str> {
-    value
-        .split(',')
-        .map(str::trim)
-        .find(|part| !part.is_empty())
-        .map(strip_quotes)
-        .filter(|part| !part.is_empty())
-}
-
-fn strip_quotes(value: &str) -> &str {
-    let trimmed = value.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        &trimmed[1..trimmed.len() - 1]
-    } else {
-        trimmed
-    }
-}
-
-fn normalize_scheme(value: &str) -> Option<String> {
-    let scheme = value.trim().to_ascii_lowercase();
-    (scheme == "https" || scheme == "http").then_some(scheme)
-}
-
-/// Detects the request scheme (HTTP or HTTPS) using Fastly SDK methods and headers.
-///
-/// Tries multiple methods in order of reliability:
-/// 1. Fastly SDK TLS detection methods (most reliable)
-/// 2. Forwarded header (RFC 7239)
-/// 3. X-Forwarded-Proto header
-/// 4. Fastly-SSL header (trusted on `EdgeZero` path; can be spoofed on legacy path)
-/// 5. Default to HTTP
-fn detect_request_scheme(
-    req: &Request<EdgeBody>,
-    tls_protocol: Option<&str>,
-    tls_cipher: Option<&str>,
-) -> String {
-    // 1. First try ClientInfo TLS fields populated at the adapter entry point.
-    if let Some(tls_protocol) = tls_protocol {
-        log::debug!("TLS protocol detected: {tls_protocol}");
+fn detect_request_scheme(req: &Request<EdgeBody>, client_info: &ClientInfo) -> String {
+    if client_info.tls_protocol.is_some() || client_info.tls_cipher.is_some() {
         return "https".to_owned();
     }
-
-    // Also check TLS cipher - if present, connection is HTTPS.
-    if tls_cipher.is_some() {
-        log::debug!("TLS cipher detected, using HTTPS");
-        return "https".to_owned();
-    }
-
-    // 2. Try the Forwarded header (RFC 7239)
-    if let Some(forwarded) = req.headers().get("forwarded")
-        && let Ok(forwarded_str) = forwarded.to_str()
-        && let Some(proto) = parse_forwarded_param(forwarded_str, "proto")
-        && let Some(scheme) = normalize_scheme(proto)
-    {
-        return scheme;
-    }
-
-    // 3. Try X-Forwarded-Proto header
-    if let Some(proto) = req.headers().get("x-forwarded-proto")
-        && let Ok(proto_str) = proto.to_str()
-        && let Some(value) = parse_list_header_value(proto_str)
-        && let Some(scheme) = normalize_scheme(value)
-    {
-        return scheme;
-    }
-
-    // 4. Check Fastly-SSL header. On the `EdgeZero` path this is injected from
-    //    authoritative Fastly TLS metadata after spoofable headers are stripped,
-    //    so it is reliable. On direct or legacy paths it can be spoofed by clients.
-    //
-    //    Layering wart: this is a vendor-specific header name living in
-    //    platform-neutral core. It is only a fallback — signal #1 above
-    //    (`ClientInfo::tls_protocol`) is the neutral path adapters populate. The
-    //    `fastly-ssl` fallback (plus its entry in `SPOOFABLE_FORWARDED_HEADERS`
-    //    and the origin-forwarding strip in `publisher::rewrite_origin_request`)
-    //    should be replaced by a platform-neutral scheme signal in a separate
-    //    change, after confirming the legacy path is covered by `ClientInfo`.
-    if let Some(ssl) = req.headers().get("fastly-ssl")
-        && let Ok(ssl_str) = ssl.to_str()
-        && (ssl_str == "1" || ssl_str.to_lowercase() == "true")
+    // Fastly injects this signal from runtime TLS metadata after removing the
+    // client-supplied copy. Preserve the compatibility fallback for requests
+    // without a runtime ingress extension.
+    if req
+        .headers()
+        .get("fastly-ssl")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
     {
         return "https".to_owned();
     }
-
-    // Default to HTTP
     "http".to_owned()
 }
 
@@ -462,26 +577,6 @@ pub fn encode_url(settings: &Settings, plaintext_url: &str) -> String {
     URL_SAFE_NO_PAD.encode(out)
 }
 
-/// Decrypts and verifies a token produced by `encode_url`. Returns None if invalid.
-#[must_use]
-pub fn decode_url(settings: &Settings, token: &str) -> Option<String> {
-    let data = URL_SAFE_NO_PAD.decode(token.as_bytes()).ok()?;
-    if data.len() < 2 + 24 + 16 {
-        return None;
-    }
-    if &data[..2] != b"x1" {
-        return None;
-    }
-    let nonce_bytes = &data[2..2 + 24];
-    let nonce = XNonce::try_from(nonce_bytes).ok()?;
-    let ciphertext = &data[2 + 24..];
-
-    let key_bytes = Sha256::digest(settings.publisher.proxy_secret.expose().as_bytes());
-    let cipher = XChaCha20Poly1305::new(&key_bytes);
-    let pt = cipher.decrypt(&nonce, ciphertext).ok()?;
-    String::from_utf8(pt).ok()
-}
-
 /// Compute a deterministic signature token (tstoken) for a clear-text URL using the
 /// publisher's `proxy_secret`. This enables proxy URLs to retain the original URL in
 /// clear text while still providing integrity/authenticity via a keyed digest.
@@ -552,34 +647,91 @@ pub fn compute_encrypted_sha256_token(settings: &Settings, full_url: &str) -> St
     URL_SAFE_NO_PAD.encode(digest)
 }
 
-/// Return an error if `bytes` exceeds `limit`.
+/// Body of the local `404` an endpoint answers while its switch is off.
 ///
-/// # Errors
+/// [`endpoint_turned_off_response`] sends it; adapter and parity tests compare
+/// against it.
+pub const ENDPOINT_TURNED_OFF_BODY: &str = "This endpoint is turned off";
+
+/// Build the local `404` an endpoint answers while the switch that runs it is off.
 ///
-/// Returns [`TrustedServerError::RequestTooLarge`] when `bytes.len() > limit`.
-pub fn enforce_max_body_size(
-    bytes: &[u8],
-    limit: usize,
-    what: &str,
-) -> Result<(), Report<TrustedServerError>> {
-    if bytes.len() > limit {
-        return Err(Report::new(TrustedServerError::RequestTooLarge {
-            message: format!(
-                "{what} payload {} exceeds limit of {limit} bytes",
-                bytes.len()
-            ),
-        }));
-    }
-    Ok(())
+/// The response carries [`ENDPOINT_TURNED_OFF_BODY`] as
+/// `text/plain; charset=utf-8` with `Cache-Control: no-store, private`, and the
+/// [`TerminalPrivateResponse`](crate::response_privacy::TerminalPrivateResponse)
+/// marker so the platform send boundary restores that policy after late header
+/// changes. Handlers return it as `Ok`: a turned-off endpoint is configuration,
+/// not a failure.
+///
+/// Writes one debug line naming `endpoint` (its path) and `switch` (the
+/// setting that turns it on).
+#[must_use]
+pub fn endpoint_turned_off_response(endpoint: &str, switch: &str) -> Response<EdgeBody> {
+    log::debug!("answering {endpoint} locally with 404 because {switch} is off");
+    let mut response = Response::new(EdgeBody::from(ENDPOINT_TURNED_OFF_BODY));
+    *response.status_mut() = StatusCode::NOT_FOUND;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    enforce_terminal_private_cache_privacy(&mut response);
+    response
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{IntoHttpResponse as _, http_error};
     use crate::platform::ClientInfo;
     use crate::redacted::Redacted;
     use crate::settings::TrustedClientIpConfig;
+    use crate::test_support::body_read::body_read_failure_cases;
+    use crate::test_support::logging::LogCapture;
     use http::{HeaderName, HeaderValue, Method};
+
+    #[test]
+    fn into_body_payload_keeps_buffered_and_streamed_bodies_apart() {
+        let BodyPayload::Once(bytes) = into_body_payload(EdgeBody::from("example")) else {
+            panic!("should keep a buffered body buffered");
+        };
+        let streamed = EdgeBody::stream(futures::stream::iter([bytes::Bytes::from_static(
+            b"example",
+        )]));
+
+        assert_eq!(
+            bytes.as_ref(),
+            b"example",
+            "should return the buffered bytes"
+        );
+        assert!(
+            matches!(into_body_payload(streamed), BodyPayload::Stream(_)),
+            "should keep a streamed body streamed"
+        );
+    }
+
+    #[test]
+    fn body_as_reader_rejects_a_streamed_body() {
+        let buffered = body_as_reader(EdgeBody::from("example"))
+            .expect("should read a buffered body")
+            .into_inner();
+        let streamed = EdgeBody::stream(futures::stream::iter([bytes::Bytes::from_static(
+            b"example",
+        )]));
+
+        let error = body_as_reader(streamed).expect_err("should reject a streamed body");
+
+        assert_eq!(
+            buffered.as_ref(),
+            b"example",
+            "should keep the buffered bytes"
+        );
+        let TrustedServerError::Proxy { message } = error.current_context() else {
+            panic!("should fail with the proxy context instead of reading as empty, got {error:?}");
+        };
+        assert_eq!(
+            message, "streaming body cannot be processed by the sync proxy pipeline",
+            "should name the proxy pipeline"
+        );
+    }
 
     fn build_request(method: Method, uri: &str) -> Request<EdgeBody> {
         Request::builder()
@@ -599,71 +751,231 @@ mod tests {
     fn default_client_info() -> ClientInfo {
         ClientInfo::default()
     }
-
-    #[test]
-    fn encode_decode_roundtrip() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let src = "https://t.example/p.gif";
-        let enc = encode_url(&settings, src);
-        assert!(!enc.ends_with('='));
-        let Some(dec) = decode_url(&settings, &enc) else {
-            panic!("decode failed for token: {enc}");
-        };
-        assert_eq!(dec, src);
-    }
-
-    #[test]
-    fn decode_invalid() {
-        let settings = crate::test_support::tests::create_test_settings();
-        assert!(decode_url(&settings, "@@invalid@@").is_none());
-    }
-
     #[test]
     fn sign_and_verify_clear_url() {
         let settings = crate::test_support::tests::create_test_settings();
         let url = "https://cdn.example/a.png?x=1";
-        let t1 = sign_clear_url(&settings, url);
-        assert!(!t1.is_empty());
-        assert!(verify_clear_url_signature(&settings, url, &t1));
-        // Different URL should not verify
-        assert!(!verify_clear_url_signature(
-            &settings,
-            "https://cdn.example/a.png?x=2",
-            &t1
-        ));
-    }
+        let token = sign_clear_url(&settings, url);
+        assert!(!token.is_empty(), "should produce a nonempty token");
 
-    #[test]
-    fn verify_clear_url_rejects_tampered_token() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let url = "https://cdn.example/a.png?x=1";
-        let valid_token = sign_clear_url(&settings, url);
-
-        // Flip one bit in the first byte — same URL, same length, wrong bytes
-        let mut tampered = valid_token.into_bytes();
+        let mut tampered = token.clone().into_bytes();
         tampered[0] ^= 0x01;
         let tampered =
-            String::from_utf8(tampered).expect("should be valid utf8 after single-bit flip");
+            String::from_utf8(tampered).expect("should be valid UTF-8 after a single-bit flip");
 
-        assert!(
-            !verify_clear_url_signature(&settings, url, &tampered),
-            "should reject token with tampered bytes"
-        );
-    }
-
-    #[test]
-    fn verify_clear_url_rejects_empty_token() {
-        let settings = crate::test_support::tests::create_test_settings();
-        assert!(
-            !verify_clear_url_signature(&settings, "https://cdn.example/a.png", ""),
-            "should reject empty token"
-        );
+        for (label, url, token, expected) in [
+            ("authentic token", url, token.as_str(), true),
+            (
+                "different URL",
+                "https://cdn.example/a.png?x=2",
+                token.as_str(),
+                false,
+            ),
+            ("same-length tampered token", url, tampered.as_str(), false),
+            ("empty token", "https://cdn.example/a.png", "", false),
+        ] {
+            assert_eq!(
+                verify_clear_url_signature(&settings, url, token),
+                expected,
+                "{label}: should match the expected verification decision"
+            );
+        }
     }
 
     // RequestInfo tests
 
     #[test]
-    fn request_info_uses_uri_authority_without_host_headers() {
+    fn request_info_prioritizes_forwarder_then_ingress_then_runtime_origin() {
+        let mut settings = crate::test_support::tests::create_test_settings();
+        settings.publisher.domain = "publisher.example.com".to_owned();
+        settings.trusted_forwarder = Some(crate::settings::TrustedForwarderConfig {
+            auth_header: crate::forwarder::FORWARDER_AUTH_HEADER.to_owned(),
+            shared_secret: crate::redacted::Redacted::new(
+                "fictional-forwarder-secret-0123456789".to_owned(),
+            ),
+        });
+        for (accepted, ingress_available, expected_host, expected_scheme, expected_source) in [
+            (
+                true,
+                true,
+                "publisher.example.com:8443",
+                "https",
+                RequestOriginSource::AuthenticatedForwarder,
+            ),
+            (
+                false,
+                true,
+                "internal.example.com:8080",
+                "http",
+                RequestOriginSource::Ingress,
+            ),
+            (
+                false,
+                false,
+                "runtime.example.com:9443",
+                "https",
+                RequestOriginSource::AdapterRuntime,
+            ),
+        ] {
+            let mut request = build_request(Method::GET, "/article");
+            set_header(&mut request, "host", "client-supplied.example.com");
+            set_header(
+                &mut request,
+                "x-forwarded-host",
+                "publisher.example.com:8443",
+            );
+            set_header(&mut request, "x-forwarded-proto", "https");
+            if accepted {
+                set_header(
+                    &mut request,
+                    crate::forwarder::FORWARDER_AUTH_HEADER,
+                    "fictional-forwarder-secret-0123456789",
+                );
+            }
+            request.extensions_mut().insert(RuntimeRequestOrigin::new(
+                InboundOrigin::parse(
+                    "https",
+                    "runtime.example.com:9443",
+                    edgezero_core::ingress::OriginSource::RuntimeUri,
+                )
+                .expect("should validate runtime origin"),
+            ));
+            request.extensions_mut().insert(RequestIngress::new(
+                edgezero_core::ingress::CapturedTarget::Unavailable(
+                    edgezero_core::ingress::TargetUnavailable::NotExposed,
+                ),
+                ingress_available.then(|| {
+                    InboundOrigin::parse(
+                        "http",
+                        "internal.example.com:8080",
+                        edgezero_core::ingress::OriginSource::RuntimeUri,
+                    )
+                    .expect("should validate ingress origin")
+                }),
+                edgezero_core::ingress::HeaderFidelity::default(),
+            ));
+            crate::test_support::tests::with_request_parts(&mut request, |parts| {
+                crate::forwarder::prepare_trusted_forwarder(parts, &settings);
+            });
+
+            let (info, source) =
+                RequestInfo::from_request_with_source(&request, &default_client_info())
+                    .expect("should accept trusted origin metadata");
+            let plain = RequestInfo::from_request(&request, &default_client_info())
+                .expect("should accept the same metadata without a source");
+
+            assert_eq!(
+                source, expected_source,
+                "should report the branch that selected {expected_host}"
+            );
+            assert_eq!(
+                (&plain.scheme, &plain.host),
+                (&info.scheme, &info.host),
+                "should keep from_request identical to the sourced resolution"
+            );
+            assert_eq!(
+                info.host, expected_host,
+                "should honor public, immutable ingress and runtime authority precedence"
+            );
+            assert_eq!(
+                info.scheme, expected_scheme,
+                "should honor public, immutable ingress and runtime scheme precedence"
+            );
+        }
+    }
+
+    #[test]
+    fn request_info_reports_host_source_without_trusted_origin_metadata() {
+        for (host, expected_origin) in [
+            (
+                Some("client-supplied.example.com"),
+                "http://client-supplied.example.com",
+            ),
+            (None, "http://uri.example.com"),
+        ] {
+            let mut request = build_request(Method::POST, "http://uri.example.com/_ts/consent");
+            if let Some(host) = host {
+                set_header(&mut request, "host", host);
+            }
+
+            let (info, source) =
+                RequestInfo::from_request_with_source(&request, &default_client_info())
+                    .expect("should resolve the Host or URI authority");
+
+            assert_eq!(
+                source,
+                RequestOriginSource::HostOrUri,
+                "should report the Host or URI fallback for {expected_origin}"
+            );
+            assert_eq!(
+                format!("{}://{}", info.scheme, info.host),
+                expected_origin,
+                "should select the Host header before the URI authority"
+            );
+        }
+    }
+
+    #[test]
+    fn request_origin_source_displays_stable_log_tags() {
+        for (source, expected) in [
+            (RequestOriginSource::AuthenticatedForwarder, "forwarder"),
+            (RequestOriginSource::Ingress, "ingress"),
+            (RequestOriginSource::AdapterRuntime, "runtime"),
+            (RequestOriginSource::HostOrUri, "host"),
+        ] {
+            assert_eq!(
+                source.to_string(),
+                expected,
+                "should log a fixed tag for {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn request_info_ignores_unauthenticated_public_origin_hints() {
+        let mut request = build_request(Method::GET, "http://upstream.example.com/path");
+        set_header(&mut request, "host", "upstream.example.com");
+        set_header(
+            &mut request,
+            "forwarded",
+            "proto=https;host=other.example.com",
+        );
+        set_header(&mut request, "x-forwarded-host", "other.example.com");
+        set_header(&mut request, "x-forwarded-proto", "https");
+
+        let info = RequestInfo::from_request(&request, &default_client_info())
+            .expect("should accept request metadata");
+
+        assert_eq!(
+            info.host, "upstream.example.com",
+            "should require authenticated public host metadata"
+        );
+        assert_eq!(
+            info.scheme, "http",
+            "should require authenticated public scheme metadata"
+        );
+    }
+
+    #[test]
+    fn request_info_resolves_host_header_and_uri_authority() {
+        for (host, expected_host) in [
+            ("header.example.com", "header.example.com"),
+            ("", "authority.example.com"),
+        ] {
+            let mut req = build_request(Method::GET, "https://authority.example.com/page");
+            set_header(&mut req, "host", host);
+            let info = RequestInfo::from_request(&req, &default_client_info())
+                .expect("should accept valid request metadata");
+            assert_eq!(
+                info.host, expected_host,
+                "Host {host:?}: should select the expected authority"
+            );
+            assert_eq!(
+                info.scheme, "http",
+                "Host {host:?}: should default to HTTP without TLS or forwarding metadata"
+            );
+        }
+
         for (uri, expected_host) in [
             (
                 "https://publisher.example.com/page",
@@ -696,50 +1008,15 @@ mod tests {
                 .uri(uri)
                 .body(EdgeBody::empty())
                 .expect("should build authority-only HTTP/2 request");
-            assert!(req.headers().is_empty(), "should have no host headers");
-
-            let info = RequestInfo::from_request(&req, &default_client_info())
-                .expect("should accept valid request metadata");
-
-            assert_eq!(
-                info.host, expected_host,
-                "should use only the host and port, preserving IPv6 brackets"
+            assert!(
+                req.headers().is_empty(),
+                "{uri}: should have no host headers"
             );
-        }
-    }
-
-    #[test]
-    fn request_info_preserves_host_header_precedence_over_uri_authority() {
-        for (headers, expected_host) in [
-            (vec![("host", "header.example.com")], "header.example.com"),
-            (vec![("host", "")], "authority.example.com"),
-            (
-                vec![
-                    ("host", "header.example.com"),
-                    ("x-forwarded-host", "proxy.example.com"),
-                ],
-                "proxy.example.com",
-            ),
-            (
-                vec![
-                    ("host", "header.example.com"),
-                    ("x-forwarded-host", "proxy.example.com"),
-                    ("forwarded", "host=public.example.com"),
-                ],
-                "public.example.com",
-            ),
-        ] {
-            let mut req = build_request(Method::GET, "https://authority.example.com/page");
-            for (name, value) in headers {
-                set_header(&mut req, name, value);
-            }
-
             let info = RequestInfo::from_request(&req, &default_client_info())
                 .expect("should accept valid request metadata");
-
             assert_eq!(
                 info.host, expected_host,
-                "should preserve forwarded and explicit host precedence over URI authority"
+                "{uri}: should extract the host and port, preserving IPv6 brackets"
             );
         }
     }
@@ -803,26 +1080,17 @@ mod tests {
             "[::1]:3000",
             "[::ffff:192.0.2.1]:65535",
         ] {
-            for header in ["host", "x-forwarded-host", "forwarded"] {
-                let mut req = build_request(Method::GET, "https://example.com/page");
-                set_header(&mut req, "host", "fallback.example.com");
-                let value = if header == "forwarded" {
-                    format!("for=192.0.2.2;host=\"{host}\";proto=https")
-                } else {
-                    host.to_owned()
-                };
-                set_header(&mut req, header, &value);
-                let info = RequestInfo::from_request(&req, &default_client_info())
-                    .expect("should accept valid host syntax");
-                assert_eq!(info.host, host, "should preserve {header} host: {host}");
-            }
+            let mut req = build_request(Method::GET, "https://example.com/page");
+            set_header(&mut req, "host", host);
+            let info = RequestInfo::from_request(&req, &default_client_info())
+                .expect("should accept valid host syntax");
+            assert_eq!(info.host, host, "should preserve Host: {host}");
         }
     }
 
     #[test]
-    fn request_info_rejects_malformed_selected_hosts_without_fallback() {
-        for host in [
-            "",
+    fn request_info_rejects_malformed_host_headers_without_fallback() {
+        let malformed = [
             "example.com</script><script>alert(1)</script>",
             "example.com'",
             "example.com\"",
@@ -850,55 +1118,9 @@ mod tests {
             "[2001:db8::1",
             "[2001:db8::1]suffix",
             "[2001:db8::1]:",
-        ] {
-            for header in ["host", "x-forwarded-host", "forwarded"] {
-                if host.is_empty() && header == "host" {
-                    continue;
-                }
-                let mut req = build_request(Method::GET, "https://example.com/page");
-                set_header(&mut req, "host", "fallback.example.com");
-                let value = if header == "forwarded" {
-                    format!("host=\"{host}\"")
-                } else {
-                    host.to_owned()
-                };
-                set_header(&mut req, header, &value);
-                let error = RequestInfo::from_request(&req, &default_client_info())
-                    .expect_err("should reject malformed selected host");
-                assert!(
-                    matches!(
-                        error.current_context(),
-                        TrustedServerError::BadRequest { .. }
-                    ),
-                    "should reject {header} host with a bad-request error: {host}"
-                );
-                assert!(
-                    !format!("{error}").contains("</script>"),
-                    "should not reflect hostile host bytes in the error"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn request_info_rejects_non_text_selected_host_headers() {
-        for header in ["host", "x-forwarded-host", "forwarded"] {
-            let mut req = build_request(Method::GET, "https://example.com/page");
-            set_header(&mut req, "host", "fallback.example.com");
-            req.headers_mut().insert(
-                HeaderName::from_static(header),
-                HeaderValue::from_bytes(b"example.com\xff").expect("should build non-text header"),
-            );
-            assert!(
-                RequestInfo::from_request(&req, &default_client_info()).is_err(),
-                "should reject non-text {header} rather than falling back"
-            );
-        }
-    }
-
-    #[test]
-    fn request_info_rejects_oversized_dns_names() {
-        for host in [
+        ]
+        .map(String::from);
+        let oversized = [
             format!("{}.example.com", "a".repeat(64)),
             format!(
                 "{}.{}.{}.{}",
@@ -907,170 +1129,66 @@ mod tests {
                 "c".repeat(63),
                 "d".repeat(63)
             ),
-        ] {
+        ];
+        let invalid_hosts = malformed
+            .iter()
+            .chain(&oversized)
+            .map(String::as_bytes)
+            .chain([b"example.com\xff".as_slice()]);
+        for host in invalid_hosts {
             let mut req = build_request(Method::GET, "https://example.com/page");
-            set_header(&mut req, "host", &host);
+            req.headers_mut().insert(
+                header::HOST,
+                HeaderValue::from_bytes(host).expect("should build Host field"),
+            );
+            let label = String::from_utf8_lossy(host);
+            let error = RequestInfo::from_request(&req, &default_client_info())
+                .expect_err("should reject malformed Host");
             assert!(
-                RequestInfo::from_request(&req, &default_client_info()).is_err(),
-                "should reject oversized DNS name: {host}"
+                matches!(
+                    error.current_context(),
+                    TrustedServerError::BadRequest { .. }
+                ),
+                "{label}: should reject invalid Host rather than falling back to authority"
+            );
+            assert!(
+                !format!("{error}").contains("</script>"),
+                "{label}: should not reflect hostile host bytes in the error"
             );
         }
     }
 
     #[test]
-    fn request_info_validates_only_the_selected_host() {
-        let mut req = build_request(Method::GET, "https://example.com/page");
-        set_header(&mut req, "forwarded", "host=public.example.com");
-        set_header(&mut req, "x-forwarded-host", "example.com</script>");
-        set_header(&mut req, "host", "example.com'");
-        let info = RequestInfo::from_request(&req, &default_client_info())
-            .expect("should accept valid highest-priority host");
-        assert_eq!(
-            info.host, "public.example.com",
-            "should preserve precedence without using lower-priority hosts"
-        );
-    }
-
-    #[test]
-    fn request_info_preserves_empty_forwarded_proto_behavior() {
-        let mut req = build_request(Method::GET, "https://example.com/page");
-        set_header(
-            &mut req,
-            "forwarded",
-            "host=example.com;proto=\"\";proto=https",
-        );
-        let info = RequestInfo::from_request(&req, &default_client_info())
-            .expect("should accept valid host and later nonempty proto");
-        assert_eq!(info.scheme, "https", "should retain empty-proto fallback");
-    }
-
-    #[test]
-    fn request_info_preserves_absent_host_behavior() {
-        let req = build_request(Method::GET, "/page");
-        let info = RequestInfo::from_request(&req, &default_client_info())
-            .expect("should preserve request metadata without host headers");
-        assert!(info.host.is_empty(), "should keep absent host empty");
-    }
-
-    #[test]
-    fn test_request_info_from_host_header() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        set_header(&mut req, "host", "test.example.com");
-
-        let info = RequestInfo::from_request(&req, &default_client_info())
-            .expect("should accept Host header");
-        assert_eq!(
-            info.host, "test.example.com",
-            "Host should use Host header when forwarded headers are missing"
-        );
-        // No TLS or forwarded headers, defaults to http.
-        assert_eq!(
-            info.scheme, "http",
-            "Scheme should default to http without TLS or forwarded headers"
-        );
-    }
-
-    #[test]
-    fn test_request_info_x_forwarded_host_precedence() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        set_header(&mut req, "host", "internal-proxy.local");
-        set_header(
-            &mut req,
-            "x-forwarded-host",
-            "public.example.com, proxy.local",
-        );
-
-        let info = RequestInfo::from_request(&req, &default_client_info())
-            .expect("should accept forwarded host");
-        assert_eq!(
-            info.host, "public.example.com",
-            "Host should prefer X-Forwarded-Host over Host"
-        );
-    }
-
-    #[test]
-    fn test_request_info_scheme_from_x_forwarded_proto() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        set_header(&mut req, "host", "test.example.com");
-        set_header(&mut req, "x-forwarded-proto", "https, http");
-
-        let info = RequestInfo::from_request(&req, &default_client_info())
-            .expect("should accept request scheme metadata");
-        assert_eq!(
-            info.scheme, "https",
-            "Scheme should prefer the first X-Forwarded-Proto value"
-        );
-
-        // Test HTTP
-        let mut req = build_request(Method::GET, "http://test.example.com/page");
-        set_header(&mut req, "host", "test.example.com");
-        set_header(&mut req, "x-forwarded-proto", "http");
-
-        let info = RequestInfo::from_request(&req, &default_client_info())
-            .expect("should accept request scheme metadata");
-        assert_eq!(
-            info.scheme, "http",
-            "Scheme should use the X-Forwarded-Proto value when present"
-        );
-    }
-
-    #[test]
-    fn request_info_forwarded_header_precedence() {
-        // Forwarded header takes precedence over X-Forwarded-Proto
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        set_header(
-            &mut req,
-            "forwarded",
-            "for=192.0.2.60;proto=\"HTTPS\";host=\"public.example.com:443\"",
-        );
-        set_header(&mut req, "host", "internal-proxy.local");
-        set_header(&mut req, "x-forwarded-host", "proxy.local");
-        set_header(&mut req, "x-forwarded-proto", "http");
-
-        let info = RequestInfo::from_request(&req, &default_client_info())
-            .expect("should accept forwarded host with port");
-        assert_eq!(
-            info.host, "public.example.com:443",
-            "Host should prefer Forwarded host over X-Forwarded-Host"
-        );
-        assert_eq!(
-            info.scheme, "https",
-            "Scheme should prefer Forwarded proto over X-Forwarded-Proto"
-        );
-    }
-
-    #[test]
-    fn test_request_info_scheme_from_fastly_ssl() {
-        let mut req = build_request(Method::GET, "https://test.example.com/page");
-        set_header(&mut req, "fastly-ssl", "1");
-
-        let info = RequestInfo::from_request(&req, &default_client_info())
-            .expect("should accept request without host");
-        assert_eq!(
-            info.scheme, "https",
-            "Scheme should fall back to Fastly-SSL when other signals are missing"
-        );
-    }
-
-    #[test]
-    fn test_request_info_chained_proxy_scenario() {
-        // Simulate: Client (HTTPS) -> Proxy A -> Trusted Server (HTTP internally)
-        // Proxy A sets X-Forwarded-Host and X-Forwarded-Proto
-        let mut req = build_request(Method::GET, "http://trusted-server.internal/page");
-        set_header(&mut req, "host", "trusted-server.internal");
-        set_header(&mut req, "x-forwarded-host", "public.example.com");
-        set_header(&mut req, "x-forwarded-proto", "https");
-
-        let info = RequestInfo::from_request(&req, &default_client_info())
-            .expect("should accept chained proxy host");
-        assert_eq!(
-            info.host, "public.example.com",
-            "Host should use X-Forwarded-Host in chained proxy scenarios"
-        );
-        assert_eq!(
-            info.scheme, "https",
-            "Scheme should use X-Forwarded-Proto in chained proxy scenarios"
-        );
+    fn request_info_validates_host_header_and_runtime_origin_sources() {
+        for host in [
+            "example.com'",
+            "example.com;x",
+            "example.com(x)",
+            "example.com</script>",
+        ] {
+            let mut req = build_request(Method::GET, "/page");
+            req.headers_mut().insert(
+                header::HOST,
+                HeaderValue::from_str(host).expect("should build visible host"),
+            );
+            assert!(
+                RequestInfo::from_request(&req, &default_client_info()).is_err(),
+                "should reject unsafe Host: {host}"
+            );
+            if let Ok(origin) = InboundOrigin::parse(
+                "https",
+                host,
+                edgezero_core::ingress::OriginSource::RuntimeUri,
+            ) {
+                let mut req = build_request(Method::GET, "/page");
+                req.extensions_mut()
+                    .insert(RuntimeRequestOrigin::new(origin));
+                assert!(
+                    RequestInfo::from_request(&req, &default_client_info()).is_err(),
+                    "should reject unsafe runtime authority: {host}"
+                );
+            }
+        }
     }
 
     // Sanitization tests
@@ -1091,7 +1209,9 @@ mod tests {
         );
         set_header(&mut req, "x-unrelated", "preserved");
 
-        sanitize_trusted_client_ip_headers(&mut req, Some(&config));
+        crate::test_support::tests::with_request_parts(&mut req, |parts| {
+            sanitize_trusted_client_ip_headers(parts, Some(&config));
+        });
 
         assert!(
             req.headers().get("x-reader-ip").is_none(),
@@ -1119,7 +1239,7 @@ mod tests {
         set_header(&mut req, "x-forwarded-proto", "https");
         set_header(&mut req, "fastly-ssl", "1");
 
-        sanitize_forwarded_headers(&mut req);
+        sanitize_forwarded_headers(req.headers_mut());
 
         assert!(
             req.headers().get("forwarded").is_none(),
@@ -1155,7 +1275,7 @@ mod tests {
         set_header(&mut req, "x-forwarded-host", "evil.com");
         set_header(&mut req, "x-forwarded-proto", "http");
 
-        sanitize_forwarded_headers(&mut req);
+        sanitize_forwarded_headers(req.headers_mut());
         let info = RequestInfo::from_request(&req, &default_client_info())
             .expect("should accept sanitized Host header");
 
@@ -1169,39 +1289,45 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_ct_str_eq() {
-        assert!(ct_str_eq("hello", "hello"), "should match equal strings");
-        assert!(
-            !ct_str_eq("hello", "world"),
-            "should not match different strings"
-        );
-        assert!(
-            !ct_str_eq("hello", "hell"),
-            "should not match different lengths"
-        );
-        assert!(
-            !ct_str_eq("hell", "hello"),
-            "should not match when first is shorter"
-        );
-        assert!(ct_str_eq("", ""), "should match empty strings");
-    }
+    // -----------------------------------------------------------------------
+    // is_navigation_request
+    // -----------------------------------------------------------------------
 
     #[test]
-    fn test_copy_custom_headers_filters_internal() {
-        let mut req = build_request(Method::GET, "https://example.com");
-        set_header(&mut req, "x-custom-1", "value1");
+    fn copy_custom_headers_preserves_duplicate_values() {
+        let mut from = build_request(Method::GET, "https://example.com");
+        from.headers_mut().append(
+            HeaderName::from_bytes(b"x-custom-data").expect("should build header name"),
+            HeaderValue::from_str("first").expect("should build header value"),
+        );
+        from.headers_mut().append(
+            HeaderName::from_bytes(b"x-custom-data").expect("should build header name"),
+            HeaderValue::from_str("second").expect("should build header value"),
+        );
+
+        set_header(&mut from, "x-custom-1", "value1");
         // HeaderName is case-insensitive and normalized by `http`.
-        set_header(&mut req, "X-Custom-2", "value2");
-        set_header(&mut req, "x-ts-ec", "should not copy");
-        set_header(&mut req, "x-geo-country", "US");
+        set_header(&mut from, "X-Custom-2", "value2");
+        set_header(&mut from, "x-ts-ec", "should not copy");
+        set_header(&mut from, "x-geo-country", "US");
         // Dynamic partner header (x-ts-<source_domain>).
-        set_header(&mut req, "x-ts-ssp_x", "partner-uid-123");
-        set_header(&mut req, "x-ts-liveramp", "lr-uid-456");
+        set_header(&mut from, "x-ts-ssp_x", "partner-uid-123");
+        set_header(&mut from, "x-ts-liveramp", "lr-uid-456");
 
         let mut target = build_request(Method::GET, "https://target.com");
-        copy_custom_headers(&req, &mut target);
+        copy_custom_headers(&from, &mut target);
 
+        let values: Vec<_> = target
+            .headers()
+            .get_all("x-custom-data")
+            .iter()
+            .map(|v| v.to_str().expect("should be valid utf8"))
+            .collect();
+        assert_eq!(
+            values,
+            vec!["first", "second"],
+            "should preserve duplicate x-header values"
+        );
         assert_eq!(
             target
                 .headers()
@@ -1240,191 +1366,295 @@ mod tests {
         );
     }
 
-    // -----------------------------------------------------------------------
-    // is_navigation_request
-    // -----------------------------------------------------------------------
+    #[test]
+    fn request_info_detects_https_from_each_tls_signal() {
+        for (label, protocol, cipher, fastly_ssl) in [
+            ("TLS protocol", Some("TLSv1.3"), None, None),
+            ("TLS cipher", None, Some("TLS_AES_128_GCM_SHA256"), None),
+            ("Fastly-SSL", None, None, Some("1")),
+        ] {
+            let mut req = build_request(Method::GET, "https://test.example.com/page");
+            if let Some(value) = fastly_ssl {
+                set_header(&mut req, "fastly-ssl", value);
+            }
+            let client_info = ClientInfo {
+                tls_protocol: protocol.map(String::from),
+                tls_cipher: cipher.map(String::from),
+                ..ClientInfo::default()
+            };
+            let info =
+                RequestInfo::from_request(&req, &client_info).expect("should accept TLS metadata");
+            assert_eq!(info.scheme, "https", "{label}: should infer HTTPS");
+        }
+    }
 
     #[test]
-    fn copy_custom_headers_preserves_duplicate_values() {
-        let mut from = build_request(Method::GET, "https://example.com");
-        from.headers_mut().append(
-            HeaderName::from_bytes(b"x-custom-data").expect("should build header name"),
-            HeaderValue::from_str("first").expect("should build header value"),
-        );
-        from.headers_mut().append(
-            HeaderName::from_bytes(b"x-custom-data").expect("should build header name"),
-            HeaderValue::from_str("second").expect("should build header value"),
-        );
+    fn navigation_prefers_sec_fetch_dest_and_falls_back_to_accept() {
+        for (label, dest, accept, expected) in [
+            ("document", Some("document"), None, true),
+            ("mixed-case document", Some("Document"), None, true),
+            ("font", Some("font"), Some("*/*"), false),
+            ("script", Some("script"), Some("*/*"), false),
+            ("style", Some("style"), Some("text/css,*/*;q=0.1"), false),
+            (
+                "image",
+                Some("image"),
+                Some("image/webp,image/png,*/*;q=0.8"),
+                false,
+            ),
+            ("empty destination", Some("empty"), Some("*/*"), false),
+            (
+                "HTML fallback",
+                None,
+                Some("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+                true,
+            ),
+            ("mixed-case HTML fallback", None, Some("TEXT/HTML"), true),
+            ("wildcard only", None, Some("*/*"), false),
+            ("no headers", None, None, false),
+        ] {
+            let mut request = build_request(Method::GET, "https://example.com");
+            if let Some(dest) = dest {
+                set_header(&mut request, "sec-fetch-dest", dest);
+            }
+            if let Some(accept) = accept {
+                set_header(&mut request, header::ACCEPT.as_str(), accept);
+            }
+            assert_eq!(
+                is_navigation_request(&request),
+                expected,
+                "{label}: should match the expected navigation decision"
+            );
+        }
+    }
 
-        let mut target = build_request(Method::GET, "https://target.com");
-        copy_custom_headers(&from, &mut target);
+    /// Cap the `read_request_body` tests read against.
+    const READ_TEST_MAX: usize = 16;
 
-        let values: Vec<_> = target
-            .headers()
-            .get_all("x-custom-data")
+    /// Returns headers that carry each of `values` as a `Content-Length` field.
+    fn content_length_headers(values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append(
+                header::CONTENT_LENGTH,
+                HeaderValue::from_str(value).expect("should build Content-Length value"),
+            );
+        }
+        headers
+    }
+
+    /// Returns a streamed body that yields `chunks` in order.
+    fn streamed_body(chunks: &[&'static [u8]]) -> EdgeBody {
+        let items: Vec<Result<bytes::Bytes, EdgeError>> = chunks
             .iter()
-            .map(|v| v.to_str().expect("should be valid utf8"))
+            .map(|chunk| Ok(bytes::Bytes::from_static(chunk)))
             .collect();
+        EdgeBody::from_stream(futures::stream::iter(items))
+    }
+
+    /// Returns a streamed body whose first item is `error`.
+    fn failing_body(error: EdgeError) -> EdgeBody {
+        EdgeBody::from_stream(futures::stream::iter([Err::<bytes::Bytes, _>(error)]))
+    }
+
+    async fn read_body(
+        headers: &HeaderMap,
+        body: EdgeBody,
+    ) -> Result<bytes::Bytes, Report<TrustedServerError>> {
+        read_request_body(headers, body, READ_TEST_MAX).await
+    }
+
+    /// Asserts that `result` failed with the variant `is_expected` accepts and with `status`.
+    fn assert_read_error(
+        result: Result<bytes::Bytes, Report<TrustedServerError>>,
+        is_expected: fn(&TrustedServerError) -> bool,
+        status: StatusCode,
+    ) {
+        let report = result.expect_err("should reject the body");
+        let error = report.current_context();
+        assert!(
+            is_expected(error),
+            "should map to the expected variant, got {error:?}"
+        );
         assert_eq!(
-            values,
-            vec!["first", "second"],
-            "should preserve duplicate x-header values"
+            error.status_code(),
+            status,
+            "should answer {status} for {error:?}"
         );
     }
 
-    #[test]
-    fn request_info_https_from_client_info_tls_protocol() {
-        let req = build_request(Method::GET, "https://test.example.com/page");
-        let client_info = ClientInfo {
-            tls_protocol: Some("TLSv1.3".to_string()),
-            ..ClientInfo::default()
-        };
+    #[tokio::test]
+    async fn declared_length_over_max_returns_413_without_polling() {
+        let polled = std::rc::Rc::new(std::cell::Cell::new(false));
+        let poll_flag = std::rc::Rc::clone(&polled);
+        let body = EdgeBody::from_stream(futures::stream::poll_fn(move |_| {
+            poll_flag.set(true);
+            std::task::Poll::Ready(None::<Result<bytes::Bytes, EdgeError>>)
+        }));
+        let headers = content_length_headers(&["17"]);
 
-        let info = RequestInfo::from_request(&req, &client_info)
-            .expect("should accept TLS protocol metadata");
+        let result = read_body(&headers, body).await;
 
-        assert_eq!(
-            info.scheme, "https",
-            "should detect https from ClientInfo tls_protocol"
-        );
-    }
-
-    #[test]
-    fn request_info_https_from_client_info_tls_cipher() {
-        let req = build_request(Method::GET, "https://test.example.com/page");
-        let client_info = ClientInfo {
-            tls_cipher: Some("TLS_AES_128_GCM_SHA256".to_string()),
-            ..ClientInfo::default()
-        };
-
-        let info = RequestInfo::from_request(&req, &client_info)
-            .expect("should accept TLS cipher metadata");
-
-        assert_eq!(
-            info.scheme, "https",
-            "should detect https from ClientInfo tls_cipher"
-        );
-    }
-
-    #[test]
-    fn navigation_true_for_sec_fetch_dest_document() {
-        let mut req = build_request(Method::GET, "https://example.com");
-        set_header(&mut req, "sec-fetch-dest", "document");
-        assert!(
-            is_navigation_request(&req),
-            "should detect Sec-Fetch-Dest: document as navigation"
-        );
-    }
-
-    #[test]
-    fn navigation_false_for_sec_fetch_dest_font() {
-        let mut req = build_request(Method::GET, "https://example.com/font.woff2");
-        set_header(&mut req, "sec-fetch-dest", "font");
-        set_header(&mut req, header::ACCEPT.as_str(), "*/*");
-        assert!(
-            !is_navigation_request(&req),
-            "should reject font even when Accept is */*"
-        );
-    }
-
-    #[test]
-    fn navigation_false_for_sec_fetch_dest_script() {
-        let mut req = build_request(Method::GET, "https://example.com/app.js");
-        set_header(&mut req, "sec-fetch-dest", "script");
-        set_header(&mut req, header::ACCEPT.as_str(), "*/*");
-        assert!(
-            !is_navigation_request(&req),
-            "should reject script even when Accept is */*"
-        );
-    }
-
-    #[test]
-    fn navigation_false_for_sec_fetch_dest_style() {
-        let mut req = build_request(Method::GET, "https://example.com/style.css");
-        set_header(&mut req, "sec-fetch-dest", "style");
-        set_header(&mut req, header::ACCEPT.as_str(), "text/css,*/*;q=0.1");
-        assert!(
-            !is_navigation_request(&req),
-            "should reject style subresource"
-        );
-    }
-
-    #[test]
-    fn navigation_false_for_sec_fetch_dest_image() {
-        let mut req = build_request(Method::GET, "https://example.com/logo.png");
-        set_header(&mut req, "sec-fetch-dest", "image");
-        set_header(
-            &mut req,
-            header::ACCEPT.as_str(),
-            "image/webp,image/png,*/*;q=0.8",
+        assert_read_error(
+            result,
+            |error| matches!(error, TrustedServerError::RequestTooLarge { .. }),
+            StatusCode::PAYLOAD_TOO_LARGE,
         );
         assert!(
-            !is_navigation_request(&req),
-            "should reject image subresource"
+            !polled.get(),
+            "should reject a declared overflow without polling the body"
         );
     }
 
-    #[test]
-    fn navigation_false_for_sec_fetch_dest_empty() {
-        let mut req = build_request(Method::GET, "https://example.com/api/data");
-        set_header(&mut req, "sec-fetch-dest", "empty");
-        set_header(&mut req, header::ACCEPT.as_str(), "*/*");
-        assert!(
-            !is_navigation_request(&req),
-            "should reject fetch/XHR requests (dest=empty)"
+    #[tokio::test]
+    async fn stream_crossing_max_returns_413() {
+        let body = streamed_body(&[b"0123456789", b"0123456789"]);
+
+        let result = read_body(&HeaderMap::new(), body).await;
+
+        assert_read_error(
+            result,
+            |error| matches!(error, TrustedServerError::RequestTooLarge { .. }),
+            StatusCode::PAYLOAD_TOO_LARGE,
         );
     }
 
-    #[test]
-    fn navigation_sec_fetch_dest_case_insensitive() {
-        let mut req = build_request(Method::GET, "https://example.com");
-        set_header(&mut req, "sec-fetch-dest", "Document");
-        assert!(
-            is_navigation_request(&req),
-            "should match Sec-Fetch-Dest case-insensitively"
+    #[tokio::test]
+    async fn read_after_deadline_returns_408() {
+        let body = failing_body(EdgeError::request_timeout("expired"));
+
+        let result = read_body(&HeaderMap::new(), body).await;
+
+        assert_read_error(
+            result,
+            |error| matches!(error, TrustedServerError::RequestTimeout { .. }),
+            StatusCode::REQUEST_TIMEOUT,
         );
     }
 
-    #[test]
-    fn navigation_fallback_accept_text_html() {
-        let mut req = build_request(Method::GET, "https://example.com");
-        set_header(
-            &mut req,
-            header::ACCEPT.as_str(),
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        );
-        assert!(
-            is_navigation_request(&req),
-            "should fall back to Accept: text/html when Sec-Fetch-Dest is absent"
-        );
+    #[tokio::test]
+    async fn stream_read_errors_keep_their_client_or_host_classification() {
+        for (label, error, status) in [
+            (
+                "client framing error",
+                EdgeError::bad_request("malformed chunk framing"),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "host read error",
+                EdgeError::bad_gateway("host read failed"),
+                StatusCode::BAD_GATEWAY,
+            ),
+        ] {
+            let error = read_body(&HeaderMap::new(), failing_body(error))
+                .await
+                .expect_err("should reject an errored stream");
+            let error = error.current_context();
+            assert!(
+                matches!(
+                    (error, status),
+                    (
+                        TrustedServerError::BadRequest { .. },
+                        StatusCode::BAD_REQUEST
+                    ) | (TrustedServerError::Proxy { .. }, StatusCode::BAD_GATEWAY)
+                ),
+                "{label}: should map the stream error to the right variant: {error:?}"
+            );
+            assert_eq!(
+                error.status_code(),
+                status,
+                "{label}: should return the expected status"
+            );
+        }
     }
 
-    #[test]
-    fn navigation_fallback_wildcard_only_is_false() {
-        let mut req = build_request(Method::GET, "https://example.com");
-        set_header(&mut req, header::ACCEPT.as_str(), "*/*");
-        assert!(
-            !is_navigation_request(&req),
-            "should not treat bare */* as navigation in fallback path"
-        );
+    #[tokio::test]
+    async fn body_read_failure_logs_once_at_its_status_level() {
+        for case in body_read_failure_cases(READ_TEST_MAX) {
+            let (request, expectation) =
+                case.into_request(http::Request::builder().uri("https://example.com/"));
+            let (parts, body) = request.into_parts();
+            let capture = LogCapture::start();
+
+            let report = read_body(&parts.headers, body)
+                .await
+                .expect_err("should reject the body");
+            let response = http_error(&report);
+
+            let records = capture.take_all();
+            drop(capture);
+            let name = expectation.name();
+            let expected = expectation.expected();
+            assert_eq!(
+                response.status(),
+                expected,
+                "should answer the {name} case with {expected}"
+            );
+            let levels: Vec<log::Level> = records.iter().map(|record| record.level).collect();
+            let level = if expected.is_client_error() {
+                log::Level::Warn
+            } else {
+                log::Level::Error
+            };
+            assert_eq!(
+                levels,
+                [level],
+                "should log the {name} case once, at {level}"
+            );
+        }
     }
 
-    #[test]
-    fn navigation_false_when_no_headers() {
-        let req = build_request(Method::GET, "https://example.com/resource");
-        assert!(
-            !is_navigation_request(&req),
-            "should return false when no Accept or Sec-Fetch-Dest headers are present"
-        );
+    #[tokio::test]
+    async fn invalid_content_length_falls_through_to_bounded_read() {
+        // Duplicate over-cap values must not trigger the precheck. A leading
+        // plus parses as a Rust integer but is not valid Content-Length.
+        for (label, declared) in [
+            ("duplicate", &["999", "999"][..]),
+            ("not a number", &["not-a-number"][..]),
+            ("leading plus", &["+999"][..]),
+            ("exponent", &["1e9"][..]),
+            ("empty", &[""][..]),
+        ] {
+            let bytes = read_body(
+                &content_length_headers(declared),
+                streamed_body(&[b"hello"]),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{label}: should read the body: {error:?}"));
+            assert_eq!(
+                bytes.as_ref(),
+                b"hello",
+                "{label}: should return the bounded body's bytes"
+            );
+        }
     }
 
-    #[test]
-    fn navigation_fallback_accept_case_insensitive() {
-        let mut req = build_request(Method::GET, "https://example.com");
-        set_header(&mut req, header::ACCEPT.as_str(), "TEXT/HTML");
-        assert!(
-            is_navigation_request(&req),
-            "should match text/html case-insensitively in fallback"
-        );
+    #[tokio::test]
+    async fn body_under_max_returns_exact_bytes() {
+        let at_cap: &'static [u8] = b"0123456789abcdef";
+        let declared = at_cap.len().to_string();
+        let cases = [
+            ("buffered", HeaderMap::new(), EdgeBody::from(at_cap)),
+            (
+                "streamed",
+                content_length_headers(&[declared.as_str()]),
+                streamed_body(&[&at_cap[..7], &at_cap[7..]]),
+            ),
+            ("empty", HeaderMap::new(), EdgeBody::empty()),
+        ];
+
+        for (label, headers, body) in cases {
+            let expected: &[u8] = if label == "empty" { b"" } else { at_cap };
+
+            let bytes = read_body(&headers, body)
+                .await
+                .unwrap_or_else(|error| panic!("should read the {label} body: {error:?}"));
+
+            assert_eq!(
+                bytes.as_ref(),
+                expected,
+                "should return the exact {label} body bytes"
+            );
+        }
     }
 }
