@@ -136,12 +136,15 @@ impl KvEntry {
     /// Iterates live entries for registered, `bidstream_enabled` sources in
     /// source order, borrowing from the row.
     ///
-    /// A source whose owning provider has a TCF vendor ID is skipped while
-    /// `consent` withholds that vendor's consent, and a source a provider
-    /// excludes where GDPR applies is skipped for a GDPR visitor. Active owner
+    /// A source is skipped while `consent` withholds consent from a TCF vendor
+    /// that gates it: its partner's own `tcf_vendor_id` or that of a provider
+    /// claiming it ([`gating_tcf_vendor_ids`]). A source a provider excludes
+    /// where GDPR applies is skipped for a GDPR visitor. Active owner
     /// opt-outs also withhold the source. Legacy single-UID records expire as
     /// soon as an enabled provider owns their source.
     /// A stored `SharedID` is viewed under `pubcid.org` with agent type 1.
+    ///
+    /// [`gating_tcf_vendor_ids`]: super::registry::PartnerConfig::gating_tcf_vendor_ids
     pub fn live_eids<'row>(
         &'row self,
         registry: &'row PartnerRegistry,
@@ -248,6 +251,7 @@ mod tests {
             pull_sync_ttl_sec: EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: None,
+            tcf_vendor_id: None,
         }
     }
 
@@ -427,6 +431,34 @@ mod tests {
                 "{case}: should emit only eligible EIDs"
             );
         }
+    }
+
+    #[test]
+    fn live_eids_withhold_a_source_whose_partner_vendor_lacks_consent() {
+        // Arrange: no provider claims the source; the partner's own vendor
+        // gates it.
+        let mut partner = make_test_partner("ids.example.com");
+        partner.tcf_vendor_id = NonZeroU16::new(9999);
+        let registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
+        let entry = KvEntry::minimal("ids.example.com", "partner-uid", 1);
+        let denied = consent_granting_vendors(vec![1]);
+        let granted = consent_granting_vendors(vec![9999]);
+
+        // Act + Assert
+        assert_eq!(
+            entry
+                .live_eids(&registry, &denied, UnixSeconds::new(0))
+                .count(),
+            0,
+            "should withhold the partner's UIDs without its vendor consent"
+        );
+        assert_eq!(
+            entry
+                .live_eids(&registry, &granted, UnixSeconds::new(0))
+                .count(),
+            1,
+            "should serve the partner's UIDs with its vendor consent"
+        );
     }
 
     #[test]

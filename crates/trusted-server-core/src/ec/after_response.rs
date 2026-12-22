@@ -166,6 +166,7 @@ fn plan_follow_up(
         lookups,
         registry,
         now: UnixSeconds::new(current_timestamp()),
+        consent_refresh: None,
     });
     let Some(change) = change else {
         // A withdrawn row also plans no change.
@@ -205,6 +206,7 @@ mod tests {
     use error_stack::Report;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
     /// A graph over `store`, seeded with a live row, sharing the store so a
     /// test can inspect it afterwards.
@@ -630,6 +632,12 @@ mod tests {
                 AfterResponseOutcome::NoRow,
                 None,
             ),
+            (
+                "revived since dispatch",
+                revived_entry(),
+                AfterResponseOutcome::Unchanged,
+                None,
+            ),
         ] {
             let graph = KvIdentityGraph::new(InMemoryEcKv::new("single-write-store"));
             graph.create(EC_ID, &entry).await.expect("should seed row");
@@ -651,7 +659,7 @@ mod tests {
             assert_eq!(
                 stored_uid(&graph, "ids.example.com").await.as_deref(),
                 uid,
-                "{case}: should store the UID only for the live row"
+                "{case}: should store the UID only for the live row the dispatch read"
             );
         }
     }
@@ -763,6 +771,172 @@ mod tests {
         assert!(
             stored_uid(&graph, "ids.example.com").await.is_none(),
             "should not store the stale UID"
+        );
+    }
+
+    /// The revival marker of [`revived_entry`].
+    const REVIVAL: u64 = 7;
+
+    /// The row as withdrawn and granted again since a dispatch that read
+    /// [`live_entry`]: live, with a revival marker that dispatch did not see.
+    fn revived_entry() -> KvEntry {
+        let mut entry = live_entry();
+        entry.consent.revival = Some(REVIVAL);
+        entry
+    }
+
+    /// Withdraws the row with a tombstone stamped `at`, as a node whose clock
+    /// reads `at` writes it, then grants consent again through the revive
+    /// path.
+    async fn withdraw_and_revive(graph: &KvIdentityGraph, store: &ConflictInjectingEcKv, at: u64) {
+        let (body, metadata) =
+            KvIdentityGraph::serialize_entry_for_test(&KvEntry::tombstone(at), store.store_name())
+                .expect("should serialize the tombstone");
+        store
+            .insert(
+                EC_ID,
+                EcKvWrite {
+                    body: &body,
+                    metadata: &metadata,
+                    ttl: Duration::from_secs(60),
+                    mode: EcKvWriteMode::Overwrite,
+                },
+            )
+            .await
+            .expect("should write the tombstone");
+        graph
+            .create_or_revive(EC_ID, &live_entry())
+            .await
+            .expect("should revive the row");
+    }
+
+    /// The revival marker of the stored row, as a dispatch reads it.
+    async fn stored_revival(graph: &KvIdentityGraph) -> Option<u64> {
+        graph
+            .load_snapshot(EC_ID)
+            .await
+            .entry_for(EC_ID)
+            .expect("should hold a row")
+            .consent
+            .revival
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discards_results_dispatched_before_a_withdrawal_and_revive() {
+        let created = live_entry().created;
+        for (case, earlier_revivals, tombstone_at) in [
+            // A node whose clock runs a second behind stamps the tombstone
+            // before the withdrawn row's creation.
+            ("one revival after an early tombstone", 0, created - 1),
+            ("a second revival in the same second", 1, created),
+        ] {
+            // Arrange: the lookups read the row, which was then withdrawn and
+            // revived before the follow-up read.
+            let store = racing(0, |_| {});
+            let graph = seeded_graph(&store).await;
+            for _ in 0..earlier_revivals {
+                withdraw_and_revive(&graph, &store, tombstone_at).await;
+            }
+            let lookups = found(EC_ID, "p-1").dispatched_for_revival(stored_revival(&graph).await);
+            withdraw_and_revive(&graph, &store, tombstone_at).await;
+
+            // Act
+            let (outcome, conflicts) = write_lookups(
+                &graph,
+                AfterResponseWrite::for_test(),
+                &registry(),
+                EC_ID,
+                &lookups,
+            )
+            .await;
+
+            // Assert
+            assert_eq!(
+                outcome,
+                AfterResponseOutcome::Unchanged,
+                "{case}: should write nothing to the revived row"
+            );
+            assert_eq!(conflicts, 0, "{case}: should not conflict");
+            assert!(
+                stored_uid(&graph, "ids.example.com").await.is_none(),
+                "{case}: should not restore a UID from the earlier consent"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn writes_results_dispatched_against_a_revived_row_after_an_ordinary_write() {
+        // Arrange: the lookups read a revived row, and a browser write lands
+        // between the follow-up's first read and its CAS.
+        let store = racing(1, browser_write);
+        store.seed(EC_ID, &revived_entry()).await;
+        let graph = KvIdentityGraph::shared_with_record_update(
+            Arc::clone(&store) as Arc<dyn EcKvStore + Send + Sync>
+        );
+        let lookups = found(EC_ID, "p-1").dispatched_for_revival(stored_revival(&graph).await);
+
+        // Act
+        let (outcome, conflicts) = write_lookups(
+            &graph,
+            AfterResponseWrite::for_test(),
+            &registry(),
+            EC_ID,
+            &lookups,
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            outcome,
+            AfterResponseOutcome::Written,
+            "should write the results on the retry"
+        );
+        assert_eq!(conflicts, 1, "should count the first attempt's conflict");
+        assert_eq!(
+            stored_uid(&graph, "ids.example.com").await.as_deref(),
+            Some("p-1"),
+            "should store the provider UID"
+        );
+        assert_eq!(
+            stored_uid(&graph, "browser.example.com").await.as_deref(),
+            Some("b-2"),
+            "should keep the concurrent browser write"
+        );
+        assert_eq!(
+            stored_revival(&graph).await,
+            Some(REVIVAL),
+            "should keep the row's revival marker through both writes"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_retry_discards_results_dispatched_before_a_withdrawal_and_revive() {
+        // Arrange: the row is withdrawn and revived between the first read
+        // and its CAS.
+        let store = racing(1, |entry| *entry = revived_entry());
+        let graph = seeded_graph(&store).await;
+        let lookups = found(EC_ID, "p-1").dispatched_for_revival(stored_revival(&graph).await);
+
+        // Act
+        let (outcome, conflicts) = write_lookups(
+            &graph,
+            AfterResponseWrite::for_test(),
+            &registry(),
+            EC_ID,
+            &lookups,
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            outcome,
+            AfterResponseOutcome::Unchanged,
+            "should write nothing on the retry to the revived row"
+        );
+        assert_eq!(conflicts, 1, "should count the first attempt's conflict");
+        assert!(
+            stored_uid(&graph, "ids.example.com").await.is_none(),
+            "should not restore a UID from the earlier consent"
         );
     }
 

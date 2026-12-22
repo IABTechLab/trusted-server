@@ -376,9 +376,60 @@ register routes or rewrite HTML until you set
 runtime-injected scripts; JS Asset Proxy only rewrites matching script `src` URLs
 present in HTML processed by Trusted Server.
 
+When the page runs Prebid.js, the audit reads `userSync.userIds` from each
+initialized Prebid global after the page settles and maps the configured entry
+names to module stems through the checked-in `user_id_modules.json` registry.
+For example, `sharedId` and its `pubCommonId` alias both become
+`sharedIdSystem`. The draft writes the sorted, deduplicated stems to
+`user_id` under `[integrations.prebid.bundle.modules]` for `ts prebid client`,
+and the summary prints a `Prebid User ID modules` line. Only entry names are
+read; ID values, `params`, and `storage` settings stay in the page. A vendor
+script or an EID source alone does not select a module.
+
+| Page state                                                   | Draft `user_id`                                |
+| ------------------------------------------------------------ | ---------------------------------------------- |
+| At least one configured name is in the registry              | Mapped stems; other names listed in a comment  |
+| `userSync.userIds` is an empty list                          | Not written; reported as an empty list         |
+| Only unregistered names are configured                       | Not written; the names are listed in a comment |
+| Prebid not initialized, unreadable, or `userIds` not yet set | Not written; a comment and the summary say why |
+
+With several Prebid globals, a problem with one of them, such as an unreadable
+global or an empty list beside another global's names, does not stop the
+selection. The draft and the summary line note it instead.
+
+When `user_id` is not written, `ts prebid client` uses its curated default
+preset. The audit does not enable Prebid, add `managed_user_ids`, or fill the
+required `bidder` list; add the publisher's bidder adapters before running
+`ts prebid client`. The audit reads only the main frame, and configuration set
+only after a later user action is not observed. The audit never writes
+`user_id = []`: Prebid.js ignores an empty list and keeps modules from earlier
+`setConfig` calls running. A non-empty list also keeps earlier modules unless
+it sets `retainConfig: false`, and the audit sees only the latest call, so check
+the written list against the publisher's setup.
+
 While `[integrations.prebid]` is enabled, an entry whose URL matches Prebid
 `script_patterns` cannot be `"enabled"`; keep it `"disabled"` so Prebid
 intercepts the script, or set it to `"blocked"`.
+
+The audit also extracts the public lockr app ID from rendered page metadata:
+
+```html
+<meta name="lockr-signin-app_id" content="example-app-id" />
+```
+
+It trims the `content` value and records the first nonempty ID as `lockr_app_id`
+in `js-assets.toml`, alongside the metadata source evidence. If the page contains
+distinct nonempty IDs, the artifact includes a warning but retains the first ID.
+The draft config fills the template's `[integrations.lockr].app_id` but explicitly
+sets `enabled = false`. Missing or empty IDs are not populated; detected lockr
+remains on the manual-review path.
+
+Finding an ID does not verify SDK/API behavior on another serving domain. If
+Trusted Server serves a hostname that is not registered with lockr, set
+`origin_override` to the publisher's authorized, registered origin. Enable lockr
+on a staging service and complete the
+[Lockr verification checks](/guide/integrations/lockr#verification) before enabling
+it in production. The checks require the integration's routes to be enabled.
 
 If a config already exists, avoid overwriting it:
 
