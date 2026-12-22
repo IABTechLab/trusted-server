@@ -618,7 +618,7 @@ fn decoded_attribute<H: lol_html::HandlerTypes>(
 
 /// Named references a browser decodes in an attribute without a trailing `;`.
 ///
-/// Source: the semicolon-less names in <https://html.spec.whatwg.org/entities.json>.
+/// Source: the semicolon-less names in the WHATWG `entities.json` list.
 const LEGACY_NAMED_REFERENCES: [&str; 106] = [
     "AElig", "AMP", "Aacute", "Acirc", "Agrave", "Aring", "Atilde", "Auml", "COPY", "Ccedil",
     "ETH", "Eacute", "Ecirc", "Egrave", "Euml", "GT", "Iacute", "Icirc", "Igrave", "Iuml", "LT",
