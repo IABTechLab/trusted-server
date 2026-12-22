@@ -244,6 +244,12 @@ EDGEZERO_MTLS_HOSTS_AUCTION_PROVIDERS_BLUE = "https://pbs.example.com"
 EDGEZERO_MTLS_HOSTS_AUCTION_PROVIDERS_GREEN = "https://pbs.example.com"
 ```
 
+Declare each `EDGEZERO_MTLS_CERT_*` name only as an `[[mtls_certificates]]`
+binding. The Worker presents a certificate only through a Wrangler mTLS
+binding and cannot check a binding's type at runtime, so a binding of another
+type under that name is not rejected. Confirm at the bidder that it observes the
+slot's certificate before enabling `mtls = true`.
+
 The example above applies to the default environment. Merge the host variables
 into its existing `[vars]` table. For `wrangler deploy --env <name>`, put the
 certificates in `[[env.<name>.mtls_certificates]]` and the host variables in
