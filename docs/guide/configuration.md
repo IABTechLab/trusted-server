@@ -765,6 +765,11 @@ Omitted configuration stays omitted from serialized blobs. Deploy a compatible
 server before enabling this section, and remove it before rolling back to an
 older server.
 
+Behind a fronting Fastly service, the request origin is the Compute domain
+unless this section is configured. See
+[CDN-fronted public origin](./fastly.md#cdn-fronted-public-origin) for the
+front-door setup and how to verify it.
+
 ### `[trusted_client_ip]`
 
 | Field           | Type   | Required | Description                                                      |
@@ -1625,6 +1630,15 @@ consent decision comes from its live signals.
 | `us_privacy_defaults.gpc_implies_optout`       | Boolean       | `true`                      | Treat `Sec-GPC: 1` as sale opt-out                                    |
 | `conflict_resolution.mode`                     | String        | `"restrictive"`             | `restrictive`, `newest`, or `permissive`                              |
 | `conflict_resolution.freshness_threshold_days` | Integer       | `30`                        | Age difference required by `newest`                                   |
+
+`conflict_resolution` applies when a request carries both a standalone TC
+string and a GPP EU TCF section that disagree on storage (Purpose 1) or on EID
+transmission (Purposes 1 and 4). `restrictive` picks the string that grants
+less, `permissive` the one that grants more, and `newest` the string newer by
+more than `freshness_threshold_days`, falling back to `restrictive` otherwise.
+With `check_expiration = true`, each string older than `max_consent_age_days`
+is dropped before conflict resolution, so an expired string never replaces a
+fresh one.
 
 In `proxy` mode Trusted Server does not decode the TC string, so it cannot
 confirm TCF Purpose 1 + 4. When a TC cookie is present, it fails closed:
@@ -2885,6 +2899,7 @@ overrides, and notification suppression belong under `[auction]`.
 | `account_id`                         | String        | `None`                                                                 | Optional account value injected into browser Prebid configuration              |
 | `timeout_ms`                         | Integer       | `1000`                                                                 | Browser Prebid.js timeout; independent of every server provider timeout        |
 | `debug`                              | Boolean       | `false`                                                                | Browser Prebid.js debug flag; independent of server profile debug              |
+| `relay_soft_vendor_exception`        | Boolean       | `false`                                                                | Testing-only relay basic-ads soft vendor exception; omit in production         |
 | `client_side_bidders`                | Array[String] | `[]`                                                                   | Bidders kept on native browser adapters                                        |
 | `excluded_gam_ad_unit_path_suffixes` | Array[String] | `[]`                                                                   | GAM suffixes excluded from Trusted Server refresh auctions                     |
 | `script_patterns`                    | Array[String] | `["/prebid.js", "/prebid.min.js", "/prebidjs.js", "/prebidjs.min.js"]` | Publisher Prebid script paths intercepted by Trusted Server                    |
@@ -2985,7 +3000,7 @@ module uses the same vendor-neutral surface. The managed `name` must match a
 | `storage.refresh_in_seconds` | Integer | Prebid's own default           | Seconds before the module may refresh the stored value; must be at least 1           |
 
 The module must be present in the built bundle. Name it under
-`[integrations.prebid.bundle].user_id_modules`, or omit that list to take the
+`[integrations.prebid.bundle.modules].user_id`, or omit that list to take the
 generator's default preset. `ts prebid client` resolves each managed `name`
 through the checked-in `user_id_modules.json` registry, rejects unknown names,
 ambiguous names, and two names that resolve to the same module, and confirms the
