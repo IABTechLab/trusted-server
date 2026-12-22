@@ -55,7 +55,7 @@ authority, scheme, and client-address headers in the innermost middleware.
 | normal  | `/_ts/clear-tester`                    | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | —                     | —                     | —                     |
 | normal  | `/_ts/consent`                         | `POST`                                                     | literal        | `always`                                     | real                  | real                  | unsupported (`503`)   | unsupported (`503`)   |
 | normal  | `/_ts/consent`                         | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`         | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
-| normal  | `/_ts/debug/ja4`                       | `GET`                                                      | conditional    | `settings.debug.ja4_endpoint_enabled`        | real                  | —                     | —                     | —                     |
+| normal  | `/_ts/debug/ja4`                       | `GET`                                                      | literal        | `settings.debug.ja4_endpoint_enabled`        | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/page-bids`                       | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/page-bids`                       | `OPTIONS`                                                  | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/_ts/set-tester`                      | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | —                     | —                     | —                     |
@@ -1288,13 +1288,32 @@ expect `503`. Keep a separate publisher request in deployment verification.
 
 ### GET /\_ts/debug/ja4
 
-**Contract:** Fastly-only; gated by `[debug].ja4_endpoint_enabled`. Auth: none
-unless wrapped by a handler. The request has no body. Enabled requests return
-`200 text/plain` with JA4, HTTP/2 fingerprint, cipher, TLS version, user-agent,
-and client-hint values. Disabled requests return `404`. The response is
-`no-store, private` and varies on the user-agent/client-hint fields. It defines
-no CORS policy or rate limiter. Example: `curl -i
-https://edge.example.com/_ts/debug/ja4`.
+**Contract:** All four adapters reserve this GET. Matching Basic auth rules
+run before the flag check, including on Fastly, which previously bypassed
+authentication and app startup. With `[debug].ja4_endpoint_enabled = false`
+(the default), the route returns a local `404` with `This endpoint is turned off`
+after authentication. Enable it only for debugging: it reveals the caller's
+full JA4 when available.
+
+The request needs no body. A successful response is `200 text/plain` with
+`Cache-Control: no-store, private` and
+`Vary: User-Agent, Sec-CH-UA-Mobile, Sec-CH-UA-Platform`. It has no dedicated
+CORS policy or rate limiter. Example: `curl -i https://edge.example.com/_ts/debug/ja4`.
+
+| Adapter    | `ja4`                | `h2_fp` | `cipher` and `tls_version` |
+| ---------- | -------------------- | ------- | -------------------------- |
+| Fastly     | Client TLS           | Runtime | Client TLS                 |
+| Axum       | Trusted proxy header | —       | —                          |
+| Cloudflare | —                    | —       | —                          |
+| Spin       | —                    | —       | —                          |
+
+The route prints `unavailable` for fields marked — and for missing or rejected
+captures. Axum requires both `EDGEZERO__ADAPTER__JA4_HEADER` and
+`EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS`. Trusted Server does not opt
+into EdgeZero's protected CloudFront JA4 source or Cloudflare direct ingress,
+so Bot Management alone does not populate this route. The handler never
+substitutes unverified TLS headers. All adapters also report `user-agent`
+(default `none`) and the `ch-mobile` and `ch-platform` hints (default `not sent`).
 
 ### GET or HEAD `<proxy.asset_routes[].prefix>{path}`
 

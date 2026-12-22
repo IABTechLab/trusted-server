@@ -26,7 +26,7 @@ const HEADER_REQUEST_ID: &str = "x-ts-sandbox-request-id";
 const INSTANCE_UNAVAILABLE: &str = "unavailable";
 
 /// Paths that never carry counters because they short-circuit before dispatch.
-const NON_WORKLOAD_PATHS: &[&str] = &["/health", "/ready", "/_ts/debug/sandbox", "/_ts/debug/ja4"];
+const NON_WORKLOAD_PATHS: &[&str] = &["/health", "/ready", "/_ts/debug/sandbox"];
 
 /// Arguments for `ts dev sandbox-probe`.
 #[derive(Debug, clap::Args)]
@@ -37,7 +37,7 @@ pub struct SandboxProbeArgs {
 
     /// Workload path to exercise.
     ///
-    /// Required, and it must reach the router. `/health`, `/ready`, and the debug probes
+    /// Required, and it must reach the router. `/health`, `/ready`, and `/_ts/debug/sandbox`
     /// short-circuit ahead of the point where counters are attached, so
     /// probing one of those reports nothing.
     #[arg(long)]
@@ -487,6 +487,14 @@ mod tests {
     }
 
     #[test]
+    fn ja4_debug_is_a_workload_path() {
+        assert!(
+            !NON_WORKLOAD_PATHS.contains(&"/_ts/debug/ja4"),
+            "should accept the routed JA4 diagnostic as a workload"
+        );
+    }
+
+    #[test]
     fn non_workload_paths_are_rejected_before_connecting() {
         for path in [
             "/health",
@@ -495,8 +503,6 @@ mod tests {
             "/ready?check=1",
             "/_ts/debug/sandbox",
             "/_ts/debug/sandbox?check=1",
-            "/_ts/debug/ja4",
-            "/_ts/debug/ja4?check=1",
         ] {
             let args = SandboxProbeArgs {
                 authority: "127.0.0.1:7676".to_owned(),

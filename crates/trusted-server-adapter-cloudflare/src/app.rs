@@ -622,6 +622,7 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         // The core identity app registers `GET` on the admin EC and EIDs
         // lookups; without a record store, admin EC lookup answers 501.
         router = state.identity.mount(router);
+        router = trusted_server_core::ja4_debug::mount(router, &state.settings.debug);
         let ec_state = Arc::clone(&state);
         router = state.identity.mount_ec_route(router, move |context| {
             ec_state.services_for_request(context)

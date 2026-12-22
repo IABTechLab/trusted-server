@@ -14,7 +14,6 @@ use edgezero_core::http::Request as HttpRequest;
 use edgezero_core::http::{Extensions, Response as HttpResponse};
 use edgezero_core::logging::ManagedLoggerError;
 use edgezero_core::time::MonotonicClock;
-use fastly::http::Method as FastlyMethod;
 use fastly::{Request as FastlyRequest, Response as FastlyResponse};
 
 use trusted_server_core::cache_policy::{EdgeCacheHeader, cache_control_headers_have_directive};
@@ -248,7 +247,9 @@ fn handle_request(req: FastlyRequest, sandbox: &mut Sandbox, startup: &mut Start
     // not build the application: polling it would otherwise increment the very
     // build counter it reports.
     #[cfg(feature = "reusable-sandbox")]
-    if req.get_method() == FastlyMethod::GET && req.get_path() == sandbox::SANDBOX_METRICS_PATH {
+    if req.get_method() == fastly::http::Method::GET
+        && req.get_path() == sandbox::SANDBOX_METRICS_PATH
+    {
         match load_settings_from_config_store(&RuntimeStoreConfig::logical()) {
             Ok(settings) if metrics_enabled(&settings) => {
                 sandbox_metrics_response(sandbox, ordinal).send_to_client();
@@ -266,29 +267,7 @@ fn handle_request(req: FastlyRequest, sandbox: &mut Sandbox, startup: &mut Start
         return;
     }
 
-    // Short-circuit the JA4 debug probe before app construction. Must run here
-    // because TLS/JA4 accessors are only available on FastlyRequest before
-    // conversion to edgezero types.
-    if !trace_path && req.get_method() == FastlyMethod::GET && req.get_path() == "/_ts/debug/ja4" {
-        match load_settings_from_config_store(&RuntimeStoreConfig::logical()) {
-            Ok(settings) if settings.debug.ja4_endpoint_enabled => {
-                build_ja4_debug_response(&req).send_to_client();
-            }
-            Ok(_) => {
-                FastlyResponse::from_status(fastly::http::StatusCode::NOT_FOUND).send_to_client();
-            }
-            Err(e) => {
-                log::warn!("EdgeZero JA4 endpoint: failed to load settings: {e:?}");
-                FastlyResponse::from_status(fastly::http::StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_body_text_plain("Internal Server Error")
-                    .send_to_client();
-            }
-        }
-        return;
-    }
-
-    // Assemble lazily, once per sandbox. Reached only past the health, JA4, and
-    // counters short-circuits, so none of those pays for construction.
+    // Assemble lazily, once per sandbox, after the health and counters probes.
     // `initialize` retains only success and returns the error unchanged, so a
     // transient config-store failure answers this request and the next
     // callback retries assembly. Readiness and a failed assembly on a
@@ -762,54 +741,6 @@ fn apply_terminal_response_effects(response: &mut HttpResponse) {
     crate::middleware::enforce_uncacheable_cache_privacy(response);
 }
 
-const FALLBACK_UNAVAILABLE: &str = "unavailable";
-const FALLBACK_NOT_SENT: &str = "not sent";
-const FALLBACK_NONE: &str = "none";
-
-// TODO: remove after JA4 evaluation completes - see #645
-fn build_ja4_debug_response(req: &FastlyRequest) -> FastlyResponse {
-    let ja4 = req.get_tls_ja4().unwrap_or(FALLBACK_UNAVAILABLE);
-    let h2 = req
-        .get_client_h2_fingerprint()
-        .unwrap_or(FALLBACK_UNAVAILABLE);
-    let cipher = req
-        .get_tls_cipher_openssl_name()
-        .ok()
-        .flatten()
-        .unwrap_or(FALLBACK_UNAVAILABLE);
-    let tls_version = req
-        .get_tls_protocol()
-        .ok()
-        .flatten()
-        .unwrap_or(FALLBACK_UNAVAILABLE);
-    let ua = req.get_header_str("user-agent").unwrap_or(FALLBACK_NONE);
-    let ch_mobile = req
-        .get_header_str("sec-ch-ua-mobile")
-        .unwrap_or(FALLBACK_NOT_SENT);
-    let ch_platform = req
-        .get_header_str("sec-ch-ua-platform")
-        .unwrap_or(FALLBACK_NOT_SENT);
-
-    let body = format!(
-        "ja4:         {ja4}\n\
-         h2_fp:       {h2}\n\
-         cipher:      {cipher}\n\
-         tls_version: {tls_version}\n\
-         user-agent:  {ua}\n\
-         ch-mobile:   {ch_mobile}\n\
-         ch-platform: {ch_platform}\n"
-    );
-
-    FastlyResponse::from_status(fastly::http::StatusCode::OK)
-        .with_header(fastly::http::header::CACHE_CONTROL, "no-store, private")
-        .with_header(
-            fastly::http::header::VARY,
-            "User-Agent, Sec-CH-UA-Mobile, Sec-CH-UA-Platform",
-        )
-        .with_content_type(fastly::mime::TEXT_PLAIN_UTF_8)
-        .with_body(body)
-}
-
 /// Returns the identity graph held by the identity app, or an error if the
 /// `ec_store` config is not set.
 ///
@@ -849,7 +780,6 @@ mod tests {
     use edgezero_core::pre_dispatch::PreDispatchRequest;
     use edgezero_core::router::{PreDispatchHook, RouterService};
     use error_stack::Report;
-    use fastly::mime;
     use std::net::{IpAddr, Ipv4Addr};
 
     use trusted_server_core::error::{TrustedServerError, startup_error};
@@ -1319,7 +1249,10 @@ mod tests {
             ),
             (
                 "canonical 405",
-                FastlyRequest::new(FastlyMethod::TRACE, "https://publisher.example.com/"),
+                FastlyRequest::new(
+                    fastly::http::Method::TRACE,
+                    "https://publisher.example.com/",
+                ),
             ),
         ] {
             let capture = LogCapture::start();
@@ -2066,49 +1999,6 @@ mod tests {
             Some("false"),
             "401 responses should still carry geo-unavailable headers"
         );
-    }
-
-    #[test]
-    fn ja4_debug_response_uses_plain_text_and_fallback_values() {
-        let req = FastlyRequest::get("https://example.com/_ts/debug/ja4");
-
-        let mut response = build_ja4_debug_response(&req);
-
-        assert_eq!(
-            response.get_status(),
-            fastly::http::StatusCode::OK,
-            "should return 200 OK"
-        );
-        assert_eq!(
-            response.get_content_type(),
-            Some(mime::TEXT_PLAIN_UTF_8),
-            "should return plain text content"
-        );
-        assert_eq!(
-            response.get_header_str(fastly::http::header::CACHE_CONTROL),
-            Some("no-store, private"),
-            "should disable caching for the debug response"
-        );
-
-        let body = response.take_body_str();
-
-        for (label, fallback) in [
-            ("ja4", "unavailable"),
-            ("h2_fp", "unavailable"),
-            ("cipher", "unavailable"),
-            ("tls_version", "unavailable"),
-            ("user-agent", "none"),
-            ("ch-mobile", "not sent"),
-            ("ch-platform", "not sent"),
-        ] {
-            assert_eq!(
-                body.lines()
-                    .filter_map(|line| line.split_once(':'))
-                    .find_map(|(name, value)| (name.trim() == label).then(|| value.trim())),
-                Some(fallback),
-                "{label}: should report the fallback value"
-            );
-        }
     }
 
     #[test]

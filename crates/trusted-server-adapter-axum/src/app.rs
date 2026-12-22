@@ -959,6 +959,7 @@ pub(crate) fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
     // without a record store, admin EC lookup answers 501. Their other methods
     // reach the catch-all fallback, which denies admin diagnostics locally.
     router = state.identity.mount(router);
+    router = trusted_server_core::ja4_debug::mount(router, &state.settings.debug);
     for method in EC_ROUTE_METHODS {
         let ec_state = Arc::clone(state);
         router = router.route(EC_PATH, method, move |context: RequestContext| {

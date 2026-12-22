@@ -55,8 +55,9 @@ use trusted_server_core::ec::eid_types::{ProviderId, UnixSeconds};
 use trusted_server_core::ec::kv_types::{KvEntry, KvMetadata, KvPartnerId, opt_out_uid_hash};
 #[cfg(feature = "geo-cloudfront")]
 use trusted_server_core::ec::record_backend::{EcRecordLayout, RecordEcKvStore};
+use trusted_server_core::test_support::ja4::CHROMIUM_JA4;
 #[cfg(feature = "geo-cloudfront")]
-use trusted_server_core::test_support::ja4::{CHROME_USER_AGENT, CHROMIUM_JA4, PYTHON_JA4};
+use trusted_server_core::test_support::ja4::{CHROME_USER_AGENT, PYTHON_JA4};
 
 const ADMIN_PASSWORD: &str = "native-admin-password-32-bytes-example";
 const PROXY_SECRET: &str = "native-proxy-secret-32-bytes-example";
@@ -905,6 +906,87 @@ fn assert_rewrite(body: &str, public_origin: &str, origin: &str) {
         !body.contains(&format!("href=\"{origin}/asset\"")),
         "should not leak origin href"
     );
+}
+
+#[test]
+fn ja4_debug_route_uses_managed_proxy_capture() {
+    const JA4_HEADER: &str = "x-ja4-fixture";
+    let origin = origin::Origin::start("ja4-debug");
+    let mut prepared = Prepared::new(&origin.base_url);
+    prepared.ja4_proxy_header = Some(JA4_HEADER);
+    let mut handler = prepared.data["handlers"][0].clone();
+    handler["path"] = json!("^/_ts/debug");
+    prepared.data["handlers"]
+        .as_array_mut()
+        .expect("should have fixture handlers")
+        .push(handler);
+    prepared.data["response_headers"] = json!({
+        "Content-Type": "application/json",
+        "Vary": "Accept-Encoding",
+        "Cache-Control": "public, max-age=3600",
+        "X-Example": "present",
+    });
+    let client = client();
+
+    for enabled in [false, true] {
+        prepared.data["debug"]["ja4_endpoint_enabled"] = json!(enabled);
+        prepared.publish();
+        let mut app = prepared.spawn(false);
+        app.ready();
+        let url = format!("{}/_ts/debug/ja4", app.base_url());
+        let challenge = client.get(&url).send().expect("should reach auth");
+        assert_eq!(
+            challenge.status().as_u16(),
+            401,
+            "should authenticate before checking the debug flag"
+        );
+        for (value, expected) in [(CHROMIUM_JA4, CHROMIUM_JA4), ("invalid", "unavailable")] {
+            let response = client
+                .get(&url)
+                .basic_auth("admin", Some(ADMIN_PASSWORD))
+                .header(JA4_HEADER, value)
+                .send()
+                .expect("should reach the managed debug route");
+            assert_eq!(
+                response.status().as_u16(),
+                if enabled { 200 } else { 404 },
+                "should enforce the flag"
+            );
+            let headers = response.headers();
+            assert_eq!(
+                headers["x-example"], "present",
+                "should apply unrelated overrides"
+            );
+            if enabled {
+                assert_eq!(
+                    headers["content-type"], "text/plain; charset=utf-8",
+                    "should describe the diagnostic body"
+                );
+                assert_eq!(
+                    headers["vary"], "User-Agent, Sec-CH-UA-Mobile, Sec-CH-UA-Platform",
+                    "should vary on reflected headers"
+                );
+                assert_eq!(
+                    headers["cache-control"], "no-store, private",
+                    "should keep the diagnostic private"
+                );
+            }
+            let body = response.text().expect("should read the debug response");
+            if enabled {
+                assert!(
+                    body.starts_with(&format!("ja4:         {expected}\n")),
+                    "should show the trusted capture or its fallback: {body}"
+                );
+            } else {
+                assert_eq!(
+                    body,
+                    trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY,
+                    "should answer locally"
+                );
+            }
+        }
+        app.stop_and_assert_no_secret_logs();
+    }
 }
 
 #[test]

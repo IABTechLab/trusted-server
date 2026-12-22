@@ -3943,7 +3943,7 @@ auction, TLS, or creative data and are for controlled non-production use only.
 
 | Field                                                     | Type          | Default                                | Contract                                                         |
 | --------------------------------------------------------- | ------------- | -------------------------------------- | ---------------------------------------------------------------- |
-| `ja4_endpoint_enabled`                                    | Boolean       | `false`                                | Expose `GET /_ts/debug/ja4` on Fastly                            |
+| `ja4_endpoint_enabled`                                    | Boolean       | `false`                                | Expose `GET /_ts/debug/ja4` on all adapters                      |
 | `auction_html_comment`                                    | Boolean       | `false`                                | Insert an auction diagnostic comment before `</body>`            |
 | `inject_adm_for_testing`                                  | Boolean       | `false`                                | Enable the direct GAM-replace test path and raw `debug_bid` data |
 | `auction_html_comment_options.include_provider_responses` | Boolean       | `true`                                 | Include provider response summaries                              |
