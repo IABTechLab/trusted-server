@@ -59,7 +59,7 @@ cargo test-spin
 cargo run -p trusted-server-adapter-axum
 
 # Start local server — Fastly (requires Fastly CLI + Viceroy)
-fastly compute serve
+fastly compute serve -C crates/trusted-server-adapter-fastly
 ```
 
 ## Development

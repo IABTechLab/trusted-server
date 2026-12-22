@@ -13,6 +13,8 @@ The request entry point derives coarse `DeviceSignals`. Auction execution
 combines those signals with request and navigation facts in an
 `AuctionObservationContext`. The terminal auction outcome is converted into
 an `AuctionEventBatch` containing summary, provider-call, and bid rows.
+Provider-call rows cover the bidders the auction called or tried to call. A
+bidder that routing skipped because none of its slots were eligible gets none.
 Fastly serializes the batch as NDJSON and queues it for the request. After the
 response is delivered, the entry point sends one Tinybird Events API request
 per queued batch to the configured auction datasource. It sends nothing when
@@ -22,7 +24,13 @@ Emission is best effort. Failure to construct, queue, or send telemetry is
 logged and does not change the customer response, which the client already
 has. Each batch is limited to 512 rows and `tinybird.max_body_bytes` bytes.
 Each request has a 2 s total timeout and a 1 s connect timeout, and bypasses
-the cache.
+the cache. When a synchronous auction launch failure exceeds the batch limit,
+Fastly queues the summary first and splits the rows that fit across up to four
+requests. Those requests share one 2 s budget and retain the 512-row limit for
+the auction. Rows that exceed the limits are logged as dropped. Provider rows
+are never sent without their summary: Fastly rejects the batch when the summary
+alone exceeds the body limit, and skips the auction's remaining requests when
+the summary's request fails.
 
 ## Auction privacy boundary
 

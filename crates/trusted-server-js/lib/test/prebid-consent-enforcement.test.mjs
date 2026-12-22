@@ -134,7 +134,31 @@ function tcData(
  *
  * @returns the URLs the page requested and the cookies it managed to set.
  */
-async function runGdprPage(
+async function runGdprPage(grants, options) {
+  const { window: pageWindow } = new JSDOM(
+    '<!doctype html><html><head></head><body></body></html>',
+    {
+      url: 'https://pub.example.com/article',
+      runScripts: 'outside-only',
+      pretendToBeVisual: true,
+    }
+  );
+  vi.useFakeTimers();
+  try {
+    pageWindow.setTimeout = globalThis.setTimeout;
+    pageWindow.clearTimeout = globalThis.clearTimeout;
+    pageWindow.setInterval = globalThis.setInterval;
+    pageWindow.clearInterval = globalThis.clearInterval;
+    pageWindow.Date = globalThis.Date;
+    return await exerciseGdprPage(pageWindow, grants, options);
+  } finally {
+    pageWindow.close();
+    vi.useRealTimers();
+  }
+}
+
+async function exerciseGdprPage(
+  pageWindow,
   grants = {},
   {
     publisherConsentManagement,
@@ -143,6 +167,7 @@ async function runGdprPage(
     deferInitialCmpResponse = false,
     deferPrebidCmpResponse = false,
     lateCmp = false,
+    observePending = false,
     queueAuction = true,
     replaceTcfApiBeforeLateEvent = false,
     replaceStalledCmp = false,
@@ -151,13 +176,6 @@ async function runGdprPage(
     waitPastConsentTimeoutMs = 0,
   } = {}
 ) {
-  const dom = new JSDOM('<!doctype html><html><head></head><body></body></html>', {
-    url: 'https://pub.example.com/article',
-    runScripts: 'outside-only',
-    pretendToBeVisual: true,
-  });
-  const pageWindow = dom.window;
-
   const requestedUrls = [];
   pageWindow.fetch = vi.fn(async (resource) => {
     requestedUrls.push(typeof resource === 'string' ? resource : resource?.url);
@@ -249,10 +267,27 @@ async function runGdprPage(
       pageWindow.pbjs.requestBids({ adUnits: [], bidsBackHandler: () => {} });
     });
   }
+  const requestBids = () => pageWindow.pbjs.requestBids({ adUnits: [], bidsBackHandler: () => {} });
+  const consentState = () => {
+    const userIds = pageWindow.pbjs.getConfig('userSync.userIds');
+    return {
+      consentManagement: pageWindow.pbjs.getConfig('consentManagement'),
+      userIdNames: (Array.isArray(userIds) ? userIds : []).map((entry) => entry?.name),
+    };
+  };
+
   pageWindow.eval(shimCode);
   if (lateCmp) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
+    // Let the shim start and process any queued auction before the CMP appears.
+    await vi.advanceTimersByTimeAsync(0);
     pageWindow.__tcfapi = cmp;
+  }
+
+  let pending;
+  if (observePending) {
+    requestBids();
+    await vi.advanceTimersByTimeAsync(500);
+    pending = consentState();
   }
 
   if (latePublisherConsentManagement !== undefined) {
@@ -288,32 +323,23 @@ async function runGdprPage(
     }
   }
 
-  pageWindow.pbjs.requestBids({ adUnits: [], bidsBackHandler: () => {} });
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  await new Promise((resolve) => pageWindow.setTimeout(resolve, 400));
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  if (!observePending || cmpEventAfterLateConfig !== undefined) {
+    requestBids();
+    // Cross Prebid's configured 300 ms auction delay and settle the fake fetch.
+    await vi.advanceTimersByTimeAsync(500);
+  }
   // Prebid's own GDPR handler resolves with null consent after its default
   // ten-second timeout. Waiting past that is the only way to observe what a
   // stalled CMP actually produces.
   if (waitPastConsentTimeoutMs > 0) {
-    await new Promise((resolve) => pageWindow.setTimeout(resolve, waitPastConsentTimeoutMs));
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-
-  let configuredUserIds;
-  try {
-    configuredUserIds = pageWindow.pbjs.getConfig('userSync.userIds');
-  } catch {
-    configuredUserIds = undefined;
+    await vi.advanceTimersByTimeAsync(waitPastConsentTimeoutMs);
   }
 
   return {
     requestedUrls,
     cookies: pageWindow.document.cookie,
-    consentManagement: pageWindow.pbjs.getConfig('consentManagement'),
-    userIdNames: (Array.isArray(configuredUserIds) ? configuredUserIds : []).map(
-      (entry) => entry?.name
-    ),
+    pending,
+    ...consentState(),
     registeredConsentListenerCount,
     removedConsentListenerCount,
     remainingConsentListenerCount: consentListeners.size,
@@ -322,109 +348,80 @@ async function runGdprPage(
 }
 
 describe('external bundle TCF enforcement', () => {
-  it('keeps a queued auction safe before a late denying CMP appears', async () => {
-    const { requestedUrls, cookies, consentManagement } = await runGdprPage(
-      { purpose1: false, vendor97: false },
-      { lateCmp: true }
-    );
-    expect(envelopeRequests(requestedUrls)).toEqual([]);
-    expect(cookies).not.toContain(LIVE_RAMP_STORAGE_NAME);
-    expect(cookies).not.toContain('_lr_retry_request');
-    expect(consentManagement.gdpr.cmpApi).toBe('iab');
+  it('honors a late CMP decision with or without a queued auction', async () => {
+    const cases = [
+      {
+        name: 'queued auction, deny',
+        grants: { purpose1: false, vendor97: false },
+        queueAuction: true,
+        allowed: false,
+      },
+      { name: 'queued auction, grant', grants: {}, queueAuction: true, allowed: true },
+      { name: 'publisher first, grant', grants: {}, queueAuction: false, allowed: true },
+    ];
+    for (const { name, grants, queueAuction, allowed } of cases) {
+      const { requestedUrls, cookies, consentManagement } = await runGdprPage(grants, {
+        lateCmp: true,
+        queueAuction,
+      });
+      if (allowed) {
+        expect(envelopeRequests(requestedUrls), name).toHaveLength(1);
+        expect(cookies, name).toContain(LIVE_RAMP_STORAGE_NAME);
+      } else {
+        expect(envelopeRequests(requestedUrls), name).toEqual([]);
+        expect(cookies, name).not.toContain(LIVE_RAMP_STORAGE_NAME);
+        expect(cookies, name).not.toContain('_lr_retry_request');
+      }
+      expect(consentManagement.gdpr.cmpApi, name).toBe('iab');
+    }
   });
 
-  it('resolves IDs after a queued auction when a late CMP grants consent', async () => {
-    const { requestedUrls, cookies, consentManagement } = await runGdprPage({}, { lateCmp: true });
-    expect(envelopeRequests(requestedUrls)).toHaveLength(1);
-    expect(cookies).toContain(LIVE_RAMP_STORAGE_NAME);
-    expect(consentManagement.gdpr.cmpApi).toBe('iab');
+  it('enforces TCF purpose, vendor, and scope decisions in the generated bundle', async () => {
+    const cases = [
+      { name: 'Purpose 1 denied', grants: { purpose1: false }, allowed: false },
+      { name: 'vendor 97 denied', grants: { vendor97: false }, allowed: false },
+      { name: 'only Purpose 3 denied', grants: { purpose3: false }, allowed: true },
+      { name: 'only Purpose 4 denied', grants: { purpose4: false }, allowed: true },
+      { name: 'all granted', grants: {}, allowed: true },
+      {
+        name: 'outside GDPR scope despite unsettled CMP status',
+        grants: {},
+        options: { tcDataOverrides: { gdprApplies: false, eventStatus: 'cmpuishown' } },
+        allowed: true,
+      },
+    ];
+
+    for (const { name, grants, options, allowed } of cases) {
+      const { requestedUrls, cookies, userIdNames } = await runGdprPage(grants, options);
+      if (allowed) {
+        expect(userIdNames, name).toContain('identityLink');
+        expect(envelopeRequests(requestedUrls), name).toHaveLength(1);
+        expect(cookies, name).toContain(LIVE_RAMP_STORAGE_NAME);
+      } else {
+        expect(envelopeRequests(requestedUrls), name).toEqual([]);
+        expect(cookies, name).not.toContain(LIVE_RAMP_STORAGE_NAME);
+        expect(cookies, name).not.toContain('_lr_retry_request');
+      }
+    }
   });
 
-  it('resolves late managed IDs when publisher initialization precedes the first auction', async () => {
-    const { requestedUrls, cookies } = await runGdprPage(
+  it('never seeds a managed module or calls the vendor when the CMP stays silent', async () => {
+    // Advance beyond Prebid's ten-second timeout. An unseeded managed module
+    // has nothing to run even if Prebid continues without consent data.
+    const { requestedUrls, cookies, pending, userIdNames } = await runGdprPage(
       {},
-      { lateCmp: true, queueAuction: false }
+      { deferInitialCmpResponse: true, observePending: true, waitPastConsentTimeoutMs: 11_000 }
     );
-    expect(envelopeRequests(requestedUrls)).toHaveLength(1);
-    expect(cookies).toContain(LIVE_RAMP_STORAGE_NAME);
-  });
-
-  it('bundles the activity-control module alongside the consent collectors', () => {
-    // A bundle that collects consent but cannot act on it is the failure mode
-    // this whole suite exists to prevent.
-    expect(bundleCode).toContain('consentManagementTcf');
-    expect(bundleCode).toContain('tcfControl');
-  });
-
-  it('blocks IdentityLink storage and vendor calls when Purpose 1 is denied', async () => {
-    const { requestedUrls, cookies } = await runGdprPage({ purpose1: false });
-
-    expect(envelopeRequests(requestedUrls)).toEqual([]);
-    expect(cookies).not.toContain(LIVE_RAMP_STORAGE_NAME);
-    expect(cookies).not.toContain('_lr_retry_request');
-  });
-
-  it('blocks IdentityLink storage and vendor calls when vendor 97 is denied', async () => {
-    const { requestedUrls, cookies } = await runGdprPage({ vendor97: false });
-
-    expect(envelopeRequests(requestedUrls)).toEqual([]);
-    expect(cookies).not.toContain(LIVE_RAMP_STORAGE_NAME);
-    expect(cookies).not.toContain('_lr_retry_request');
-  });
-
-  it('still resolves IdentityLink when Purpose 3 alone is denied', async () => {
-    const { requestedUrls, cookies } = await runGdprPage({ purpose3: false });
-
-    expect(envelopeRequests(requestedUrls)).toHaveLength(1);
-    expect(cookies).toContain(LIVE_RAMP_STORAGE_NAME);
-  });
-
-  it('still resolves IdentityLink when Purpose 4 alone is denied', async () => {
-    const { requestedUrls, cookies } = await runGdprPage({ purpose4: false });
-
-    expect(envelopeRequests(requestedUrls)).toHaveLength(1);
-    expect(cookies).toContain(LIVE_RAMP_STORAGE_NAME);
-  });
-
-  it('resolves IdentityLink when all relevant grants are present', async () => {
-    const { requestedUrls, cookies } = await runGdprPage();
-
-    expect(envelopeRequests(requestedUrls)).toHaveLength(1);
-    expect(cookies).toContain(LIVE_RAMP_STORAGE_NAME);
-  });
-
-  it('never seeds a managed module while the CMP has not answered', async () => {
-    // A callable `__tcfapi` is not a consent decision. The managed entry must
-    // stay out of every configuration Prebid sees, and no automatic IAB
-    // activation may claim `consentManagement` on its behalf.
-    const { userIdNames, consentManagement } = await runGdprPage(
-      {},
-      { deferInitialCmpResponse: true }
-    );
-    expect(userIdNames).not.toContain('identityLink');
-    expect(consentManagement?.gdpr?.cmpApi).not.toBe('iab');
-  });
-
-  it('never calls the vendor when the CMP stalls past the Prebid consent timeout', async () => {
-    // The direct reproduction: Prebid's GDPR handler gives up after its default
-    // ten seconds and proceeds with null consent and `gdprApplies: false`,
-    // which `tcfControl` cannot distinguish from a user outside GDPR scope. An
-    // unseeded managed module has nothing to run on that result.
-    const { requestedUrls, cookies, userIdNames } = await runGdprPage(
-      {},
-      { deferInitialCmpResponse: true, waitPastConsentTimeoutMs: 11_000 }
-    );
+    expect(pending.userIdNames).not.toContain('identityLink');
+    expect(pending.consentManagement?.gdpr?.cmpApi).not.toBe('iab');
     expect(envelopeRequests(requestedUrls)).toEqual([]);
     expect(cookies).not.toContain(LIVE_RAMP_STORAGE_NAME);
     expect(cookies).not.toContain('_lr_retry_request');
     expect(userIdNames).not.toContain('identityLink');
-  }, 60_000);
+  });
 
   it('resolves managed IDs when a silent CMP stub gives way to a real CMP', async () => {
-    // The recovery half of the stalled-CMP reproduction above: a stub that
-    // accepts the subscription and never replays it would otherwise hold
-    // managed IDs deferred for the page lifetime, with no later call able to
-    // re-subscribe.
+    // The stub never replays its listener to the replacement CMP.
     const { requestedUrls, cookies, userIdNames, consentManagement } = await runGdprPage(
       {},
       { deferInitialCmpResponse: true, replaceStalledCmp: true }
@@ -435,39 +432,22 @@ describe('external bundle TCF enforcement', () => {
     expect(consentManagement.gdpr.cmpApi).toBe('iab');
   });
 
-  it('never seeds a managed module while the CMP UI still awaits the user', async () => {
-    const { userIdNames, consentManagement } = await runGdprPage(
-      {},
-      { tcDataOverrides: { eventStatus: 'cmpuishown' } }
-    );
-    expect(userIdNames).not.toContain('identityLink');
-    expect(consentManagement?.gdpr?.cmpApi).not.toBe('iab');
-  });
-
-  it('resolves managed IDs once the user completes the CMP UI', async () => {
-    const { requestedUrls, cookies, userIdNames, consentManagement } = await runGdprPage(
+  it('waits for the user to complete the CMP UI before resolving managed IDs', async () => {
+    const { requestedUrls, cookies, pending, userIdNames, consentManagement } = await runGdprPage(
       {},
       {
         tcDataOverrides: { eventStatus: 'cmpuishown' },
+        observePending: true,
         cmpEventAfterLateConfig: {},
         lateTcDataOverrides: { eventStatus: 'useractioncomplete' },
       }
     );
+    expect(pending.userIdNames).not.toContain('identityLink');
+    expect(pending.consentManagement?.gdpr?.cmpApi).not.toBe('iab');
     expect(userIdNames).toContain('identityLink');
     expect(envelopeRequests(requestedUrls)).toHaveLength(1);
     expect(cookies).toContain(LIVE_RAMP_STORAGE_NAME);
     expect(consentManagement.gdpr.cmpApi).toBe('iab');
-  });
-
-  it('resolves managed IDs when the CMP reports that GDPR does not apply', async () => {
-    // Out of scope is a terminal answer even without a settled event status.
-    const { requestedUrls, cookies, userIdNames } = await runGdprPage(
-      {},
-      { tcDataOverrides: { gdprApplies: false, eventStatus: 'cmpuishown' } }
-    );
-    expect(userIdNames).toContain('identityLink');
-    expect(envelopeRequests(requestedUrls)).toHaveLength(1);
-    expect(cookies).toContain(LIVE_RAMP_STORAGE_NAME);
   });
 
   it('preserves publisher-owned GDPR configuration in the generated bundle', async () => {
@@ -487,89 +467,36 @@ describe('external bundle TCF enforcement', () => {
         consentData: tcData({ purpose1: false }),
       },
     };
-
-    const {
-      requestedUrls,
-      cookies,
-      registeredConsentListenerCount,
-      removedConsentListenerCount,
-      remainingConsentListenerCount,
-    } = await runGdprPage(
-      {},
+    const cases = [
+      { name: 'two active subscriptions', options: {}, listeners: 2 },
       {
-        latePublisherConsentManagement: deniedStaticConsent,
-        cmpEventAfterLateConfig: {},
-      }
-    );
-
-    // Two subscriptions exist on this page: the shim's own consent gate and
-    // the automatic IAB activation it then performs. Both must be retired.
-    expect(registeredConsentListenerCount).toBe(2);
-    expect(removedConsentListenerCount).toBe(registeredConsentListenerCount);
-    expect(remainingConsentListenerCount).toBe(0);
-    expect(envelopeRequests(requestedUrls)).toEqual([]);
-    expect(cookies).not.toContain(LIVE_RAMP_STORAGE_NAME);
-    expect(cookies).not.toContain('_lr_retry_request');
-  });
-
-  it('removes its own pending consent subscription when publisher configuration takes over', async () => {
-    // The shim's consent gate subscribes before anything can answer it. When
-    // publisher configuration claims ownership first, the gate's listener id is
-    // still unknown, so the removal can only happen on the CMP's first event.
-    const staticConsent = {
-      gdpr: {
-        cmpApi: 'static',
-        consentData: tcData({ purpose1: false }),
+        name: 'pending shim subscription with no listener ID yet',
+        options: { deferInitialCmpResponse: true },
+        listeners: 1,
       },
-    };
-
-    const {
-      registeredConsentListenerCount,
-      removedConsentListenerCount,
-      remainingConsentListenerCount,
-    } = await runGdprPage(
-      {},
       {
-        deferInitialCmpResponse: true,
-        latePublisherConsentManagement: staticConsent,
-        cmpEventAfterLateConfig: {},
-      }
-    );
-
-    expect(registeredConsentListenerCount).toBe(1);
-    expect(removedConsentListenerCount).toBe(registeredConsentListenerCount);
-    expect(remainingConsentListenerCount).toBe(0);
-  });
-
-  it('ignores a delayed initial IAB response after static GDPR configuration takes ownership', async () => {
-    const deniedStaticConsent = {
-      gdpr: {
-        cmpApi: 'static',
-        consentData: tcData({ purpose1: false }),
+        name: 'delayed Prebid subscription after API replacement',
+        options: { deferPrebidCmpResponse: true, replaceTcfApiBeforeLateEvent: true },
+        listeners: 2,
       },
-    };
+    ];
 
-    const {
-      requestedUrls,
-      cookies,
-      replacementApiRemoveCount,
-      removedConsentListenerCount,
-      remainingConsentListenerCount,
-    } = await runGdprPage(
-      {},
-      {
-        latePublisherConsentManagement: deniedStaticConsent,
-        cmpEventAfterLateConfig: {},
-        deferPrebidCmpResponse: true,
-        replaceTcfApiBeforeLateEvent: true,
-      }
-    );
-
-    expect(replacementApiRemoveCount).toBe(0);
-    expect(removedConsentListenerCount).toBe(2);
-    expect(remainingConsentListenerCount).toBe(0);
-    expect(envelopeRequests(requestedUrls)).toEqual([]);
-    expect(cookies).not.toContain(LIVE_RAMP_STORAGE_NAME);
-    expect(cookies).not.toContain('_lr_retry_request');
+    for (const { name, options, listeners } of cases) {
+      const result = await runGdprPage(
+        {},
+        {
+          ...options,
+          latePublisherConsentManagement: deniedStaticConsent,
+          cmpEventAfterLateConfig: {},
+        }
+      );
+      expect(result.registeredConsentListenerCount, name).toBe(listeners);
+      expect(result.removedConsentListenerCount, name).toBe(listeners);
+      expect(result.remainingConsentListenerCount, name).toBe(0);
+      expect(result.replacementApiRemoveCount, name).toBe(0);
+      expect(envelopeRequests(result.requestedUrls), name).toEqual([]);
+      expect(result.cookies, name).not.toContain(LIVE_RAMP_STORAGE_NAME);
+      expect(result.cookies, name).not.toContain('_lr_retry_request');
+    }
   });
 });

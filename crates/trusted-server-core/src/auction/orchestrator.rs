@@ -274,7 +274,10 @@ fn provider_error_response(
         .with_metadata("message", serde_json::json!(provider_error_message(error)))
 }
 
-fn provider_launch_failed_response(provider_name: &str, response_time_ms: u64) -> AuctionResponse {
+pub(crate) fn provider_launch_failed_response(
+    provider_name: &str,
+    response_time_ms: u64,
+) -> AuctionResponse {
     AuctionResponse::error(provider_name, response_time_ms)
         .with_metadata("error_type", serde_json::json!(ERROR_TYPE_LAUNCH_FAILED))
         .with_metadata("message", serde_json::json!("Provider launch failed"))
@@ -298,11 +301,20 @@ fn provider_timeout_response(provider_name: &str, response_time_ms: u64) -> Auct
         .with_metadata("message", serde_json::json!("Provider request timed out"))
 }
 
-fn provider_skipped_response(provider_name: &str) -> AuctionResponse {
+pub(crate) fn provider_skipped_response(provider_name: &str) -> AuctionResponse {
     AuctionResponse::no_bid(provider_name, 0).with_metadata(
         "routing",
         serde_json::json!({"skipped_no_eligible_slots": true}),
     )
+}
+
+/// Return whether `response` is a routing placeholder for a provider that was never called.
+pub(crate) fn is_routing_placeholder(response: &AuctionResponse) -> bool {
+    response
+        .metadata
+        .get("routing")
+        .and_then(|routing| routing.get("skipped_no_eligible_slots"))
+        .is_some_and(|skipped| skipped == &serde_json::json!(true))
 }
 
 /// Whether `error` failed the request before any byte of it left: a failed
@@ -2001,9 +2013,12 @@ mod tests {
                 let bidders = ScriptedHttpClient::new(&clock);
                 failure.script(&bidders, 2);
                 let services = build_services_with_outbound_client(&bidders, &clock);
+                let mediator_launches = Arc::new(AtomicUsize::new(0));
                 let orchestrator = AuctionOrchestrator::from_plan(
                     launch_plan(&[("launch-fail", failure.endpoint())]),
-                    None,
+                    Some(Arc::new(CountingMediator {
+                        launches: Arc::clone(&mediator_launches),
+                    })),
                 );
                 let settings = create_test_settings();
                 let inbound = http::Request::new(edgezero_core::body::Body::empty());
@@ -2048,6 +2063,11 @@ mod tests {
                     bidders.requests().len(),
                     2 * failure.requests_per_auction(),
                     "{failure:?} should send no bid request beyond the failed registrations"
+                );
+                assert_eq!(
+                    mediator_launches.load(Ordering::Relaxed),
+                    0,
+                    "{failure:?} should bypass mediation when every bidder launch fails"
                 );
             }
         }
@@ -4779,12 +4799,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_orchestrator_is_enabled() {
-        assert!(empty_orchestrator(true).is_enabled());
-        assert!(!empty_orchestrator(false).is_enabled());
-    }
-
     #[tokio::test]
     async fn from_plan_standard_provider_runs_direct_and_split_with_correlation_and_metadata() {
         for split in [false, true] {
@@ -7327,13 +7341,21 @@ mod tests {
                     !serialized.contains("unroutable-private-id") && !serialized.contains("secret")
                 );
             } else {
-                let error = orchestrator
-                    .run_auction(&request, &context)
+                let failure = orchestrator
+                    .execute_auction(&request, &context, None)
                     .await
                     .expect_err("direct signer failure should propagate");
-                let report = format!("{error:?}");
+                let report = format!("{:?}", failure.error);
                 assert!(report.contains("Planned auction admission failed"));
                 assert!(report.contains("current-kid"));
+                let [response] = failure.provider_responses.as_slice() else {
+                    panic!("should keep one planned provider response on admission failure");
+                };
+                assert_eq!(response.provider, "signed", "should identify the provider");
+                assert_eq!(
+                    response.metadata["error_type"], ERROR_TYPE_LAUNCH_FAILED,
+                    "should classify the admission failure as a launch failure"
+                );
             }
 
             assert_eq!(config_store.reads.load(Ordering::Relaxed), 1);

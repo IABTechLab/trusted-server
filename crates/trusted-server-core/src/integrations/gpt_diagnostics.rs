@@ -354,16 +354,6 @@ pub fn prepare_request(
     Ok(decision)
 }
 
-/// Read the request decision, defaulting to inactive when not prepared.
-#[must_use]
-pub fn request_decision(request: &Request<EdgeBody>) -> GptDiagnosticsRequestDecision {
-    request
-        .extensions()
-        .get::<GptDiagnosticsRequestDecision>()
-        .cloned()
-        .unwrap_or_default()
-}
-
 /// Apply activation cookie and strict cache privacy to an origin response.
 pub fn finalize_response(
     decision: &GptDiagnosticsRequestDecision,
@@ -460,7 +450,7 @@ fn sanitize_console_cookie(request: &mut Request<EdgeBody>) {
 
     request.headers_mut().remove(header::COOKIE);
     if !retained.is_empty() {
-        let value = HeaderValue::from_str(&retained.join("; "))
+        let value = HeaderValue::from_bytes(retained.join("; ").as_bytes())
             .expect("should preserve already-valid cookie header values");
         request.headers_mut().insert(header::COOKIE, value);
     }
