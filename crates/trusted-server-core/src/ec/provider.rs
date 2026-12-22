@@ -1099,6 +1099,16 @@ mod tests {
     }
 
     #[test]
+    fn the_length_cap_applies_before_trimming() {
+        let padded = format!("{}a@example.com", " ".repeat(MAX_HASHED_EMAIL_BYTES));
+
+        assert!(
+            HashedEmail::from_plain_email(&padded).is_none(),
+            "should apply the length cap before trimming"
+        );
+    }
+
+    #[test]
     fn hashed_email_path_reads_keys_quoted_keys_and_indexes() {
         let body = json!({
             "user": { "hashes": ["first", "second"], "ats-hash": "quoted" },
