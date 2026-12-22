@@ -372,6 +372,7 @@ jobs:
       - name: Set up Rust toolchain
         uses: ./.github/actions/setup-rust
         with:
+          target: wasm32-wasip1
           components: clippy, rustfmt
           # Restore-only: test-axum is the saver.
           cache-key: rust-native
@@ -398,6 +399,10 @@ jobs:
           rustfmt --edition 2024 --check scripts/instrument-fastly.rs
           rustc --edition 2024 -D warnings scripts/instrument-fastly.rs -o "$RUNNER_TEMP/instrument-fastly"
           "$RUNNER_TEMP/instrument-fastly" HEAD "$RUNNER_TEMP/probed"
+          # Link the generated guest in isolation. Never publish this diagnostic build.
+          TRUSTED_SERVER__GIT_VERSION="$GITHUB_SHA" CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked \
+            --manifest-path "$RUNNER_TEMP/probed/Cargo.toml" --target-dir "$RUNNER_TEMP/probed/target" \
+            -p trusted-server-adapter-fastly --target wasm32-wasip1 --features reusable-sandbox
 
       - name: Run cross-adapter parity tests
         run: cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --test parity

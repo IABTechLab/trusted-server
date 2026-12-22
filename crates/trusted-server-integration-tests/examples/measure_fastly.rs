@@ -541,7 +541,8 @@ async fn measure(file: &Path, reuse: bool, mode: &str, count: usize) -> Result<V
         },
         "should match expected probe mode and ordinals"
     );
-    check_scripts(&client, &base, &scripts.ok_or("missing scripts")?).await?;
+    let scripts = scripts.ok_or("missing scripts")?;
+    check_scripts(&client, &base, &scripts).await?;
     let final_log = fs::read_to_string(&log)?;
     for error in [
         "application body failed after commitment",
@@ -567,7 +568,7 @@ async fn measure(file: &Path, reuse: bool, mode: &str, count: usize) -> Result<V
     let (origins, bids) = counts.current()?;
     Ok(json!({
         "digest":before, "mode":mode, "reuse":reuse, "origins":origins,
-        "bids":bids, "groups":groups, "timings":timings, "stages":rows,
+        "bids":bids, "scripts":scripts, "groups":groups, "timings":timings, "stages":rows,
     }))
 }
 
@@ -619,12 +620,15 @@ mod tests {
         let mut seen = HashSet::new();
         let mut guest = String::new();
         for ordinal in 1..=5 {
-            assert!(check_guest(
-                &headers("first", ordinal, 1),
-                ordinal,
-                &mut guest,
-                &mut seen
-            ));
+            assert!(
+                check_guest(
+                    &headers("first", ordinal, 1),
+                    ordinal,
+                    &mut guest,
+                    &mut seen
+                ),
+                "should accept request {ordinal} in the same guest"
+            );
         }
         for invalid in [
             headers("other", 2, 1),
@@ -632,39 +636,51 @@ mod tests {
             headers("first", 2, 2),
             HeaderMap::new(),
         ] {
-            assert!(!check_guest(&invalid, 2, &mut guest, &mut seen));
+            assert!(
+                !check_guest(&invalid, 2, &mut guest, &mut seen),
+                "should reject interrupted or unverified reuse with {invalid:?}"
+            );
         }
         for invalid in ["first", "", "unavailable"] {
-            assert!(!check_guest(
-                &headers(invalid, 1, 1),
-                1,
-                &mut guest,
-                &mut seen
-            ));
+            assert!(
+                !check_guest(&headers(invalid, 1, 1), 1, &mut guest, &mut seen),
+                "should reject a reused or missing guest ID {invalid:?}"
+            );
         }
-        assert!(check_guest(
-            &headers("second", 1, 1),
-            1,
-            &mut guest,
-            &mut seen
-        ));
+        assert!(
+            check_guest(&headers("second", 1, 1), 1, &mut guest, &mut seen),
+            "should allow a distinct guest to start the next group"
+        );
     }
 
     #[test]
     fn reports_median_and_nearest_rank_p95() {
         assert_eq!(
             summary((1..=30).rev().map(f64::from)),
-            json!({"n":30,"median":15.5,"p95":29.0})
+            json!({"n":30,"median":15.5,"p95":29.0}),
+            "should average the middle pair and select rank 29 for p95"
         );
     }
 
     #[test]
     fn rejects_incomplete_or_malformed_probe_logs() {
         let rows = stages("TS855 1 geo=10\nTS855 2 geo=25\n");
-        assert!(verify_stages(&rows, 2, 1));
-        assert!(!verify_stages(&rows, 5, 1));
-        assert!(!verify_stages(&rows, 1, 2));
-        assert!(!verify_stages(&["TS855 1 geo=bad"], 1, 1));
+        assert!(
+            verify_stages(&rows, 2, 1),
+            "should accept one complete two-request sequence"
+        );
+        assert!(
+            !verify_stages(&rows, 5, 1),
+            "should reject an incomplete five-request sequence"
+        );
+        assert!(
+            !verify_stages(&rows, 1, 2),
+            "should require ordinal one for each fresh guest"
+        );
+        assert!(
+            !verify_stages(&["TS855 1 geo=bad"], 1, 1),
+            "should reject a nonnumeric stage duration"
+        );
     }
 
     #[tokio::test]

@@ -68,6 +68,9 @@ out of the public release. Use the pinned Rust, Node, Viceroy and Fastly CLI.
 
 ## Local measurements
 
+See the [Rust runner verification](#rust-runner-verification-against-updated-main)
+for the later comparison after merging main.
+
 ### Release builds
 
 On macOS arm64 with Rust 1.100.1, Node 26.15.0, npm 11.21.3 and
@@ -154,7 +157,7 @@ with no profile overrides and then with `--features reusable-sandbox`.
 For local comparisons only, hold the embedded version at the baseline SHA
 in both trees to exclude version string differences. Actual releases must
 embed the real revision. The candidate used the JS code in this change.
-The tables record measurements using the original Node client and the
+The original tables below use the Node client and the
 candidate sources from the implementation in `bf2ed2417`. Both measured
 versions used the same lockfile. The Rust example uses reqwest and adds
 test dependencies to the lockfile, which contributes to the template build
@@ -599,5 +602,138 @@ release producer tests, runtime startup tests and the Axum and Fastly HTML
 auction controls passed. A Cloudflare deadline control timed out under load
 and passed unchanged after compilation. Three stock celld outage checks failed
 on macOS at the same assertions on the baseline and candidate. Docker was
-unavailable for container checks. Hosted CI and tag release qualification
-remain outstanding.
+unavailable for container checks. All 34 hosted checks passed on `34572ba71`, including Linux stock celld
+and the container jobs. Main-branch and tag publication remain unverified.
+
+## Rust runner verification against updated main
+
+Compared `7c7e13be3` with `34572ba71` using the pinned macOS arm64 tools
+above and each revision's locked dependencies. The runner now records the
+validated script URLs after timing. The application code is unchanged since
+`34572ba71`. The earlier Node results above remain separate.
+
+Use the release and request commands above, embedding the full baseline
+revision on both sides. Keep separate Cargo targets for archived sources
+to avoid stale build script output. This run reused cached dependencies and
+forced local crates to rebuild after a stale baseline generator caused a
+candidate compile failure. No timings include compilation. The linked
+candidate measured 108,626,173 bytes. Removing only debug sections saved
+92,457,542 bytes. Compared with the original 109,041,554-byte baseline the
+packaged candidate saved **92,872,923 bytes (85.2%)**. All four stripped
+files matched independent `rust-objcopy --strip-debug` output. Baseline,
+linked and packaged default builds passed all 12 startup checks each,
+including malformed, tampered and invalid configuration.
+
+| Artifact                   |       Bytes | SHA-256                                                            |
+| -------------------------- | ----------: | ------------------------------------------------------------------ |
+| `base-plain-cold.wasm`     | 109,041,554 | `4fbd606168b306f9680e5f0c4c41fdfc14f47e24c251cc547fcd097aa17764b5` |
+| `base-plain-reuse.wasm`    | 109,123,544 | `9d9d52f37b73e81af24068a8f56c5dad8647c54b0d1426627452f38ef9776d5f` |
+| `base-probes-cold.wasm`    | 109,046,353 | `67b2519af5341a8e9b8d1319a019f893e4bbce75b7195b789124851ef651737f` |
+| `base-probes-reuse.wasm`   | 109,141,130 | `711b958fa71a55db5fc733453fbb31d71ced2b2fe19e709f8198f13934c447b7` |
+| `base-stripped-cold.wasm`  |  16,211,469 | `85ff288c59becc9b96656289934820af6f2999a98d9cb1619e983ac612f98293` |
+| `base-stripped-reuse.wasm` |  16,225,870 | `99161faf073c6097342e90f1b2a74631408cc71d0f9fa09c91a0d7b4e9e106d3` |
+| `head-plain-cold.wasm`     | 108,626,173 | `13aeb6b17ea21e2edeea1cb60421e8e8f65f0b56392127d74eaeffe574fdddf3` |
+| `head-plain-reuse.wasm`    | 108,708,086 | `855ee2bb8b83e3a38463c1fef0a014b2babbcef21fbdb37939c3fb37142612e0` |
+| `head-probes-cold.wasm`    | 109,051,405 | `1152ee13a4d054561e719eebcee330c98d00ccd621d885c0ff02bdd659d78938` |
+| `head-probes-reuse.wasm`   | 109,146,460 | `19afe1a7e785ef954a79578bf7a39133cc2999033fdd7de25aa68fa76e89a4ff` |
+| `head-stripped-cold.wasm`  |  16,168,631 | `7520decb4d60fc1384ca129ff662e5edb649e30f2d53d8f60907f53eb5825ac4` |
+| `head-stripped-reuse.wasm` |  16,182,625 | `50a930b2739e83229b2c4d1de6dcb96b9a4673c6912d9bef77224c57f5bb9ce5` |
+
+Run the six modes as above with **31** groups per invocation, alternating
+order across three paired batches at normal priority. Drop the first complete
+group from raw `timings` and `stages` before calculating statistics. The
+runner's built-in summaries include that group. Each remaining batch has
+30 observations per ordinal. Across 144 runs, 13,392 pages passed and
+12,960 remained after warm-up. One extra baseline probe run failed the guest continuity
+check for request bypass in batch one. Its exact cause is unknown. The pair
+was restarted with identical settings and passed. Only complete verified
+sequences contribute to reuse results.
+
+All 6,696 instrumented pages had one geo lookup. Startup validation and
+registry construction ran once per guest. Signed requests still read the key
+each time. The first inline and full template hashes switched from streaming
+to generated digests. The auction fixture still streamed its distinct
+selection once per guest. Script URLs matched between revisions, and the
+runner checked each version against the SHA-256 of the served bytes. ESI
+misses reached origin and subsequent hits avoided it. Both bypass cases
+reached origin.
+
+### Targeted stage times in microseconds
+
+Each triple lists batch medians. The p95 column compares the middle of three
+nearest-rank p95 values. Compare the smallest paired median saving with the
+range of baseline medians before attributing a gain.
+
+| Mode   | Guest and ordinal | Stage       | Main                     | Candidate             | p95            | Baseline range | Minimum saving |
+| ------ | ----------------- | ----------- | ------------------------ | --------------------- | -------------- | -------------: | -------------: |
+| inline | cold 1            | immediate   | 135.96 / 132.00 / 144.98 | 4.02 / 4.83 / 4.98    | 259.88 → 5.67  |          12.98 |         127.17 |
+| esi    | cold 1            | full        | 832.08 / 836.31 / 816.35 | 3.27 / 4.40 / 5.46    | 843.62 → 6.62  |          19.96 |         810.90 |
+| esi    | cold 1            | fingerprint | 895.60 / 899.31 / 885.60 | 62.90 / 72.10 / 79.25 | 915.04 → 86.17 |          13.71 |         806.35 |
+| inline | reuse 1           | immediate   | 136.75 / 138.40 / 139.46 | 4.67 / 3.54 / 3.50    | 172.67 → 10.25 |           2.71 |         132.08 |
+| esi    | reuse 1           | full        | 837.88 / 833.35 / 822.88 | 4.90 / 4.92 / 5.77    | 853.54 → 6.88  |          15.00 |         817.10 |
+| esi    | reuse 1           | fingerprint | 893.15 / 896.92 / 901.90 | 72.06 / 74.15 / 79.90 | 931.33 → 86.29 |           8.75 |         821.08 |
+| inline | reuse 2           | immediate   | 1.69 / 0.54 / 1.44       | 1.42 / 0.56 / 0.69    | 1.62 → 1.38    |           1.15 |          -0.02 |
+| esi    | reuse 2           | full        | 1.58 / 2.17 / 3.92       | 2.31 / 3.00 / 3.35    | 4.00 → 4.75    |           2.33 |          -0.83 |
+| esi    | reuse 2           | fingerprint | 58.38 / 62.12 / 83.54    | 70.85 / 77.35 / 84.42 | 77.96 → 92.71  |          25.17 |         -15.23 |
+
+### Uninstrumented response times in milliseconds
+
+Each cell compares main → packaged candidate, with median/p95 taken
+separately across the three batch statistics. Ranges show the lowest and
+highest batch medians for complete bodies. Reuse ordinals 1 through 5
+share one verified instance per sequence.
+
+| Mode     | Guest and ordinal | Headers               | Complete body         | Body median ranges     |
+| -------- | ----------------- | --------------------- | --------------------- | ---------------------- |
+| inline   | cold 1            | 4.14/4.91 → 4.21/4.82 | 4.30/5.07 → 4.27/4.89 | 4.25–4.45 → 4.16–4.29  |
+| inline   | reuse 1           | 3.75/4.59 → 3.81/4.56 | 3.91/4.72 → 3.85/4.62 | 3.75–4.31 → 3.78–4.22  |
+| inline   | reuse 2           | 2.97/3.49 → 3.03/3.44 | 3.02/3.55 → 3.07/3.50 | 2.95–3.28 → 2.83–3.13  |
+| inline   | reuse 3           | 2.94/3.40 → 2.92/3.44 | 2.98/3.45 → 2.97/3.49 | 2.95–3.12 → 2.91–3.25  |
+| inline   | reuse 4           | 2.93/3.56 → 2.93/3.39 | 2.97/3.59 → 2.98/3.42 | 2.97–3.37 → 2.85–2.99  |
+| inline   | reuse 5           | 3.03/3.45 → 2.92/3.37 | 3.08/3.50 → 2.95/3.43 | 3.00–3.26 → 2.90–3.15  |
+| esi      | cold 1            | 4.92/5.93 → 4.87/5.25 | 4.93/5.95 → 4.88/5.26 | 4.74–5.33 → 4.11–5.35  |
+| esi      | reuse 1           | 5.73/6.46 → 4.48/6.83 | 5.75/6.47 → 4.50/6.84 | 5.07–5.89 → 4.48–4.75  |
+| esi      | reuse 2           | 0.89/1.11 → 0.81/1.61 | 0.97/1.22 → 0.87/1.66 | 0.53–1.26 → 0.76–1.01  |
+| esi      | reuse 3           | 0.89/1.06 → 0.76/2.32 | 0.96/1.19 → 0.82/2.40 | 0.49–1.07 → 0.76–1.01  |
+| esi      | reuse 4           | 0.88/1.04 → 0.74/1.52 | 0.95/1.11 → 0.80/1.65 | 0.48–1.18 → 0.77–0.97  |
+| esi      | reuse 5           | 0.85/1.23 → 0.81/1.11 | 0.91/1.34 → 0.86/1.20 | 0.50–1.12 → 0.70–0.91  |
+| signed   | cold 1            | 4.43/5.75 → 4.73/6.12 | 4.83/6.07 → 5.18/6.47 | 4.69–5.29 → 4.75–5.58  |
+| signed   | reuse 1           | 4.50/5.76 → 4.68/5.99 | 4.87/6.11 → 5.13/6.38 | 4.76–5.07 → 4.72–5.14  |
+| signed   | reuse 2           | 3.25/4.45 → 3.69/4.87 | 3.53/4.68 → 3.94/5.09 | 3.43–3.69 → 3.49–4.05  |
+| signed   | reuse 3           | 3.52/4.64 → 3.31/4.80 | 3.73/4.88 → 3.51/4.98 | 3.60–4.20 → 3.41–3.79  |
+| signed   | reuse 4           | 3.32/4.42 → 3.33/4.70 | 3.53/4.65 → 3.57/5.22 | 3.52–3.56 → 3.51–3.65  |
+| signed   | reuse 5           | 3.37/4.88 → 3.35/4.54 | 3.59/5.06 → 3.70/4.96 | 3.42–4.03 → 3.45–4.18  |
+| unsigned | cold 1            | 5.16/6.26 → 5.06/5.89 | 5.61/6.65 → 5.46/6.32 | 5.35–5.79 → 5.04–6.03  |
+| unsigned | reuse 1           | 4.91/5.74 → 4.59/5.63 | 5.21/6.13 → 4.98/6.43 | 4.14–5.39 → 4.63–5.62  |
+| unsigned | reuse 2           | 3.60/4.63 → 3.53/4.53 | 3.81/4.90 → 3.73/4.81 | 3.22–3.94 → 3.11–3.98  |
+| unsigned | reuse 3           | 3.42/4.23 → 3.75/4.53 | 3.62/4.46 → 3.97/4.74 | 3.16–4.13 → 3.35–4.14  |
+| unsigned | reuse 4           | 3.83/4.27 → 3.74/4.68 | 4.03/4.64 → 3.95/4.87 | 3.01–4.08 → 3.24–4.03  |
+| unsigned | reuse 5           | 3.30/4.59 → 3.73/4.53 | 3.58/4.79 → 4.02/4.68 | 3.05–3.96 → 3.25–4.15  |
+| private  | cold 1            | 4.99/6.32 → 5.06/5.84 | 5.17/6.48 → 5.14/5.92 | 4.91–5.98 → 3.98–5.38  |
+| private  | reuse 1           | 5.39/6.79 → 4.17/5.61 | 5.57/6.89 → 4.25/5.70 | 5.50–5.94 → 4.20–4.75  |
+| private  | reuse 2           | 3.64/4.75 → 3.13/4.44 | 3.70/4.85 → 3.18/4.51 | 3.69–3.83 → 2.96–3.37  |
+| private  | reuse 3           | 3.63/4.40 → 3.29/4.06 | 3.70/4.45 → 3.40/4.15 | 3.22–3.75 → 3.00–3.59  |
+| private  | reuse 4           | 3.54/4.48 → 3.44/4.36 | 3.62/4.54 → 3.50/4.43 | 3.53–3.65 → 3.15–3.55  |
+| private  | reuse 5           | 3.53/4.38 → 3.31/4.14 | 3.62/4.47 → 3.39/4.22 | 3.21–3.66 → 3.12–3.85  |
+| bypass   | cold 1            | 4.60/5.32 → 4.36/5.07 | 4.78/5.48 → 4.43/5.15 | 4.37–5.92 → 4.20–29.86 |
+| bypass   | reuse 1           | 4.42/5.14 → 4.38/5.28 | 4.57/5.25 → 4.45/5.41 | 4.43–5.19 → 4.08–4.79  |
+| bypass   | reuse 2           | 3.46/4.29 → 3.32/4.07 | 3.53/4.41 → 3.39/4.16 | 3.32–3.73 → 3.09–3.52  |
+| bypass   | reuse 3           | 3.18/4.09 → 3.18/3.98 | 3.24/4.14 → 3.25/4.26 | 2.91–3.90 → 3.13–3.38  |
+| bypass   | reuse 4           | 3.39/4.20 → 3.32/3.98 | 3.45/4.27 → 3.41/4.03 | 3.17–3.91 → 3.16–3.48  |
+| bypass   | reuse 5           | 3.32/4.22 → 3.05/4.04 | 3.38/4.30 → 3.09/4.08 | 3.19–3.86 → 3.07–3.35  |
+
+Both targeted first-use hash savings exceeded baseline variation in every
+pair. Reused second requests already avoided streaming. All reported heap
+counters were 4 MiB at the fixture's resolution. The signed cold body median
+rose from 4.83 to 5.18 ms. Individual pairs were 4.69 → 5.58, 4.83 → 4.75
+and 5.29 → 5.18 ms. The change in direction and unchanged signing and
+fallback hash counts do not establish a cause. Cold request bypass also
+spiked in the first pair (body median 5.92 → 29.86 ms, p95 11.10 → 43.24 ms).
+We retained that batch. Later medians were 4.37 → 4.43 and 4.78 → 4.20 ms.
+The cause of the spike remains unknown. No header or body median
+or p95 regression exceeded its baseline range in all three pairs. These
+local timings do not establish a general latency improvement on Fastly.
+
+The existing parity job tests the runner and compiles a temporary probed
+Wasm guest. Measurements stay local. A local negative control injected a
+compilation error into the exported guest and the build rejected it.
