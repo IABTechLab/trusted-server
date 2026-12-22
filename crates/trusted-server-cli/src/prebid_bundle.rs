@@ -13,7 +13,7 @@ use trusted_server_core::constants::TS_GIT_VERSION;
 use trusted_server_js::{PREBID_REHOST_PRELUDE, PREBID_REHOST_PROTOCOL_VERSION, module_bundle};
 
 use crate::error::report_error;
-use crate::fs_util::write_file_atomically;
+use crate::fs_util::{NewFileAccess, write_file_atomically_with_access};
 
 #[derive(Args, Debug)]
 pub(crate) struct PrebidBundleArgs {
@@ -93,13 +93,15 @@ pub(crate) fn run_bundle(args: &PrebidBundleArgs, out: &mut impl Write) -> Resul
     let mut manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|error| report_error(format!("failed to serialize Prebid manifest: {error}")))?;
     manifest_json.push('\n');
+    // Both files are published, often by a web server running as another user,
+    // so new ones must not stay owner-only.
     for (path, contents) in [
         (&script_path, bundle.as_str()),
         (&manifest_path, manifest_json.as_str()),
     ] {
-        write_file_atomically(path, contents).map_err(|error| {
-            report_error(format!("failed to write {}: {error}", path.display()))
-        })?;
+        write_file_atomically_with_access(path, contents, NewFileAccess::Public).map_err(
+            |error| report_error(format!("failed to write {}: {error}", path.display())),
+        )?;
     }
     writeln!(
         out,
@@ -150,7 +152,47 @@ fn sha256(contents: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_new_artifact_and_manifest_world_readable() {
+        let dir = tempfile::tempdir().expect("should make scratch directory");
+        let args = PrebidBundleArgs {
+            from_bundle: dir.path().join("publisher.js"),
+            out: dir.path().join("out"),
+        };
+        fs::write(&args.from_bundle, "window.pbjs.processQueue();\n")
+            .expect("should write publisher fixture");
+
+        run_bundle(&args, &mut Vec::new()).expect("should write package");
+
+        let manifest_path = args.out.join("manifest.json");
+        let manifest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(&manifest_path).expect("should have manifest"),
+        )
+        .expect("should have valid JSON");
+        let script_path = args.out.join(
+            manifest["filename"]
+                .as_str()
+                .expect("should identify script"),
+        );
+        for path in [&script_path, &manifest_path] {
+            let mode = fs::metadata(path)
+                .expect("should stat packaged output")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o644,
+                "should publish {} readable by other users",
+                path.display()
+            );
+        }
+    }
 
     #[test]
     fn packages_exact_suffix_and_reproducible_integrity() {
