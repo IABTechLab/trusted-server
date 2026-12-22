@@ -245,6 +245,18 @@ jobs:
           CLOUDFLARE_WRANGLER_DIR: ${{ github.workspace }}/crates/trusted-server-adapter-cloudflare
           INTEGRATION_ORIGIN_PORT: ${{ env.ORIGIN_PORT }}
 
+      # Runs the restored Worker bundle under the workerd that the pinned Wrangler
+      # bundles, because `wrangler dev` does not present mTLS certificate bindings.
+      - name: Run Cloudflare auction mTLS tests under workerd
+        run: >-
+          cargo test
+          --manifest-path crates/trusted-server-integration-tests/Cargo.toml
+          --target x86_64-unknown-linux-gnu
+          --test integration cloudflare_auction_mtls
+          -- --ignored --test-threads=1 --nocapture
+        env:
+          CLOUDFLARE_WRANGLER_DIR: ${{ github.workspace }}/crates/trusted-server-adapter-cloudflare
+
       - name: Upload trace browser evidence
         uses: actions/upload-artifact@v4
         if: always()

@@ -249,7 +249,8 @@ into its existing `[vars]` table. For `wrangler deploy --env <name>`, put the
 certificates in `[[env.<name>.mtls_certificates]]` and the host variables in
 `[env.<name>.vars]`. A multiline value can list one exact HTTPS origin per
 line. Each origin must also be
-permitted by the app's outbound host policy. Use an origin that accepts Worker
+permitted by the `[capabilities.outbound] hosts` list in `edgezero.toml`, which
+the Worker bakes in at build time and which allows every host by default. Use an origin that accepts Worker
 mTLS traffic. Cloudflare reports HTTP 520 when an mTLS request targets a
 Cloudflare-proxied destination.
 

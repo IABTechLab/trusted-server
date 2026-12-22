@@ -61,8 +61,9 @@ origin outside the slot's hosts list makes no TCP connection to the protected
 bidder while the plain bidder's bid is still returned. Set `WORKERD` to use a
 different workerd executable. The tests read the compatibility settings and
 fictitious secrets from `wrangler.ci.toml`, and stop workerd and remove its
-generated keys on `SIGINT` or `SIGTERM`. Hosted managed certificate bindings
-require separate verification.
+generated keys on `SIGINT` or `SIGTERM`. The integration workflow's trace
+runtime job runs these cases against its Worker bundle. Hosted managed
+certificate bindings require separate verification.
 
 ## Creative proxy policy qualification
 

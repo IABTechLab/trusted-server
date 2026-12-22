@@ -671,13 +671,15 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        // Hold the registry across kill, reap and removal, as `start` does across spawn
+        // and registration, so the interrupt watcher never signals a reaped process ID.
+        let mut running_workers = RUNNING_WORKERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let _ = self.child.kill();
         let _ = self.child.wait();
         let workspace = self.workspace.path();
-        RUNNING_WORKERS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(_, path)| path != workspace);
+        running_workers.retain(|(_, path)| path != workspace);
     }
 }
 

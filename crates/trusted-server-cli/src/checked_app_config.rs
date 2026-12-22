@@ -303,9 +303,13 @@ mod tests {
 
         for (adapter, expected) in [
             ("fastly", AdapterSupport::ProvidersAndMtls),
+            ("FASTLY", AdapterSupport::ProvidersAndMtls),
             ("axum", AdapterSupport::ProvidersOnly),
+            ("Axum", AdapterSupport::ProvidersOnly),
             ("cloudflare", AdapterSupport::MtlsOnly),
+            ("Cloudflare", AdapterSupport::MtlsOnly),
             ("spin", AdapterSupport::Neither),
+            ("SPIN", AdapterSupport::Neither),
         ] {
             assert_eq!(
                 adapter_support(adapter),
