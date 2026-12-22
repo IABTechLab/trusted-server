@@ -225,7 +225,8 @@ fn parse_ec_from_request(req: &Request<EdgeBody>) -> Result<RequestEc, Report<Tr
     let pull_marker_present = jar
         .as_ref()
         .is_some_and(|jar| jar.get(COOKIE_TS_EC_PULL_COMPLETE).is_some());
-    // Preserve the mirror's first-match behavior, unlike the last-wins jar.
+    // Keep the first match so consolidating the jar's fields does not change
+    // which mirror is selected when more than one appears.
     let mirror_cookie = cookie_value_all_fields(req, COOKIE_TS_EIDS_MIRROR).map(str::to_owned);
 
     Ok(RequestEc {
@@ -946,6 +947,8 @@ pub(crate) fn std_system_time_now() -> std::time::SystemTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::header::HeaderValue;
+
     use crate::consent::jurisdiction::Jurisdiction;
     use crate::consent::types::{ConsentContext, ConsentSource};
     use crate::platform::test_support::noop_services;
@@ -1068,7 +1071,8 @@ mod tests {
     fn create_test_request(headers: &[(&str, &str)]) -> Request<EdgeBody> {
         let mut builder = Request::builder().method("GET").uri("http://example.com");
         for &(key, value) in headers {
-            builder = builder.header(key, value);
+            let field = HeaderValue::from_bytes(value.as_bytes()).expect("should build test field");
+            builder = builder.header(key, field);
         }
         builder
             .body(EdgeBody::empty())

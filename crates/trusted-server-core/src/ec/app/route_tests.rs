@@ -181,7 +181,10 @@ fn route_request(
         builder = builder.header(header::ORIGIN, origin);
     }
     if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
+        builder = builder.header(
+            header::COOKIE,
+            HeaderValue::from_bytes(cookie.as_bytes()).expect("should build fixture Cookie field"),
+        );
     }
     let mut request = builder
         .body(Body::from(json!({}).to_string()))

@@ -39,6 +39,7 @@ use crate::trace::{
 
 use super::AuctionOrchestrator;
 use super::formats::{convert_to_openrtb_response_with_trace, convert_tsjs_to_auction_request};
+use super::orchestrator::failed_dispatch_responses;
 use super::telemetry::{
     AuctionObservationContext, AuctionSource, AuctionTerminalOutcome, build_auction_events,
     emit_auction_events_best_effort_lazy,
@@ -414,7 +415,7 @@ pub async fn handle_auction(
                     observation,
                     AuctionTerminalOutcome::ExecutionFailed {
                         request: Some(&auction_request),
-                        provider_responses: &[],
+                        provider_responses: failed_dispatch_responses(&err),
                         reason: "execution_failed",
                         elapsed_ms,
                     },
@@ -853,11 +854,13 @@ mod tests {
     use crate::auction::config::AuctionConfig;
 
     use crate::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
-    use crate::auction::test_support::{assert_no_user_eids, user_eids};
+    use crate::auction::test_support::{
+        assert_launch_failure_telemetry, assert_no_user_eids, user_eids,
+    };
 
     use crate::consent::jurisdiction::Jurisdiction;
     use crate::consent::types::ConsentContext;
-    use crate::error::IntoHttpResponse as _;
+    use crate::error::http_error;
 
     use crate::ec::kv_backend::test_support::ConditionalWriteCountingEcKv;
     use crate::ec::kv_types::{KvEntry, KvPartnerId};
@@ -1275,6 +1278,7 @@ mod tests {
             pull_sync_ttl_sec: crate::settings::EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: crate::settings::EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: None,
+            tcf_vendor_id: None,
         }
     }
 
@@ -2046,91 +2050,104 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_planned_launch_failures_return_bad_gateway_and_execution_failed_telemetry() {
-        // The plan accepts a backslash in the endpoint query, but `EdgeZero`
-        // builds no request for it. The other endpoint gets the error Fastly
-        // reports when it cannot register the bidder backend.
-        let unbuildable = r"https://failing.example/auction?x=\";
-        let unregistered = "https://failing.example/auction";
-        for endpoint in [unbuildable, unregistered] {
-            let settings_toml = format!(
-                "{}\n[auction]\nenabled = true\n\n[auction.providers.launch-fail]\nprotocol = \"openrtb-2.6\"\nprofile = \"standard\"\nendpoint = '{endpoint}'\nrouting = \"all_eligible\"\n",
-                crate_test_settings_str()
-            );
-            let settings =
-                Settings::from_toml(&settings_toml).expect("should parse launch-failure settings");
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the orchestrator");
-            let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
-            let clock = TestClock::new();
-            let bidders = ScriptedHttpClient::new(&clock);
-            bidders.respond_to(
-                http::Method::POST,
-                unregistered,
-                ScriptedReply::error(EdgeError::bad_gateway_with_detail(
-                    "Fastly failed to register a dynamic backend",
-                    BadGatewayReason::Unspecified,
-                    ProviderFailureDetail::Fastly {
-                        phase: ProviderFailurePhase::BackendRegistration,
-                        cause: FastlyFailureCause::BackendHostError { status: 1 },
-                    },
-                )),
-            );
-            let services = RuntimeServices {
-                outbound_client: bidders.http_client(),
-                clock: clock.monotonic_clock(),
-                ..services_with_telemetry(Arc::clone(&telemetry_sink))
-            };
-            let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
-            let body = json!({
-                "adUnits": [{
-                    "code": "div-gpt-ad-1",
-                    "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
-                }]
-            });
-            let request = Request::builder()
-                .method("POST")
-                .uri("https://test-publisher.example/auction")
-                .body(EdgeBody::from(
-                    serde_json::to_vec(&body).expect("should serialize launch-failure body"),
-                ))
-                .expect("should build launch-failure request");
+    async fn all_planned_launch_failures_return_bad_gateway_and_attributed_telemetry() {
+        // The plan accepts a backslash in the endpoint query, but EdgeZero
+        // cannot build a request for it. The second bidder fails registration.
+        let unbuildable = r"https://build-failure.example/auction?x=\";
+        let unregistered = "https://registration-failure.example/auction";
+        let settings_toml = format!(
+            r#"{}
+[auction]
+enabled = true
 
-            let error = handle_auction(
-                &settings,
-                &orchestrator,
-                AuctionIdentity::default(),
-                &mut ec_context,
-                &services,
-                request,
-            )
-            .await
-            .expect_err("should fail the auction endpoint when every planned launch fails");
+[auction.providers.build-failure]
+protocol = "openrtb-2.6"
+endpoint = '{unbuildable}'
+routing = "all_eligible"
 
-            assert_eq!(
-                error.current_context().status_code(),
-                StatusCode::BAD_GATEWAY,
-                "{endpoint} should answer 502"
-            );
-            let batches = telemetry_sink
-                .batches
-                .lock()
-                .expect("should lock telemetry batches");
-            assert_eq!(
-                batches.len(),
-                1,
-                "{endpoint} should emit one telemetry batch"
-            );
-            let rows = batches[0].rows();
-            assert_eq!(
-                rows.len(),
-                1,
-                "{endpoint} should emit one execution-failure summary"
-            );
-            assert_eq!(rows[0].event_kind, "summary");
-            assert_eq!(rows[0].terminal_status.as_deref(), Some("execution_failed"));
-            assert_eq!(rows[0].terminal_reason.as_deref(), Some("execution_failed"));
-        }
+[auction.providers.registration-failure]
+protocol = "openrtb-2.6"
+endpoint = '{unregistered}'
+routing = "all_eligible"
+
+[auction.providers.ineligible]
+protocol = "openrtb-2.6"
+endpoint = "https://ineligible.example/auction"
+routing = "explicit"
+"#,
+            crate_test_settings_str()
+        );
+        let settings =
+            Settings::from_toml(&settings_toml).expect("should parse launch-failure settings");
+        let orchestrator =
+            crate::auction::build_orchestrator(&settings).expect("should build the orchestrator");
+        let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
+        let clock = TestClock::new();
+        let bidders = ScriptedHttpClient::new(&clock);
+        bidders.respond_to(
+            http::Method::POST,
+            unregistered,
+            ScriptedReply::error(EdgeError::bad_gateway_with_detail(
+                "Fastly failed to register a dynamic backend",
+                BadGatewayReason::Unspecified,
+                ProviderFailureDetail::Fastly {
+                    phase: ProviderFailurePhase::BackendRegistration,
+                    cause: FastlyFailureCause::BackendHostError { status: 1 },
+                },
+            )),
+        );
+        let services = RuntimeServices {
+            outbound_client: bidders.http_client(),
+            clock: clock.monotonic_clock(),
+            ..services_with_telemetry(Arc::clone(&telemetry_sink))
+        };
+        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
+        let body = json!({
+            "adUnits": [{
+                "code": "div-gpt-ad-1",
+                "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
+            }]
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("https://test-publisher.example/auction")
+            .body(EdgeBody::from(
+                serde_json::to_vec(&body).expect("should serialize launch-failure body"),
+            ))
+            .expect("should build launch-failure request");
+
+        let error = handle_auction(
+            &settings,
+            &orchestrator,
+            AuctionIdentity::default(),
+            &mut ec_context,
+            &services,
+            request,
+        )
+        .await
+        .expect_err("should fail the auction endpoint when every planned launch fails");
+
+        assert_eq!(
+            http_error(&error).status(),
+            StatusCode::BAD_GATEWAY,
+            "should answer 502 when all launches fail"
+        );
+        let requests = bidders.requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "only registration should reach the client"
+        );
+        assert_eq!(requests[0].uri, unregistered, "should attempt registration");
+        let batches = telemetry_sink
+            .batches
+            .lock()
+            .expect("should lock telemetry batches");
+        assert_launch_failure_telemetry(
+            &batches,
+            "auction_api",
+            &["build-failure", "registration-failure"],
+        );
     }
 
     #[tokio::test]
@@ -3030,7 +3047,10 @@ mod tests {
         ec_id: &str,
         body_eids: JsonValue,
     ) -> serde_json::Value {
-        bid_request_with_headers(identity, ec_id, body_eids, &[]).await
+        let mut settings = capturing_auction_settings();
+        settings.ec.send_to_bidders = true;
+        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, Some(ec_id));
+        bid_request_with_settings(&settings, identity, &mut ec_context, body_eids, &[]).await
     }
 
     async fn bid_request_with_headers(
@@ -3039,14 +3059,38 @@ mod tests {
         body_eids: JsonValue,
         cookie_fields: &[&str],
     ) -> serde_json::Value {
-        let settings = create_test_settings();
-        let orchestrator = orchestrator_with(AuctionConfig {
+        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, Some(ec_id));
+        bid_request_with_settings(
+            &capturing_auction_settings(),
+            identity,
+            &mut ec_context,
+            body_eids,
+            cookie_fields,
+        )
+        .await
+    }
+
+    fn capturing_auction_settings() -> Settings {
+        let mut settings = create_test_settings();
+        settings.auction = AuctionConfig {
             enabled: true,
             providers: AuctionConfig::legacy_provider_map(&["eid-capture"]),
             timeout_ms: 2000,
             mediator: None,
             ..Default::default()
-        });
+        };
+        settings
+    }
+
+    async fn bid_request_with_settings(
+        settings: &Settings,
+        identity: AuctionIdentity<'_>,
+        ec_context: &mut EcContext,
+        body_eids: JsonValue,
+        cookie_fields: &[&str],
+    ) -> serde_json::Value {
+        let orchestrator = crate::auction::build_orchestrator(settings)
+            .expect("should compile the capture provider");
         let clock = TestClock::new();
         let bidders = ScriptedHttpClient::new(&clock);
         bidders.respond_to(
@@ -3055,7 +3099,6 @@ mod tests {
             ScriptedReply::status(StatusCode::NO_CONTENT),
         );
         let services = build_services_with_outbound_client(&bidders, &clock);
-        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, Some(ec_id));
         let mut req = Request::builder()
             .method("POST")
             .uri("https://publisher.example.com/auction")
@@ -3064,6 +3107,7 @@ mod tests {
                     "adUnits": [
                         {
                             "code": "div-gpt-ad-1",
+                            "bids": [{"bidder": "example-bidder", "params": {"placement": "example"}}],
                             "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
                         }
                     ],
@@ -3081,10 +3125,10 @@ mod tests {
         }
 
         let _ = handle_auction(
-            &settings,
+            settings,
             &orchestrator,
             identity,
-            &mut ec_context,
+            ec_context,
             &services,
             req,
         )
@@ -3280,6 +3324,102 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auction_sends_ec_only_when_opted_in_across_profiles() {
+        // Arrange
+        let graph = KvIdentityGraph::in_memory("test_store");
+        let ec_id = format!("{}.hasrow", "a".repeat(64));
+        let registry = partner_registry(&["stored.example.com"]);
+        let mut live = KvEntry::tombstone(crate::ec::current_timestamp());
+        live.consent.ok = true;
+        live.ids.insert(
+            "stored.example.com".to_owned(),
+            KvPartnerId::single("stored-id"),
+        );
+        graph
+            .create(&ec_id, &live)
+            .await
+            .expect("should seed live row");
+
+        for (profile, routing, profile_config) in [
+            ("prebid-server", "explicit", json!({})),
+            (
+                "aps",
+                "all_eligible",
+                json!({"account_id": "example-account"}),
+            ),
+            ("standard", "all_eligible", json!({})),
+        ] {
+            for opt_in in [None, Some(false), Some(true)] {
+                let mut settings = capturing_auction_settings();
+                if let Some(enabled) = opt_in {
+                    settings.ec.send_to_bidders = enabled;
+                }
+                settings.auction.providers = serde_json::from_value(json!({
+                    "eid-capture": {
+                        "protocol": "openrtb-2.6",
+                        "profile": profile,
+                        "endpoint": EID_CAPTURE_ENDPOINT,
+                        "routing": routing,
+                        "profile_config": profile_config
+                    }
+                }))
+                .expect("should configure provider");
+                settings.auction.bidders = serde_json::from_value(json!({
+                    "example-bidder": {"provider": "eid-capture"}
+                }))
+                .expect("should configure matching bidder route");
+
+                let mut ec_context = EcContext::new_for_test(
+                    Some(ec_id.clone()),
+                    crate::test_support::tests::purpose_one_and_four_consent(),
+                );
+                let body = bid_request_with_settings(
+                    &settings,
+                    AuctionIdentity {
+                        graph: Some(&graph),
+                        registry: Some(&registry),
+                        persist_body: false,
+                    },
+                    &mut ec_context,
+                    json!([{
+                        "source": "browser.example.com",
+                        "uids": [{"id": "browser-id", "atype": 1}]
+                    }]),
+                    &[],
+                )
+                .await;
+
+                let expected_id = opt_in.filter(|enabled| *enabled).map(|_| json!(ec_id));
+                assert_eq!(
+                    body["user"].get("id"),
+                    expected_id.as_ref(),
+                    "{profile} {opt_in:?}: should forward the EC only when opted in: {body}"
+                );
+                let wire = body.to_string();
+                assert_eq!(
+                    wire.matches(&ec_id).count(),
+                    usize::from(expected_id.is_some()),
+                    "{profile} {opt_in:?}: should carry the EC only as user.id"
+                );
+                for uid in ["stored-id", "browser-id"] {
+                    let eids = [&body["user"]["eids"], &body["user"]["ext"]["eids"]];
+                    assert!(
+                        eids.iter()
+                            .filter_map(|value| value.as_array())
+                            .flatten()
+                            .any(|eid| {
+                                eid["uids"]
+                                    .as_array()
+                                    .is_some_and(|uids| uids.iter().any(|entry| entry["id"] == uid))
+                            }),
+                        "{profile} {opt_in:?}: should preserve {uid}: {body}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn refused_client_auction_validates_its_ec_without_writing() {
         // Arrange
         let graph = KvIdentityGraph::in_memory("test_store");
@@ -3382,7 +3522,8 @@ mod tests {
     /// Runs `/auction` for an active EC under `consent`, without an EC store,
     /// and returns the bid request the bidder received.
     async fn bid_request_under_consent(ec_id: &str, consent: ConsentContext) -> serde_json::Value {
-        let settings = create_test_settings();
+        let mut settings = create_test_settings();
+        settings.ec.send_to_bidders = true;
         let orchestrator = orchestrator_with(AuctionConfig {
             enabled: true,
             providers: AuctionConfig::legacy_provider_map(&["eid-capture"]),

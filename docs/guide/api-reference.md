@@ -213,6 +213,11 @@ independent `[auction].sanitize_creatives`, `[auction].rewrite_creatives` and
 `[auction].rewrite_clicks` settings; sanitization is opt-in, asset rewriting is
 enabled by default, and click wrapping follows `rewrite_creatives` unless set.
 
+Outbound bid requests omit OpenRTB `user.id` by default. Set
+`send_to_bidders = true` under `[ec]` to forward an eligible EC, subject to
+the existing consent and record checks. See
+[Sending the EC to bidders](/guide/configuration#sending-the-ec-to-bidders).
+
 Configured provider IDs appear in response metadata and provider responses.
 Consumers that previously matched the literal provider name `prebid` must use
 the configured provider ID, such as `pbs-main`.
@@ -342,6 +347,10 @@ endpoint has no built-in authentication, CORS grant, or rate limiter.
 provider profiles, and consent settings. Bot and prefetch requests retain slot
 shape but skip live provider calls.
 
+Outbound bid requests omit OpenRTB `user.id` by default. Setting
+`[ec].send_to_bidders` to `true` permits eligible EC forwarding under the
+same consent and record checks used by publisher navigation and `/auction`.
+
 **Example:**
 
 ```bash
@@ -385,8 +394,10 @@ the CMP stub value, which behaves like an absent `__gpp_sid`. The browser
 client must match this cap.
 Malformed snapshots return `400`, oversized bodies `413`, and missing or
 cross-site `Origin` returns `403` before record or provider work.
-A `Cookie` field that is not valid UTF-8 also returns `400`, after the `Origin`
-check. Cookie values in UTF-8, such as `city=Zürich`, are accepted.
+A `POST` with a `Cookie` field that is not valid UTF-8 also returns `400`,
+after the `Origin` check. Cookie values in UTF-8, such as `city=Zürich`, are
+accepted. `GET` does not validate a snapshot and still drops malformed
+`Cookie` fields during diagnostics preparation.
 
 The shared request/response fixture is
 `crates/trusted-server-js/lib/test/fixtures/ec-route-contract.json`; Axum and
@@ -438,7 +449,8 @@ missing. Disclosure requires both EC consent and EID-persistence consent
 provider, disclosure also requires that provider's TCF vendor consent and no
 opt-out from that provider, whether this request's cookies carry it or the EC
 record remembers it; otherwise identify answers `403`, as Trusted Server makes
-no lookup to that provider either. A source its
+no lookup to that provider either. When the partner sets `tcf_vendor_id`,
+disclosure also requires that vendor's consent wherever TCF applies. A source its
 provider excludes where GDPR applies still answers `200` for a GDPR visitor,
 without `uid` and `eid`. Consent and record denials return `{"consent":"denied"}`
 without `ec`. A KV read failure returns `503` with `{"error":"kv_unavailable"}`
@@ -519,7 +531,20 @@ request on this path is proxied to the publisher origin.
   never replaces a group's final UID.
 - A successful or unchanged update accepts every valid mapping in its group.
   Missing and withdrawn EC entries reject every valid mapping in their group as
-  `ineligible`.
+  `ineligible`. So does an entry whose stored consent withholds TCF vendor
+  consent from the partner's `tcf_vendor_id` or from a provider vendor that
+  gates its source. The request carries no reader consent, so the TCF or GPP
+  string stored with the entry decides, with the applicable GPP sections
+  (`__gpp_sid`) stored alongside a GPP string deciding, as on a request,
+  whether its EU TCF section applies. It is stored when the entry is created
+  and replaced by the reader's current strings whenever a later page load
+  writes the entry, never cleared by a request without consent cookies. While
+  `[consent].check_expiration` is on (the default), a stored TCF source older
+  than `[consent].max_consent_age_days` is ignored, and an entry whose every
+  stored TCF source is that old counts as refused, as on a request. When the
+  entry stored both a TC string and a GPP string with an EU TCF section, a
+  refusal in either fresh one counts. An entry stored without either
+  string is not gated.
 - If a KV infrastructure failure occurs, every valid mapping in the failing
   group and each unprocessed valid group is rejected as `kv_unavailable`; no
   later group is updated. Already processed groups keep their outcomes, and
@@ -1456,7 +1481,7 @@ available when a deployment needs either.
 | Prebid bundle     | `GET /integrations/prebid/bundle.js`; no request body; proxies the configured external bundle                                                                          | Requires `external_bundle_url` and its host in `proxy.allowed_domains`; `v` must satisfy the configured cache mode; response strips unsafe headers and applies the bundle cache contract                                                             | `curl -i 'https://edge.example.com/integrations/prebid/bundle.js?v=<configured-sha256>'`                                                  |
 | Prebid blockers   | `GET` each exact configured `script_patterns` path; returns `200` empty JavaScript to suppress the publisher bundle                                                    | No upstream call; empty list registers none; dedicated CORS is not applicable                                                                                                                                                                        | `curl -i https://edge.example.com/prebid.js`                                                                                              |
 | Sourcepoint CDN   | `GET`, `HEAD`, `OPTIONS`, or `POST /integrations/sourcepoint/cdn/*`; suffix/query and a bounded body proxy to `cdn_origin`; selected consent cookies can round-trip    | Upstream status preserved; cookie-bearing responses are private; eligible static responses use `cache_ttl_seconds`; redirect locations and eligible JS/HTML content are rewritten first-party                                                        | `curl -i https://edge.example.com/integrations/sourcepoint/cdn/unified/wrapperMessagingWithoutDetection.js`                               |
-| Testlight auction | `POST /integrations/testlight/auction`; OpenRTB JSON is bounded, parsed, and sent to the configured endpoint with `user.id` populated from the consent-allowed EC ID   | Malformed/oversized input and transport errors use shared mappings; upstream status/body preserved; no added cache/CORS policy and no EC response header                                                                                             | `curl -X POST https://edge.example.com/integrations/testlight/auction -H 'Content-Type: application/json' -d '{"imp":[{"id":"slot-1"}]}'` |
+| Testlight auction | `POST /integrations/testlight/auction`; bounded OpenRTB JSON is sent to the configured endpoint with `user.id` from an accepted `ts-ec` cookie                         | Malformed/oversized input and transport errors use shared mappings; upstream status/body preserved; no added cache/CORS policy and no EC response header                                                                                             | `curl https://edge.example.com/integrations/testlight/auction -H Content-Type:application/json -b ts-ec=sample -d '{"imp":[{"id":"1"}]}'` |
 
 `adserver_mock`, `creative`, `gpt_diagnostics`, `nextjs`, and `osano` have no
 HTTP endpoint. Their request schema, statuses, cache/CORS contract, rate limit,
@@ -1528,7 +1553,10 @@ Proxies to `cdn.permutive.com` for static assets.
 
 #### POST /integrations/testlight/auction
 
-Testing auction endpoint with EC ID injection.
+Development auction proxy. When enabled, it requires an accepted `ts-ec`
+cookie and uses the cookie value as upstream `user.id`. Testlight applies
+this rewrite independently of `[ec].send_to_bidders`, request consent and
+EC record checks.
 
 **Request Body:**
 
@@ -1542,7 +1570,9 @@ Testing auction endpoint with EC ID injection.
 ```
 
 **Response:**
-Proxies to configured endpoint with `user.id` populated with EC ID.
+Returns the configured endpoint's upstream status and response body. JSON
+objects are reserialized and returned as `application/json`. Other response
+bodies pass through without a content-type override.
 
 **Response Headers:**
 

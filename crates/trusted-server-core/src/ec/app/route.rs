@@ -357,7 +357,7 @@ async fn prepare_snapshot(
     if !cookies.is_empty() {
         parts.headers.insert(
             header::COOKIE,
-            header::HeaderValue::from_str(&cookies.join("; "))
+            header::HeaderValue::from_bytes(cookies.join("; ").as_bytes())
                 .map_err(|_| Box::new(response(StatusCode::BAD_REQUEST)))?,
         );
     }

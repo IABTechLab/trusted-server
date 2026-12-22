@@ -132,6 +132,12 @@ pub struct PendingLookups<Pending> {
     /// The row's revocations at dispatch, so a result a newer opt-out
     /// superseded is discarded at the write.
     revocations: BTreeMap<ProviderId, u64>,
+    /// The end times of the row's remembered opt-outs at dispatch, so a
+    /// result a newer remembered opt-out superseded is discarded at the write.
+    opt_outs: BTreeMap<ProviderId, u64>,
+    /// The row's revival marker at dispatch, so a result dispatched before a
+    /// withdrawal the row was since revived from is discarded.
+    revival: Option<u64>,
     /// Hashes of the UIDs known for each provider sent a request.
     known_uids: Vec<Tagged<Vec<String>>>,
 }
@@ -149,6 +155,8 @@ impl<Pending> Default for PendingLookups<Pending> {
             contexts: Vec::new(),
             from_cookies: Vec::new(),
             revocations: BTreeMap::new(),
+            opt_outs: BTreeMap::new(),
+            revival: None,
             known_uids: Vec::new(),
         }
     }
@@ -389,8 +397,8 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
                         .map_err(|_| invalid_header(name))?;
                 let value = match value {
                     HashedEmailHeader::Value(value) => {
-                        let mut value =
-                            http::HeaderValue::from_str(value).map_err(|_| invalid_header(name))?;
+                        let mut value = http::HeaderValue::from_bytes(value.as_bytes())
+                            .map_err(|_| invalid_header(name))?;
                         value.set_sensitive(true);
                         StatusHeader::Value(value)
                     }
@@ -649,7 +657,7 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
             log::debug!("Identity lookup: hashed email status skipped: no cookies");
             return None;
         }
-        let Ok(mut cookie) = http::HeaderValue::from_str(cookie_header) else {
+        let Ok(mut cookie) = http::HeaderValue::from_bytes(cookie_header.as_bytes()) else {
             log::debug!("Identity lookup: hashed email status skipped: invalid Cookie header");
             return None;
         };
@@ -677,7 +685,7 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
                         );
                         return None;
                     };
-                    let Ok(mut found) = http::HeaderValue::from_str(found) else {
+                    let Ok(mut found) = http::HeaderValue::from_bytes(found.as_bytes()) else {
                         log::debug!(
                             "Identity lookup: hashed email status skipped: `{cookie_name}` cookie is not a valid header value"
                         );
@@ -752,6 +760,29 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
             .filter(|source| registered.provider.excluded_where_gdpr_applies(source))
             .cloned()
             .collect()
+    }
+
+    /// Whether every source the provider claims belongs to a partner whose
+    /// own `tcf_vendor_id` the effective TCF consent refuses.
+    ///
+    /// A provider claiming only its own company's source is then the
+    /// refused vendor, so its lookup, which discloses the EC, is skipped. A
+    /// provider that also resolves other partners' sources still runs: its
+    /// own `tcf_vendor_id` governs the lookup, and egress withholds the
+    /// refused partners' UIDs.
+    fn every_source_partner_vendor_denied(
+        &self,
+        registered: &Registered<P>,
+        consent: &ConsentContext,
+    ) -> bool {
+        let sources = &registered.policy.sources;
+        !sources.is_empty()
+            && sources.iter().all(|source| {
+                self.partners
+                    .get(source.as_str())
+                    .and_then(|partner| partner.tcf_vendor_id)
+                    .is_some_and(|vendor| tcf_vendor_consent_denied(consent, vendor))
+            })
     }
 
     /// Whether the provider's hourly limit is reached. Limiter errors fail
@@ -935,6 +966,10 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
         pending.revocations = entry
             .map(|entry| entry.revocations.clone())
             .unwrap_or_default();
+        pending.opt_outs = entry
+            .map(|entry| entry.opt_outs.clone())
+            .unwrap_or_default();
+        pending.revival = entry.and_then(|entry| entry.consent.revival);
         let consented = ec_consent_granted(lookup.consent)
             && allows_eid_persistence(lookup.consent)
             && entry.is_some_and(|entry| entry.consent.ok);
@@ -951,11 +986,11 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                 pending.early.push(skip(SkipReason::SnapshotUnavailable));
                 continue;
             }
-            // TODO(#1684): Populate this policy with legacy pull-sync partners' TCF vendor IDs.
             let vendor_denied = registered
                 .policy
                 .tcf_vendor_id
-                .is_some_and(|vendor| tcf_vendor_consent_denied(lookup.consent, vendor));
+                .is_some_and(|vendor| tcf_vendor_consent_denied(lookup.consent, vendor))
+                || self.every_source_partner_vendor_denied(registered, lookup.consent);
             if !has_row && (minted.is_none() || registered.provider.sends_ec_id()) {
                 pending.early.push(skip(SkipReason::NoRow));
                 continue;
@@ -1294,6 +1329,8 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
             contexts,
             from_cookies,
             revocations,
+            opt_outs,
+            revival,
             known_uids,
         } = pending;
         let responses = match in_flight {
@@ -1346,7 +1383,10 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
             .into_iter()
             .map(|Tagged { provider, value }| (self.providers[provider.get()].id.clone(), value))
             .collect();
-        let mut results = LookupResults::new(&ec_id, lookups).dispatched_with(revocations);
+        let mut results = LookupResults::new(&ec_id, lookups)
+            .dispatched_with(revocations)
+            .dispatched_with_opt_outs(opt_outs)
+            .dispatched_for_revival(revival);
         results.set_known_uids(known_uids);
         results
     }
@@ -2850,6 +2890,102 @@ mod tests {
         }
     }
 
+    /// A registry whose partners for `sources` carry the given vendor IDs.
+    fn partners_with_vendors(sources: &[(&str, Option<u16>)]) -> Arc<PartnerRegistry> {
+        let partners: Vec<EcPartner> = sources
+            .iter()
+            .map(|(source, vendor)| {
+                serde_json::from_value(serde_json::json!({
+                    "name": source, "source_domain": source, "bidstream_enabled": true,
+                    "tcf_vendor_id": vendor,
+                }))
+                .expect("should build partner")
+            })
+            .collect();
+        Arc::new(PartnerRegistry::from_config(&partners).expect("should build registry"))
+    }
+
+    #[tokio::test]
+    async fn a_refused_partner_vendor_skips_its_only_source_provider() {
+        // Arrange: the provider sets no vendor; the partner for its only
+        // source does.
+        let coordinator = ProviderCoordinator::new(
+            vec![RegisteredProvider::new(
+                provider_config(""),
+                echo_provider(SourceInput::Anonymous),
+            )],
+            partners_with_vendors(&[("ids.example.com", Some(9999))]),
+            Duration::from_millis(200),
+        )
+        .expect("should build coordinator");
+        let refused = CannedTransport::new(ok_reply);
+        let granted = CannedTransport::new(ok_reply);
+
+        // Act
+        let refused_results = run(&coordinator, &refused, &live_row(), &tcf_consent(vec![1])).await;
+        let granted_results = run(
+            &coordinator,
+            &granted,
+            &live_row(),
+            &tcf_consent(vec![9999]),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            only_status(&refused_results),
+            LookupStatus::Skipped(SkipReason::Consent),
+            "should skip while the partner's vendor is refused"
+        );
+        assert!(refused.sent.borrow().is_empty(), "should send nothing");
+        assert!(
+            matches!(only_status(&granted_results), LookupStatus::Found { .. }),
+            "should look up once the partner's vendor has consent"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_still_runs_while_one_of_its_partner_vendors_is_refused() {
+        // Arrange: only the first of the provider's two sources has a
+        // partner vendor, and the reader refuses it.
+        let mut provider = cookie_provider(SourceInput::Anonymous, None);
+        provider.0.sources = Box::new([
+            SourceCapability {
+                source: SourceDomain::try_from("ids.example.com").expect("should parse"),
+                input: SourceInput::Anonymous,
+            },
+            SourceCapability {
+                source: SourceDomain::try_from(SECOND_SOURCE).expect("should parse"),
+                input: SourceInput::Anonymous,
+            },
+        ]);
+        let config: IdentityProviderConfig = toml::from_str(&format!(
+            "id = \"example-provider\"\nkind = \"echo\"\nendpoint = \"https://ids.example.com/lookup\"\nallowed_domains = [\"ids.example.com\"]\nsources = [\"ids.example.com\", \"{SECOND_SOURCE}\"]\n"
+        ))
+        .expect("should parse config");
+        let coordinator = ProviderCoordinator::new(
+            vec![RegisteredProvider::new(config, TwoSourceProvider(provider))],
+            partners_with_vendors(&[("ids.example.com", Some(9999)), (SECOND_SOURCE, None)]),
+            Duration::from_millis(200),
+        )
+        .expect("should build coordinator");
+        let transport = CannedTransport::new(ok_reply);
+
+        // Act
+        let results = run(&coordinator, &transport, &live_row(), &tcf_consent(vec![1])).await;
+
+        // Assert
+        assert_ne!(
+            only_status(&results),
+            LookupStatus::Skipped(SkipReason::Consent),
+            "should not skip a provider whose other source has no refused vendor"
+        );
+        assert!(
+            !transport.sent.borrow().is_empty(),
+            "should still send the lookup"
+        );
+    }
+
     /// An echo provider whose IDs are not offered where GDPR applies.
     struct OutsideGdprProvider(EchoProvider);
 
@@ -3181,6 +3317,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn status_call_forwards_non_ascii_cookie_octets() {
+        // Arrange
+        let coordinator = post_hashed_email_coordinator();
+        let transport = CannedTransport::with_status(ok_reply, status_reply);
+        let cookies = "session=s-ü; label=Zürich";
+
+        // Act
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &live_row(),
+            &granting(),
+            &Limiter(false),
+            cookies,
+        )
+        .await;
+
+        // Assert
+        assert!(
+            matches!(only_status(&results), LookupStatus::Found { .. }),
+            "should look up with the hashed email"
+        );
+        let requests = transport.status_requests.borrow();
+        let [(_, headers, _)] = requests.as_slice() else {
+            panic!("should make one status call, made {}", requests.len());
+        };
+        assert_eq!(
+            headers
+                .get(http::header::COOKIE)
+                .map(http::HeaderValue::as_bytes),
+            Some(cookies.as_bytes()),
+            "should forward the UTF-8 Cookie header octets"
+        );
+        assert_eq!(
+            headers.get("x-session").map(http::HeaderValue::as_bytes),
+            Some("s-ü".as_bytes()),
+            "should send the UTF-8 session cookie value"
+        );
     }
 
     #[tokio::test]
@@ -4462,6 +4639,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn results_carry_the_opt_outs_the_dispatch_saw() {
+        // Arrange
+        let coordinator = coordinator("");
+        let transport = CannedTransport::new(ok_reply);
+        let provider = ProviderId::new("example-provider");
+        let mut entry = KvEntry::tombstone(1000);
+        entry.consent.ok = true;
+        entry.opt_outs.insert(provider.clone(), 1000 + 60);
+
+        // Act
+        let results = run(
+            &coordinator,
+            &transport,
+            &seeded_snapshot(&entry).await,
+            &granting(),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            results.opt_out_at_dispatch(&provider),
+            Some(1000 + 60),
+            "should hand the dispatch's remembered opt-outs to the write"
+        );
+    }
+
+    #[tokio::test]
+    async fn results_carry_the_revival_the_dispatch_saw() {
+        // Arrange
+        let coordinator = coordinator("");
+        let transport = CannedTransport::new(ok_reply);
+        let mut entry = KvEntry::tombstone(1000);
+        entry.consent.ok = true;
+        entry.consent.revival = Some(7);
+
+        // Act
+        let results = run(
+            &coordinator,
+            &transport,
+            &seeded_snapshot(&entry).await,
+            &granting(),
+        )
+        .await;
+
+        // Assert
+        assert!(
+            results.dispatched_against(Some(7)),
+            "should accept the row the dispatch read"
+        );
+        for revival in [Some(8), None] {
+            assert!(
+                !results.dispatched_against(revival),
+                "should reject a row revived since dispatch ({revival:?})"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn an_opted_out_reply_clears_the_sources() {
         let coordinator = coordinator("");
         let transport = CannedTransport::new(optout_reply);
@@ -4827,6 +5062,90 @@ mod tests {
         .expect("should build coordinator")
     }
 
+    #[tokio::test]
+    async fn a_server_opt_out_after_an_opt_back_in_supersedes_an_earlier_opt_back_in() {
+        // Arrange: the provider's opt-out is remembered, and two navigations
+        // dispatch against that row with a renewed cookie ID. The cookie
+        // fills the first source and the vendor is asked for the second.
+        // The first navigation's vendor reply finds an ID; the second's,
+        // newer, reports the visitor opted out again.
+        let coordinator = two_source_coordinator(|provider| provider);
+        let provider = ProviderId::new("example-provider");
+        let mut row = KvEntry::tombstone(1000);
+        row.consent.ok = true;
+        row.opt_outs
+            .insert(provider.clone(), 1000 + 29 * 24 * 60 * 60);
+        let dispatched = seeded_snapshot(&row).await;
+        let opted_back_in = run_with_cookies(
+            &coordinator,
+            &CannedTransport::new(ok_reply),
+            &dispatched,
+            &granting(),
+            &Limiter(false),
+            "vendor_id=c-renewed",
+        )
+        .await;
+        let opted_out_again = run_with_cookies(
+            &coordinator,
+            &CannedTransport::new(optout_reply),
+            &dispatched,
+            &granting(),
+            &Limiter(false),
+            "vendor_id=c-renewed",
+        )
+        .await;
+        assert_eq!(
+            opted_back_in
+                .iter()
+                .next()
+                .expect("should report the provider")
+                .opt_out,
+            OptOutMemory::Forget,
+            "should dispatch an opt-back-in"
+        );
+
+        // Act: the newer opt-out is written first, then the opt-back-in
+        // dispatched before it.
+        let Some(crate::ec::page_load::RowChange::Update { entry, .. }) =
+            planned_change(&dispatched, &opted_out_again)
+        else {
+            panic!("should record the newer server opt-out")
+        };
+        let after_opt_out = seeded_snapshot(&entry).await;
+        let stale = planned_change(&after_opt_out, &opted_back_in);
+        let next_transport = CannedTransport::new(ok_reply);
+        let next = run_with_cookies(
+            &coordinator,
+            &next_transport,
+            &after_opt_out,
+            &granting(),
+            &Limiter(false),
+            "vendor_id=c-renewed",
+        )
+        .await;
+
+        // Assert
+        assert!(
+            stale.is_none(),
+            "should not let an opt-back-in dispatched before the newer opt-out erase it"
+        );
+        assert!(
+            entry.opted_out(&provider, UnixSeconds::new(1000))
+                && !entry.ids.contains_key("ids.example.com")
+                && !entry.ids.contains_key(SECOND_SOURCE),
+            "should keep the newer opt-out and store no UID"
+        );
+        assert_eq!(
+            only_status(&next),
+            LookupStatus::Skipped(SkipReason::OptedOut),
+            "should treat the cookie ID the newer opt-out knew as opted out"
+        );
+        assert!(
+            next_transport.sent.borrow().is_empty(),
+            "should not call the vendor again for the opted-out cookie ID"
+        );
+    }
+
     /// Plans the row change a navigation's results make, as finalize does.
     fn planned_change(
         snapshot: &EcKvSnapshot,
@@ -4850,6 +5169,7 @@ mod tests {
             lookups: results,
             registry: &registry,
             now: UnixSeconds::new(1000),
+            consent_refresh: None,
         })
     }
 
