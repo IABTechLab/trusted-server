@@ -712,17 +712,33 @@ impl KvIdentityGraph {
     /// generated EC's row is created by the navigation's page-load write
     /// ([`Self::commit_page_load`]).
     ///
+    /// Every row it writes carries a new random
+    /// [`revival`](super::kv_types::KvConsent::revival) marker, so results of
+    /// lookups dispatched against an earlier live row of `ec_id` are
+    /// discarded at their write.
+    ///
+    /// The marker adds about 30 bytes to the serialized row. It is added
+    /// before the store is read, so an `entry` that serialized within
+    /// [`MAX_ENTRY_BYTES`] without it can exceed the limit with it. That fails
+    /// even for a key that already holds a live row, which would otherwise be
+    /// a no-op. Callers must leave room for the marker.
+    ///
     /// # Errors
     ///
-    /// Returns [`TrustedServerError::KvStore`] on store error or CAS
-    /// exhaustion.
+    /// Returns [`TrustedServerError::KvStore`] on store error, CAS
+    /// exhaustion, or an `entry` that exceeds [`MAX_ENTRY_BYTES`] once the
+    /// marker is added.
     pub async fn create_or_revive(
         &self,
         ec_id: &str,
         entry: &KvEntry,
     ) -> Result<(), Report<TrustedServerError>> {
+        // A new marker on each call, so a revival differs from every earlier
+        // live row of this key, even one written within the same second.
+        let mut revived = entry.clone();
+        revived.consent.revival = Some(rand::random());
         // Serialize once and reuse across the fast path and CAS loop.
-        let (body, meta_str) = Self::serialize_entry(entry, self.store_name())?;
+        let (body, meta_str) = Self::serialize_entry(&revived, self.store_name())?;
 
         // Try create first — fast path for new entries.
         if self
@@ -737,7 +753,7 @@ impl KvIdentityGraph {
         let (existing, generation) = match self.get(ec_id).await? {
             Some(pair) => pair,
             // Raced with a delete — try create again.
-            None => return self.create(ec_id, entry).await,
+            None => return self.create(ec_id, &revived).await,
         };
 
         // Live entry — nothing to do.
@@ -789,7 +805,7 @@ impl KvIdentityGraph {
                             }
                             current_gen = generation;
                         }
-                        None => return self.create(ec_id, entry).await,
+                        None => return self.create(ec_id, &revived).await,
                     }
                 }
             }
@@ -2044,6 +2060,47 @@ mod tests {
                 "{case}: should persist the correct consent state"
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn create_or_revive_marks_each_revival_with_a_new_marker() {
+        // Arrange: the same entry revives the key twice.
+        let graph = KvIdentityGraph::in_memory("revival_marker");
+        graph
+            .create("ec-1", &KvEntry::tombstone(1000))
+            .await
+            .expect("should seed tombstone");
+        let mut markers = Vec::new();
+
+        // Act
+        for round in 0..2 {
+            if round > 0 {
+                graph
+                    .overwrite_withdrawal_tombstone("ec-1")
+                    .await
+                    .expect("should withdraw the revived row");
+            }
+            graph
+                .create_or_revive("ec-1", &live_entry())
+                .await
+                .expect("should revive tombstone");
+            let (entry, _) = graph
+                .get("ec-1")
+                .await
+                .expect("should read entry")
+                .expect("entry should exist");
+            markers.push(entry.consent.revival);
+        }
+
+        // Assert
+        assert!(
+            markers.iter().all(Option::is_some),
+            "should mark every revived row"
+        );
+        assert_ne!(
+            markers[0], markers[1],
+            "should give each revival a different marker"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
