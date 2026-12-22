@@ -46,7 +46,7 @@ use trusted_server_core::settings::Settings;
 use trusted_server_core::trace::{TraceMetadata, TracePreDispatchHook};
 
 use crate::middleware::{AuthMiddleware, FinalizeResponseMiddleware, SanitizeRequestMiddleware};
-use crate::platform::build_runtime_services;
+use crate::platform::{build_runtime_services, cloudflare_country};
 
 // ---------------------------------------------------------------------------
 // AppState
@@ -810,12 +810,8 @@ fn trace_metadata(state: &AppState, request: &RequestParts) -> TraceMetadata {
         .get("cf-connecting-ip")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse().ok());
-    let geo = request
-        .headers
-        .get("cf-ipcountry")
-        .and_then(|value| value.to_str().ok())
-        .filter(|country| *country != "XX")
-        .map(|country| GeoInfo::country_region(country, None));
+    let geo =
+        cloudflare_country(&request.headers).map(|country| GeoInfo::country_region(country, None));
     TraceMetadata {
         client_info: ClientInfo {
             client_ip,
@@ -1288,7 +1284,7 @@ mod trace_dispatch_tests {
                     .insert("cf-connecting-ip", HeaderValue::from_static("192.0.2.99"));
                 request
                     .headers_mut()
-                    .insert("cf-ipcountry", HeaderValue::from_static("EX"));
+                    .insert("cf-ipcountry", HeaderValue::from_static("JP"));
                 let response = router
                     .oneshot(request)
                     .await
@@ -1308,7 +1304,7 @@ mod trace_dispatch_tests {
                     "should mask resolved client IP for {ip_header} with {forwarded_ip} and duplicate {duplicate:?}"
                 );
                 assert_eq!(
-                    html.contains("&quot;country&quot;:&quot;EX&quot;"),
+                    html.contains("&quot;country&quot;:&quot;JP&quot;"),
                     expected == "192.0.2.0/24",
                     "should omit runtime country when the authenticated reader differs"
                 );
@@ -1317,6 +1313,31 @@ mod trace_dispatch_tests {
                     "should omit credentials from setup"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn trace_metadata_fallback_records_only_assigned_countries() {
+        let state =
+            build_state_with_settings(trace_settings(true)).expect("should build trace state");
+        for (case, country, expected) in [
+            ("assigned", "JP", Some(GeoInfo::country_region("JP", None))),
+            ("Tor", "T1", None),
+            ("user-assigned", "XK", None),
+            ("unknown", "XX", None),
+        ] {
+            let (request, _) = edgezero_core::http::request_builder()
+                .uri("https://publisher.example.com/_ts/trace")
+                .header("cf-ipcountry", country)
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build trace request")
+                .into_parts();
+
+            assert_eq!(
+                trace_metadata(&state, &request).geo,
+                expected,
+                "{case}: should record only a country the geo lookup accepts"
+            );
         }
     }
 }
