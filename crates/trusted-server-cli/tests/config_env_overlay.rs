@@ -832,10 +832,15 @@ fn cloudflare_config_commands_enforce_auction_mtls_and_ec_provider_policy() {
         .parse::<DocumentMut>()
         .expect("should parse manifest");
     manifest["adapters"]["cloudflare"]["adapter"]["crate"] = value("worker");
-    manifest["adapters"]["cloudflare"]["adapter"]["manifest"] = value("wrangler.toml");
+    // EdgeZero requires the adapter manifest inside the adapter crate.
+    manifest["adapters"]["cloudflare"]["adapter"]["manifest"] = value("worker/wrangler.toml");
     fs::write(&project.manifest_path, manifest.to_string()).expect("should write manifest");
-    fs::write(root.join("wrangler.toml"), "name = 'trusted-server'\n")
-        .expect("should write Wrangler config");
+    fs::create_dir_all(root.join("worker")).expect("should create the Worker crate directory");
+    fs::write(
+        root.join("worker/wrangler.toml"),
+        "name = 'trusted-server'\n",
+    )
+    .expect("should write Wrangler config");
     let wrangler = root.join("wrangler");
     fs::write(&wrangler, "#!/bin/sh\nprintf '%s\\n' 'Value not found'\n")
         .expect("should write Wrangler fixture");

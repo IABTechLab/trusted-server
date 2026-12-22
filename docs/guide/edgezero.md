@@ -9,14 +9,14 @@ stores, and the Fastly, Axum, Cloudflare, and Spin adapter commands.
 ## Pinned version
 
 The workspace `Cargo.toml` pins the EdgeZero dependencies to
-`0c61df322da8ce9d66769d9be1d8f0e181735980`. This revision builds on the
-`v1.0.0` release and adds Cloudflare outbound client identities from
-[EdgeZero PR 571](https://github.com/IABTechLab/edgezero/pull/571).
-That PR has not merged, and EdgeZero `v1.0.1` does not contain the Cloudflare
-client-identity implementation. The temporary revision also requires matching
-`bytes`, `worker` and Axum AWS fixture SDK pins. Repin those dependencies
-together to the EdgeZero release or `main` commit that contains the implementation
-once it merges.
+`a4a397f5f3f03bac3bd98d3c2f2c78813139d464`, the head of
+[EdgeZero PR 571](https://github.com/IABTechLab/edgezero/pull/571). This
+revision contains the `v1.0.1` release, later EdgeZero `main` commits up to
+that PR's last merge of `main`, and Cloudflare outbound client identities. It
+requires the same `bytes`, `worker` and Axum AWS fixture SDK pins
+as `v1.0.1`. That PR has not merged, and no EdgeZero release contains the
+Cloudflare client-identity implementation yet. Repin to the EdgeZero release or
+`main` commit that contains it once it merges.
 
 ## Lifecycle
 

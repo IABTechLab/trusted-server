@@ -22,7 +22,7 @@ use trusted_server_core::auction::plan::reject_auction_mtls;
 use trusted_server_core::config::TrustedServerAppConfig;
 use trusted_server_core::ec::provider::{ProviderConfigError, reject_enabled_providers};
 use trusted_server_core::settings::Settings;
-use trusted_server_identity_providers::validate_providers;
+use trusted_server_identity_providers::{partner_tcf_vendor_warnings, validate_providers};
 use validator::{Validate, ValidationError, ValidationErrors};
 
 /// Field that identity-provider build errors are reported under.
@@ -45,6 +45,9 @@ impl CheckedAppConfig {
 
 impl Validate for CheckedAppConfig {
     fn validate(&self) -> Result<(), ValidationErrors> {
+        for warning in partner_tcf_vendor_warnings(&self.settings().ec) {
+            log::warn!("{warning}");
+        }
         let mut errors = self.0.validate().err().unwrap_or_default();
         if let Err(report) = validate_providers(self.settings()) {
             let mut error = ValidationError::new("trusted_server_identity_providers");
