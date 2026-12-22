@@ -340,10 +340,6 @@ fn rewrite_header_values(
     }
 }
 
-/// Rewrite the URL in a `Refresh` value such as `0; url=https://origin/next`.
-///
-/// Accepts the forms browsers parse: whitespace or a `;` or `,` separator, an optional
-/// case-insensitive `url=` prefix, and an optionally quoted URL.
 /// Where a `Refresh` value came from, which decides how its URL is read.
 #[derive(Clone, Copy)]
 enum RefreshSource {
@@ -353,6 +349,10 @@ enum RefreshSource {
     MetaAttribute,
 }
 
+/// Rewrite the URL in a `Refresh` value such as `0; url=https://origin/next`.
+///
+/// Accepts the forms browsers parse: whitespace or a `;` or `,` separator, an optional
+/// case-insensitive `url=` prefix, and an optionally quoted URL.
 fn rewrite_refresh(
     value: &str,
     rewrite: &OriginHeaderRewrite<'_>,
