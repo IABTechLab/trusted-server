@@ -40,8 +40,8 @@
 //! | POST | `/first-party/sign` | [`handle_first_party_proxy_sign`] |
 //! | GET | `/first-party/proxy-rebuild` | [`handle_first_party_proxy_rebuild`] |
 //! | POST | `/first-party/proxy-rebuild` | [`handle_first_party_proxy_rebuild`] |
-//! | GET | `/` and `/{*rest}` | tsjs (if `/static/tsjs=` prefix), integration proxy, or publisher fallback |
-//! | POST, HEAD, OPTIONS, PUT, PATCH, DELETE | `/` and `/{*rest}` | integration proxy or publisher fallback |
+//! | GET | `/` and `/{*rest}` | tsjs (if `/static/tsjs=` prefix), integration proxy, asset, or publisher fallback |
+//! | POST, HEAD, OPTIONS, PUT, PATCH, DELETE | `/` and `/{*rest}` | integration proxy, asset (HEAD only), or publisher fallback |
 //! | POST, HEAD, OPTIONS, PUT, PATCH, DELETE | named paths above | publisher fallback (legacy parity for non-primary methods; a `/_ts/` path is answered locally) |
 //!
 //! > **Note:** Methods a path does not claim (for example `TRACE` and `CONNECT` outside the
@@ -140,8 +140,8 @@ use trusted_server_core::platform::{
     ClientInfo, GeoInfo, PlatformKvStore, RuntimeServices, StoreName,
 };
 use trusted_server_core::proxy::{
-    AssetProxyCachePolicy, handle_asset_proxy_request, handle_first_party_click,
-    handle_first_party_proxy, handle_first_party_proxy_rebuild, handle_first_party_proxy_sign,
+    dispatch_asset_fallback, handle_first_party_click, handle_first_party_proxy,
+    handle_first_party_proxy_rebuild, handle_first_party_proxy_sign,
 };
 use trusted_server_core::publisher::{
     AuctionDispatch, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH, PublisherOriginOptions,
@@ -153,7 +153,7 @@ use trusted_server_core::request_signing::{
     handle_deactivate_key, handle_rotate_key, handle_trusted_server_discovery,
     handle_verify_signature,
 };
-use trusted_server_core::settings::{ProxyAssetRoute, Settings};
+use trusted_server_core::settings::Settings;
 use trusted_server_core::settings_data::{DEFAULT_CONFIG_STORE_ID, get_settings_from_config_store};
 use trusted_server_core::tester_cookie::{handle_clear_tester, handle_set_tester};
 use trusted_server_core::trace::{TraceMetadata, TracePreDispatchHook};
@@ -891,11 +891,10 @@ async fn dispatch_fallback(
         // publisher origin. Must be checked after tsjs/integration routes and
         // before the publisher fallback. Asset responses skip EC finalization
         // (no EcFinalizeState attached), matching legacy's `should_finalize_ec = false`.
-        let matched_asset_route = matches!(method, Method::GET | Method::HEAD)
-            .then(|| state.settings.asset_route_for_path(&path))
-            .flatten();
-        if let Some(asset_route) = matched_asset_route {
-            return dispatch_asset_fallback(state, services, req, asset_route, &effects).await;
+        if let Some(route) = state.settings.asset_route_for_request(&method, &path) {
+            let mut response = dispatch_asset_fallback(&state.settings, services, req, route).await;
+            attach_filter_effects(&mut response, effects);
+            return response;
         }
 
         // An unrouted path in the Trusted Server namespace is answered locally
@@ -999,62 +998,6 @@ async fn dispatch_fallback(
             .await;
     }
     attach_dispatch_extensions(response, ec, effects)
-}
-
-/// Handles the asset-route fallback on the `EdgeZero` path, mirroring the legacy
-/// `route_request` asset branch.
-///
-/// Proxies the request to the configured asset origin and threads the
-/// [`AssetProxyCachePolicy`] out via response extensions so the entry point's
-/// `finalize` step can reapply protected cache directives after finalization.
-/// EC finalization is intentionally skipped: no [`EcFinalizeState`] is
-/// attached, matching the legacy `should_finalize_ec = false` behavior for
-/// asset responses.
-///
-/// Like legacy `route_request`, asset bodies are streamed straight to the client
-/// with no cap: the response keeps the origin stream, and `EdgeZero`'s response
-/// delivery commits the headers and pumps the body chunk by chunk, so large
-/// images never materialize in the Wasm heap. A `HEAD`, 204, or 304 carries an
-/// empty body. A `HEAD` or 304 keeps the origin's `Content-Length`; a 204 has
-/// none.
-async fn dispatch_asset_fallback(
-    state: &AppState,
-    services: &RuntimeServices,
-    req: Request,
-    asset_route: &ProxyAssetRoute,
-    effects: &RequestFilterEffects,
-) -> Response {
-    log::info!("No explicit route matched; proxying via configured asset route");
-
-    match handle_asset_proxy_request(&state.settings, services, req, asset_route).await {
-        Ok(asset_response) => {
-            let cache_policy = asset_response.cache_policy();
-            let mut response = asset_response.into_response();
-            response.extensions_mut().insert(cache_policy);
-            attach_request_filter_effects(&mut response, effects);
-            response
-        }
-        Err(report) => {
-            let mut response = http_error(&report);
-            response
-                .extensions_mut()
-                .insert(AssetProxyCachePolicy::NoStorePrivate);
-            attach_request_filter_effects(&mut response, effects);
-            response
-        }
-    }
-}
-
-/// Attaches non-empty request-filter response effects to an asset response.
-///
-/// Asset responses skip EC finalization but still carry filter effects so the
-/// entry point applies them after finalization, matching the legacy asset
-/// streaming path which applies `request_filter_effects` to every asset
-/// response.
-fn attach_request_filter_effects(response: &mut Response, effects: &RequestFilterEffects) {
-    if !effects.response_headers.is_empty() {
-        response.extensions_mut().insert(effects.clone());
-    }
 }
 
 /// Builds the local `404 Not Found` returned for legacy `/admin/keys/*`
@@ -6656,14 +6599,7 @@ mod tests {
         );
         let services = runtime_services_with_upstream(&upstream, &clock);
         let req = empty_request(Method::GET, "/.images/logo.png");
-        let asset_route = state
-            .settings
-            .asset_route_for_path("/.images/logo.png")
-            .expect("should match the configured asset route");
-        let effects = RequestFilterEffects::default();
-
-        let response =
-            super::dispatch_asset_fallback(&state, &services, req, asset_route, &effects).await;
+        let response = super::dispatch_fallback(&state, &services, req).await;
 
         assert_eq!(
             response.status(),

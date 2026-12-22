@@ -6,13 +6,16 @@ use edgezero_core::error::EdgeError;
 use edgezero_core::http::{HeaderValue, Response, StatusCode};
 use edgezero_core::middleware::{Middleware, Next};
 use trusted_server_core::auth::enforce_basic_auth;
+use trusted_server_core::cache_policy::EdgeCacheHeader;
 use trusted_server_core::constants::{
     HEADER_X_GEO_CITY, HEADER_X_GEO_CONTINENT, HEADER_X_GEO_COORDINATES, HEADER_X_GEO_COUNTRY,
     HEADER_X_GEO_INFO_AVAILABLE, HEADER_X_GEO_METRO_CODE, HEADER_X_GEO_REGION,
 };
 use trusted_server_core::error::{handler_error_response, http_error};
 use trusted_server_core::http_util::sanitize_trusted_client_ip_headers;
+use trusted_server_core::integrations::RequestFilterEffects;
 use trusted_server_core::platform::GeoInfo;
+use trusted_server_core::proxy::AssetProxyCachePolicy;
 use trusted_server_core::settings::Settings;
 
 use crate::platform::geo_from_outcome;
@@ -97,6 +100,21 @@ impl Middleware for FinalizeResponseMiddleware {
         creative_error_privacy.apply(&mut response);
         let geo = resolve_geo_for_response(&response, geo.as_ref());
         apply_finalize_headers(&self.settings, geo, &mut response);
+        let asset_cache_policy = response.extensions_mut().remove::<AssetProxyCachePolicy>();
+        if let Some(policy) = asset_cache_policy {
+            policy.apply_after_route_finalization(&mut response, EdgeCacheHeader::SMaxageFallback);
+        }
+        if let Some(effects) = response.extensions_mut().remove::<RequestFilterEffects>() {
+            effects.apply_to_response(&mut response);
+            if asset_cache_policy == Some(AssetProxyCachePolicy::NoStorePrivate) {
+                trusted_server_core::cache_policy::apply_no_store_private_to_headers(
+                    response.headers_mut(),
+                );
+            }
+            // A late filter cookie or private directive must veto shared caching.
+            trusted_server_core::response_privacy::enforce_set_cookie_cache_privacy(&mut response);
+            trusted_server_core::response_privacy::enforce_uncacheable_cache_privacy(&mut response);
+        }
         Ok(response)
     }
 }
@@ -217,6 +235,7 @@ mod tests {
     use edgezero_core::http::{Method, request_builder, response_builder};
     use edgezero_core::middleware::Next;
     use edgezero_core::params::PathParams;
+    use trusted_server_core::integrations::HeaderMutation;
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::settings::TrustedClientIpConfig;
     use trusted_server_core::test_support::logging::LogCapture;
@@ -486,6 +505,37 @@ mod tests {
             levels,
             [log::Level::Error],
             "should log the configuration error once, at error"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_asset_filter_cookie_prevents_shared_caching() {
+        let settings = settings_with_response_headers(vec![("cache-control", "public")]);
+        let middleware = FinalizeResponseMiddleware::new(Arc::new(settings));
+        let handler = |_: RequestContext| async {
+            let mut response = empty_response();
+            response
+                .extensions_mut()
+                .insert(AssetProxyCachePolicy::OriginControlled);
+            response.extensions_mut().insert(RequestFilterEffects {
+                response_headers: vec![HeaderMutation::append("set-cookie", "example=filter")],
+                ..Default::default()
+            });
+            Ok::<_, EdgeError>(response)
+        };
+        let response = middleware
+            .handle(empty_ctx(), Next::new(&[], &handler))
+            .await
+            .expect("should finalize the asset");
+        assert_eq!(
+            response.headers()["set-cookie"],
+            "example=filter",
+            "should retain the filter cookie"
+        );
+        assert_eq!(
+            response.headers()["cache-control"],
+            "private, max-age=0",
+            "should not cache a cookie-bearing asset publicly"
         );
     }
 

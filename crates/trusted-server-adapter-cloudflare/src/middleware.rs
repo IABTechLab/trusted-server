@@ -6,10 +6,12 @@ use edgezero_core::error::EdgeError;
 use edgezero_core::http::{HeaderValue, Response};
 use edgezero_core::middleware::{Middleware, Next};
 use trusted_server_core::auth::enforce_basic_auth;
+use trusted_server_core::cache_policy::EdgeCacheHeader;
 use trusted_server_core::constants::HEADER_X_GEO_INFO_AVAILABLE;
 use trusted_server_core::error::{handler_error_response, http_error};
 use trusted_server_core::geo::remove_geo_detail_headers;
 use trusted_server_core::http_util::sanitize_trusted_client_ip_headers;
+use trusted_server_core::proxy::AssetProxyCachePolicy;
 use trusted_server_core::settings::Settings;
 
 // ---------------------------------------------------------------------------
@@ -94,6 +96,12 @@ impl Middleware for FinalizeResponseMiddleware {
         };
         creative_error_privacy.apply(&mut response);
         apply_finalize_headers(&self.settings, geo_available, &mut response);
+        if let Some(policy) = response.extensions_mut().remove::<AssetProxyCachePolicy>() {
+            policy.apply_after_route_finalization(
+                &mut response,
+                EdgeCacheHeader::CloudflareCdnCacheControl,
+            );
+        }
         Ok(response)
     }
 }

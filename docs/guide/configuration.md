@@ -2403,7 +2403,7 @@ Effective `origin_query` precedence is auth-level `origin_query`, then enabled I
 
 ### `[proxy.asset_routes.image_optimizer]`
 
-Route-level Image Optimizer configuration selects a reusable profile set.
+Route-level Image Optimizer configuration selects a reusable profile set. Only Fastly supports enabled Image Optimizer routes. On Axum, Cloudflare, and Spin, omit this table or set `enabled = false`.
 
 | Field          | Type    | Required         | Default              | Description                                                                 |
 | -------------- | ------- | ---------------- | -------------------- | --------------------------------------------------------------------------- |
@@ -2615,7 +2615,7 @@ origin cache directives, including `no-cache`, are replaced by the configured
 policy. `Vary` is preserved, so do not assign a public immutable rule to paths
 that vary by cookies or other user-specific request state.
 
-On a configured Fastly asset-rehost route, a matching rule is authoritative
+On a configured asset-rehost route, a matching rule is authoritative
 over the third-party origin's cache defaults, including `no-store`, because
 Trusted Server owns the rehosted copy. A later Trusted Server or operator-applied
 `private` or `no-store` directive still vetoes public policy reapplication and

@@ -35,8 +35,8 @@ use trusted_server_core::platform::{ClientInfo, HttpClient, RuntimeServices};
 #[cfg(all(feature = "spin", target_arch = "wasm32"))]
 use trusted_server_core::platform::{PlatformConfigStore, StoreName};
 use trusted_server_core::proxy::{
-    handle_first_party_click, handle_first_party_proxy, handle_first_party_proxy_rebuild,
-    handle_first_party_proxy_sign,
+    dispatch_asset_fallback, handle_first_party_click, handle_first_party_proxy,
+    handle_first_party_proxy_rebuild, handle_first_party_proxy_sign,
 };
 use trusted_server_core::publisher::{
     AuctionDispatch, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH, PublisherOriginOptions,
@@ -138,6 +138,7 @@ fn build_state_with_services(
     settings
         .ec
         .resolve_storage(trusted_server_core::ec::storage::EcRuntime::Spin)?;
+    settings.proxy.reject_image_optimizer("Spin")?;
     settings.proxy.prepare_runtime()?;
     let plan = Arc::new(compile_auction_plan(&settings)?);
     trusted_server_core::auction::plan::reject_auction_mtls(&plan, "Spin")?;
@@ -771,7 +772,7 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         };
         let fp_rebuild_post_handler = fp_rebuild_handler.clone();
 
-        // Shared fallback dispatch: routes to tsjs (GET only), integration proxy, or publisher.
+        // Fallback order: dynamic tsjs, integration proxy, asset route, publisher.
         async fn dispatch(
             state: Arc<AppState>,
             ctx: RequestContext,
@@ -821,6 +822,8 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
                             message: format!("Unknown integration route: {path}"),
                         }))
                     })
+            } else if let Some(route) = state.settings.asset_route_for_request(&method, &path) {
+                return Ok(dispatch_asset_fallback(&state.settings, &services, req, route).await);
             } else {
                 let mut ec_context = build_ec_context(&state.settings, &services, &req);
                 let auction = AuctionDispatch {
