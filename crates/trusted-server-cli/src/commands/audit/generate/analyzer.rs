@@ -15,7 +15,7 @@ const LOCKR_APP_ID_SELECTOR: &str = "meta[name=\"lockr-signin-app_id\"]";
 
 /// Recorded when page metadata carries more than one distinct lockr app ID.
 pub(super) const LOCKR_APP_ID_CONFLICT_WARNING: &str =
-    "page carries more than one distinct lockr app ID; the draft uses the first";
+    "page carries more than one distinct lockr app ID; the audit keeps the first";
 
 static GTM_REGEX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\bGTM-[A-Z0-9]{4,20}\b").expect("should compile GTM regex"));
@@ -282,7 +282,9 @@ pub(crate) fn extract_gtm_container_id(artifact: &AuditArtifact) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::audit::generate::collector::{CollectedRequest, CollectedScriptTag};
+    use crate::commands::audit::generate::collector::{
+        CollectedRequest, CollectedScriptTag, PrebidUserIdEvidence,
+    };
 
     fn page_url() -> Url {
         Url::parse("https://publisher.example/page").expect("should parse URL")
@@ -312,6 +314,7 @@ mod tests {
             gpt_slots: Vec::new(),
             links: Vec::new(),
             sitemap_locs: Vec::new(),
+            prebid_user_ids: PrebidUserIdEvidence::NotCollected,
             warnings: vec!["partial settle".to_string()],
         };
 
@@ -354,6 +357,7 @@ mod tests {
                 gpt_slots: Vec::new(),
                 links: Vec::new(),
                 sitemap_locs: Vec::new(),
+                prebid_user_ids: PrebidUserIdEvidence::NotCollected,
                 warnings: vec!["existing warning".to_string()],
             };
 
@@ -388,6 +392,7 @@ mod tests {
             gpt_slots: Vec::new(),
             links: Vec::new(),
             sitemap_locs: Vec::new(),
+            prebid_user_ids: PrebidUserIdEvidence::NotCollected,
             warnings: Vec::new(),
         };
 
@@ -408,6 +413,7 @@ mod tests {
             gpt_slots: Vec::new(),
             links: Vec::new(),
             sitemap_locs: Vec::new(),
+            prebid_user_ids: PrebidUserIdEvidence::NotCollected,
             warnings: Vec::new(),
         };
 
@@ -435,6 +441,7 @@ mod tests {
             gpt_slots: Vec::new(),
             links: Vec::new(),
             sitemap_locs: Vec::new(),
+            prebid_user_ids: PrebidUserIdEvidence::NotCollected,
             warnings: Vec::new(),
         };
 
@@ -472,6 +479,7 @@ mod tests {
             gpt_slots: Vec::new(),
             links: Vec::new(),
             sitemap_locs: Vec::new(),
+            prebid_user_ids: PrebidUserIdEvidence::NotCollected,
             warnings: Vec::new(),
         };
 
@@ -505,6 +513,7 @@ mod tests {
             gpt_slots: Vec::new(),
             links: Vec::new(),
             sitemap_locs: Vec::new(),
+            prebid_user_ids: PrebidUserIdEvidence::NotCollected,
             warnings: Vec::new(),
         };
 
