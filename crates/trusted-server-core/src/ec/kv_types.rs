@@ -151,6 +151,19 @@ pub struct KvConsent {
     pub ok: bool,
     /// Unix timestamp (seconds) of last consent state change.
     pub updated: u64,
+    /// Random marker that [`KvIdentityGraph::create_or_revive`] writes into
+    /// every row it writes, as when a withdrawn EC ID is granted consent
+    /// again; `None` on a row it never wrote.
+    ///
+    /// Every other write keeps it. Lookups record it at dispatch, and their
+    /// results are discarded when the row's marker has changed by the write,
+    /// so IDs from before the withdrawal are not restored. It is random
+    /// rather than a time, so a revival is told apart whatever clocks stamped
+    /// the rows, even within one second.
+    ///
+    /// [`KvIdentityGraph::create_or_revive`]: super::kv::KvIdentityGraph::create_or_revive
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revival: Option<u64>,
 }
 
 /// Geo location within a KV entry.
@@ -871,6 +884,7 @@ impl KvEntry {
                     .and(consent.applicable_sections.clone()),
                 ok: true,
                 updated: now,
+                revival: None,
             },
             geo: KvGeo::from_geo_info(geo),
             pub_properties,
@@ -1037,6 +1051,7 @@ impl KvEntry {
                 gpp_sid: None,
                 ok: true,
                 updated: now,
+                revival: None,
             },
             geo: KvGeo {
                 country: "ZZ".to_owned(),
@@ -1074,6 +1089,7 @@ impl KvEntry {
                 gpp_sid: None,
                 ok: false,
                 updated: now,
+                revival: None,
             },
             geo: KvGeo {
                 country: "ZZ".to_owned(),

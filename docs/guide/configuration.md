@@ -3059,7 +3059,7 @@ module uses the same vendor-neutral surface. The managed `name` must match a
 | `storage.refresh_in_seconds` | Integer | Prebid's own default           | Seconds before the module may refresh the stored value; must be at least 1           |
 
 The module must be present in the built bundle. Name it under
-`[integrations.prebid.bundle].user_id_modules`, or omit that list to take the
+`[integrations.prebid.bundle.modules].user_id`, or omit that list to take the
 generator's default preset. `ts prebid client` resolves each managed `name`
 through the checked-in `user_id_modules.json` registry, rejects unknown names,
 ambiguous names, and two names that resolve to the same module, and confirms the
@@ -3592,6 +3592,13 @@ unchanged. Those headers continue to control supporting CDNs independently of
 the browser-only policy. If a response using the generated inactive-stack
 policy later carries `Set-Cookie`, cookie privacy finalization replaces it with
 `Cache-Control: private, max-age=0` and removes the CDN-specific cache headers.
+
+A reader whose `Sec-GPC: 1` was honored is the exception, prefetches included.
+Their HTML carries that reader's decision, so it is served
+`Cache-Control: private, no-store` without origin validators or CDN-specific
+cache headers. Their `GET` document requests reach the origin without
+validators. See
+[Showing that GPC was honored](/guide/gdpr-compliance#showing-that-gpc-was-honored).
 
 ```toml
 [creative_opportunities]
