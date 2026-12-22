@@ -231,6 +231,9 @@ pub struct LookupResults {
     /// The end times of the row's remembered opt-outs when the lookups were
     /// dispatched.
     opt_outs: BTreeMap<ProviderId, u64>,
+    /// The row's revival marker when the lookups were dispatched; `None` for
+    /// a row that `create_or_revive` never wrote.
+    revival: Option<u64>,
     /// Hashes of the UIDs known for each looked-up provider at dispatch, kept
     /// with an opt-out its server reports.
     known_uids: BTreeMap<ProviderId, Vec<String>>,
@@ -246,6 +249,7 @@ impl LookupResults {
             lookups,
             revocations: BTreeMap::new(),
             opt_outs: BTreeMap::new(),
+            revival: None,
             known_uids: BTreeMap::new(),
         }
     }
@@ -272,6 +276,27 @@ impl LookupResults {
     pub fn dispatched_with(mut self, revocations: BTreeMap<ProviderId, u64>) -> Self {
         self.revocations = revocations;
         self
+    }
+
+    /// Records the [`revival`](crate::ec::kv_types::KvConsent::revival)
+    /// marker of the row the lookups' dispatch read.
+    ///
+    /// A withdrawal followed by a revive writes a new marker, so results
+    /// dispatched under the earlier consent are discarded at the write.
+    #[must_use]
+    pub fn dispatched_for_revival(mut self, revival: Option<u64>) -> Self {
+        self.revival = revival;
+        self
+    }
+
+    /// Whether these results were dispatched against a row whose revival
+    /// marker was `revival`.
+    ///
+    /// A row with another marker was withdrawn and revived since dispatch,
+    /// and previous consent's results must not be restored to it.
+    #[must_use]
+    pub fn dispatched_against(&self, revival: Option<u64>) -> bool {
+        self.revival == revival
     }
 
     /// The revocation of `provider` the row held when its lookup was
