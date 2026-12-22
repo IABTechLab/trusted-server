@@ -58,6 +58,7 @@ describe('request.requestAds', () => {
     const iframe = document.querySelector('#slot1 iframe') as HTMLIFrameElement | null;
     expect(iframe).toBeTruthy();
     expect(iframe!.srcdoc).toContain(creativeHtml);
+    expect(iframe!.srcdoc).not.toContain('tsjs-creative_load');
     const creative = new DOMParser().parseFromString(iframe!.srcdoc, 'text/html');
     expect(creative.body.textContent).toContain('Test Creative');
     expect(creative.querySelector('img')?.getAttribute('src')).toBe('/first-party/proxy?tsurl=...');
@@ -77,6 +78,62 @@ describe('request.requestAds', () => {
         originalLength: creativeHtml.length,
       })
     );
+  });
+
+  it('notifies only the current loaded creative, once per notice and again on refresh', async () => {
+    const nurl = 'https://ads.example.com/win';
+    const burl = 'https://ads.example.com/bill';
+    const winner = { id: 'bid', impid: 'slot1', adm: '<div>Ad</div>', nurl, burl };
+    const fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: { get: () => 'application/json' },
+      json: async () => ({
+        seatbid: [
+          {
+            bid: [
+              winner,
+              { ...winner, impid: 'missing' },
+              { ...winner, impid: 'invalid', adm: ' ' },
+            ],
+          },
+        ],
+      }),
+    });
+    globalThis.fetch = fetch;
+    const { requestAds } = await import('../../src/core/request');
+    document.body.innerHTML = '<div id="slot1"></div><div id="invalid"></div>';
+
+    async function requestFrame() {
+      requestAds();
+      await vi.advanceTimersByTimeAsync(0);
+      return document.querySelector<HTMLIFrameElement>('#slot1 iframe')!;
+    }
+    const notices = () => fetch.mock.calls.map(([url]) => url).filter((url) => url !== '/auction');
+    // jsdom doesn't execute srcdoc. Chromium exercises the external reporter;
+    // here deliver its message from the actual frame, including after removal.
+    function loadDocument(iframe: HTMLIFrameElement) {
+      const source = iframe.contentWindow;
+      const script = new DOMParser()
+        .parseFromString(iframe.srcdoc, 'text/html')
+        .querySelector('head script')!;
+      expect(script.getAttribute('src')).toBe(
+        `${location.origin}/static/tsjs=tsjs-creative_load.min.js`
+      );
+      const data = script.getAttribute('data-report');
+      return () => window.dispatchEvent(new MessageEvent('message', { source, data }));
+    }
+    const stale = loadDocument(await requestFrame());
+    const current = await requestFrame();
+    const loaded = loadDocument(current);
+    stale();
+    current.dispatchEvent(new Event('load'));
+    expect(notices()).toEqual([]);
+    loaded();
+    loadDocument(current)();
+    expect(notices()).toEqual([nurl, burl]);
+
+    loadDocument(await requestFrame())();
+    expect(notices()).toEqual([nurl, burl, nurl, burl]);
   });
 
   it('dispatches a valid APS descriptor to the opaque static renderer route', async () => {

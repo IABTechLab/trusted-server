@@ -413,9 +413,8 @@ describe('tsjs-prebid production artifacts', () => {
     expect(shimCode).not.toContain(analyticsArtifact.manifest.prebidVersion);
     expect(shimCode).not.toContain('_pbjsGlobals');
     expect(analyticsArtifact.bundleCode.length).toBeGreaterThan(200_000);
-    // The shim includes the CMP reporter for the SharedID consent hash.
-    // Keep it below 72 KB to catch accidental imports of the separate runtime.
-    expect(shimCode.length).toBeLessThan(72_000);
+    // Keep the shim below 73k characters to catch imports of the separate runtime.
+    expect(shimCode.length).toBeLessThan(73_000);
     expect(shimCode).toContain('markWinningBidAsUsed');
   });
 
@@ -748,6 +747,132 @@ describe('tsjs-prebid production artifacts', () => {
     expect(noAnalyticsArtifact.manifest.filename).toBe(`trusted-prebid-${sha256}.js`);
     expect(noAnalyticsArtifact.manifest.sri).toBe(sri);
   });
+});
+
+describe('auction notices through real Prebid 10.26', () => {
+  async function withBid({ deferBilling, renderer }, check) {
+    const dom = createPage();
+    const page = dom.window;
+    const stubs = installNetworkAndConsoleStubs(page);
+    const nurl = 'https://ads.example.com/win';
+    const burl = 'https://ads.example.com/bill';
+    const code = 'example-unit';
+    const bid = { id: 'example-bid', impid: code, price: 2, adm: '<div>Ad</div>', nurl, burl };
+    try {
+      installServerState(page);
+      page.eval(coreCode);
+      page.eval(noAnalyticsArtifact.bundleCode);
+      page.eval(shimCode);
+      stubs.fetchSpy.mockImplementation(async () =>
+        Response.json({ seatbid: [{ seat: 'example-seat', bid: [bid] }] })
+      );
+      const { pbjs } = page;
+      const responses = await new Promise((resolve) =>
+        pbjs.requestBids({
+          adUnits: [
+            {
+              code,
+              deferBilling,
+              renderer,
+              mediaTypes: { banner: { sizes: [[300, 250]] } },
+              bids: [{ bidder: 'trustedServer', params: {} }],
+            },
+          ],
+          bidsBackHandler: resolve,
+        })
+      );
+      const [accepted] = responses[code].bids;
+      expect(accepted.bidderCode).toBe('example-seat');
+      const { adId } = accepted;
+      const reply = vi.fn();
+      function message(data) {
+        page.dispatchEvent(
+          new page.MessageEvent('message', {
+            data: JSON.stringify({ adId, ...data }),
+            ports: [{ postMessage: reply }],
+          })
+        );
+      }
+      const notices = () =>
+        stubs.requests.filter(({ url }) => url === nurl || url === burl).map(({ url }) => url);
+      expect(notices()).toEqual([]);
+      await check({ page, pbjs, adId, message, reply, notices, expected: [nurl, burl] });
+    } finally {
+      dom.window.close();
+    }
+  }
+
+  it.each([
+    { deferBilling: false, event: 'adRenderFailed' },
+    { deferBilling: false, event: 'adRenderSucceeded' },
+    { deferBilling: true, event: 'adRenderSucceeded' },
+  ])('handles $event with deferBilling=$deferBilling', async ({ deferBilling, event }) => {
+    await withBid({ deferBilling }, ({ pbjs, adId, message, reply, notices, expected }) => {
+      message({ message: 'Prebid Request' });
+      expect(pbjs.getAllWinningBids().map((winner) => winner.adId)).toEqual([adId]);
+      expect(notices()).toEqual([]);
+      if (deferBilling) {
+        expect(reply).not.toHaveBeenCalled();
+        pbjs.triggerBilling({ adId });
+      }
+      expect(reply).toHaveBeenCalledTimes(1);
+      expect(notices()).toEqual([]);
+      const report = {
+        message: 'Prebid Event',
+        event,
+        info: { reason: 'exception', message: 'failed' },
+      };
+      message(report);
+      message(report);
+      pbjs.triggerBilling({ adId });
+      expect(notices()).toEqual(event === 'adRenderSucceeded' ? expected : []);
+    });
+  });
+
+  it.each(['async', 'sync', 'throw'])(
+    'waits for publisher renderer completion: %s',
+    async (mode) => {
+      let finish;
+      let duringRender;
+      const renderer = {
+        render(bid, doc) {
+          finish = () => {
+            doc.body.insertAdjacentHTML('beforeend', bid.ad);
+            bid.tsjsRenderComplete();
+          };
+          if (mode !== 'async') {
+            finish();
+            duringRender();
+            if (mode === 'throw') throw new Error('renderer failed');
+          }
+        },
+      };
+      await withBid(
+        { deferBilling: true, renderer },
+        ({ page, pbjs, adId, message, notices, expected }) => {
+          const beforeReturn = vi.fn(() => notices());
+          duringRender = beforeReturn;
+          message({ message: 'Prebid Request' });
+          expect(finish).toBeUndefined();
+          expect(notices()).toEqual([]);
+          pbjs.triggerBilling({ adId });
+          expect(finish).toBeTypeOf('function');
+          if (mode === 'async') {
+            expect(page.document.body.textContent).not.toContain('Ad');
+            expect(notices()).toEqual([]);
+            finish();
+          } else {
+            expect(beforeReturn).toHaveReturnedWith([]);
+          }
+          expect(page.document.body.textContent).toContain('Ad');
+          const winner = pbjs.getAllWinningBids()[0];
+          winner.tsjsRenderComplete();
+          expect(notices()).toEqual(mode === 'throw' ? [] : expected);
+          expect(JSON.stringify(winner)).not.toContain(expected[1]);
+        }
+      );
+    }
+  );
 });
 
 describe('active trace through real Prebid 10.26 registered adapters', () => {

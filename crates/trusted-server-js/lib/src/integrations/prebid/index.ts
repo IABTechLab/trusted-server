@@ -29,6 +29,7 @@ import {
 } from '../../core/first_impression';
 import { log } from '../../core/log';
 import { buildAdRequest, parseAuctionResponse } from '../../core/auction';
+import { notifyRenderedBid, type AuctionNotices } from '../../core/auction_notices';
 import { registerApsPrebidRenderer, validateApsRenderer } from '../aps/render';
 import type { AuctionBid, AuctionEid } from '../../core/auction';
 import type { AuctionSlot, TsjsApi } from '../../core/types';
@@ -501,6 +502,27 @@ function recordUserIdModuleDiagnostics(): PrebidUserIdDiagnostics {
 /** Resolved endpoint — set by installPrebidNpm, read by the adapter. */
 let auctionEndpoint = '/auction';
 
+// Prebid copies adapter fields onto a public bid. Use the per-bid completion
+// callback as the weak key: copies keep it, but JSON analytics don't get
+// priced notice URLs. Built-in event trackers can fire on a failed render.
+const renderHooks = new WeakMap<() => void, (custom: boolean) => void>();
+
+function renderCompletion(notices: AuctionNotices): () => void {
+  // A publisher renderer can confirm before returning or asynchronously.
+  // Its confirmation alone isn't enough: the renderer may still throw.
+  let succeeded = false;
+  let confirmed = false;
+  const complete = () => {
+    confirmed = true;
+    if (succeeded) notifyRenderedBid(notices);
+  };
+  renderHooks.set(complete, (custom) => {
+    succeeded = true;
+    if (!custom || confirmed) notifyRenderedBid(notices);
+  });
+  return complete;
+}
+
 /**
  * Convert parsed {@link AuctionBid}s into Prebid bid response objects,
  * linking each bid back to the original BidRequest via `requestId`.
@@ -543,6 +565,10 @@ export function auctionBidsToPrebidBids(
         width: bid.width,
         height: bid.height,
         ad: renderer ? '' : bid.adm,
+        // With deferBilling, hold rendering until the publisher triggers billing.
+        ...(bid.notices
+          ? { tsjsRenderComplete: renderCompletion(bid.notices), deferRendering: true }
+          : {}),
         ...(renderer ? { [APS_RENDERER_FIELD]: renderer } : {}),
         ttl: 300,
         creativeId: bid.creativeId,
@@ -2579,6 +2605,21 @@ export function installPrebidNpm(config?: Partial<PrebidNpmConfig>): typeof pbjs
           },
         }
       : {}),
+
+    // Prebid routes render success by adapterCode even when the returned
+    // seat differs from trustedServer. onBidBillable is routed by seat.
+    onAdRenderSucceeded({
+      tsjsRenderComplete,
+      renderer,
+    }: {
+      tsjsRenderComplete?: () => void;
+      renderer?: { url?: string; renderNow?: boolean };
+    }) {
+      // Mirror Prebid 10.26 isRendererRequired: its hook reports invocation,
+      // not completion, when it hands off to a publisher renderer.
+      if (tsjsRenderComplete)
+        renderHooks.get(tsjsRenderComplete)?.(Boolean(renderer?.url || renderer?.renderNow));
+    },
 
     isBidRequestValid(): boolean {
       return true; // All requests are valid — orchestrator handles filtering

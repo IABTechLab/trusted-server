@@ -391,9 +391,8 @@ pub(crate) fn convert_to_openrtb_response_with_trace(
 
         // Ordinary markup goes through the configured creative processing:
         // sanitization is opt-in, asset rewriting and click wrapping are on by
-        // default, and with all three disabled the creative ships exactly as
-        // the bidder returned it. A typed renderer is serialized separately and
-        // never enters that pipeline.
+        // default. Price substitution applies even with all three disabled.
+        // Typed renderers are serialized separately and skip this pipeline.
         let serialize_renderer = |renderer: &BidRenderer| {
             (BidExt {
                 trusted_server: BidTrustedServerExt { renderer },
@@ -413,7 +412,8 @@ pub(crate) fn convert_to_openrtb_response_with_trace(
                     bid.bidder
                 );
             }
-            let processed = creative::process_auction_creative(settings, raw_creative);
+            let processed =
+                creative::process_priced_auction_creative(settings, raw_creative, price);
 
             log::debug!(
                 "Processed creative for auction {} slot {} bidder {} (sanitize {}, rewrite {}, clicks {}, raw {} bytes, output {} bytes)",
@@ -475,6 +475,7 @@ pub(crate) fn convert_to_openrtb_response_with_trace(
             continue;
         };
 
+        let expand_price = |url: &str| creative::expand_auction_price_macro(url, price);
         let openrtb_bid = OpenRtbBid {
             id: bid
                 .bid_id
@@ -483,6 +484,8 @@ pub(crate) fn convert_to_openrtb_response_with_trace(
             impid: Some(slot_id.to_string()),
             price: Some(price),
             adm,
+            nurl: bid.nurl.as_deref().map(expand_price),
+            burl: bid.burl.as_deref().map(expand_price),
             adid: bid.ad_id.clone(),
             crid: bid.creative_id.clone(),
             w: width,
@@ -1290,6 +1293,10 @@ mod tests {
         assert_eq!(bid["id"], json!("appnexus-div-gpt-top"));
         assert_eq!(bid["impid"], json!("div-gpt-top"));
         assert_eq!(bid["price"], json!(2.75));
+        assert!(
+            bid.get("nurl").is_none() && bid.get("burl").is_none(),
+            "should omit missing or suppressed notices"
+        );
         // Rewriting is on by default, and a body-less fragment still receives
         // the creative runtime (prepended), so the markup is carried rather
         // than returned verbatim.
@@ -1319,6 +1326,36 @@ mod tests {
             json!("prebid"),
             "should include provider summary details"
         );
+    }
+
+    #[test]
+    fn convert_to_openrtb_response_prices_markup_before_rewriting_and_includes_notices() {
+        let mut bid = make_bid("div-gpt-top", "example", Some(2.753));
+        bid.creative = Some(
+            r#"<a href="https://ads.example.com/click?p=${AUCTION_PRICE}">go</a>"#.to_string(),
+        );
+        bid.nurl = Some("https://ads.example.com/win?p=${AUCTION_PRICE}".to_string());
+        bid.burl = Some("https://ads.example.com/bill?p=${AUCTION_PRICE}".to_string());
+
+        let response = convert_to_openrtb_response(
+            &make_result(bid),
+            &make_settings(),
+            &make_auction_request(),
+            false,
+        )
+        .expect("should convert winning bid");
+        let json = response_json(response);
+        let winner = &json["seatbid"][0]["bid"][0];
+        let adm = winner["adm"].as_str().expect("should include markup");
+
+        assert!(
+            adm.contains("/first-party/click?"),
+            "should rewrite the link"
+        );
+        assert!(adm.contains("p=2.753"), "should sign the exact CPM: {adm}");
+        assert!(!adm.contains("AUCTION_PRICE"), "should not encode a macro");
+        assert_eq!(winner["nurl"], "https://ads.example.com/win?p=2.753");
+        assert_eq!(winner["burl"], "https://ads.example.com/bill?p=2.753");
     }
 
     #[test]
@@ -1718,6 +1755,11 @@ mod tests {
         assert!(
             !bid.contains_key("adm"),
             "should omit adm for renderer bids"
+        );
+        assert!(!bid.contains_key("nurl"), "should omit absent win notices");
+        assert!(
+            !bid.contains_key("burl"),
+            "should omit absent billing notices"
         );
         assert_eq!(bid["id"], json!("fictional-bid"));
         assert_eq!(json["seatbid"][0]["seat"], json!("aps"));

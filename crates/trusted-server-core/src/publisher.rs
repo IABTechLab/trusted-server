@@ -544,11 +544,11 @@ fn encode_complete_body(
 
 /// Unified tsjs static serving: `/static/tsjs=<filename>`
 ///
-/// Serves two types of bundles:
+/// Serves the following bundles:
 /// - **Unified bundle** (`tsjs-unified.min.js`): core + immediate (non-deferred)
 ///   integration modules.
-/// - **Deferred module** (`tsjs-{id}.min.js`): a single self-contained IIFE for
-///   modules loaded with `defer` (e.g., prebid).
+/// - **Standalone module** (`tsjs-{id}.min.js`): a self-contained IIFE for
+///   deferred integrations, enabled diagnostics or sandboxed creative load reports.
 ///
 /// # Errors
 ///
@@ -576,14 +576,16 @@ pub fn handle_tsjs_dynamic(
     }
 
     if let Some(module_id) = parse_single_module_filename(filename) {
-        // Deferred modules and the conditionally injected diagnostics module
-        // are served as content-addressed standalone assets. Delivery remains
-        // cookie-independent so the static response can stay publicly cached.
+        // The creative load reporter belongs to core requestAds, not to an
+        // optional integration. Serve it alone, never in the publisher bundle.
         let deferred_ids = integration_registry.js_module_ids_deferred();
         let diagnostics_standalone = module_id
             == crate::integrations::gpt_diagnostics::GPT_DIAGNOSTICS_INTEGRATION_ID
             && integration_registry.integration_enabled(module_id);
-        if !deferred_ids.contains(&module_id) && !diagnostics_standalone {
+        if module_id != "creative_load"
+            && !deferred_ids.contains(&module_id)
+            && !diagnostics_standalone
+        {
             return Ok(not_found_response());
         }
         if let (Some(content), Some(hash)) = (
@@ -626,11 +628,7 @@ fn request_version_hash(req: &Request<EdgeBody>) -> Option<&str> {
     })
 }
 
-/// Extract a module ID from a deferred-module filename like `tsjs-sourcepoint.min.js`.
-///
-/// Returns `Some(&'static str)` if the filename matches a known JS module ID,
-/// `None` otherwise. The caller must additionally verify that the module is
-/// both deferred and enabled via the [`IntegrationRegistry`].
+/// Extract a known module ID. The caller must also check standalone eligibility.
 #[must_use]
 fn parse_single_module_filename(filename: &str) -> Option<&'static str> {
     let stem = filename
@@ -22446,7 +22444,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     }
 
     #[test]
-    fn tsjs_dynamic_serves_unified_bundle_for_known_filename() {
+    fn tsjs_dynamic_serves_unified_bundle_and_standalone_creative_reporter() {
         let settings = create_test_settings();
         let registry = IntegrationRegistry::with_plan(
             &settings,
@@ -22456,14 +22454,21 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             ),
         )
         .expect("should create integration registry");
-        let req = build_request(
-            Method::GET,
-            "https://publisher.example/static/tsjs=tsjs-unified.min.js",
+        for filename in ["tsjs-unified.min.js", "tsjs-creative_load.min.js"] {
+            let req = build_request(
+                Method::GET,
+                &format!("https://publisher.example/static/tsjs={filename}"),
+            );
+            let response = handle_tsjs_dynamic(&req, &registry, EdgeCacheHeader::SMaxageFallback)
+                .expect("should handle tsjs request");
+            assert_eq!(response.status(), StatusCode::OK, "should serve {filename}");
+        }
+        assert!(
+            !registry
+                .js_module_ids_immediate()
+                .contains(&"creative_load"),
+            "should not run the iframe reporter on the publisher page"
         );
-
-        let response = handle_tsjs_dynamic(&req, &registry, EdgeCacheHeader::SMaxageFallback)
-            .expect("should handle tsjs request");
-        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[test]

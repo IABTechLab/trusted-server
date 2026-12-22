@@ -244,9 +244,49 @@ function trustedCreativeOrigin(): string {
   return '';
 }
 
+// A parent-side iframe load also fires for failed navigations. Let the
+// sandboxed srcdoc report its own load instead. Weak keys release replaced
+// frames even when their documents never run the script.
+const creativeLoads = new WeakMap<MessageEventSource, () => void>();
+const CREATIVE_LOADED = 'tsjs:creative-loaded';
+
+function onCreativeLoaded(event: MessageEvent): void {
+  if (event.data !== CREATIVE_LOADED || !event.source) return;
+  const loaded = creativeLoads.get(event.source);
+  if (!loaded) return;
+  creativeLoads.delete(event.source);
+  loaded();
+}
+
+/** Load a creative and optionally observe its first in-frame load in this slot. */
+export function loadAdIframe(
+  iframe: HTMLIFrameElement,
+  creativeHtml: string,
+  onLoad?: () => void
+): void {
+  const slot = iframe.parentElement;
+  const source = iframe.contentWindow;
+  if (onLoad && slot && source) {
+    window.addEventListener('message', onCreativeLoaded);
+    creativeLoads.set(source, () => {
+      if (iframe.isConnected && iframe.parentElement === slot && iframe.contentWindow === source)
+        onLoad();
+    });
+  }
+  iframe.srcdoc = buildCreativeDocument(creativeHtml, Boolean(onLoad));
+}
+
 // Build a complete HTML document for a creative fragment, suitable for iframe.srcdoc.
-export function buildCreativeDocument(creativeHtml: string): string {
+export function buildCreativeDocument(creativeHtml: string, reportLoad = false): string {
+  const origin = trustedCreativeOrigin();
+  // A srcdoc inherits the publisher's CSP. For bids with notices, use a
+  // parser-blocking first-party script to stamp the origin and observe load
+  // before any bidder markup runs. Other bids need no additional request.
+  const bootstrap =
+    reportLoad && origin
+      ? `<script src="${origin}/static/tsjs=tsjs-creative_load.min.js" data-report="${CREATIVE_LOADED}"></script>`
+      : `<script>Object.defineProperty(window, '__tsCreativeOrigin', { value: '${origin}' });</script>`;
   return IFRAME_TEMPLATE.replace('%NORMALIZE_CSS%', () => NORMALIZE_CSS)
-    .replace('%TRUSTED_ORIGIN%', () => trustedCreativeOrigin())
+    .replace('%BOOTSTRAP%', () => bootstrap)
     .replace('%CREATIVE_HTML%', () => creativeHtml);
 }

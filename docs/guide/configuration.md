@@ -3194,8 +3194,9 @@ creative TSJS runtime exactly once, whether or not the bidder supplied a
 `<body>`, since bare fragments are the common `adm` shape. The foreign-origin
 SSAT renderer retains its request-origin override and does not inject that
 bundle. With all three disabled,
-`adm` ships exactly as the bidder returned it, except that a creative larger than the
-1 MiB per-creative cap is rejected in every mode and its `adm` is dropped.
+only [price substitution](/guide/auction-orchestration#banner-win-and-billing-notices)
+changes `adm`. In every mode, a creative larger than the 1 MiB per-creative cap
+is rejected and its `adm` is dropped.
 Accepted external URLs are not host allowlisted by the sanitizer.
 HTML and CSS fetched through `/first-party/proxy` are rewritten only while that
 endpoint is on, which needs `rewrite_creatives = true`; `sanitize_creatives`

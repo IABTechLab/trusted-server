@@ -85,7 +85,7 @@ rejected and its `adm` is dropped.
 
 | `sanitize_creatives` | `rewrite_creatives` | Auction winning-bid `adm` behavior                                                                                                                                                                                                                                                                               |
 | -------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `false` (default)    | `false`             | Asset URLs stay direct. With `rewrite_clicks` unset or `false`, deliver the creative exactly as the bidder returned it (subject to the size cap); with `rewrite_clicks = true`, wrap links as described in [Assets and clicks](#assets-and-clicks).                                                              |
+| `false` (default)    | `false`             | Asset URLs stay direct. With `rewrite_clicks` unset or `false`, deliver the creative after price substitution only (subject to the size cap); with `rewrite_clicks = true`, wrap links as described in [Assets and clicks](#assets-and-clicks).                                                                  |
 | `true`               | `false`             | Strip executable markup (`script`/`object`/`embed`/`form`, event handlers) with its inner content, then deliver without asset rewriting. Sanitizer-accepted external resource and inline CSS URLs remain direct; links follow `rewrite_clicks` and stay direct when it is unset or `false`.                      |
 | `false`              | `true` (default)    | Rewrite eligible resource/CSS URLs in the raw bidder markup to signed first-party endpoints, dropping any bidder `<base>` URL. Links are wrapped unless `rewrite_clicks = false`. Executable markup is preserved.                                                                                                |
 | `true`               | `true`              | Sanitize first, then rewrite. `POST /auction` emits absolute endpoints on the configured public origin and injects creative TSJS exactly once, whether or not the bidder supplied a `<body>`; SSAT/page-bids retains its request-origin override for its foreign-origin renderer and does not inject the bundle. |
@@ -1109,6 +1109,13 @@ Content-Security-Policy:
   style-src 'self' 'unsafe-inline';
   frame-src 'self' /first-party/proxy;
 ```
+
+For direct `requestAds` banners with notices, `script-src 'self'` permits the
+first-party load reporter at `/static/tsjs=tsjs-creative_load.min.js`.
+The parent page sends the notices. With the policy above, `connect-src`
+falls back to `default-src 'self'`, so cross-origin win and billing URLs
+are blocked. If you use those notices, include their intended origins along
+with `'self'` in the page's `connect-src`.
 
 ### Injection Prevention
 
