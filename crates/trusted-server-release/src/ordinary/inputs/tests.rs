@@ -70,7 +70,7 @@ impl Fixture {
 
     fn output(&self) -> PathBuf {
         self.target
-            .join("wasm32-wasip1/release/build/trusted-server-js-example/out/tsjs-dist")
+            .join("wasm32-wasip1/release/build/trusted-server-js/0123456789abcdef/out/tsjs-dist")
     }
 
     fn js_identity(
@@ -192,6 +192,43 @@ fn measures_consumed_private_js_without_hashing_checkout_dependent_package_ids()
 }
 
 #[test]
+fn accepts_only_the_pinned_cargo_build_script_layout() {
+    let fixture = Fixture::new();
+    let (metadata, messages) = fixture.private_js();
+    let build = fixture.target.join("wasm32-wasip1/release/build");
+    for relative in [
+        // The pre-1.100 Cargo layout.
+        "trusted-server-js-0123456789abcdef/out",
+        "other-package/0123456789abcdef/out",
+        "trusted-server-js/0123456789ABCDEF/out",
+        "trusted-server-js/0123456789abcde/out",
+        "trusted-server-js/0123456789abcdef/nested/out",
+    ] {
+        let out_dir = build.join(relative);
+        // Give each layout a complete bundle set, so only the layout can fail.
+        fs::create_dir_all(out_dir.join("tsjs-dist")).expect("should create layout output");
+        for file in ["tsjs-core.js", "tsjs-example.js"] {
+            fs::copy(
+                fixture.output().join(file),
+                out_dir.join("tsjs-dist").join(file),
+            )
+            .expect("should copy bundle bytes");
+        }
+        let changed = vec![
+            json!({"reason":"build-script-executed","package_id":messages[0]["package_id"],"out_dir":out_dir,"env":[]}),
+            messages[1].clone(),
+        ];
+        let error = fixture
+            .js_identity(&metadata, &changed)
+            .expect_err("should reject a JS output outside the pinned layout");
+        assert!(
+            format!("{error:?}").contains("outside the exact target-side build-script layout"),
+            "should reject {relative} for its layout, not another check: {error:?}"
+        );
+    }
+}
+
+#[test]
 fn rejects_missing_duplicate_foreign_and_host_side_js_build_records() {
     let fixture = Fixture::new();
     let (metadata, messages) = fixture.private_js();
@@ -207,7 +244,7 @@ fn rejects_missing_duplicate_foreign_and_host_side_js_build_records() {
             messages[1].clone(),
         ],
         vec![
-            json!({"reason":"build-script-executed","package_id":messages[0]["package_id"],"out_dir":fixture.target.join("release/build/trusted-server-js-example/out"),"env":[]}),
+            json!({"reason":"build-script-executed","package_id":messages[0]["package_id"],"out_dir":fixture.target.join("release/build/trusted-server-js/0123456789abcdef/out"),"env":[]}),
             messages[1].clone(),
         ],
     ] {
