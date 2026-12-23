@@ -10,6 +10,18 @@ use error_stack::ResultExt as _;
 const INTTEST_API_TOKEN: &str = "integration-test-token-alpha-32-bytes-ok";
 const INTTEST2_API_TOKEN: &str = "integration-test-token-bravo-32-bytes-ok";
 
+/// Header that carries the synthetic forwarder credential in the EC runtime.
+pub const CONSENT_FORWARDER_AUTH_HEADER: &str = "x-ts-forwarder-auth";
+/// Secret-store key of the synthetic forwarder credential.
+pub const CONSENT_FORWARDER_SECRET_KEY: &str = "integration_forwarder_secret";
+/// Synthetic forwarder credential; never a deployment value.
+pub const CONSENT_FORWARDER_SECRET: &str = "integration-forwarder-secret-32-bytes-ok";
+/// Integration-config admin credentials for `/_ts/admin` reads.
+const ADMIN_USERNAME: &str = "admin";
+const ADMIN_PASSWORD: &str = "integration-admin-password-32-bytes-ok";
+/// Synthetic US opt-out snapshot shared with the core consent-update tests.
+const CONSENT_OPT_OUT_GPP: &str = "DBABRg~BVVVVVVVVWA.AA";
+
 /// Standard test scenarios applicable to all frontend frameworks.
 ///
 /// Each scenario tests a core trusted-server behavior that should work
@@ -463,6 +475,11 @@ pub enum EcScenario {
 
     /// Batch sync auth rejection: no auth → 401, wrong auth → 401.
     BatchSyncAuthRejection,
+
+    /// Consent update origin: a withdrawal succeeds on the transport origin
+    /// and, through an authenticated forwarder, on the public origin; other
+    /// origins and unauthenticated forwarding are rejected.
+    ConsentUpdateOrigin,
 }
 
 impl EcScenario {
@@ -476,6 +493,7 @@ impl EcScenario {
             Self::ConcurrentPartnerSyncs,
             Self::BatchSyncHappyPath,
             Self::BatchSyncAuthRejection,
+            Self::ConsentUpdateOrigin,
         ]
     }
 
@@ -495,6 +513,7 @@ impl EcScenario {
             Self::ConcurrentPartnerSyncs => ec_concurrent_partner_syncs(base_url),
             Self::BatchSyncHappyPath => ec_batch_sync_happy_path(base_url),
             Self::BatchSyncAuthRejection => ec_batch_sync_auth_rejection(base_url),
+            Self::ConsentUpdateOrigin => ec_consent_update_origin(base_url),
         }
     }
 }
@@ -608,6 +627,145 @@ fn ec_consent_withdrawal(base_url: &str) -> TestResult<()> {
         .attach("identify with GPC should return 403 after consent withdrawal")?;
 
     log::info!("EC consent withdrawal: PASSED");
+    Ok(())
+}
+
+/// Reads whether the stored identity row still has live consent.
+fn consent_row_is_live(client: &EcTestClient, ec_id: &str) -> TestResult<bool> {
+    let resp = client.get_with_basic_auth(
+        &format!("/_ts/admin/ec/{ec_id}"),
+        ADMIN_USERNAME,
+        ADMIN_PASSWORD,
+    )?;
+    let json = assert_json_response(resp, 200).attach("admin EC lookup should return 200")?;
+    json["entry"]["consent"]["ok"].as_bool().ok_or_else(|| {
+        Report::new(TestError::JsonFieldMismatch {
+            field: "entry.consent.ok".to_owned(),
+        })
+        .attach(format!("admin EC lookup body: {json}"))
+    })
+}
+
+fn expect_consent_rejection(
+    client: &EcTestClient,
+    snapshot: &serde_json::Value,
+    headers: &[(&str, &str)],
+    case: &str,
+) -> TestResult<()> {
+    let resp = client.post_json_with_headers("/_ts/consent", snapshot, headers)?;
+    assert_status(&resp, 403).attach(format!("{case} should be rejected"))?;
+    if resp.headers().get("set-cookie").is_some() {
+        return Err(Report::new(TestError::UnexpectedContent)
+            .attach(format!("{case} should not set cookies")));
+    }
+    Ok(())
+}
+
+fn expect_consent_withdrawal(
+    client: &EcTestClient,
+    ec_id: &str,
+    snapshot: &serde_json::Value,
+    headers: &[(&str, &str)],
+    case: &str,
+) -> TestResult<()> {
+    let resp = client.post_json_with_headers("/_ts/consent", snapshot, headers)?;
+    assert_status(&resp, 204).attach(format!("{case} should acknowledge the withdrawal"))?;
+    if !is_ec_cookie_expired(&resp) {
+        return Err(Report::new(TestError::UnexpectedContent)
+            .attach(format!("{case} should expire ts-ec on the response")));
+    }
+    if consent_row_is_live(client, ec_id)? {
+        return Err(Report::new(TestError::UnexpectedContent).attach(format!(
+            "{case} should persist the withdrawal as a tombstone"
+        )));
+    }
+    Ok(())
+}
+
+/// Consent update origin through Fastly's real ingress capture.
+///
+/// Viceroy serves `127.0.0.1:<port>`, which plays the Compute transport host.
+/// `localhost:<port>` plays the public page origin, inside the fixture's
+/// `publisher.domain = "localhost"`. The runtime enables `[trusted_forwarder]`
+/// with a synthetic credential.
+fn ec_consent_update_origin(base_url: &str) -> TestResult<()> {
+    let port = reqwest::Url::parse(base_url)
+        .change_context(TestError::HttpRequest)?
+        .port()
+        .ok_or_else(|| {
+            Report::new(TestError::HttpRequest).attach("base URL should carry a port")
+        })?;
+    let public_authority = format!("localhost:{port}");
+    let public_origin = format!("http://{public_authority}");
+    let snapshot = serde_json::json!({
+        "gppString": CONSENT_OPT_OUT_GPP,
+        "applicableSections": [9],
+    });
+    let forwarded = [
+        ("origin", public_origin.as_str()),
+        ("x-forwarded-host", public_authority.as_str()),
+        ("x-forwarded-proto", "http"),
+        (CONSENT_FORWARDER_AUTH_HEADER, CONSENT_FORWARDER_SECRET),
+    ];
+
+    // Direct control: the transport origin passes without forwarding.
+    let direct = EcTestClient::new(base_url);
+    let direct_ec = seeded_ec_id('f', "test06");
+    let direct_ec = use_seeded_ec(&direct, &direct_ec);
+    expect_consent_withdrawal(
+        &direct,
+        &direct_ec,
+        &snapshot,
+        &[("origin", base_url)],
+        "direct transport origin",
+    )?;
+
+    let fronted = EcTestClient::new(base_url);
+    let fronted_ec = seeded_ec_id('1', "test07");
+    let fronted_ec = use_seeded_ec(&fronted, &fronted_ec);
+    expect_consent_rejection(
+        &fronted,
+        &snapshot,
+        &[("origin", public_origin.as_str())],
+        "public origin without forwarding",
+    )?;
+    expect_consent_rejection(
+        &fronted,
+        &snapshot,
+        &forwarded[..3],
+        "public origin with unauthenticated forwarding",
+    )?;
+    let mut cross_site = forwarded;
+    cross_site[0] = ("origin", "http://cross-site.example");
+    expect_consent_rejection(
+        &fronted,
+        &snapshot,
+        &cross_site,
+        "cross-site origin with authenticated forwarding",
+    )?;
+    // Authenticated forwarding replaces the transport origin, so the origin
+    // that passed directly above no longer does.
+    let mut transport = forwarded;
+    transport[0] = ("origin", base_url);
+    expect_consent_rejection(
+        &fronted,
+        &snapshot,
+        &transport,
+        "transport origin with authenticated forwarding",
+    )?;
+    if !consent_row_is_live(&fronted, &fronted_ec)? {
+        return Err(Report::new(TestError::UnexpectedContent)
+            .attach("rejected consent updates should leave the identity row live"));
+    }
+    expect_consent_withdrawal(
+        &fronted,
+        &fronted_ec,
+        &snapshot,
+        &forwarded,
+        "public origin with authenticated forwarding",
+    )?;
+
+    log::info!("EC consent update origin: PASSED");
     Ok(())
 }
 

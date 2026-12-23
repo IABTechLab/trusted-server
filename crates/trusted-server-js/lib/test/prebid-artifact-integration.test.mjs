@@ -14,6 +14,7 @@ import { gunzipSync } from 'node:zlib';
 import { JSDOM, requestInterceptor } from 'jsdom';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { usnat } from './helpers/gpp_cmp';
 import { moduleBuildOptions } from '../build-module-options.mjs';
 import { main, verifyPrebidPackageVersion } from '../build-prebid-external.mjs';
 
@@ -353,20 +354,24 @@ function auctionRequests(stubs) {
   );
 }
 
-async function postedBidders({ resource, init, body }) {
+async function readPostedJson({ resource, init, body }) {
   const text =
     init?.body ?? body ?? (typeof resource === 'object' ? await resource.text() : undefined);
-  return JSON.parse(text).adUnits.flatMap((unit) => unit.bids.map((bid) => bid.bidder));
+  return JSON.parse(text);
+}
+
+async function postedBidders(entry) {
+  return (await readPostedJson(entry)).adUnits.flatMap((unit) =>
+    unit.bids.map((bid) => bid.bidder)
+  );
 }
 
 // The ad-unit codes in every POST /auction payload, sorted.
 async function postedUnitCodes(stubs) {
   const codes = await Promise.all(
-    auctionRequests(stubs).map(async ({ resource, init, body }) => {
-      const text =
-        init?.body ?? body ?? (typeof resource === 'object' ? await resource.text() : undefined);
-      return JSON.parse(text).adUnits.map((unit) => unit.code);
-    })
+    auctionRequests(stubs).map(async (entry) =>
+      (await readPostedJson(entry)).adUnits.map((unit) => unit.code)
+    )
   );
   return codes.flat().sort();
 }
@@ -652,11 +657,10 @@ describe('tsjs-prebid production artifacts', () => {
     expect(shimCode).not.toContain(analyticsArtifact.manifest.prebidVersion);
     expect(shimCode).not.toContain('_pbjsGlobals');
     expect(analyticsArtifact.bundleCode.length).toBeGreaterThan(200_000);
-    // The shim includes the CMP reporter for the SharedID consent hash
-    // (71,886 characters on main). Relay consent handling, including its
-    // automatic-CMP ownership guard, brings it to 73,085. Keep it below 74 KB
+    // The SharedID CMP reporter, Relay consent handling and GPP US refusal
+    // rule together measure 74,842 characters. Keep the budget small enough
     // to catch accidental imports of the separate runtime.
-    expect(shimCode.length).toBeLessThan(74_000);
+    expect(shimCode.length).toBeLessThan(75_000);
     expect(shimCode).toContain('markWinningBidAsUsed');
   });
 
@@ -1204,6 +1208,97 @@ describe('active trace through real Prebid 10.26 registered adapters', () => {
     },
     10000
   );
+});
+
+describe('GPP US refusal through the production artifacts', () => {
+  const nativeEid = { source: 'pubcid.org', uids: [{ id: 'synthetic-pubcid', atype: 1 }] };
+
+  // A synthetic GPP 1.1 CMP holding one ready usnat reading. The publisher does
+  // not configure Prebid's GPP consent management, so only the shim reads it.
+  function installGppCmp(pageWindow, refused) {
+    const optOut = refused ? 1 : 2;
+    const state = {
+      gppVersion: '1.1',
+      cmpStatus: 'loaded',
+      signalStatus: 'ready',
+      gppString: 'DBABLA~synthetic',
+      applicableSections: [7],
+      parsedSections: {
+        usnat: usnat({
+          SaleOptOut: optOut,
+          SharingOptOut: optOut,
+          TargetedAdvertisingOptOut: optOut,
+        }),
+      },
+    };
+    pageWindow.eval(`
+      (function () {
+        const state = ${JSON.stringify(state)};
+        window.__gpp = function (command, callback) {
+          if (command === 'ping') callback(state, true);
+          else if (command === 'addEventListener') {
+            callback({ eventName: 'listenerRegistered', listenerId: 1, data: true, pingData: state }, true);
+          } else callback(undefined, false);
+        };
+      })();
+    `);
+  }
+
+  async function auctionWithGpp(refused) {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow);
+      pageWindow.eval(noAnalyticsArtifact.bundleCode);
+      installGppCmp(pageWindow, refused);
+      pageWindow.pbjs.setConfig({
+        userSync: {
+          auctionDelay: 0,
+          syncEnabled: false,
+          userIds: [{ name: 'sharedId', value: { pubcid: 'synthetic-pubcid' } }],
+        },
+      });
+      pageWindow.eval(shimCode);
+      await requestBidsAndWait(pageWindow, {
+        adUnits: [
+          {
+            code: 'ad-slot-1',
+            mediaTypes: { banner: { sizes: [[300, 250]] } },
+            bids: [{ bidder: 'trustedServer', params: {} }],
+          },
+        ],
+      });
+
+      const posted = auctionRequests(stubs);
+      expect(posted).toHaveLength(1);
+      const payload = await readPostedJson(posted[0]);
+      expect(pageWindow.pbjs.getUserIdsAsEids()).toEqual([nativeEid]);
+      expectNoUnexpectedNetworkActivity(stubs);
+      return {
+        payload,
+        eidsCookie: pageWindow.document.cookie
+          .split('; ')
+          .some((part) => part.startsWith('ts-eids=')),
+      };
+    } finally {
+      dom.window.close();
+    }
+  }
+
+  it('posts /auction without EIDs or ts-eids after an applicable refusal', async () => {
+    const { payload, eidsCookie } = await auctionWithGpp(true);
+    expect(payload.adUnits.map((unit) => unit.code)).toEqual(['ad-slot-1']);
+    expect(payload).not.toHaveProperty('eids');
+    expect(eidsCookie).toBe(false);
+  }, 60_000);
+
+  it('posts /auction with the native EID when the applicable section allows it', async () => {
+    const { payload, eidsCookie } = await auctionWithGpp(false);
+    expect(payload.adUnits.map((unit) => unit.code)).toEqual(['ad-slot-1']);
+    expect(payload.eids).toEqual([nativeEid]);
+    expect(eidsCookie).toBe(true);
+  }, 60_000);
 });
 
 describe('identity-only mode through the production Prebid bidder consumer', () => {
