@@ -1,0 +1,40 @@
+-- Replace the project and dataset with the publisher's BigQuery destination.
+-- Fastly submits the producer's JSON unchanged. event_ts is expressed in UTC
+-- with millisecond precision; auction_id is a UUID encoded as a string.
+CREATE TABLE `example-project.example_dataset.auction_events_raw` (
+  event_ts TIMESTAMP NOT NULL,
+  event_kind STRING NOT NULL,
+  auction_id STRING NOT NULL,
+  auction_source STRING NOT NULL,
+  publisher_domain STRING NOT NULL,
+  page_path STRING NOT NULL,
+  country STRING NOT NULL,
+  region STRING,
+  is_mobile INT64 NOT NULL,
+  is_known_browser INT64 NOT NULL,
+  user_agent STRING,
+  gdpr_applies INT64 NOT NULL,
+  consent_present INT64 NOT NULL,
+  terminal_status STRING,
+  terminal_reason STRING,
+  slot_count INT64,
+  total_time_ms INT64,
+  winning_bid_count INT64,
+  provider STRING,
+  provider_role STRING,
+  status STRING,
+  provider_response_time_ms INT64,
+  provider_bid_count INT64,
+  slot_id STRING,
+  slot_w INT64,
+  slot_h INT64,
+  media_type STRING,
+  seat STRING,
+  price_cpm FLOAT64,
+  currency STRING,
+  is_win INT64,
+  ad_domain STRING,
+  ad_id STRING,
+  origin_cache_shareable INT64
+)
+PARTITION BY DATE(event_ts);

@@ -335,10 +335,13 @@ permit, and the navigation's own write is unchanged. The `/auction` request's
   bytes or has no stated time is dropped and the UID is kept.
 - Once a UID expires its source is due like any source without a live UID,
   and its refresh state is still passed to the provider, so a refresh can
-  still run: a vendor refresh token may outlive the UID (UID2's does). A
-  failing refresh keeps the state and is retried on later navigations;
-  only the provider's `rate_limit_per_hour` bounds the retries, and the
-  state is dropped when the expired UID is pruned on the next write.
+  still run: a vendor refresh token may outlive the UID (UID2's does). The
+  state is dropped when the expired UID is pruned on the next write. A
+  failing refresh records its retry deadline (§8.3), and
+  that write prunes the expired UID, so its refresh is not retried from the
+  stored state: only the vendor's cookies can renew the UID. A live UID's
+  failing refresh keeps its state and is retried once the deadline passes,
+  within the provider's `rate_limit_per_hour`.
 - A refresh reply may report an opt-out (`LookupOutcome::OptedOut`). It is
   handled like a cookie opt-out: the provider's sources are cleared from the
   row.
@@ -1407,7 +1410,10 @@ For each provider with a `Found` outcome and each source in its response:
   stored ones, as far as they fit. The pull-sync room check and the batch-sync
   writer size IDs without it too. A full row may therefore lose backoff; a
   row already over the cap is not rewritten for retry memory alone, and a
-  change the cap rejects never writes just to remove backoff. Recording a
+  change the cap rejects never writes just to remove backoff. Retry memory
+  also yields to the navigation's consent refresh: the refreshed strings are
+  sized with it set aside and it is put back as far as it fits, so a
+  deadline never keeps a stale grant in the row. Recording a
   miss or failure writes the row, so each provider that finds no ID adds
   about one row write per EC per hour, or per five minutes while it fails.
   Existing expiry pruning still applies. A live deadline suppresses every
@@ -1445,9 +1451,10 @@ For each provider with a `Found` outcome and each source in its response:
 - An `OptedOut` outcome that removes a source also records the time in the
   row's `revocations` map (a later value if one from the same second is held).
   Dispatch captures the row's `revocations` and the end times in its
-  `opt_outs` map; a result for a provider whose revocation differs at the
-  write, or that holds a live recorded opt-out whose end time differs, was
-  superseded by a newer opt-out, from a cookie or a server, and is discarded.
+  `opt_outs` map. At write time, discard the provider's result if the row
+  still holds a revocation with a different timestamp or a live recorded
+  opt-out with a different end time than dispatch saw. Pruning an expired
+  revocation does not supersede the result.
   An opt-back-in forgets only the recorded opt-out its dispatch saw. An opt-out
   that removes nothing records none, so it adds no write. Revocations older
   than a day are pruned with a real change.

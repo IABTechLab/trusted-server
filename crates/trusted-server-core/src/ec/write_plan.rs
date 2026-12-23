@@ -137,17 +137,20 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
         }
         Vec::new()
     };
-    let had_change = entry != pruned;
     // A stored row is never trimmed to make room for retry memory alone, so
-    // a row already over the cap keeps every record it holds.
-    if expected.is_some() && entry.retry_after != pruned.retry_after {
+    // a row already over the cap keeps every record it holds. Retry memory
+    // that is the only change and does not fit is not recorded, which leaves
+    // the navigation's consent refresh to land on its own.
+    if expected.is_some()
+        && entry.retry_after != pruned.retry_after
+        && serialized_len(&entry) > MAX_ENTRY_BYTES
+    {
         let retry_after = std::mem::replace(&mut entry.retry_after, pruned.retry_after.clone());
-        let retry_only = entry == pruned;
-        entry.retry_after = retry_after;
-        if retry_only && serialized_len(&entry) > MAX_ENTRY_BYTES {
-            return None;
+        if entry != pruned {
+            entry.retry_after = retry_after;
         }
     }
+    let had_change = entry != pruned;
     enforce_size_cap(&mut entry, &pruned, &written, &ingested);
     // The cap may trim the only real change away; trimming alone never writes.
     let changed = had_change && entry != pruned;
@@ -156,20 +159,41 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
     // still over the cap then keeps its strings. A new row is always
     // written, trimmed to fit.
     if expected.is_some() && !changed {
-        entry = pruned;
+        entry.clone_from(&pruned);
     }
     // A new row already stores this request's consent. The refresh comes
-    // after the cap, so longer consent strings never cost a UID.
+    // after the cap, so longer consent strings never cost a UID, and before
+    // retry memory, which makes way for them.
     let consent_refreshed = expected.is_some()
         && input
             .consent_refresh
-            .is_some_and(|refresh| refresh_consent(&mut entry, refresh));
+            .is_some_and(|refresh| refresh_consent_before_retry(&mut entry, &pruned, refresh));
 
     match expected {
         None => Some(RowChange::Create(entry)),
         Some(_) if !changed && !consent_refreshed => None,
         Some(expected) => Some(RowChange::Update { entry, expected }),
     }
+}
+
+/// Stores the request's consent strings ([`refresh_consent`]) ahead of retry
+/// memory.
+///
+/// The refresh is sized with `entry`'s retry memory set aside, which then
+/// goes back as far as it fits ([`restore_retry_after`]), so a stale grant is
+/// never kept to make room for a retry deadline. `base` is the stored row
+/// whose deadlines may be kept at their stored times.
+///
+/// Returns whether the strings changed.
+fn refresh_consent_before_retry(
+    entry: &mut KvEntry,
+    base: &KvEntry,
+    refresh: ConsentRefresh<'_>,
+) -> bool {
+    let retry_after = set_aside_retry_after(entry);
+    let refreshed = refresh_consent(entry, refresh);
+    restore_retry_after(entry, base, retry_after);
+    refreshed
 }
 
 /// Stores the request's consent strings when they differ from the row's.
@@ -281,8 +305,10 @@ fn apply_lookups(
         // a vendor's server reported leaves a remembered opt-out with an end
         // time the dispatch did not see. Only an opt-out the dispatch saw is
         // one an opt-back-in may forget. An opt-out of its own still applies.
-        let revoked_since = entry.revocations.get(&lookup.provider).copied()
-            != lookups.revocation_at_dispatch(&lookup.provider);
+        let revoked_since = entry
+            .revocations
+            .get(&lookup.provider)
+            .is_some_and(|at| Some(*at) != lookups.revocation_at_dispatch(&lookup.provider));
         let remembered_since = opted_out
             && entry.opt_outs.get(&lookup.provider).copied()
                 != lookups.opt_out_at_dispatch(&lookup.provider);
@@ -546,7 +572,10 @@ mod tests {
     use crate::ec::kv::KvIdentityGraph;
     use crate::ec::kv_backend::test_support::InMemoryEcKv;
     use crate::ec::kv_backend::{EcKvStore as _, EcKvWrite, EcKvWriteMode};
-    use crate::ec::kv_types::{KvEid, KvMetadata, KvPartnerId, KvUid, OPT_OUT_MEMORY_SECONDS};
+    use crate::ec::kv_types::{
+        FAILURE_RETRY_SECONDS, KvEid, KvMetadata, KvPartnerId, KvRefresh, KvUid,
+        NO_MATCH_RETRY_SECONDS, OPT_OUT_MEMORY_SECONDS, REVOCATION_MEMORY_SECONDS,
+    };
     use crate::ec::page_load::AfterResponseWrite;
     use crate::settings::EcPartner;
     use std::sync::Arc;
@@ -1421,6 +1450,153 @@ mod tests {
             graph.load_snapshot(EC_ID).await.entry_for(EC_ID),
             Some(&original),
             "should keep every stored record"
+        );
+    }
+
+    /// [`nearly_full_entry`] storing the TC string `tc`, with `free` bytes
+    /// left under the cap.
+    fn full_entry_with_tc(tc: &str, free: usize) -> KvEntry {
+        let mut entry = nearly_full_entry();
+        entry.consent.tcf = Some(tc.to_owned());
+        let excess = serialized_len(&entry) + free - MAX_ENTRY_BYTES;
+        let filler = &mut entry
+            .ids
+            .get_mut("filler.example.com")
+            .expect("should hold filler")
+            .uid;
+        filler.truncate(filler.len() - excess);
+        assert_eq!(
+            serialized_len(&entry),
+            MAX_ENTRY_BYTES - free,
+            "should leave {free} bytes under the cap"
+        );
+        entry
+    }
+
+    /// Bytes the planned `NoMatch` deadline for `example-provider` adds to a
+    /// row without retry memory.
+    fn no_match_deadline_len() -> usize {
+        let mut entry = live_entry();
+        let without = serialized_len(&entry);
+        entry.set_retry_after(
+            &ProviderId::new("example-provider"),
+            UnixSeconds::new(2000).saturating_add_secs(NO_MATCH_RETRY_SECONDS),
+        );
+        serialized_len(&entry) - without
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_consent_refresh_lands_when_only_its_retry_deadline_does_not_fit() {
+        // Arrange: 20 bytes free, a same-length TC string revoking a vendor,
+        // and a miss whose deadline needs more room than that.
+        let registry = registry(&["ids.example.com"]);
+        let original = full_entry_with_tc("tc-old", 20);
+        assert!(
+            no_match_deadline_len() > 20,
+            "should need more room for the deadline than the row has"
+        );
+        let snapshot = present(&original).await;
+        let lookups = failed_lookup(LookupStatus::NoMatch);
+
+        // Act
+        let entry = updated_entry(plan_write(&WritePlanInput {
+            consent_refresh: ConsentRefresh::from_request(Some("tc-new"), None, None),
+            ..input(&snapshot, None, &[], &lookups, &registry)
+        }));
+
+        // Assert
+        assert_eq!(
+            entry.consent.tcf.as_deref(),
+            Some("tc-new"),
+            "should store the refreshed consent"
+        );
+        assert!(
+            entry.retry_after.is_empty(),
+            "should record no deadline that does not fit"
+        );
+        assert_eq!(entry.ids, original.ids, "should keep every stored record");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retry_memory_makes_way_for_a_consent_refresh_that_needs_its_room() {
+        // Arrange: the miss's deadline fits, but not alongside a TC string
+        // 20 bytes longer, which fits on its own.
+        let registry = registry(&["ids.example.com"]);
+        let deadline = no_match_deadline_len();
+        assert!(
+            deadline > 10,
+            "should need more room for the deadline than the slack below"
+        );
+        let original = full_entry_with_tc("tc-old", deadline + 10);
+        let snapshot = present(&original).await;
+        let lookups = failed_lookup(LookupStatus::NoMatch);
+        let longer = format!("tc-old{}", "x".repeat(20));
+
+        // Act
+        let entry = updated_entry(plan_write(&WritePlanInput {
+            consent_refresh: ConsentRefresh::from_request(Some(longer.as_str()), None, None),
+            ..input(&snapshot, None, &[], &lookups, &registry)
+        }));
+
+        // Assert
+        assert_eq!(
+            entry.consent.tcf.as_deref(),
+            Some(longer.as_str()),
+            "should store the refreshed consent ahead of retry memory"
+        );
+        assert!(
+            entry.retry_after.is_empty(),
+            "should drop the deadline that no longer fits"
+        );
+        assert_eq!(entry.ids, original.ids, "should keep every stored record");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_refresh_of_an_expired_uid_drops_its_refresh_state() {
+        // Arrange: the provider's UID expired, but its stored refresh state
+        // still lets a lookup post a refresh, which fails.
+        let registry = registry(&["ids.example.com"]);
+        let uid = KvUid::new(
+            UidValue::try_from("expired-uid").expect("should build UID"),
+            AgentType::try_from(3).expect("should build atype"),
+            None,
+            Some(ProviderId::new("example-provider")),
+            Expiry::At(UnixSeconds::new(1500)),
+        )
+        .with_refresh(KvRefresh {
+            state: "refresh-token".to_owned(),
+            from: UnixSeconds::new(1400),
+        });
+        let mut entry = live_entry();
+        entry.ids.insert(
+            "ids.example.com".to_owned(),
+            KvPartnerId::from_eids(
+                vec![KvEid::new(EidFields::default(), vec![uid])],
+                UnixSeconds::new(1000),
+            )
+            .expect("should build the provider record"),
+        );
+        let snapshot = present(&entry).await;
+        let lookups = failed_lookup(LookupStatus::Timeout);
+
+        // Act
+        let entry = updated_entry(plan_write(&input(
+            &snapshot,
+            None,
+            &[],
+            &lookups,
+            &registry,
+        )));
+
+        // Assert
+        assert_eq!(
+            entry.retry_after.get(&ProviderId::new("example-provider")),
+            Some(&(2000 + FAILURE_RETRY_SECONDS)),
+            "should record the failed refresh's deadline"
+        );
+        assert!(
+            !entry.ids.contains_key("ids.example.com"),
+            "should prune the expired UID, and its refresh state with it"
         );
     }
 
@@ -2374,6 +2550,67 @@ mod tests {
         .dispatched_with_opt_outs(
             std::iter::once((ProviderId::new("example-provider"), dispatched_until)).collect(),
         )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pruned_revocation_does_not_supersede_an_opt_back_in() {
+        // Arrange: dispatch saw the old revocation and the still-live opt-out.
+        let registry = registry(&["ids.example.com"]);
+        let provider = ProviderId::new("example-provider");
+        let mut entry = live_entry();
+        entry.revocations.insert(provider.clone(), 1000);
+        entry.remember_opt_out(&provider, UnixSeconds::new(1000), &[]);
+        let lookups = opt_back_in_dispatched_with(entry.opt_outs[&provider])
+            .dispatched_with(entry.revocations.clone());
+        let now = UnixSeconds::new(1000 + REVOCATION_MEMORY_SECONDS + 1);
+
+        // Act
+        let change = plan_write(&WritePlanInput {
+            now,
+            ..input(&present(&entry).await, None, &[], &lookups, &registry)
+        });
+
+        // Assert
+        let Some(RowChange::Update { entry, .. }) = change else {
+            panic!("should write the opt-back-in despite the expired revocation")
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "c-1",
+            "should store the fresh UID"
+        );
+        assert!(
+            !entry.revocations.contains_key(&provider),
+            "should prune the expired revocation"
+        );
+        assert!(
+            !entry.opted_out(&provider, now),
+            "should forget the opt-out seen at dispatch"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn newer_remembered_opt_out_still_wins_when_a_revocation_is_pruned() {
+        // Arrange: the newer opt-out removed no UIDs, so it left the old revocation alone.
+        let registry = registry(&["ids.example.com"]);
+        let provider = ProviderId::new("example-provider");
+        let mut entry = live_entry();
+        entry.revocations.insert(provider.clone(), 1000);
+        let stale = opt_back_in_dispatched_with(1000 + OPT_OUT_MEMORY_SECONDS)
+            .dispatched_with(entry.revocations.clone());
+        let now = UnixSeconds::new(1000 + REVOCATION_MEMORY_SECONDS + 1);
+        entry.remember_opt_out(&provider, now, &[]);
+
+        // Act
+        let change = plan_write(&WritePlanInput {
+            now,
+            ..input(&present(&entry).await, None, &[], &stale, &registry)
+        });
+
+        // Assert
+        assert!(
+            change.is_none(),
+            "should neither forget the newer opt-out nor store the stale UID"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
