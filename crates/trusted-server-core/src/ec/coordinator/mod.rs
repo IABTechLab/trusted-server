@@ -5385,6 +5385,47 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn collected_results_keep_a_fresher_uid_stored_after_dispatch() {
+        // Arrange: dispatch reads a row whose UID expires before the cookie's
+        // (5000), so the cookie UID is collected. A newer request then stores
+        // a UID that outlives it before this navigation's write is planned.
+        let refreshing = coordinator_with(RegisteredProvider::new(
+            provider_config(""),
+            RefreshingCookieProvider(cookie_provider(SourceInput::Anonymous, Some("vendor_id"))),
+        ));
+        let plain = cookie_coordinator();
+        let dispatched = snapshot_holding(record_until("p-2", 4000)).await;
+        let refreshed = snapshot_holding(record_until("fresh", 6000)).await;
+        let transport = CannedTransport::new(ok_reply);
+
+        // Act
+        let kept = run(&refreshing, &transport, &dispatched, &granting()).await;
+        let replaced = run(&plain, &transport, &dispatched, &granting()).await;
+
+        // Assert
+        for (case, results) in [("with the rule", &kept), ("without the rule", &replaced)] {
+            let status = only_status(results);
+            assert!(
+                matches!(status, LookupStatus::Found { kept: 1, .. }),
+                "{case}: should collect the cookie UID, got {status:?}"
+            );
+        }
+        assert!(
+            planned_change(&refreshed, &kept).is_none(),
+            "should keep the UID the newer request stored over the collected cookie UID"
+        );
+        let Some(crate::ec::page_load::RowChange::Update { entry, .. }) =
+            planned_change(&refreshed, &replaced)
+        else {
+            panic!("should write the cookie UID of a provider without the rule");
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "c-1",
+            "should replace the stored UID for a provider without the rule"
+        );
+    }
+
     /// A cookie provider whose live stored UID wins over any cookie UID.
     struct StoredWinsCookieProvider(EchoProvider);
 
