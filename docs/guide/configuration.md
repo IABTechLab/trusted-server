@@ -1176,6 +1176,50 @@ the EID-persistence purposes alone, so set it for any provider that has a TCF
 vendor ID, and set the partner's own `tcf_vendor_id` on its `[[ec.partners]]`
 entry.
 
+A stored provider UID must also pass its recorded `owner`: that owner must
+still be configured for the source, and its own vendor consent applies as well.
+Disabled providers remain configured and retain their consent gate. Renaming or
+removing a provider immediately withholds its old UIDs even when the partner
+remains; the next successful row write prunes them. A new owner becomes due
+without receiving the former owner's UID or refresh state. Ownerless browser
+and batch IDs retain their source-level consent gates. Auction `user.eids`
+(including publisher HTML auctions), `x-ts-eids`, identify's `uid` and `eid`,
+and admin row exports all check stored ownership. Pull-sync requests send the
+EC ID, not a stored provider UID. Pruning accompanies writes and does not add a
+separate cleanup write. Unparseable admin row bodies are omitted because their
+UID ownership cannot be checked; parse errors remain available.
+
+A partner's generated pull-sync owner stays configured while the
+`[[ec.partners]]` entry keeps a `pull_sync_url`, even with
+`pull_sync_enabled = false`. Turning pull sync off
+keeps the 365-day stable default while the URL remains and no enabled identity
+provider owns the source. An explicit `uid_lifetime_days` takes precedence.
+Removing the URL or the partner withholds the UIDs pull sync stored and prunes
+them on the next write. The generated pull-sync owner ID includes the configured
+spelling of `source_domain`. Changing only its capitalization or trailing dot
+counts as an owner rename, so previously pulled UIDs are withheld and pruned
+even when the normalized source and URL are the same.
+
+Every provider UID expires. One whose provider states no expiry, such as a
+pulled UID, is kept for its source's UID lifetime, or 30 days without one, and
+then looked up again. A provider UID that an older build stored without an
+expiry expires at its row's creation time plus that lifetime; reading the row
+again never extends it. A legacy pulled UID refiled between SharedID aliases
+uses the lifetime of the partner that pulled it. The row stores that bound as
+the UID's `exp` on its next write that has room for every bound the row
+derives. Until then every read derives it again, so it never takes the place
+of a stored ID, an older build does not see it, and a `uid_lifetime_days`
+change moves it.
+
+The first deploy of a build with this bound expires every such UID at once in
+rows created longer ago than their source's lifetime: in practice, pulled UIDs
+in rows more than a year old, or older than a shorter `uid_lifetime_days`. Each
+of those sources is due again on that EC's next eligible navigation, so
+returning readers bring a rise in pull-sync calls and provider lookups for them
+after the deploy. `rate_limit_per_hour` and `pull_sync_rate_limit` count per EC
+hash, and only Fastly enforces them, so they do not bound the total. Tell the
+affected partners before deploying.
+
 Identity providers run through the shared application on Fastly and Axum.
 `ts config validate`, `push` and `diff` build every enabled provider and reject
 one whose `kind` or `settings` is invalid. `ts config validate` is

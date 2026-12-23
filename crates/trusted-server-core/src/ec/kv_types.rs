@@ -14,9 +14,10 @@ use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
 
 use super::eid_types::{
-    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MatchMethod, ProviderId, RawJson, UidValue,
-    UnixSeconds, optional_exp,
+    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MAX_EXPIRY_SECS, MatchMethod, ProviderId,
+    RawJson, UidValue, UnixSeconds, optional_exp,
 };
+use super::registry::{PULL_SYNC_PROVIDER_ID_PREFIX, PartnerConfig, PartnerRegistry};
 use crate::consent::ConsentContext;
 use crate::geo::GeoInfo;
 
@@ -249,6 +250,101 @@ impl KvPartnerId {
             .any(|uid| uid.owner() == Some(owner) && uid.refresh_due(now))
     }
 
+    /// Whether this owner has a live UID.
+    pub(crate) fn has_live_uid_for(&self, owner: &ProviderId, now: UnixSeconds) -> bool {
+        self.eids
+            .iter()
+            .flat_map(KvEid::uids)
+            .any(|uid| uid.owner() == Some(owner) && uid.is_live(now))
+    }
+
+    /// Applies `registry`'s provider policy to the UIDs stored for `source`
+    /// in a row created at `created`.
+    ///
+    /// Drops a UID whose recorded owner no longer claims `source`, then
+    /// resyncs `uid`. An owned UID stored with no expiry, which only a build
+    /// from before every provider UID had one wrote, expires at `created`
+    /// plus the source's lifetime, or [`MAX_EXPIRY_SECS`] without one: the
+    /// bound validation gives a new UID with no stated expiry. Legacy pulled
+    /// UIDs use the pulling partner's lifetime even after `SharedID` refiling.
+    /// `created` never moves, and a bound already derived is kept, so
+    /// applying the policy again never extends it. The bound is derived, not
+    /// stored: it costs the row no stored bytes until a write has room for
+    /// every bound its row derives ([`KvEntry::store_derived_expiries`]).
+    /// Ownerless UIDs are kept as they are.
+    pub(crate) fn apply_provider_policy(
+        &mut self,
+        source: &str,
+        registry: &PartnerRegistry,
+        created: UnixSeconds,
+    ) {
+        self.retain_uids(|uid| registry.uid_owner_configured(source, uid));
+        for uid in self.eids.iter_mut().flat_map(|eid| eid.uids.iter_mut()) {
+            let unbounded = uid.expiry.is_never() && uid.derived.is_none();
+            if let Some(owner) = uid.owner().filter(|_| unbounded) {
+                let lifetime_source = owner
+                    .as_str()
+                    .strip_prefix(PULL_SYNC_PROVIDER_ID_PREFIX)
+                    .unwrap_or(source);
+                let lifetime = registry
+                    .find_by_source_domain(lifetime_source)
+                    .and_then(PartnerConfig::uid_lifetime)
+                    .map_or(MAX_EXPIRY_SECS, |lifetime| lifetime.as_secs());
+                uid.derived = Some(created.saturating_add_secs(lifetime));
+            }
+        }
+    }
+
+    /// Whether any UID holds a lifetime bound the row has not stored yet.
+    fn has_derived_expiries(&self) -> bool {
+        self.eids
+            .iter()
+            .flat_map(KvEid::uids)
+            .any(|uid| uid.derived.is_some())
+    }
+
+    /// Stores every derived lifetime bound as its UID's `exp`.
+    pub(crate) fn store_derived_expiries(&mut self) {
+        for uid in self.eids.iter_mut().flat_map(|eid| eid.uids.iter_mut()) {
+            uid.store_derived_expiry();
+        }
+    }
+
+    /// Keeps the full-fidelity UIDs `keep` accepts, drops entries left
+    /// empty and resyncs `uid`.
+    ///
+    /// Returns whether anything changed. Single-UID records never change.
+    fn retain_uids(&mut self, mut keep: impl FnMut(&KvUid) -> bool) -> bool {
+        if self.eids.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for eid in &mut self.eids {
+            let held = eid.uids.len();
+            eid.uids.retain(&mut keep);
+            changed |= eid.uids.len() != held;
+        }
+        self.resync() || changed
+    }
+
+    /// Drops entries left without UIDs and points `uid` at the first UID
+    /// that remains, or empties it.
+    ///
+    /// Returns whether `uid` changed.
+    fn resync(&mut self) -> bool {
+        self.eids.retain(|eid| !eid.uids.is_empty());
+        let first = self
+            .eids
+            .first()
+            .and_then(|eid| eid.uids.first())
+            .map_or("", |uid| uid.id().as_str());
+        if self.uid == first {
+            return false;
+        }
+        self.uid = first.to_owned();
+        true
+    }
+
     /// Whether the record holds a UID that may be served at `now`.
     #[must_use]
     pub fn has_live_uid(&self, now: UnixSeconds) -> bool {
@@ -261,30 +357,27 @@ impl KvPartnerId {
             .any(|uid| uid.is_live(now))
     }
 
+    /// Whether the primary UID matches the submitted value and is still live.
+    ///
+    /// Without a clock, a provider record holding the value counts as a
+    /// match. Replacing it would leave an ownerless single UID with no
+    /// expiry, which escapes the owner and lifetime policy.
+    pub(crate) fn matches_live_uid(&self, value: &str, now: Option<UnixSeconds>) -> bool {
+        self.uid == value
+            && (self.eids.is_empty()
+                || now.is_none_or(|now| {
+                    self.eids
+                        .iter()
+                        .flat_map(KvEid::uids)
+                        .any(|uid| uid.id().as_str() == value && uid.is_live(now))
+                }))
+    }
+
     /// Drops expired UIDs and empty entries, then resyncs `uid`.
     ///
     /// Returns whether anything changed. Single-UID records never change.
     pub fn prune_expired(&mut self, now: UnixSeconds) -> bool {
-        if self.eids.is_empty() && !self.uid.is_empty() {
-            return false;
-        }
-        let mut changed = false;
-        for eid in &mut self.eids {
-            let held = eid.uids.len();
-            eid.uids.retain(|uid| uid.is_live(now));
-            changed |= eid.uids.len() != held;
-        }
-        self.eids.retain(|eid| !eid.uids.is_empty());
-        let first = self
-            .eids
-            .first()
-            .and_then(|eid| eid.uids.first())
-            .map_or("", |uid| uid.id().as_str());
-        if self.uid != first {
-            self.uid = first.to_owned();
-            changed = true;
-        }
-        changed
+        self.retain_uids(|uid| uid.is_live(now))
     }
 
     /// Drops entries left without UIDs and resyncs `uid`.
@@ -295,13 +388,7 @@ impl KvPartnerId {
         if self.eids.is_empty() {
             return self.uid.len() <= MAX_STORED_UID_LENGTH;
         }
-        self.eids.retain(|eid| !eid.uids.is_empty());
-        self.uid = self
-            .eids
-            .first()
-            .and_then(|eid| eid.uids.first())
-            .map(|uid| uid.id().as_str().to_owned())
-            .unwrap_or_default();
+        self.resync();
         !self.eids.is_empty()
     }
 
@@ -311,13 +398,7 @@ impl KvPartnerId {
         if let Some(eid) = self.eids.last_mut() {
             eid.uids.pop();
         }
-        self.eids.retain(|eid| !eid.uids.is_empty());
-        self.uid = self
-            .eids
-            .first()
-            .and_then(|eid| eid.uids.first())
-            .map(|uid| uid.id().as_str().to_owned())
-            .unwrap_or_default();
+        self.resync();
     }
 }
 
@@ -420,7 +501,10 @@ impl KvEid {
 }
 
 /// One stored UID with its owner and expiry.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Equality compares the effective expiry, so a lifetime bound counts the
+/// same whether the provider policy derived it or the row stored it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KvUid {
     id: UidValue,
     atype: AgentType,
@@ -438,6 +522,24 @@ pub struct KvUid {
     /// Private refresh state; never served, mirrored or forwarded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refresh: Option<KvRefresh>,
+    /// The lifetime bound the provider policy derives for an owned UID stored
+    /// with no `exp`. It is never serialized, so it costs the row no stored
+    /// bytes: the identity graph stores it as `exp` only on a write whose row
+    /// has room for every bound it derives, and a read derives it again until
+    /// then.
+    #[serde(skip)]
+    derived: Option<UnixSeconds>,
+}
+
+impl PartialEq for KvUid {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.atype == other.atype
+            && self.ext == other.ext
+            && self.owner == other.owner
+            && self.expiry() == other.expiry()
+            && self.refresh == other.refresh
+    }
 }
 
 /// Refresh state a provider keeps with one of its UIDs.
@@ -477,6 +579,7 @@ impl KvUid {
             owner,
             expiry,
             refresh: None,
+            derived: None,
         }
     }
 
@@ -530,16 +633,24 @@ impl KvUid {
         self.owner.as_ref()
     }
 
-    /// When the UID stops being served.
+    /// When the UID stops being served: its stored `exp`, or the lifetime
+    /// bound the provider policy derived for it.
     #[must_use]
     pub fn expiry(&self) -> Expiry {
-        self.expiry
+        self.derived.map_or(self.expiry, Expiry::At)
     }
 
     /// Whether the UID may be served at `now`.
     #[must_use]
     pub fn is_live(&self, now: UnixSeconds) -> bool {
-        self.expiry.is_live(now)
+        self.expiry().is_live(now)
+    }
+
+    /// Stores a derived lifetime bound as the UID's `exp`.
+    fn store_derived_expiry(&mut self) {
+        if let Some(bound) = self.derived.take() {
+            self.expiry = Expiry::At(bound);
+        }
     }
 }
 
@@ -702,6 +813,38 @@ pub(crate) fn validated_stored_domain(domain: &str) -> Option<String> {
 }
 
 impl KvEntry {
+    /// Applies `registry`'s provider policy to every stored record
+    /// ([`KvPartnerId::apply_provider_policy`]) and drops records left empty.
+    ///
+    /// The identity graph runs it on every read and write, and the write
+    /// planner and admin view on the rows they handle, so no copy of the
+    /// policy can disagree with another. Running it again changes nothing.
+    pub(crate) fn apply_provider_policy(&mut self, registry: &PartnerRegistry) {
+        let created = UnixSeconds::new(self.created);
+        for (source, record) in &mut self.ids {
+            record.apply_provider_policy(source, registry, created);
+        }
+        self.ids.retain(|_, record| !record.uid.is_empty());
+    }
+
+    /// Whether any UID holds a lifetime bound the row has not stored yet.
+    pub(crate) fn has_derived_expiries(&self) -> bool {
+        self.ids.values().any(KvPartnerId::has_derived_expiries)
+    }
+
+    /// Stores every lifetime bound the provider policy derived as its UID's
+    /// `exp`.
+    ///
+    /// A derived bound is left out of the serialized row, so size checks
+    /// never count it and no stored ID is trimmed to make room for it. The
+    /// identity graph calls this only for a write whose whole row still fits
+    /// with the bounds; otherwise the next read derives the same bounds again.
+    pub(crate) fn store_derived_expiries(&mut self) {
+        for record in self.ids.values_mut() {
+            record.store_derived_expiries();
+        }
+    }
+
     /// Removes partner records holding no UID this build can serve.
     ///
     /// Lets this build load rows written by one with a higher
@@ -2146,5 +2289,32 @@ mod tests {
             !uid.refresh_due(UnixSeconds::new(5000)),
             "should stop refreshing once the UID expires"
         );
+    }
+
+    #[test]
+    fn matching_provider_record_is_kept_without_a_clock() {
+        // Arrange
+        let record: KvPartnerId = serde_json::from_value(json!({
+            "uid": "matching-uid",
+            "eids": [{"uids": [{
+                "id": "matching-uid", "atype": 1, "owner": "example-provider", "exp": 2000
+            }]}]
+        }))
+        .expect("should decode provider record");
+
+        // Act
+        let without_clock = record.matches_live_uid("matching-uid", None);
+        let while_live = record.matches_live_uid("matching-uid", Some(UnixSeconds::new(1999)));
+        let once_expired = record.matches_live_uid("matching-uid", Some(UnixSeconds::new(2000)));
+        let other_value = record.matches_live_uid("other-uid", None);
+
+        // Assert
+        assert!(
+            without_clock,
+            "should keep the owned record when expiry cannot be checked"
+        );
+        assert!(while_live, "should match a live UID");
+        assert!(!once_expired, "should replace an expired matching UID");
+        assert!(!other_value, "should not match a different value");
     }
 }
