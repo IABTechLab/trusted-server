@@ -255,6 +255,9 @@ jobs:
       - name: Run ESLint
         run: npm run lint
 
+      - name: Run type check
+        run: npm run typecheck
+
       - name: Run Prettier (check)
         run: npm run format
 

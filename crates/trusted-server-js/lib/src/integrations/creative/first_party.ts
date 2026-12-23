@@ -14,7 +14,8 @@ const { endpointOrigin, configuredProxyOrigin } = (() => {
   try {
     const script = document.currentScript;
     configuredProxyOrigin = normalizeTrustedOrigin(script?.getAttribute('data-ts-public-origin'));
-    const source = script?.getAttribute('src') || script?.src;
+    const source =
+      script?.getAttribute('src') || (script && 'src' in script ? script.src : undefined);
     scriptOrigin = (source && normalizeTrustedOrigin(new URL(source, location.href).origin)) || '';
   } catch {
     // Fall back to the pinned document origin below.

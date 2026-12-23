@@ -69,7 +69,7 @@ interface MirroredSourcepointConsent {
 
 let initialized = false;
 let initialRetryDone = false;
-let retryTimer: ReturnType<typeof window.setTimeout> | undefined;
+let retryTimer: number | undefined;
 let readyRetry: (() => void) | undefined;
 let gppCapture: GppConsentCapture | undefined;
 let apiMirrorSucceeded = false;
