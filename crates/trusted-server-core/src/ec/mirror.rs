@@ -373,6 +373,7 @@ mod tests {
     use super::*;
     use crate::ec::eid_types::{AgentType, EidFields, ProviderId, UidValue};
     use crate::ec::kv_types::KvPartnerId;
+    use crate::ec::registry::pull_sync_provider_id;
     use crate::test_support::tests::consent_granting_vendors;
     use serde_json::json;
     use std::num::NonZeroU16;
@@ -1144,6 +1145,73 @@ mod tests {
             mirrored_ids(&granted),
             vec!["from-a".to_owned(), "from-b".to_owned()],
             "should mirror the alias owner's UID once its vendor has consent"
+        );
+    }
+
+    #[test]
+    fn withholds_a_uid_pulled_under_the_other_sharedid_alias_without_its_pullers_vendor() {
+        // Arrange: `sharedid.org` (vendor 9998) pulled `pulled`, which sits
+        // under `pubcid.org` (vendor 9999) beside `a`'s UID; `a` sets no
+        // vendor.
+        let mut ec = crate::test_support::tests::create_test_settings().ec;
+        ec.partners = vec![
+            serde_json::from_value(json!({
+                "name": "sharedid.org", "source_domain": "sharedid.org",
+                "bidstream_enabled": true, "mirror_enabled": true, "tcf_vendor_id": 9998,
+                "pull_sync_url": "https://sync.example.com/pull",
+                "pull_sync_allowed_domains": ["sync.example.com"],
+                "ts_pull_token": "example-pull-token-32-bytes-minimum"
+            }))
+            .expect("should build the pulling partner"),
+            serde_json::from_value(json!({
+                "name": "pubcid.org", "source_domain": "pubcid.org",
+                "bidstream_enabled": true, "mirror_enabled": true, "tcf_vendor_id": 9999
+            }))
+            .expect("should build the alias partner"),
+        ];
+        ec.identity_providers = vec![
+            serde_json::from_value(json!({
+                "id": "a", "kind": "k", "sources": ["pubcid.org"]
+            }))
+            .expect("should parse enabled provider"),
+        ];
+        let registry = PartnerRegistry::from_ec_with_kinds(&ec, |kind| kind == "k")
+            .expect("should build registry");
+        let mut entry = row(vec![
+            owned_uid("from-a", "a"),
+            owned_uid("pulled", &pull_sync_provider_id("sharedid.org")),
+        ]);
+        let record = entry
+            .ids
+            .remove("ids.example.com")
+            .expect("should hold the fixture UIDs");
+        entry.ids.insert("pubcid.org".to_owned(), record);
+        let now = UnixSeconds::new(1000);
+
+        // Act
+        let denied = build_mirror(
+            Some(&entry),
+            &context(consent_granting_vendors(vec![9999])),
+            &registry,
+            now,
+        );
+        let granted = build_mirror(
+            Some(&entry),
+            &context(consent_granting_vendors(vec![9998, 9999])),
+            &registry,
+            now,
+        );
+
+        // Assert
+        assert_eq!(
+            mirrored_ids(&denied),
+            vec!["from-a".to_owned()],
+            "should withhold the pulled UID while the pulling partner's vendor lacks consent"
+        );
+        assert_eq!(
+            mirrored_ids(&granted),
+            vec!["from-a".to_owned(), "pulled".to_owned()],
+            "should mirror the pulled UID once both vendors have consent"
         );
     }
 }
