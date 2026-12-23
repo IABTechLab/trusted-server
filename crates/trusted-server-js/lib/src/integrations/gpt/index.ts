@@ -553,6 +553,18 @@ export function safeAdmIframeSrc(src: string): string | undefined {
 }
 
 /**
+ * Read the `src` of the first iframe in an adm, as the browser would load it.
+ *
+ * The server escapes `&` as `&amp;` in the attributes it rewrites, so the value
+ * must be entity-decoded exactly once. `DOMParser` does that, and its document
+ * is inert: it runs no scripts and loads no resources.
+ */
+function firstAdmIframeSrc(adm: string): string | undefined {
+  const doc = new DOMParser().parseFromString(adm, 'text/html');
+  return doc.querySelector('iframe[src]')?.getAttribute('src') ?? undefined;
+}
+
+/**
  * Replace the GAM-rendered creative with the server-side auction adm.
  *
  * Adapted from PR #241 (github.com/IABTechLab/trusted-server/pull/241).
@@ -579,8 +591,8 @@ function injectAdmIntoSlot(divId: string, adm: string): void {
 
     // Extract the first iframe src from the adm (e.g. mocktioneer creative
     // wraps a first-party proxy iframe in a div). Reject non-http(s) schemes.
-    const srcMatch = adm.match(/<iframe[^>]+\bsrc=["']([^"']+)["']/i);
-    const innerSrc = srcMatch?.[1] ? safeAdmIframeSrc(srcMatch[1]) : undefined;
+    const rawSrc = firstAdmIframeSrc(adm);
+    const innerSrc = rawSrc ? safeAdmIframeSrc(rawSrc) : undefined;
     const gamIframe = slotEl.querySelector('iframe') as HTMLIFrameElement | null;
 
     if (innerSrc && gamIframe) {

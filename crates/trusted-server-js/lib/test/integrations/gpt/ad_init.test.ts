@@ -2347,7 +2347,12 @@ describe('installTsAdInit', () => {
 
   // Helper: full adInit setup for a single slot whose bid carries an iframe adm.
   // `debugBid` toggles the per-bid `debug_bid` field that gates the testing bypass.
-  async function fireSlotRenderWithAdm(debugBid: boolean): Promise<HTMLIFrameElement> {
+  // The GAM iframe is in the slot before the render event unless `gamIframeReady` is false.
+  async function fireSlotRenderWithAdm(
+    debugBid: boolean,
+    adm = '<iframe src="https://cdn.example/creative.html"></iframe>',
+    gamIframeReady = true
+  ): Promise<HTMLIFrameElement> {
     let capturedListener: ((e: SlotRenderEvent) => void) | undefined;
     const mockSlot = {
       addService: vi.fn().mockReturnThis(),
@@ -2384,7 +2389,7 @@ describe('installTsAdInit', () => {
           hb_pb: '1.00',
           hb_bidder: 'kargo',
           hb_adid: 'abc',
-          adm: '<iframe src="https://cdn.example/creative.html"></iframe>',
+          adm,
           ...(debugBid ? { debug_bid: { slot_id: 'atf_sidebar_ad' } } : {}),
         },
       },
@@ -2398,7 +2403,7 @@ describe('installTsAdInit', () => {
     const slotEl = document.getElementById('div-atf-sidebar')!;
     const gamIframe = document.createElement('iframe');
     gamIframe.src = 'about:blank';
-    slotEl.appendChild(gamIframe);
+    if (gamIframeReady) slotEl.appendChild(gamIframe);
 
     expect(capturedListener).toBeDefined();
     capturedListener!({ isEmpty: false, slot: mockSlot });
@@ -2417,6 +2422,65 @@ describe('installTsAdInit', () => {
     // debug_bid present ⇒ inject_adm_for_testing on ⇒ direct GAM replace fires,
     // rewriting the iframe to the creative URL from the adm.
     expect(gamIframe.src).toBe('https://cdn.example/creative.html');
+  });
+
+  // Markup as the server's creative rewriter emits it: `&` is escaped in attributes.
+  const PROXIED_IFRAME_ADM =
+    '<div><iframe width="300" src="https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fad.example%2Fp&amp;x=1&amp;y=2&amp;tstoken=abc"></iframe></div>';
+  const PROXIED_IFRAME_SRC =
+    'https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fad.example%2Fp&x=1&y=2&tstoken=abc';
+
+  it('decodes a proxied iframe src once before assigning it to the GAM iframe', async () => {
+    const gamIframe = await fireSlotRenderWithAdm(true, PROXIED_IFRAME_ADM);
+
+    expect(gamIframe.getAttribute('src')).toBe(PROXIED_IFRAME_SRC);
+    expect([...new URL(gamIframe.src).searchParams.keys()]).toEqual(['tsurl', 'x', 'y', 'tstoken']);
+  });
+
+  it.each([true, false])(
+    'decodes a proxied iframe src on the delayed path (GAM iframe arrives: %s)',
+    async (arrives) => {
+      let retry: FrameRequestCallback | undefined;
+      const frameSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
+        retry = callback;
+        return 1;
+      });
+      try {
+        const gamIframe = await fireSlotRenderWithAdm(true, PROXIED_IFRAME_ADM, false);
+        const slotEl = document.getElementById('div-atf-sidebar')!;
+        if (arrives) slotEl.appendChild(gamIframe);
+
+        expect(retry).toBeDefined();
+        retry!(0);
+
+        const iframes = slotEl.querySelectorAll('iframe');
+        expect(iframes).toHaveLength(1);
+        expect(iframes[0].getAttribute('src')).toBe(PROXIED_IFRAME_SRC);
+      } finally {
+        frameSpy.mockRestore();
+      }
+    }
+  );
+
+  it('does not decode a doubly escaped iframe src twice', async () => {
+    const gamIframe = await fireSlotRenderWithAdm(
+      true,
+      '<iframe src="https://cdn.example/c?x=1&amp;amp;y=2"></iframe>'
+    );
+
+    expect(gamIframe.getAttribute('src')).toBe('https://cdn.example/c?x=1&amp;y=2');
+  });
+
+  it('applies the scheme check to the decoded iframe src', async () => {
+    const adm = '<iframe src="javascript&colon;alert(1)"></iframe>';
+    await fireSlotRenderWithAdm(true, adm);
+
+    // The unsafe src is rejected, so the slot falls back to a sandboxed srcdoc iframe.
+    const iframes = document.querySelectorAll<HTMLIFrameElement>('#div-atf-sidebar iframe');
+    expect(iframes).toHaveLength(1);
+    expect(iframes[0].hasAttribute('src')).toBe(false);
+    expect(iframes[0].srcdoc).toBe(adm);
+    expect(iframes[0].getAttribute('sandbox')).toBe('allow-scripts allow-popups allow-forms');
   });
 
   it('does not fire win/billing beacons from slotRenderEnded targeting alone', async () => {
