@@ -789,7 +789,10 @@ mod tests {
 
     #[test]
     fn a_pulled_uid_under_the_other_sharedid_alias_needs_its_pulling_partners_vendor() {
-        for (pulling, stored) in [("sharedid.org", "pubcid.org"), ("pubcid.org", "sharedid.org")] {
+        for (pulling, stored) in [
+            ("sharedid.org", "pubcid.org"),
+            ("pubcid.org", "sharedid.org"),
+        ] {
             // Arrange: each alias partner has its own vendor, and a UID the
             // `pulling` partner pulled sits under the other alias, whose own
             // gate lists only vendor 9999.
