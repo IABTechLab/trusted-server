@@ -17,10 +17,10 @@ use serde_json::json;
 
 use super::{EC_PATH, IdentityApp, IdentityPlatform, IdentityProviders};
 use crate::ec::coordinator::{ProviderCoordinator, RegisteredProvider};
-use crate::ec::eid_types::SourceDomain;
+use crate::ec::eid_types::{ProviderId, SourceDomain};
 use crate::ec::kv_backend::EcKvStore;
 use crate::ec::kv_backend::test_support::{FailingEcKv, InMemoryEcKv};
-use crate::ec::kv_types::KvEntry;
+use crate::ec::kv_types::{FAILURE_RETRY_SECONDS, KvEntry};
 use crate::ec::provider::{
     EidLevelFields, EidShape, IdentityProvider, LookupInput, LookupOutcome, ProviderCapabilities,
     ProviderError, ProviderRequest, ProviderResponse, SourceCapability, SourceInput,
@@ -300,7 +300,8 @@ async fn ec_route_refused_client_with_existing_identity_never_calls_page_provide
         let calls = Arc::new(AtomicUsize::new(0));
         let (app, store) = counting_app(&calls, sends_ec_id);
         let graph = app.identity_graph().expect("should have shared graph");
-        let mut row = KvEntry::tombstone(crate::ec::current_timestamp());
+        let seeded = crate::ec::current_timestamp();
+        let mut row = KvEntry::tombstone(seeded);
         row.consent.ok = true;
         graph
             .create(EXISTING_EC, &row)
@@ -345,10 +346,19 @@ async fn ec_route_refused_client_with_existing_identity_never_calls_page_provide
             .expect("should inspect returning row")
             .expect("should retain existing identity")
             .0;
-        // A lookup that finds nothing records only its retry deadline, and a
+        // A failed lookup records only its five-minute retry deadline, and a
         // refused client records none.
         if allowed {
-            stored.retry_after.clear();
+            let until = stored
+                .retry_after
+                .remove(&ProviderId::new("example-provider"))
+                .expect("should record the failed lookup's retry deadline");
+            let earliest = seeded + FAILURE_RETRY_SECONDS;
+            let latest = crate::ec::current_timestamp() + FAILURE_RETRY_SECONDS;
+            assert!(
+                (earliest..=latest).contains(&until),
+                "should record the failure's five-minute deadline (sends_ec_id = {sends_ec_id})"
+            );
         }
         assert_eq!(
             stored, row,
