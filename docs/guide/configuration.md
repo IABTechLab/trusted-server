@@ -1184,10 +1184,20 @@ remains; the next successful row write prunes them. A new owner becomes due
 without receiving the former owner's UID or refresh state. Ownerless browser
 and batch IDs retain their source-level consent gates. Auction `user.eids`
 (including publisher HTML auctions), `x-ts-eids`, identify's `uid` and `eid`,
-and admin row exports all check stored ownership. Pull-sync requests send the
-EC ID, not a stored provider UID. Pruning accompanies writes and does not add a
-separate cleanup write. Unparseable admin row bodies are omitted because their
-UID ownership cannot be checked; parse errors remain available.
+the `__Host-ts-eids-mirror` cookie and admin row exports all check stored
+ownership. Pull-sync requests send the EC ID, not a stored provider UID.
+Pruning accompanies writes and does not add a separate cleanup write.
+Unparseable admin row bodies are omitted because their UID ownership cannot be
+checked; parse errors remain available.
+
+The `__Host-ts-eids-mirror` cookie does not record UID owners. When the server
+rebuilds it on an eligible page navigation or EC consent POST, it checks each
+UID's recorded owner and that owner's vendor consent. When it cannot rebuild
+the mirror, it may leave the carried cookie unchanged. Removing or renaming a
+provider does not by itself expire that cookie. Neither does refusing consent
+to an alias owner's vendor if that vendor does not gate a source in the cookie.
+The existing consent, source and opt-out expiry checks still apply, and readers
+drop UIDs past their `exp`.
 
 A partner's generated pull-sync owner stays configured while the
 `[[ec.partners]]` entry keeps a `pull_sync_url`, even with
