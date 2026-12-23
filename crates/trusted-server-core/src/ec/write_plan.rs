@@ -136,17 +136,20 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
         }
         Vec::new()
     };
-    let had_change = entry != pruned;
     // A stored row is never trimmed to make room for retry memory alone, so
-    // a row already over the cap keeps every record it holds.
-    if expected.is_some() && entry.retry_after != pruned.retry_after {
+    // a row already over the cap keeps every record it holds. Retry memory
+    // that is the only change and does not fit is not recorded, which leaves
+    // the navigation's consent refresh to land on its own.
+    if expected.is_some()
+        && entry.retry_after != pruned.retry_after
+        && serialized_len(&entry) > MAX_ENTRY_BYTES
+    {
         let retry_after = std::mem::replace(&mut entry.retry_after, pruned.retry_after.clone());
-        let retry_only = entry == pruned;
-        entry.retry_after = retry_after;
-        if retry_only && serialized_len(&entry) > MAX_ENTRY_BYTES {
-            return None;
+        if entry != pruned {
+            entry.retry_after = retry_after;
         }
     }
+    let had_change = entry != pruned;
     enforce_size_cap(&mut entry, &pruned, &written, &ingested);
     // The cap may trim the only real change away; trimming alone never writes.
     let changed = had_change && entry != pruned;
@@ -155,20 +158,41 @@ pub fn plan_write(input: &WritePlanInput<'_>) -> Option<RowChange> {
     // still over the cap then keeps its strings. A new row is always
     // written, trimmed to fit.
     if expected.is_some() && !changed {
-        entry = pruned;
+        entry.clone_from(&pruned);
     }
     // A new row already stores this request's consent. The refresh comes
-    // after the cap, so longer consent strings never cost a UID.
+    // after the cap, so longer consent strings never cost a UID, and before
+    // retry memory, which makes way for them.
     let consent_refreshed = expected.is_some()
         && input
             .consent_refresh
-            .is_some_and(|refresh| refresh_consent(&mut entry, refresh));
+            .is_some_and(|refresh| refresh_consent_before_retry(&mut entry, &pruned, refresh));
 
     match expected {
         None => Some(RowChange::Create(entry)),
         Some(_) if !changed && !consent_refreshed => None,
         Some(expected) => Some(RowChange::Update { entry, expected }),
     }
+}
+
+/// Stores the request's consent strings ([`refresh_consent`]) ahead of retry
+/// memory.
+///
+/// The refresh is sized with `entry`'s retry memory set aside, which then
+/// goes back as far as it fits ([`restore_retry_after`]), so a stale grant is
+/// never kept to make room for a retry deadline. `base` is the stored row
+/// whose deadlines may be kept at their stored times.
+///
+/// Returns whether the strings changed.
+fn refresh_consent_before_retry(
+    entry: &mut KvEntry,
+    base: &KvEntry,
+    refresh: ConsentRefresh<'_>,
+) -> bool {
+    let retry_after = set_aside_retry_after(entry);
+    let refreshed = refresh_consent(entry, refresh);
+    restore_retry_after(entry, base, retry_after);
+    refreshed
 }
 
 /// Stores the request's consent strings when they differ from the row's.
@@ -1545,7 +1569,13 @@ mod tests {
         let lookups = failed_lookup(LookupStatus::Timeout);
 
         // Act
-        let entry = updated_entry(plan_write(&input(&snapshot, None, &[], &lookups, &registry)));
+        let entry = updated_entry(plan_write(&input(
+            &snapshot,
+            None,
+            &[],
+            &lookups,
+            &registry,
+        )));
 
         // Assert
         assert_eq!(
