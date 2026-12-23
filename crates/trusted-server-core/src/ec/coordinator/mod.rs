@@ -44,7 +44,8 @@ use crate::ec::sharedid::PREBID_USER_ID_OPTOUT_COOKIE;
 use crate::ec::write_plan::{member_len, prune_for_write, serialized_len, set_aside_retry_after};
 
 use crate::settings::{
-    HashedEmailHeader, HashedEmailMethod, HashedEmailSource, IdentityProviderConfig,
+    HashedEmailHash, HashedEmailHeader, HashedEmailMethod, HashedEmailSource,
+    IdentityProviderConfig,
 };
 
 /// Coordinates server-side identity lookups for one navigation.
@@ -248,6 +249,17 @@ struct StatusEndpoint {
     method: http::Method,
     body: bytes::Bytes,
     headers: Box<[(http::HeaderName, StatusHeader)]>,
+    /// Query parameters appended to `url`; a cookie value may be a session
+    /// token, so the resulting URL is never logged.
+    query: Box<[(Box<str>, StatusQuery)]>,
+    /// Hash applied to a plain email read from the reply.
+    hash: Option<HashedEmailHash>,
+}
+
+/// A validated query parameter of the status call.
+enum StatusQuery {
+    Value(Box<str>),
+    Cookie(Box<str>),
 }
 
 /// A validated extra header of the status call.
@@ -419,12 +431,29 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
             HashedEmailMethod::Get => http::Method::GET,
             HashedEmailMethod::Post => http::Method::POST,
         };
+        let query = source
+            .query
+            .iter()
+            .map(|(name, value)| {
+                let value = match value {
+                    HashedEmailHeader::Value(value) => {
+                        StatusQuery::Value(Box::from(value.as_str()))
+                    }
+                    HashedEmailHeader::Cookie { cookie } => {
+                        StatusQuery::Cookie(Box::from(cookie.trim()))
+                    }
+                };
+                (Box::from(name.as_str()), value)
+            })
+            .collect();
         self.hashed_email = Some(StatusEndpoint {
             url,
             timeout,
             method,
             body,
             headers,
+            query,
+            hash: source.hash,
         });
         Ok(self)
     }
@@ -703,9 +732,29 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
             };
             headers.insert(name.clone(), value);
         }
+        let mut url = endpoint.url.clone();
+        if !endpoint.query.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (name, value) in &endpoint.query {
+                let value = match value {
+                    StatusQuery::Value(value) => value,
+                    StatusQuery::Cookie(cookie_name) => {
+                        // Without the cookie the visitor cannot be signed in.
+                        let Some(found) = cookies.get(cookie_name) else {
+                            log::debug!(
+                                "Identity lookup: hashed email status skipped: no `{cookie_name}` cookie"
+                            );
+                            return None;
+                        };
+                        found
+                    }
+                };
+                pairs.append_pair(name, value);
+            }
+        }
         let request = ProviderRequest {
             method: endpoint.method.clone(),
-            url: endpoint.url.clone(),
+            url,
             headers,
             body: endpoint.body.clone(),
             context: None,
@@ -1215,12 +1264,31 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                 .provider
                 .hashed_email_path()
                 .zip(status.as_ref())
-                .and_then(|(path, body)| path.read(body))
+                .and_then(|(path, body)| path.find(body))
                 .and_then(|value| {
-                    let hashed_email = HashedEmail::new(value);
+                    let hash = self.hashed_email.as_ref().and_then(|endpoint| endpoint.hash);
+                    let Some(value) = value.as_str() else {
+                        // A present non-string value is an endpoint problem
+                        // worth naming when hashing; the value is not logged.
+                        if hash == Some(HashedEmailHash::Sha256) {
+                            log::warn!(
+                                "Identity lookup: provider={} ignores the status endpoint's value at its hashed email path: it is not a string",
+                                registered.id
+                            );
+                        }
+                        return None;
+                    };
+                    let hashed_email = match hash {
+                        None => HashedEmail::new(value),
+                        Some(HashedEmailHash::Sha256) => HashedEmail::from_plain_email(value),
+                    };
                     if hashed_email.is_none() {
+                        let problem = match hash {
+                            None => "it is empty, too long, or holds @ or whitespace",
+                            Some(HashedEmailHash::Sha256) => "it is too long or not an email",
+                        };
                         log::warn!(
-                            "Identity lookup: provider={} ignores the status endpoint's value at its hashed email path: it is empty, too long, or holds @ or whitespace",
+                            "Identity lookup: provider={} ignores the status endpoint's value at its hashed email path: {problem}",
                             registered.id
                         );
                     }
@@ -1719,6 +1787,7 @@ mod tests {
     use crate::ec::write_plan::{WritePlanInput, plan_write};
     use crate::error::TrustedServerError;
     use crate::settings::EcPartner;
+    use crate::test_support::logging::{LogCapture, RecordCapture};
     use crate::test_support::scripted_client::{ScriptedHttpClient, ScriptedReply, TestClock};
     use edgezero_core::error::EdgeError;
     use std::borrow::Cow;
@@ -1820,6 +1889,11 @@ mod tests {
     /// The hashed-email status endpoint the tests configure.
     const STATUS_URL: &str = "https://status.example.com/user";
 
+    /// Whether `url` is [`STATUS_URL`], with or without a query.
+    fn is_status_url(url: &url::Url) -> bool {
+        url.as_str().split('?').next() == Some(STATUS_URL)
+    }
+
     /// Answers every request with a canned result, recording the URLs sent.
     /// Requests to [`STATUS_URL`] get the status reply instead.
     struct CannedTransport {
@@ -1870,14 +1944,14 @@ mod tests {
         ) -> Vec<(ProviderIndex, bool)> {
             if requests
                 .first()
-                .is_some_and(|request| request.value.url.as_str() != STATUS_URL)
+                .is_some_and(|request| !is_status_url(&request.value.url))
             {
                 self.lookup_budgets.borrow_mut().push(budget);
             }
             requests
                 .into_iter()
                 .map(|Tagged { provider, value }| {
-                    let is_status = value.url.as_str() == STATUS_URL;
+                    let is_status = is_status_url(&value.url);
                     if is_status {
                         let cookie = value
                             .headers
@@ -3558,6 +3632,8 @@ mod tests {
             method: HashedEmailMethod::Get,
             body: None,
             headers: BTreeMap::new(),
+            query: BTreeMap::new(),
+            hash: None,
         }
     }
 
@@ -3784,6 +3860,288 @@ mod tests {
             headers.get("x-session").map(http::HeaderValue::as_bytes),
             Some("s-ü".as_bytes()),
             "should send the UTF-8 session cookie value"
+        );
+    }
+
+    /// A `GET` status call whose `sid` query parameter comes from the `sid`
+    /// cookie, with a fixed `v` parameter, as a publisher's ad-identity
+    /// endpoint may require.
+    fn query_hashed_email_coordinator() -> ProviderCoordinator<HashedEmailProvider> {
+        let source = HashedEmailSource {
+            query: BTreeMap::from([
+                (
+                    "sid".to_owned(),
+                    HashedEmailHeader::Cookie {
+                        cookie: "sid".to_owned(),
+                    },
+                ),
+                ("v".to_owned(), HashedEmailHeader::Value("2".to_owned())),
+            ]),
+            ..status_source()
+        };
+        coordinator_with(RegisteredProvider::new(
+            provider_config(""),
+            hashed_email_provider(SourceInput::HashedEmail, ".hem"),
+        ))
+        .with_hashed_email_source(Some(&source))
+        .expect("should accept a status endpoint with query parameters")
+    }
+
+    #[tokio::test]
+    async fn a_status_call_sends_query_parameters_from_a_cookie_and_fixed_values() {
+        // Arrange
+        let coordinator = query_hashed_email_coordinator();
+        let transport = CannedTransport::with_status(ok_reply, status_reply);
+        let capture = RecordCapture::start();
+
+        // Act
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &live_row(),
+            &granting(),
+            &Limiter(false),
+            "sid=\"s 1|abc\"; other=o-1",
+        )
+        .await;
+
+        // Assert
+        assert!(
+            matches!(only_status(&results), LookupStatus::Found { .. }),
+            "should look up the source with the hashed email"
+        );
+        assert_eq!(
+            *transport.sent.borrow(),
+            vec![
+                format!("{STATUS_URL}?sid=s+1%7Cabc&v=2"),
+                LOOKUP_WITH_HEM.to_owned()
+            ],
+            "should append the unquoted cookie and the fixed value, form-encoded"
+        );
+        let records = capture.take();
+        assert!(
+            records
+                .iter()
+                .any(|record| record.message.contains("hashed email status")),
+            "should capture the status call's debug records: {records:?}"
+        );
+        assert!(
+            records
+                .iter()
+                .all(|record| !record.message.contains("s 1|abc")
+                    && !record.message.contains("s+1%7Cabc")
+                    && !record.message.contains(STATUS_URL)),
+            "should never log the status URL or the session cookie in its query: {records:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_status_call_needing_a_missing_query_cookie_is_not_made() {
+        // Arrange
+        let coordinator = query_hashed_email_coordinator();
+        let transport = CannedTransport::with_status(ok_reply, status_reply);
+
+        // Act
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &live_row(),
+            &granting(),
+            &Limiter(false),
+            "other=o-1",
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            only_status(&results),
+            LookupStatus::Skipped(SkipReason::Input),
+            "should skip the source needing a hashed email"
+        );
+        assert!(transport.sent.borrow().is_empty(), "should send nothing");
+    }
+
+    fn plain_email_coordinator() -> ProviderCoordinator<HashedEmailProvider> {
+        let source = HashedEmailSource {
+            hash: Some(HashedEmailHash::Sha256),
+            ..status_source()
+        };
+        coordinator_with(RegisteredProvider::new(
+            provider_config(""),
+            hashed_email_provider(SourceInput::HashedEmail, ".email"),
+        ))
+        .with_hashed_email_source(Some(&source))
+        .expect("should accept a status endpoint returning a plain email")
+    }
+
+    fn status_plain_email() -> Result<TransportResponse, Report<TransportError>> {
+        Ok(reply(
+            http::StatusCode::OK,
+            br#"{"email":" Visitor@Example.COM "}"#,
+        ))
+    }
+
+    fn status_not_an_email() -> Result<TransportResponse, Report<TransportError>> {
+        Ok(reply(
+            http::StatusCode::OK,
+            br#"{"email":"0123456789abcdef"}"#,
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_plain_email_is_normalised_and_hashed_before_the_lookup() {
+        // Arrange
+        let coordinator = plain_email_coordinator();
+        let transport = CannedTransport::with_status(ok_reply, status_plain_email);
+
+        // Act
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &live_row(),
+            &granting(),
+            &Limiter(false),
+            "session=s-1",
+        )
+        .await;
+
+        // Assert
+        assert!(
+            matches!(only_status(&results), LookupStatus::Found { .. }),
+            "should look up the source with the hashed email"
+        );
+        let sent = transport.sent.borrow();
+        assert_eq!(
+            sent.get(1).map(String::as_str),
+            Some(
+                "https://ids.example.com/lookup?due=1&hem=\
+                 01a57457d5887a322fbfbefe0e99c7dc86826610c9fee7e6b122b5e79e7726d1"
+            ),
+            "should send the SHA-256 of the trimmed, lowercased email, never the email"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_value_that_is_not_an_email_gives_no_hashed_email_when_hashing() {
+        // Arrange
+        let coordinator = plain_email_coordinator();
+        let transport = CannedTransport::with_status(ok_reply, status_not_an_email);
+        let capture = LogCapture::start();
+
+        // Act
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &live_row(),
+            &granting(),
+            &Limiter(false),
+            "session=s-1",
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            only_status(&results),
+            LookupStatus::Skipped(SkipReason::Input),
+            "should skip the source when the value is not an email"
+        );
+        let warnings = capture.take_warnings();
+        let [warning] = warnings.as_slice() else {
+            panic!("should warn once, warned {} times", warnings.len());
+        };
+        assert!(
+            warning.message.contains("provider=example-provider")
+                && warning.message.contains("not an email"),
+            "should name the provider and the problem: {}",
+            warning.message
+        );
+        assert!(
+            !warning.message.contains("0123456789abcdef"),
+            "should not log the returned value: {}",
+            warning.message
+        );
+    }
+
+    fn status_email_object() -> Result<TransportResponse, Report<TransportError>> {
+        Ok(reply(
+            http::StatusCode::OK,
+            br#"{"email":{"address":"visitor@example.com"}}"#,
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_non_string_email_warns_without_the_value_when_hashing() {
+        // Arrange
+        let coordinator = plain_email_coordinator();
+        let transport = CannedTransport::with_status(ok_reply, status_email_object);
+        let capture = LogCapture::start();
+
+        // Act
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &live_row(),
+            &granting(),
+            &Limiter(false),
+            "session=s-1",
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            only_status(&results),
+            LookupStatus::Skipped(SkipReason::Input),
+            "should skip the source when the value is not a string"
+        );
+        let warnings = capture.take_warnings();
+        assert_eq!(warnings.len(), 1, "should warn once");
+        let message = &warnings[0].message;
+        assert!(
+            message.contains("provider=example-provider") && message.contains("it is not a string"),
+            "should name the provider and the problem: {message}"
+        );
+        assert!(
+            !message.contains("visitor@example.com"),
+            "should not log the returned value: {message}"
+        );
+    }
+
+    fn status_hashed_email_object() -> Result<TransportResponse, Report<TransportError>> {
+        Ok(reply(http::StatusCode::OK, br#"{"hem":{"value":"h-1"}}"#))
+    }
+
+    #[tokio::test]
+    async fn a_non_string_hashed_email_is_absent_without_a_warning_when_not_hashing() {
+        // Arrange
+        let coordinator = hashed_email_coordinator(SourceInput::HashedEmail);
+        let transport = CannedTransport::with_status(ok_reply, status_hashed_email_object);
+        let capture = LogCapture::start();
+
+        // Act
+        let results = run_with_cookies(
+            &coordinator,
+            &transport,
+            &live_row(),
+            &granting(),
+            &Limiter(false),
+            "session=s-1",
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            only_status(&results),
+            LookupStatus::Skipped(SkipReason::Input),
+            "should treat the non-string value as no hashed email"
+        );
+        let warnings = capture.take_warnings();
+        assert!(
+            warnings.is_empty(),
+            "should not warn without `hash`: {:?}",
+            warnings
+                .iter()
+                .map(|warning| warning.message.as_str())
+                .collect::<Vec<_>>()
         );
     }
 
@@ -4088,6 +4446,52 @@ mod tests {
         coordinator("")
             .with_hashed_email_source(None)
             .expect("should accept no endpoint when no provider reads one");
+    }
+
+    #[test]
+    fn hashed_email_query_parameters_are_checked() {
+        let with_path = || {
+            coordinator_with(RegisteredProvider::new(
+                provider_config(""),
+                hashed_email_provider(SourceInput::HashedEmail, ".hem"),
+            ))
+        };
+        let rejected = |endpoint: &str, name: &str, value: HashedEmailHeader| {
+            let source = HashedEmailSource {
+                endpoint: endpoint.to_owned(),
+                query: BTreeMap::from([(name.to_owned(), value)]),
+                ..status_source()
+            };
+            let error = with_path()
+                .with_hashed_email_source(Some(&source))
+                .err()
+                .expect("should reject the query parameter");
+            format!("{error:?}")
+        };
+        let cookie = |name: &str| HashedEmailHeader::Cookie {
+            cookie: name.to_owned(),
+        };
+
+        let empty_name = rejected(STATUS_URL, "", cookie("sid"));
+        let duplicate = rejected(
+            "https://status.example.com/user?sid=1",
+            "sid",
+            cookie("sid"),
+        );
+        let empty_cookie = rejected(STATUS_URL, "sid", cookie(" "));
+
+        assert!(
+            empty_name.contains("empty parameter name"),
+            "should reject an empty name: {empty_name}"
+        );
+        assert!(
+            duplicate.contains("already in the endpoint"),
+            "should reject a parameter the endpoint carries: {duplicate}"
+        );
+        assert!(
+            empty_cookie.contains("names an empty cookie"),
+            "should reject an empty cookie name: {empty_cookie}"
+        );
     }
 
     #[test]
