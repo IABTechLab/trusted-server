@@ -17,9 +17,10 @@
 //! it accepts both.
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use edgezero_core::app_config::{AppConfigMeta, SecretField};
-use edgezero_core::config_diagnostics::ApprovedDiagnostic;
+use edgezero_core::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
 use error_stack::{AttachmentKind, FrameKind, Report};
 use serde::{Deserialize, Serialize};
 use trusted_server_core::auction::compile_auction_plan;
@@ -39,6 +40,23 @@ const AUCTION_MTLS_VALIDATION_FIELD: &str = "auction_providers";
 
 /// Field that native snapshot and EC storage errors are reported under.
 const NATIVE_SNAPSHOT_VALIDATION_FIELD: &str = "native_snapshot";
+
+/// Explains a native snapshot rejection. `EdgeZero` prints only approved
+/// diagnostics, never the validation error's own message.
+const NATIVE_SNAPSHOT_DIAGNOSTIC: ApprovedDiagnostic = ApprovedDiagnostic {
+    path: &[ValidationPathSegment::Field(
+        NATIVE_SNAPSHOT_VALIDATION_FIELD,
+    )],
+    code: "trusted_server_adapter_native_snapshot",
+    explanation: "Axum refuses this config at startup. Use an absolute HTTP or HTTPS publisher.origin_url, disable request_signing.enabled and DataDome Config Store CIDR sources, and set ec.storage to provider = \"records\" with store = \"trusted_server_kv\" or remove it. Replace the legacy ec.ec_store.",
+};
+
+/// The core diagnostics plus [`NATIVE_SNAPSHOT_DIAGNOSTIC`].
+static AXUM_DIAGNOSTICS: LazyLock<Vec<ApprovedDiagnostic>> = LazyLock::new(|| {
+    let mut diagnostics = NoMtlsAppConfig::validation_diagnostics().to_vec();
+    diagnostics.push(NATIVE_SNAPSHOT_DIAGNOSTIC);
+    diagnostics
+});
 
 /// [`TrustedServerAppConfig`] whose validation also builds every enabled
 /// identity provider.
@@ -104,8 +122,8 @@ pub(crate) enum AdapterSupport {
 /// refuse to start with an enabled identity provider or with an `mtls`
 /// auction provider.
 pub(crate) fn adapter_support(adapter: &str) -> AdapterSupport {
-    // Match EdgeZero's case-insensitive adapter lookup. A mixed-case Fastly
-    // target must not bypass the Fastly publication checks.
+    // Match EdgeZero's case-insensitive adapter lookup. A mixed-case target
+    // must not bypass its adapter's publication checks.
     match adapter {
         name if name.eq_ignore_ascii_case("fastly") => AdapterSupport::ProvidersAndMtls,
         name if name.eq_ignore_ascii_case("axum") => AdapterSupport::Axum,
@@ -171,7 +189,7 @@ impl Validate for AxumAppConfig {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let mut errors = self.0.validate().err().unwrap_or_default();
         if let Err(report) = validate_native_snapshot_settings(self.0.settings()) {
-            let mut error = ValidationError::new("trusted_server_adapter_native_snapshot");
+            let mut error = ValidationError::new(NATIVE_SNAPSHOT_DIAGNOSTIC.code);
             error.message = Some(Cow::Owned(report.current_context().to_string()));
             errors.add(NATIVE_SNAPSHOT_VALIDATION_FIELD, error);
         }
@@ -184,6 +202,10 @@ impl Validate for AxumAppConfig {
 }
 
 impl AppConfigMeta for AxumAppConfig {
+    fn validation_diagnostics() -> &'static [ApprovedDiagnostic] {
+        &AXUM_DIAGNOSTICS
+    }
+
     fn secret_fields() -> Vec<SecretField> {
         NoMtlsAppConfig::secret_fields()
     }
@@ -248,6 +270,8 @@ fn provider_error_message(report: &Report<ProviderConfigError>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use edgezero_core::config_diagnostics::ValidationReport;
+
     use super::*;
 
     const EXAMPLE_CONFIG: &str = include_str!(concat!(
@@ -529,7 +553,7 @@ mod tests {
     #[test]
     fn axum_accepts_records_storage_and_the_provider_less_shorthand() {
         for storage in [
-            "provider = \"records\"\nstore = \"ec_store\"",
+            "provider = \"records\"\nstore = \"trusted_server_kv\"",
             "store = \"ec_store\"",
         ] {
             let config = with_ec_storage(storage);
@@ -538,6 +562,53 @@ mod tests {
                 field_message(errors.as_ref(), NATIVE_SNAPSHOT_VALIDATION_FIELD),
                 None,
                 "should accept `{storage}` for Axum"
+            );
+        }
+    }
+
+    #[test]
+    fn axum_rejects_a_record_store_its_runtime_does_not_declare() {
+        let config = with_ec_storage("provider = \"records\"\nstore = \"undeclared-identity\"");
+
+        let errors = target_errors("axum", &config, "axum undeclared records");
+
+        let message = field_message(errors.as_ref(), NATIVE_SNAPSHOT_VALIDATION_FIELD)
+            .expect("should reject an undeclared record store for Axum");
+        assert!(
+            message.contains("ec.storage.store"),
+            "should name the storage setting, got: {message}"
+        );
+    }
+
+    /// The operator message `ts config push` and `diff` print for `T`.
+    fn operator_message<T>(config: &str) -> String
+    where
+        T: Validate + AppConfigMeta + serde::de::DeserializeOwned,
+    {
+        let errors = validate_as::<T>(config, "diagnostics").expect("should fail validation");
+        ValidationReport::from_errors(&errors, T::validation_diagnostics()).operator_message()
+    }
+
+    #[test]
+    fn every_wrapper_keeps_the_approved_core_diagnostics() {
+        for (case, message) in [
+            (
+                "checked",
+                operator_message::<CheckedAppConfig>(EXAMPLE_CONFIG),
+            ),
+            (
+                "no mTLS",
+                operator_message::<NoMtlsAppConfig>(EXAMPLE_CONFIG),
+            ),
+            ("Axum", operator_message::<AxumAppConfig>(EXAMPLE_CONFIG)),
+            (
+                "providerless",
+                operator_message::<ProviderlessAppConfig>(EXAMPLE_CONFIG),
+            ),
+        ] {
+            assert!(
+                message.contains("[deploy_placeholder]: Insecure default."),
+                "{case}: should explain the placeholder error, got: {message}"
             );
         }
     }

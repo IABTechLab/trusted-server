@@ -16,7 +16,6 @@ use error_stack::Report;
 use trusted_server_core::config_payload::{
     DEFAULT_CONFIG_STORE_ID, DEFAULT_SECRET_STORE_ID, VerifiedConfigBlob,
 };
-use trusted_server_core::ec::storage::{EcRuntime, EcStorageSelection};
 use trusted_server_core::native_snapshot::validate_native_snapshot_settings;
 use trusted_server_core::platform::{
     PlatformConfigStore, PlatformError, PlatformSecretStore, StoreId, StoreName,
@@ -127,7 +126,8 @@ fn settings_error(error: Report<trusted_server_core::error::TrustedServerError>)
     configuration_error(&message)
 }
 
-fn validate_snapshot_consumers(settings: &Settings) -> Result<(), EdgeError> {
+/// Returns the EC record store to bind, or `None` when EC storage is off.
+fn validate_snapshot_consumers(settings: &Settings) -> Result<Option<&'static str>, EdgeError> {
     validate_native_snapshot_settings(settings).map_err(settings_error)
 }
 
@@ -261,28 +261,15 @@ async fn prepare_native(
             &StoreName::from(DEFAULT_SECRET_STORE_ID),
         )
         .map_err(settings_error)?;
-    validate_snapshot_consumers(&settings)?;
+    let record_store = validate_snapshot_consumers(&settings)?;
     let mut state = build_state_with_settings(settings).map_err(settings_error)?;
     // EC records stay live. Only the validated provider handle is shared, never
     // mutable identity rows in the immutable config/secret snapshot.
-    let provider_settings = Arc::clone(&state.settings);
-    match provider_settings
-        .ec
-        .resolve_storage(EcRuntime::Native)
-        .map_err(settings_error)?
-    {
-        None => {}
-        Some(EcStorageSelection::Records(store_id)) => {
-            let provider = crate::record_ec::acquire(stores, store_id)?;
-            Arc::get_mut(&mut state)
-                .expect("should uniquely own initializing app state")
-                .set_ec_store(provider);
-        }
-        Some(EcStorageSelection::Fastly(_)) => {
-            return Err(configuration_error(
-                "Fastly EC storage is unsupported by the native adapter",
-            ));
-        }
+    if let Some(store_id) = record_store {
+        let provider = crate::record_ec::acquire(stores, store_id)?;
+        Arc::get_mut(&mut state)
+            .expect("should uniquely own initializing app state")
+            .set_ec_store(provider);
     }
     let router = router_builder(&state).build();
     if deadline.is_expired_at(clock.now()) {
