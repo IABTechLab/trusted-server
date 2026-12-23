@@ -993,8 +993,9 @@ impl core::error::Error for ProviderConfigError {}
 
 `IdentityProviderConfig` is the deserialized `[[ec.identity_providers]]` entry
 (§12.1). `HashedEmail` is a newtype over the opaque value the publisher's
-status endpoint returned (§8.7). TS neither normalises nor hashes it; its
-`Debug` output hides the value. `HashedEmailPath` is a parsed path into that
+status endpoint returned (§8.7), or the SHA-256 TS computed from a plain
+email when `[ec.hashed_email].hash` asks for it; its `Debug` output hides the
+value. `HashedEmailPath` is a parsed path into that
 response.
 
 ## 8. Coordinator
@@ -1500,10 +1501,15 @@ signed in, so TS asks the publisher rather than the page.
 (`endpoint`, `https` only) and a `timeout_ms` (1–1000, default 100), and
 optionally how to call it: `method` (`GET`, the default, or `POST`), `body`
 (only with `POST`) and `headers`, a table of extra request headers whose
-values are fixed strings or `{ cookie = "name" }`. A body without `POST`, a
-header name that is not valid or that the call sets itself (`Cookie`, `Host`,
+values are fixed strings or `{ cookie = "name" }`, and `query`, a table of
+query parameters added to `endpoint` whose values take the same two forms.
+`hash` (optional, only `"sha256"`) says the endpoint returns the plain email
+rather than its hash (see **The value**). A body without `POST`, a header name
+that is not valid or that the call sets itself (`Cookie`, `Host`,
 `Content-Length`, `Transfer-Encoding`), a fixed value that is not a valid
-header value and an empty cookie name fail startup and deploy validation. Both
+header value, an empty query parameter name, a query parameter the
+`endpoint` already carries and an empty cookie name fail startup and deploy
+validation. Both
 coordinators (page and after-response) share it. Provider kinds that can send
 a hashed email declare the hashed-email capability (`liveramp`, `id5`); each
 such provider opts in under `[ec.identity_providers.settings.hashed_email]`
@@ -1533,12 +1539,16 @@ caused it.
 **The call.** A request with `method` to `endpoint` carrying the visitor's
 whole `Cookie` header as received, `Accept: application/json`, the `body` with
 `Content-Type: application/json` when there is one, and the configured
-`headers`, which override those two. A header taken from a cookie carries that
-cookie's first non-empty value, unquoted; when the request has no such cookie
-the visitor cannot be signed in, so no call is made, as for a request without
-cookies. Header values are marked sensitive. Publishers whose session check
+`headers`, which override those two. The `query` parameters are appended to
+the endpoint's own query, form-encoded. A header or query parameter taken from
+a cookie carries that cookie's first non-empty value, unquoted; when the
+request has no such cookie the visitor cannot be signed in, so no call is
+made, as for a request without cookies. Header values are marked sensitive,
+and since a query parameter may carry a session token, TS never logs the
+status call's URL. Publishers whose session check
 needs a header rather than the `Cookie` header (for example a token from a
-cookie in `X-Session`), or a `POST`, can point TS at their existing endpoint
+cookie in `X-Session`), a token in the query string (for example
+`?session=<cookie>`), or a `POST`, can point TS at their existing endpoint
 this way. The call is sent through the
 coordinator's `LookupTransport` with `timeout_ms` as its cutoff and the same
 64 KiB body cap. The call and the lookups share one deadline, the phase's
@@ -1551,11 +1561,23 @@ fetch (ID-4 of the server-side identity on every adapter design, #1559). A `2xx`
 transport error, a timeout or a body that is not JSON means no provider gets a
 hashed email, and TS logs the outcome at debug level without the body.
 
-**The value.** The string at a provider's path is passed on as it is when it
-is non-empty and at most 512 bytes; otherwise the provider gets none. TS does
-not normalise, hash or validate it: the publisher returns what the vendor
-expects (for LiveRamp and ID5, the lowercase hex SHA-256 of the normalised
-email).
+**The value.** The string at a provider's path must be non-empty and at most
+512 bytes as returned, before any trimming; otherwise the provider gets none. Without `hash`, it is passed on
+as it is: TS does not normalise or hash it, so the publisher returns what the
+vendor expects (for LiveRamp and ID5, the lowercase hex SHA-256 of the
+normalised email), and a value holding `@` or whitespace is refused as a
+likely plain email. With `hash = "sha256"`, the value must be a plain email:
+TS trims surrounding whitespace, lowercases it and passes on the lowercase
+hex SHA-256 of the result; a value without exactly one `@`, with nothing
+before or after the `@`, or with whitespace inside it after trimming, is
+refused as not an email, and so is a value at the path that is not a JSON
+string (an object, say). A refused string value means no hashed email for
+that provider, with a warning that names the provider, never the value; so
+does a non-string value when hashing. Without `hash`, a non-string value is
+treated as absent, without a warning, as before this amendment. The plain email is held only while it is hashed;
+it is never passed to a provider, stored or logged. `hash` serves publishers
+whose session endpoint returns the signed-in visitor's email but no hash of
+it.
 
 **Use.** A provider with a value gets it in `LookupInput::hashed_email`. A
 `SourceInput::HashedEmail` source that is not refresh-due stays due only when
@@ -1859,6 +1881,11 @@ path = ".user.sha256"
 [ec.hashed_email]
 endpoint = "https://www.example.com/api/user/status"
 timeout_ms = 100
+# Optional: the endpoint returns the plain email; TS hashes it.
+# hash = "sha256"
+# Optional: query parameters, fixed or taken from a visitor cookie.
+# [ec.hashed_email.query]
+# session = { cookie = "session" }
 ```
 
 Startup validation rejects: unknown `kind`; a source with no `[[ec.partners]]`
@@ -1870,7 +1897,8 @@ Validation also rejects an empty or duplicate provider `id`, an empty
 `sources` list, a non-HTTPS `endpoint`, and identity budgets outside 1–1000 ms
 (page) and 1–5000 ms (after-response). For §8.7 it rejects a non-HTTPS
 `[ec.hashed_email].endpoint`, a `timeout_ms` outside 1–1000 ms or not
-below the identity budget of a phase with a capability-enabled provider, a
+below the identity budget of a phase with a capability-enabled provider, an
+invalid request shape (body, header or query parameter; see §8.7), a
 `hashed_email` table on a kind without the capability, an enabled capability
 with no `path` or an invalid one, and an enabled capability without
 `[ec.hashed_email]`.
@@ -2268,3 +2296,32 @@ combinations, adapter differences and privacy leaks.
   exist only on Fastly; other adapters build the mirror from rows without
   provider UIDs, so it stays unset there (§12.3 "On Fastly"). Superseded by
   the shared Fastly/Axum identity app; both now support provider-written mirrors.
+
+### Round 11 (2026-12-18, PR #1817, Claude Code (Opus 5.5) review agent)
+
+Angle: the §8.7 amendment (status call `query` parameters and
+`hash = "sha256"`) checked claim by claim against the source.
+
+- No blocking findings. Validation, form-encoded query appending, the
+  missing-cookie rule, hashing and the logs without the value or URL match
+  the code.
+- Fixed: the spec now says the 512-byte cap applies before trimming, that an
+  email with nothing on one side of the `@` is refused, and that a non-string
+  value warns only when hashing (silent without `hash`, as before).
+
+### Round 12 (2026-12-18, PR #1817, Claude Code (Sonnet) review agent)
+
+Angle: adversarial. Malformed status replies, query parameters colliding
+with the endpoint, empty cookies, and leaks of the plain email or a session
+token through logs, `Debug` output or errors; guide and example config
+agreement.
+
+- No blocking findings. No log or error carries the email or the status URL.
+  The `Debug` output of `HashedEmail` and `ProviderRequest` hides them too, but
+  that of `TransportResponse` includes the raw reply body, and so a plain email;
+  no production code formats it. The guide and `trusted-server.example.toml`
+  agree.
+- Non-blocking, no change: the collision check between `query` names and the
+  endpoint's own parameters is case-sensitive, matching how servers usually
+  treat parameter names; `hash` applies to every capability-enabled provider,
+  since there is one status endpoint whose reply shape the publisher chooses.
