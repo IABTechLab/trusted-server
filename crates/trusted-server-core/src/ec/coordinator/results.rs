@@ -1,6 +1,6 @@
 //! Per-provider outcomes of one navigation's lookups.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ec::eid_types::{EidValidationError, ProviderId, SourceDomain};
 use crate::ec::kv_types::KvEid;
@@ -189,6 +189,9 @@ pub struct LookupResults {
     /// Hashes of the UIDs known for each looked-up provider at dispatch, kept
     /// with an opt-out its server reports.
     known_uids: BTreeMap<ProviderId, Vec<String>>,
+    /// The looked-up providers that keep a stored UID outliving the one a
+    /// result carries.
+    keeps_fresher_stored_uids: BTreeSet<ProviderId>,
 }
 
 impl LookupResults {
@@ -203,7 +206,24 @@ impl LookupResults {
             opt_outs: BTreeMap::new(),
             revival: None,
             known_uids: BTreeMap::new(),
+            keeps_fresher_stored_uids: BTreeSet::new(),
         }
+    }
+
+    /// Records the looked-up providers that keep a stored UID outliving the
+    /// one a result carries.
+    ///
+    /// The write planner checks the rule against the row it writes, which a
+    /// newer request may have refreshed since dispatch.
+    pub fn set_keeps_fresher_stored_uids(&mut self, providers: BTreeSet<ProviderId>) {
+        self.keeps_fresher_stored_uids = providers;
+    }
+
+    /// Whether `provider` keeps a stored UID that outlives the one its result
+    /// carries.
+    #[must_use]
+    pub fn keeps_fresher_stored_uids(&self, provider: &ProviderId) -> bool {
+        self.keeps_fresher_stored_uids.contains(provider)
     }
 
     /// Records the hashes of the UIDs known for each looked-up provider at

@@ -107,15 +107,18 @@ pub trait IdentityProvider: Send + Sync {
         false
     }
 
-    /// Whether a stored UID that outlives the one a cookie carries is kept
-    /// over the cookie's.
+    /// Whether a stored UID that outlives the one a result carries is kept
+    /// over the result's.
     ///
     /// For a provider that refreshes its IDs server side, a refresh updates
     /// the row but not the browser's cookie, so the next navigation's older
     /// cookie would otherwise roll the refreshed UID back. When this returns
     /// `true`, a cookie UID whose absolute expiry is earlier than a live
-    /// stored UID's is ignored; a cookie opt-out still wins. The default
-    /// always takes the cookie.
+    /// stored UID's is ignored; a cookie opt-out still wins. The write
+    /// planner applies the same rule to every result of the provider against
+    /// the row it writes, so a request that stored a fresher UID while the
+    /// lookup was in flight is not rolled back. The default always takes the
+    /// result.
     fn keeps_fresher_stored_uids(&self) -> bool {
         false
     }

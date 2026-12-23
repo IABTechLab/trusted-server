@@ -1065,7 +1065,7 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
                     // roll the refreshed UID back.
                     if registered.provider.keeps_fresher_stored_uids() {
                         found.entries.retain(|(source, eids)| {
-                            !stored_outlives_cookie(entry, source, eids, lookup.now)
+                            !stored_outlives_incoming(entry, source, eids, lookup.now)
                         });
                         recount_found(&mut found);
                     }
@@ -1388,6 +1388,13 @@ impl<P: IdentityProvider> IdentityCoordinator for ProviderCoordinator<P> {
             .dispatched_with_opt_outs(opt_outs)
             .dispatched_for_revival(revival);
         results.set_known_uids(known_uids);
+        results.set_keeps_fresher_stored_uids(
+            self.providers
+                .iter()
+                .filter(|registered| registered.provider.keeps_fresher_stored_uids())
+                .map(|registered| registered.id.clone())
+                .collect(),
+        );
         results
     }
 }
@@ -1570,9 +1577,10 @@ fn recount_found(lookup: &mut ProviderLookup) {
 }
 
 /// Whether the row holds a live UID for `source` whose absolute expiry is
-/// later than that of every UID in `eids`, so the cookie is older than the
-/// stored record.
-fn stored_outlives_cookie(
+/// later than that of every UID in `eids`, so the cookie or lookup result is
+/// older than the stored record. A stored UID that never expires sets no
+/// expiry to compare, so it does not protect itself.
+pub(super) fn stored_outlives_incoming(
     entry: Option<&KvEntry>,
     source: &SourceDomain,
     eids: &[KvEid],
@@ -5375,6 +5383,47 @@ mod tests {
                 "{case}: should resolve locally"
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn collected_results_keep_a_fresher_uid_stored_after_dispatch() {
+        // Arrange: dispatch reads a row whose UID expires before the cookie's
+        // (5000), so the cookie UID is collected. A newer request then stores
+        // a UID that outlives it before this navigation's write is planned.
+        let refreshing = coordinator_with(RegisteredProvider::new(
+            provider_config(""),
+            RefreshingCookieProvider(cookie_provider(SourceInput::Anonymous, Some("vendor_id"))),
+        ));
+        let plain = cookie_coordinator();
+        let dispatched = snapshot_holding(record_until("p-2", 4000)).await;
+        let refreshed = snapshot_holding(record_until("fresh", 6000)).await;
+        let transport = CannedTransport::new(ok_reply);
+
+        // Act
+        let kept = run(&refreshing, &transport, &dispatched, &granting()).await;
+        let replaced = run(&plain, &transport, &dispatched, &granting()).await;
+
+        // Assert
+        for (case, results) in [("with the rule", &kept), ("without the rule", &replaced)] {
+            let status = only_status(results);
+            assert!(
+                matches!(status, LookupStatus::Found { kept: 1, .. }),
+                "{case}: should collect the cookie UID, got {status:?}"
+            );
+        }
+        assert!(
+            planned_change(&refreshed, &kept).is_none(),
+            "should keep the UID the newer request stored over the collected cookie UID"
+        );
+        let Some(crate::ec::page_load::RowChange::Update { entry, .. }) =
+            planned_change(&refreshed, &replaced)
+        else {
+            panic!("should write the cookie UID of a provider without the rule");
+        };
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "c-1",
+            "should replace the stored UID for a provider without the rule"
+        );
     }
 
     /// A cookie provider whose live stored UID wins over any cookie UID.
