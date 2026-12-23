@@ -2,11 +2,11 @@
 //!
 //! [`run_post_delivery`] sends the request's queued auction telemetry, then
 //! runs the navigation's after-response identity lookups, pull sync among
-//! them. Telemetry goes first because its requests are short. Both run only
+//! them. Platform writers go first, then Tinybird, then identity. All run only
 //! after a committed application body (see [`crate::delivery`]).
 //!
-//! They use a fresh `EdgeZero` client, because the request's client went away
-//! with the request. They run under [`futures::executor::block_on`] inside
+//! HTTP sends use a fresh `EdgeZero` client because the routed request's client
+//! is gone. Post-delivery work runs under [`futures::executor::block_on`] inside
 //! the serving callback, after `send_request_with_registries_and_hooks`
 //! returned. That is the only safe place: dispatch itself runs under
 //! `block_on`, and nesting there panics. `EdgeZero` releases callback-owned
@@ -18,12 +18,16 @@ use std::fmt;
 use std::sync::Arc;
 
 use edgezero_adapter_fastly::outbound::FastlyOutboundClient;
+use edgezero_core::events::EventRegistry;
 use edgezero_core::outbound::HttpClient;
+use edgezero_core::time::MonotonicClock;
 use trusted_server_core::ec::app::IdentityApp;
 use trusted_server_core::settings::Settings;
 
-use crate::app::{AfterResponseLookups, EcFinalizeState};
-use crate::tinybird::{TelemetryQueue, send_queued_batches};
+use crate::app::{AfterResponseLookups, AppState, EcFinalizeState};
+use crate::events::submit_auctions;
+use crate::telemetry::TelemetryQueue;
+use crate::tinybird::send_auctions;
 
 /// Inputs a routed response's finalize step hands to post-delivery work.
 pub(crate) struct FinalizeState {
@@ -41,15 +45,16 @@ pub(crate) struct FinalizeState {
 pub(crate) fn run_post_delivery(
     state: Option<FinalizeState>,
     queue: &TelemetryQueue,
-    settings: &Settings,
+    app: &AppState,
     log_context: &dyn fmt::Display,
 ) {
     let client = post_delivery_client();
     futures::executor::block_on(post_delivery_work(
         state,
         queue,
-        settings,
+        &app.settings,
         &client,
+        &app.event_registry,
         log_context,
     ));
 }
@@ -64,14 +69,31 @@ fn post_delivery_client() -> HttpClient {
 
 /// The post-delivery work itself, on `client`: telemetry, then
 /// after-response lookups.
-async fn post_delivery_work(
+pub(super) async fn post_delivery_work(
     state: Option<FinalizeState>,
     queue: &TelemetryQueue,
     settings: &Settings,
     client: &HttpClient,
+    registry: &EventRegistry,
     log_context: &dyn fmt::Display,
 ) {
-    send_queued_batches(client, &settings.tinybird, queue, log_context).await;
+    let pending = queue.take();
+    submit_auctions(
+        settings.auction_event_destinations(),
+        &pending.auctions,
+        registry,
+        log_context,
+    )
+    .await;
+    send_auctions(
+        client,
+        &settings.tinybird,
+        &pending,
+        log_context,
+        &MonotonicClock::default(),
+    )
+    .await;
+    drop(pending);
     if let Some(state) = state {
         let FinalizeState {
             identity,
@@ -104,10 +126,15 @@ mod tests {
     use std::time::Duration;
 
     use edgezero_adapter_fastly::delivery::DeliveryError;
+    use edgezero_core::events::EventError;
+    use edgezero_core::events::testing::RecordingEventWriter;
     use edgezero_core::http::{Method, StatusCode};
     use edgezero_core::outbound::{OutboundCachePolicy, ResponseDecoding, ResponseMode};
     use serde_json::json;
-    use trusted_server_core::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink as _};
+    use trusted_server_core::auction::telemetry::{
+        AuctionEventBatch, AuctionObservationContext, AuctionSource, AuctionTelemetrySink as _,
+        AuctionTerminalOutcome, build_auction_events,
+    };
     use trusted_server_core::ec::EcContext;
     use trusted_server_core::ec::coordinator::transport::MAX_PROVIDER_RESPONSE_BYTES;
     use trusted_server_core::ec::current_timestamp;
@@ -118,6 +145,7 @@ mod tests {
     use trusted_server_core::geo::GeoInfo;
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::settings::EcPartner;
+    use trusted_server_core::test_support::logging::LogCapture;
     use trusted_server_core::test_support::scripted_client::{
         ExpectedTransport, RecordedRequest, ScriptedHttpClient, ScriptedReply, TestClock,
     };
@@ -128,11 +156,16 @@ mod tests {
         routed_delivery, unknown_commit,
     };
     use crate::delivery::{DeliveryAction, delivery_action, handle_delivery};
+    use crate::events::tests::select_destinations;
     use crate::require_identity_graph;
-    use crate::tinybird::QueueingTelemetrySink;
+    use crate::telemetry::QueueingTelemetrySink;
     use crate::tinybird::tests::{
         EVENTS_URI, assert_events_request, enabled_config, test_row, test_services,
     };
+
+    fn forbidden_registry() -> EventRegistry {
+        EventRegistry::new(|_| panic!("should not resolve an event writer"))
+    }
 
     fn settings_with_tinybird() -> Settings {
         Settings {
@@ -141,13 +174,13 @@ mod tests {
         }
     }
 
-    /// A queue holding the NDJSON the queueing sink wrote for one auction, and that body.
+    /// A queue holding one auction and the expected Tinybird body.
     ///
     /// The sink emits through services built on `client`, so a test can show
     /// that queueing sent nothing.
     fn queue_with_one_auction(client: &ScriptedHttpClient) -> (TelemetryQueue, String) {
         let queue = TelemetryQueue::default();
-        let sink = QueueingTelemetrySink::new(&enabled_config(), queue.clone());
+        let sink = QueueingTelemetrySink::new(queue.clone());
         let batch = AuctionEventBatch::new(vec![test_row()]);
         let body = batch
             .to_ndjson(enabled_config().max_body_bytes)
@@ -177,6 +210,7 @@ mod tests {
                 &queue,
                 &settings,
                 &client.http_client(),
+                &forbidden_registry(),
                 &"",
             ));
         });
@@ -200,7 +234,8 @@ mod tests {
     fn no_post_delivery_when_not_committed_or_fallback_body() {
         let client = ScriptedHttpClient::forbidding();
         let clock = TestClock::new();
-        let settings = settings_with_tinybird();
+        let mut settings = settings_with_tinybird();
+        select_destinations(&mut settings, &["warehouse"]);
         let (queue, _body) = queue_with_one_auction(&client);
         let run = |_state| {
             clock.drive(post_delivery_work(
@@ -208,6 +243,7 @@ mod tests {
                 &queue,
                 &settings,
                 &client.http_client(),
+                &forbidden_registry(),
                 &"",
             ));
         };
@@ -221,7 +257,11 @@ mod tests {
         );
 
         client.assert_no_requests();
-        assert_eq!(queue.take().len(), 1, "should leave the telemetry unsent");
+        assert_eq!(
+            queue.take().auctions.len(),
+            1,
+            "should leave the telemetry unsent"
+        );
     }
 
     #[test]
@@ -240,6 +280,7 @@ mod tests {
             &queue,
             &settings_with_tinybird(),
             &client.http_client(),
+            &forbidden_registry(),
             &"",
         ));
 
@@ -255,16 +296,177 @@ mod tests {
     fn post_delivery_with_nothing_queued_makes_no_request() {
         let client = ScriptedHttpClient::forbidding();
         let clock = TestClock::new();
+        let mut settings = settings_with_tinybird();
+        select_destinations(&mut settings, &["warehouse"]);
 
         clock.drive(post_delivery_work(
             None,
             &TelemetryQueue::default(),
-            &settings_with_tinybird(),
+            &settings,
             &client.http_client(),
+            &forbidden_registry(),
             &"",
         ));
 
         client.assert_no_requests();
+    }
+
+    #[test]
+    fn platform_only_does_not_send_or_diagnose_missing_tinybird_token() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::forbidding();
+        let (queue, body) = queue_with_one_auction(&client);
+        let mut settings = Settings::default();
+        select_destinations(&mut settings, &["warehouse"]);
+        let writer = RecordingEventWriter::default();
+        let sink = writer.clone();
+        let capture = LogCapture::start();
+
+        clock.drive(post_delivery_work(
+            None,
+            &queue,
+            &settings,
+            &client.http_client(),
+            &EventRegistry::new(move |_name| Ok(Box::new(sink.clone()))),
+            &"",
+        ));
+        clock.drive(post_delivery_work(
+            None,
+            &queue,
+            &settings,
+            &client.http_client(),
+            &forbidden_registry(),
+            &"",
+        ));
+
+        assert!(queue.take().is_empty(), "should drain exactly once");
+        client.assert_no_requests();
+        assert_eq!(
+            writer.records(),
+            [body
+                .strip_suffix('\n')
+                .expect("should remove NDJSON framing")],
+            "should submit the compact record unchanged"
+        );
+        assert!(
+            capture.take_all().is_empty(),
+            "should not diagnose disabled Tinybird"
+        );
+    }
+
+    #[test]
+    fn tinybird_only_row_rejections_are_reported_once_at_drain_with_other_auctions() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        client.respond_to(
+            Method::POST,
+            EVENTS_URI,
+            ScriptedReply::status(StatusCode::ACCEPTED),
+        );
+        let settings = settings_with_tinybird();
+        let queue = TelemetryQueue::default();
+        let sink = QueueingTelemetrySink::tinybird_only(queue.clone());
+        let capture = LogCapture::start();
+        let services = test_services(&client);
+        for count in [513, 1, 514] {
+            let batch = AuctionEventBatch::new(vec![test_row(); count]);
+            futures::executor::block_on(sink.emit_auction_events(&services, batch))
+                .expect("should account for each batch without a collection error");
+        }
+        assert!(
+            capture.take_warnings().is_empty(),
+            "should wait until delivery"
+        );
+        for _ in 0..2 {
+            clock.drive(post_delivery_work(
+                None,
+                &queue,
+                &settings,
+                &client.http_client(),
+                &forbidden_registry(),
+                &"",
+            ));
+        }
+        let requests = client.requests();
+        let [request] = requests.as_slice() else {
+            panic!("should only send the fitting auction once");
+        };
+        assert_events_request(
+            request,
+            &test_row()
+                .to_ndjson_line()
+                .expect("should encode the summary"),
+        );
+        let warnings = capture.take_warnings();
+        let [warning] = warnings.as_slice() else {
+            panic!("should aggregate both exclusions and drain once");
+        };
+        assert!(
+            warning
+                .message
+                .contains("excluded_rows=1027 auctions_row_limit=2")
+                && warning
+                    .message
+                    .contains("requests_attempted=1 requests_accepted=1"),
+            "should count exclusions and sends separately: {}",
+            warning.message
+        );
+    }
+
+    #[test]
+    fn tinybird_packing_rejection_does_not_remove_platform_records() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::forbidding();
+        let mut settings = settings_with_tinybird();
+        select_destinations(&mut settings, &["warehouse"]);
+        let row = test_row();
+        let expected = row
+            .to_ndjson_line()
+            .expect("should serialize the original record");
+        let queue = TelemetryQueue::default();
+        let sink = QueueingTelemetrySink::new(queue.clone());
+        let batch = AuctionEventBatch::new(vec![row; 513]);
+        futures::executor::block_on(sink.emit_auction_events(&test_services(&client), batch))
+            .expect("should queue the complete auction");
+        let writer = RecordingEventWriter::default();
+        let recorded = writer.clone();
+        let capture = LogCapture::start();
+
+        clock.drive(post_delivery_work(
+            None,
+            &queue,
+            &settings,
+            &client.http_client(),
+            &EventRegistry::new(move |_name| Ok(Box::new(recorded.clone()))),
+            &"",
+        ));
+
+        client.assert_no_requests();
+        assert_eq!(
+            writer.records(),
+            vec![
+                expected
+                    .strip_suffix('\n')
+                    .expect("should remove NDJSON framing");
+                513
+            ],
+            "should keep every row for platform delivery"
+        );
+        let warnings = capture.take_warnings();
+        let [warning] = warnings.as_slice() else {
+            panic!(
+                "should report one Tinybird rejection, got {}",
+                warnings.len()
+            );
+        };
+        assert!(
+            warning
+                .message
+                .contains("excluded_rows=513 auctions_row_limit=1")
+                && warning.message.contains("requests_attempted=0"),
+            "should report packaging rejection without inventing an attempt: {}",
+            warning.message
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -302,6 +504,7 @@ mod tests {
             ts_pull_token: Some(Redacted::new("example-pull-token".to_owned())),
             mirror_enabled: false,
             uid_lifetime_days: None,
+            tcf_vendor_id: None,
         }];
         settings
     }
@@ -408,14 +611,33 @@ mod tests {
     }
 
     #[test]
-    fn pull_sync_reaches_partner_after_origin_aborts_mid_body() {
+    fn pull_sync_runs_after_both_telemetry_paths_even_when_the_stream_and_writers_fail() {
         let clock = TestClock::new();
-        let client = ScriptedHttpClient::new(&clock);
+        let failed_writer = RecordingEventWriter::default();
+        failed_writer.fail_next(EventError::ShortWrite {
+            expected: 40,
+            written: 12,
+        });
+        let good_writer = RecordingEventWriter::default();
+        let observed_writer = good_writer.clone();
+        let client = ScriptedHttpClient::new(&clock).with_request_observer(move |request| {
+            assert_eq!(
+                observed_writer.records().len(),
+                1,
+                "should submit to the platform before HTTP"
+            );
+            if request.method == Method::POST {
+                let platform = observed_writer.records();
+                let mut reframed = platform[0].clone();
+                reframed.push('\n');
+                assert_events_request(request, &reframed);
+            }
+        });
         client
             .respond_to(
                 Method::POST,
                 EVENTS_URI,
-                ScriptedReply::status(StatusCode::ACCEPTED),
+                ScriptedReply::status(StatusCode::SERVICE_UNAVAILABLE),
             )
             .respond_to(
                 Method::GET,
@@ -423,13 +645,41 @@ mod tests {
                 ScriptedReply::status(StatusCode::OK)
                     .body(json!({"uid": "example-partner-uid"}).to_string()),
             );
-        let settings = pull_sync_settings();
-        let (queue, _body) = queue_with_one_auction(&client);
+        let mut settings = pull_sync_settings();
+        select_destinations(&mut settings, &["broken", "warehouse"]);
         let identity = crate::app::build_identity_app(Arc::new(settings.clone()))
             .expect("should build identity app");
-        let state = returning_reader_after_response_state(&settings, &seeded_ec_id(), identity);
+        let private_id = seeded_ec_id();
+        let state = returning_reader_after_response_state(&settings, &private_id, identity);
+        let ec_context = &state.ec_state.ec_context;
+        assert_eq!(
+            ec_context.existing_cookie_ec_id(),
+            Some(private_id.as_str()),
+            "should build telemetry from a request with a known EC"
+        );
+        let observation = AuctionObservationContext::from_parts(
+            AuctionSource::InitialNavigation,
+            "test-publisher.example.com",
+            "/article",
+            0,
+            Some("ExampleBrowser"),
+            ec_context,
+        );
+        let batch = build_auction_events(
+            observation,
+            AuctionTerminalOutcome::Skipped {
+                reason: "consent_denied",
+                elapsed_ms: 0,
+            },
+        );
+        let queue = TelemetryQueue::default();
+        let sink = QueueingTelemetrySink::new(queue.clone());
+        futures::executor::block_on(sink.emit_auction_events(&test_services(&client), batch))
+            .expect("should queue telemetry from the seeded reader's observation");
 
         // The origin aborted after the page head was committed.
+        let capture = LogCapture::start();
+        let platform_copy = good_writer.clone();
         handle_delivery(
             routed_delivery(|envelope| committed_then_failed(envelope, DeliveryError::Source)),
             &counters(),
@@ -439,13 +689,61 @@ mod tests {
                     &queue,
                     &settings,
                     &client.http_client(),
-                    &"",
+                    &EventRegistry::new(move |name| match name {
+                        "broken" => Ok(Box::new(failed_writer.clone())),
+                        "warehouse" => Ok(Box::new(platform_copy.clone())),
+                        _ => panic!("should resolve only the selected destinations"),
+                    }),
+                    &" [request=example]",
                 ));
             },
         );
 
-        let requested: Vec<(Method, String)> = client
-            .requests()
+        let records = good_writer.records();
+        assert_eq!(records.len(), 1, "should emit only the skipped summary");
+        let summary: serde_json::Value =
+            serde_json::from_str(&records[0]).expect("should submit a JSON summary");
+        assert_eq!(summary["terminal_reason"], "consent_denied");
+        assert_eq!(summary["user_agent"], "ExampleBrowser");
+        assert!(
+            !records[0].contains(&private_id),
+            "should omit the reader's EC from the platform record"
+        );
+        let warnings = capture.take_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.message.contains("ShortWrite: 1")),
+            "should report the failed writer"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.message.contains("requests_http_rejected=1")),
+            "should report the Tinybird failure"
+        );
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| !warning.message.contains(&private_id)),
+            "should omit the reader's EC from diagnostics"
+        );
+        assert!(
+            queue.take().is_empty(),
+            "should drain the request queue once"
+        );
+
+        let requests = client.requests();
+        assert!(
+            requests
+                .iter()
+                .filter(|request| request.method == Method::POST)
+                .all(
+                    |request| !String::from_utf8_lossy(request.body.as_ref()).contains(&private_id)
+                ),
+            "should omit the reader's EC from Tinybird records",
+        );
+        let requested: Vec<(Method, String)> = requests
             .iter()
             .map(|request| (request.method.clone(), request.uri.to_string()))
             .collect();
@@ -496,6 +794,7 @@ mod tests {
             &TelemetryQueue::default(),
             settings,
             &client.http_client().with_proxy_marker(false),
+            &forbidden_registry(),
             &"",
         ));
 
@@ -584,6 +883,7 @@ mod tests {
                     &TelemetryQueue::default(),
                     &settings,
                     &client.http_client(),
+                    &forbidden_registry(),
                     &"",
                 ));
             },

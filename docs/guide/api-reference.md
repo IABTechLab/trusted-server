@@ -394,6 +394,10 @@ the CMP stub value, which behaves like an absent `__gpp_sid`. The browser
 client must match this cap.
 Malformed snapshots return `400`, oversized bodies `413`, and missing or
 cross-site `Origin` returns `403` before record or provider work.
+A `POST` with a `Cookie` field that is not valid UTF-8 also returns `400`,
+after the `Origin` check. Cookie values in UTF-8, such as `city=Zürich`, are
+accepted. `GET` does not validate a snapshot and still drops malformed
+`Cookie` fields during diagnostics preparation.
 
 The shared request/response fixture is
 `crates/trusted-server-js/lib/test/fixtures/ec-route-contract.json`; Axum and
@@ -445,7 +449,8 @@ missing. Disclosure requires both EC consent and EID-persistence consent
 provider, disclosure also requires that provider's TCF vendor consent and no
 opt-out from that provider, whether this request's cookies carry it or the EC
 record remembers it; otherwise identify answers `403`, as Trusted Server makes
-no lookup to that provider either. A source its
+no lookup to that provider either. When the partner sets `tcf_vendor_id`,
+disclosure also requires that vendor's consent wherever TCF applies. A source its
 provider excludes where GDPR applies still answers `200` for a GDPR visitor,
 without `uid` and `eid`. Consent and record denials return `{"consent":"denied"}`
 without `ec`. A KV read failure returns `503` with `{"error":"kv_unavailable"}`
@@ -526,7 +531,20 @@ request on this path is proxied to the publisher origin.
   never replaces a group's final UID.
 - A successful or unchanged update accepts every valid mapping in its group.
   Missing and withdrawn EC entries reject every valid mapping in their group as
-  `ineligible`.
+  `ineligible`. So does an entry whose stored consent withholds TCF vendor
+  consent from the partner's `tcf_vendor_id` or from a provider vendor that
+  gates its source. The request carries no reader consent, so the TCF or GPP
+  string stored with the entry decides, with the applicable GPP sections
+  (`__gpp_sid`) stored alongside a GPP string deciding, as on a request,
+  whether its EU TCF section applies. It is stored when the entry is created
+  and replaced by the reader's current strings whenever a later page load
+  writes the entry, never cleared by a request without consent cookies. While
+  `[consent].check_expiration` is on (the default), a stored TCF source older
+  than `[consent].max_consent_age_days` is ignored, and an entry whose every
+  stored TCF source is that old counts as refused, as on a request. When the
+  entry stored both a TC string and a GPP string with an EU TCF section, a
+  refusal in either fresh one counts. An entry stored without either
+  string is not gated.
 - If a KV infrastructure failure occurs, every valid mapping in the failing
   group and each unprocessed valid group is rejected as `kv_unavailable`; no
   later group is updated. Already processed groups keep their outcomes, and
