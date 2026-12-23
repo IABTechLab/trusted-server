@@ -545,7 +545,8 @@ mod tests {
     use crate::ec::kv_backend::test_support::InMemoryEcKv;
     use crate::ec::kv_backend::{EcKvStore as _, EcKvWrite, EcKvWriteMode};
     use crate::ec::kv_types::{
-        KvEid, KvMetadata, KvPartnerId, KvUid, OPT_OUT_MEMORY_SECONDS, REVOCATION_MEMORY_SECONDS,
+        FAILURE_RETRY_SECONDS, KvEid, KvMetadata, KvPartnerId, KvRefresh, KvUid,
+        NO_MATCH_RETRY_SECONDS, OPT_OUT_MEMORY_SECONDS, REVOCATION_MEMORY_SECONDS,
     };
     use crate::ec::page_load::AfterResponseWrite;
     use crate::settings::EcPartner;
@@ -1414,6 +1415,147 @@ mod tests {
             graph.load_snapshot(EC_ID).await.entry_for(EC_ID),
             Some(&original),
             "should keep every stored record"
+        );
+    }
+
+    /// [`nearly_full_entry`] storing the TC string `tc`, with `free` bytes
+    /// left under the cap.
+    fn full_entry_with_tc(tc: &str, free: usize) -> KvEntry {
+        let mut entry = nearly_full_entry();
+        entry.consent.tcf = Some(tc.to_owned());
+        let excess = serialized_len(&entry) + free - MAX_ENTRY_BYTES;
+        let filler = &mut entry
+            .ids
+            .get_mut("filler.example.com")
+            .expect("should hold filler")
+            .uid;
+        filler.truncate(filler.len() - excess);
+        assert_eq!(
+            serialized_len(&entry),
+            MAX_ENTRY_BYTES - free,
+            "should leave {free} bytes under the cap"
+        );
+        entry
+    }
+
+    /// Bytes the planned `NoMatch` deadline for `example-provider` adds to a
+    /// row without retry memory.
+    fn no_match_deadline_len() -> usize {
+        let mut entry = live_entry();
+        let without = serialized_len(&entry);
+        entry.set_retry_after(
+            &ProviderId::new("example-provider"),
+            UnixSeconds::new(2000).saturating_add_secs(NO_MATCH_RETRY_SECONDS),
+        );
+        serialized_len(&entry) - without
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_consent_refresh_lands_when_only_its_retry_deadline_does_not_fit() {
+        // Arrange: 20 bytes free, a same-length TC string revoking a vendor,
+        // and a miss whose deadline needs more room than that.
+        let registry = registry(&["ids.example.com"]);
+        let original = full_entry_with_tc("tc-old", 20);
+        assert!(
+            no_match_deadline_len() > 20,
+            "should need more room for the deadline than the row has"
+        );
+        let snapshot = present(&original).await;
+        let lookups = failed_lookup(LookupStatus::NoMatch);
+
+        // Act
+        let entry = updated_entry(plan_write(&WritePlanInput {
+            consent_refresh: ConsentRefresh::from_request(Some("tc-new"), None, None),
+            ..input(&snapshot, None, &[], &lookups, &registry)
+        }));
+
+        // Assert
+        assert_eq!(
+            entry.consent.tcf.as_deref(),
+            Some("tc-new"),
+            "should store the refreshed consent"
+        );
+        assert!(
+            entry.retry_after.is_empty(),
+            "should record no deadline that does not fit"
+        );
+        assert_eq!(entry.ids, original.ids, "should keep every stored record");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retry_memory_makes_way_for_a_consent_refresh_that_needs_its_room() {
+        // Arrange: the miss's deadline fits, but not alongside a TC string
+        // 20 bytes longer, which fits on its own.
+        let registry = registry(&["ids.example.com"]);
+        let deadline = no_match_deadline_len();
+        assert!(
+            deadline > 10,
+            "should need more room for the deadline than the slack below"
+        );
+        let original = full_entry_with_tc("tc-old", deadline + 10);
+        let snapshot = present(&original).await;
+        let lookups = failed_lookup(LookupStatus::NoMatch);
+        let longer = format!("tc-old{}", "x".repeat(20));
+
+        // Act
+        let entry = updated_entry(plan_write(&WritePlanInput {
+            consent_refresh: ConsentRefresh::from_request(Some(longer.as_str()), None, None),
+            ..input(&snapshot, None, &[], &lookups, &registry)
+        }));
+
+        // Assert
+        assert_eq!(
+            entry.consent.tcf.as_deref(),
+            Some(longer.as_str()),
+            "should store the refreshed consent ahead of retry memory"
+        );
+        assert!(
+            entry.retry_after.is_empty(),
+            "should drop the deadline that no longer fits"
+        );
+        assert_eq!(entry.ids, original.ids, "should keep every stored record");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_refresh_of_an_expired_uid_drops_its_refresh_state() {
+        // Arrange: the provider's UID expired, but its stored refresh state
+        // still lets a lookup post a refresh, which fails.
+        let registry = registry(&["ids.example.com"]);
+        let uid = KvUid::new(
+            UidValue::try_from("expired-uid").expect("should build UID"),
+            AgentType::try_from(3).expect("should build atype"),
+            None,
+            Some(ProviderId::new("example-provider")),
+            Expiry::At(UnixSeconds::new(1500)),
+        )
+        .with_refresh(KvRefresh {
+            state: "refresh-token".to_owned(),
+            from: UnixSeconds::new(1400),
+        });
+        let mut entry = live_entry();
+        entry.ids.insert(
+            "ids.example.com".to_owned(),
+            KvPartnerId::from_eids(
+                vec![KvEid::new(EidFields::default(), vec![uid])],
+                UnixSeconds::new(1000),
+            )
+            .expect("should build the provider record"),
+        );
+        let snapshot = present(&entry).await;
+        let lookups = failed_lookup(LookupStatus::Timeout);
+
+        // Act
+        let entry = updated_entry(plan_write(&input(&snapshot, None, &[], &lookups, &registry)));
+
+        // Assert
+        assert_eq!(
+            entry.retry_after.get(&ProviderId::new("example-provider")),
+            Some(&(2000 + FAILURE_RETRY_SECONDS)),
+            "should record the failed refresh's deadline"
+        );
+        assert!(
+            !entry.ids.contains_key("ids.example.com"),
+            "should prune the expired UID, and its refresh state with it"
         );
     }
 
