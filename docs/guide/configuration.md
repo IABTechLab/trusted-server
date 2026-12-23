@@ -1621,7 +1621,10 @@ Reads the UID2 SDK's `__uid_2` identity, then Prebid's
 localStorage by default, which the server never sees: enable cookie storage.
 With an `endpoint` (the operator's `/v2/token/refresh`), the cookie's refresh
 token is kept privately and the token is refreshed server side from
-`refresh_from`, with no API key or email. Tokens are never generated.
+`refresh_from`, with no API key or email. Tokens are never generated. A failed
+refresh is retried after five minutes. Once the token is past its
+`identity_expires`, though, the write that records that delay also drops the
+expired token and its refresh token, so only the browser's cookies can renew it.
 
 ### Field Details
 
