@@ -126,6 +126,7 @@ export default withMermaid(
             { text: 'Creative Processing', link: '/guide/creative-processing' },
             { text: 'Trusted Server JavaScript', link: '/guide/tsjs' },
             { text: 'Auction Telemetry', link: '/guide/telemetry' },
+            { text: 'BigQuery Quickstart', link: '/guide/auction-bigquery' },
             { text: 'RSC Hydration', link: '/guide/rsc-hydration' },
             {
               text: 'Edge Cookie External Sync',

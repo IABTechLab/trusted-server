@@ -10,7 +10,8 @@
 #   - hey installed: brew install hey
 #
 # Usage:
-#   ./scripts/benchmark.sh                    # Run all benchmarks
+#   ./scripts/benchmark.sh                    # Run all latency benchmarks
+#   ./scripts/benchmark.sh --telemetry <base-rev> [--samples N --warmup N --rounds N --concurrency N]
 #   ./scripts/benchmark.sh --cold-start       # Cold start analysis only
 #   ./scripts/benchmark.sh --load-test        # Load test only
 #   ./scripts/benchmark.sh --quick            # Quick smoke test (fewer requests)
@@ -33,6 +34,43 @@
 # The value is in RELATIVE comparison between branches, not absolute numbers.
 
 set -euo pipefail
+
+# Telemetry needs both builds and callback completion, not just a live URL.
+# Build outside the network namespace; only the benchmark runs on isolated loopback.
+if [[ ${1:-} == --telemetry ]]; then
+    cd "$(dirname "$0")/.."
+    shift
+    base=$(git rev-parse --verify "${1:?supply a pre-change revision}^{commit}")
+    shift
+    head=$(git rev-parse HEAD)
+    if ! viceroy=$(command -v "${VICEROY_BIN:-viceroy}"); then
+        echo "Supply VICEROY_BIN pointing to the pinned Viceroy executable" >&2
+        exit 1
+    fi
+    VICEROY_BIN=$(realpath "$viceroy")
+    export VICEROY_BIN
+    host=$(rustc -vV | awk '/^host:/ {print $2}')
+    build="$PWD/target/telemetry-bench"
+    mkdir -p "$build"
+    snapshot=$(mktemp -d "$build/src.XXXXXX")
+    trap 'rm -rf "$snapshot"' EXIT
+    for revision in "$base" "$head"; do
+        mkdir -p "$snapshot/$revision"
+        git archive "$revision" | tar -x -C "$snapshot/$revision"
+        (
+            cd "$snapshot/$revision"
+            export CARGO_TARGET_DIR="$build/$revision"
+            cargo build --locked --release --target wasm32-wasip1 -p trusted-server-adapter-fastly
+            if [[ $revision == "$head" ]]; then
+                cargo build --locked -p trusted-server-cli --target "$host"
+            fi
+        )
+    done
+    unshare --user --map-root-user --net sh -c 'ip link set lo up && exec "$@"' \
+        sh "$(command -v node)" scripts/benchmark-telemetry.mjs "$base" "$head" \
+        "$build/$head/$host/debug/ts" "$@"
+    exit
+fi
 
 # --- Configuration ---
 BASE_URL="${BENCH_URL:-http://127.0.0.1:7676}"
