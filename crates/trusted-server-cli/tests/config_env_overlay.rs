@@ -935,7 +935,7 @@ fn identity_endpoint_typed_validation_and_push_share_effective_overlay() {
 
 #[cfg(unix)]
 #[test]
-fn cloudflare_config_commands_enforce_auction_mtls_and_ec_provider_policy() {
+fn config_commands_enforce_auction_mtls_and_ec_provider_policy() {
     let project = migrated_project();
     let root = project.directory.path();
     let mut manifest = MANIFEST
@@ -944,6 +944,14 @@ fn cloudflare_config_commands_enforce_auction_mtls_and_ec_provider_policy() {
     manifest["adapters"]["cloudflare"]["adapter"]["crate"] = value("worker");
     // EdgeZero requires the adapter manifest inside the adapter crate.
     manifest["adapters"]["cloudflare"]["adapter"]["manifest"] = value("worker/wrangler.toml");
+    manifest["adapters"]["spin"]["adapter"]["crate"] = value("spin");
+    manifest["adapters"]["spin"]["adapter"]["manifest"] = value("spin/spin.toml");
+    fs::create_dir_all(root.join("spin")).expect("should create the Spin crate directory");
+    fs::write(
+        root.join("spin/spin.toml"),
+        "spin_manifest_version = 2\n[component.example]\nsource = 'example.wasm'\n",
+    )
+    .expect("should write Spin config");
     fs::write(&project.manifest_path, manifest.to_string()).expect("should write manifest");
     fs::create_dir_all(root.join("worker")).expect("should create the Worker crate directory");
     fs::write(
@@ -986,7 +994,7 @@ fn cloudflare_config_commands_enforce_auction_mtls_and_ec_provider_policy() {
                 .current_dir(root)
                 .env("PATH", root)
                 .output()
-                .expect("should run Cloudflare config command")
+                .expect("should run config command")
         };
 
         config["auction"]["providers"]["pbs-main"]["endpoint"] =
@@ -1000,6 +1008,15 @@ fn cloudflare_config_commands_enforce_auction_mtls_and_ec_provider_policy() {
                 output.status.success()
                     && (stderr.contains(expected_message) || stdout.contains(expected_message)),
                 "{command} should accept HTTPS mTLS for {adapter}: {stderr} {stdout}"
+            );
+        }
+
+        for adapter in ["axum", "spin"] {
+            let output = run(adapter);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success() && stderr.contains("does not support auction mTLS"),
+                "{command} should explain why {adapter} rejects HTTPS mTLS: {stderr}"
             );
         }
 

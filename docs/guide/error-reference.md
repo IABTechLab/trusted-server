@@ -136,10 +136,9 @@ auction providers `pbs-main` set mtls, but the Axum adapter cannot present clien
 ```
 
 **Cause:** A provider sets `mtls = true` and the target adapter is Axum or
-Spin. The
-adapter refuses to start with such a config, even with the auction disabled,
-and `ts config push` and `ts config diff` report it as `target` for those
-adapters.
+Spin. Both adapters reject this configuration at startup, even when the auction
+is disabled. For either adapter, `ts config push` and `ts config diff` report
+that the target adapter does not support auction mTLS.
 
 **Solution:** Remove `mtls` from those providers for this adapter, or deploy on
 Fastly or Cloudflare.

@@ -236,6 +236,11 @@ impl edgezero_core::app_config::AppConfigMeta for TrustedServerAppConfig {
             INVALID_IDENTITY_ENDPOINT,
             INSECURE_AUCTION_MTLS,
             ApprovedDiagnostic {
+                path: &[ValidationPathSegment::Field("auction_providers")],
+                code: "trusted_server_adapter_auction_mtls",
+                explanation: "The target adapter does not support auction mTLS. Use Fastly or Cloudflare for providers that require client certificates.",
+            },
+            ApprovedDiagnostic {
                 path: &[ValidationPathSegment::Field("identity_providers")],
                 code: "trusted_server_adapter_providers",
                 explanation: "The target adapter does not run identity providers. Disable EC identity providers for this adapter.",

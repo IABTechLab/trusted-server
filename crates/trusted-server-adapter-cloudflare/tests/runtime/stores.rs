@@ -24,6 +24,7 @@ mod fixture {
     use edgezero_core::context::RequestContext;
     use edgezero_core::error::EdgeError;
     use edgezero_core::http::{Method, Response};
+    use edgezero_core::manifest::BakedManifest;
     use edgezero_core::router::RouterService;
     use trusted_server_core::platform::{KvError, StoreName};
 
@@ -35,11 +36,21 @@ mod fixture {
     pub(crate) struct StoreFixture;
 
     impl Hooks for StoreFixture {
+        fn manifest() -> BakedManifest {
+            TrustedServerApp::manifest()
+        }
+
         fn stores() -> StoresMetadata {
             TrustedServerApp::stores()
         }
 
         fn routes() -> Result<RouterService, EdgeError> {
+            assert!(
+                matches!(Self::manifest(), BakedManifest::Present(manifest)
+                    if manifest.stores.kv.as_ref().is_some_and(|store|
+                        store.ids.iter().any(|id| id == "trusted_server_kv"))),
+                "should exercise the production KV declaration"
+            );
             Ok(RouterService::builder()
                 .route("/__runtime-kv/{operation}", Method::GET, exercise)
                 .build())
