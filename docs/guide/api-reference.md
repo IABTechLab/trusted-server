@@ -394,6 +394,10 @@ the CMP stub value, which behaves like an absent `__gpp_sid`. The browser
 client must match this cap.
 Malformed snapshots return `400`, oversized bodies `413`, and missing or
 cross-site `Origin` returns `403` before record or provider work.
+A `POST` with a `Cookie` field that is not valid UTF-8 also returns `400`,
+after the `Origin` check. Cookie values in UTF-8, such as `city=Zürich`, are
+accepted. `GET` does not validate a snapshot and still drops malformed
+`Cookie` fields during diagnostics preparation.
 
 The shared request/response fixture is
 `crates/trusted-server-js/lib/test/fixtures/ec-route-contract.json`; Axum and
@@ -1096,7 +1100,7 @@ Fastly and Axum implement this lookup through the shared record service when ide
 **Response fields:**
 
 - `ec_id`, `store`, and `generation` identify the raw KV lookup.
-- `entry` preserves the stored JSON shape, including unknown and legacy fields, except where provider IDs could not be checked: an `ids` member that does not decode as a partner ID is left out, an `ids` that is not an object is removed, and a body that is not a JSON object is shown as `null`. Derived `created_iso` and `consent.updated_iso` fields are added only when absent.
+- `entry` preserves the stored JSON shape, including unknown and legacy fields, except where provider IDs could not be checked: an `ids` member that does not decode as a partner ID is left out, an `ids` that is not an object is removed, and a body that is not a JSON object is shown as `null`. An accepted `ids` member's `uid` and `eids` show as this build decodes them, so fields it does not know inside an EID or a UID are not shown; the member's other fields are kept. Derived `created_iso` and `consent.updated_iso` fields are added only when absent.
 - `metadata` preserves the stored metadata JSON shape.
 - Provider refresh state is private: every `refresh.state` in `entry` is shown as `"[redacted]"`, while `refresh.from` stays visible.
 - `tombstone` reports whether consent has been withdrawn. It is absent when the entry body cannot be parsed as JSON or deserialized as the typed EC schema.

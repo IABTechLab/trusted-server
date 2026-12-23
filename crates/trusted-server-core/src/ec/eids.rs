@@ -787,6 +787,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_pulled_uid_under_the_other_sharedid_alias_needs_its_pulling_partners_vendor() {
+        for (pulling, stored) in [
+            ("sharedid.org", "pubcid.org"),
+            ("pubcid.org", "sharedid.org"),
+        ] {
+            // Arrange: each alias partner has its own vendor, and a UID the
+            // `pulling` partner pulled sits under the other alias, whose own
+            // gate lists only vendor 9999.
+            let mut puller =
+                pull_sync_partner(pulling, false, Some("https://sync.example.com/pull"));
+            puller.tcf_vendor_id = NonZeroU16::new(9998);
+            let mut other = make_test_partner(stored);
+            other.tcf_vendor_id = NonZeroU16::new(9999);
+            let ec = crate::settings::Ec {
+                partners: vec![puller, other],
+                ..crate::settings::Ec::default()
+            };
+            let registry = PartnerRegistry::from_ec(&ec).expect("should build registry");
+            let uid = KvUid::new(
+                UidValue::try_from("pulled-uid").expect("should build UID"),
+                AgentType::try_from(1).expect("should build atype"),
+                None,
+                Some(ProviderId::new(&pull_sync_provider_id(pulling))),
+                Expiry::At(UnixSeconds::new(5000)),
+            );
+            let mut entry = KvEntry::minimal("other.example.com", "placeholder", 1000);
+            entry.ids.insert(
+                stored.to_owned(),
+                KvPartnerId::from_eids(
+                    vec![KvEid::new(EidFields::default(), vec![uid])],
+                    UnixSeconds::new(1000),
+                )
+                .expect("should build the pulled record"),
+            );
+            let now = UnixSeconds::new(1001);
+
+            // Act
+            let denied = entry
+                .live_eids(&registry, &consent_granting_vendors(vec![9999]), now)
+                .count();
+            let granted = entry
+                .live_eids(&registry, &consent_granting_vendors(vec![9998, 9999]), now)
+                .count();
+
+            // Assert
+            assert_eq!(
+                denied, 0,
+                "should withhold the UID `{pulling}` pulled, stored under `{stored}`, \
+                 while the pulling partner's vendor lacks consent"
+            );
+            assert_eq!(
+                granted, 1,
+                "should serve the UID `{pulling}` pulled once both vendors have consent"
+            );
+        }
+    }
+
     /// A partner on `source_domain` whose pull sync is `enabled` and calls
     /// `url`.
     fn pull_sync_partner(source_domain: &str, enabled: bool, url: Option<&str>) -> EcPartner {
