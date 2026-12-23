@@ -183,7 +183,75 @@ pub(crate) struct CollectedPage {
     /// Empty unless sitemap discovery ran (root page only).
     #[serde(default)]
     pub(crate) sitemap_locs: Vec<String>,
+    /// Prebid `userSync.userIds` entry names read from the initialized page.
+    #[serde(default)]
+    pub(crate) prebid_user_ids: PrebidUserIdEvidence,
     pub(crate) warnings: Vec<String>,
+}
+
+/// What the collector learned about the page's configured Prebid User ID modules.
+///
+/// Only entry names cross the browser boundary. ID values, `params`, and
+/// `storage` settings stay in the page.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum PrebidUserIdEvidence {
+    /// The collector did not read the Prebid configuration.
+    #[default]
+    NotCollected,
+    /// The in-page read failed before it could inspect any Prebid global.
+    Failed {
+        /// Why the read failed.
+        reason: String,
+    },
+    /// One reading per Prebid global found on the page; empty when there is none.
+    Read {
+        /// Readings in global-registration order.
+        instances: Vec<PrebidInstanceUserIds>,
+    },
+}
+
+/// The User ID configuration of one Prebid.js global.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct PrebidInstanceUserIds {
+    /// The page global holding this Prebid.js instance, normally `pbjs`.
+    pub(crate) global: String,
+    /// What `getConfig('userSync')` reported for `userIds`.
+    pub(crate) config: PrebidUserIdConfig,
+}
+
+/// The state of one Prebid.js instance's `userSync.userIds` setting.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum PrebidUserIdConfig {
+    /// The global exists but Prebid.js has not installed `getConfig` on it.
+    NotInitialized,
+    /// `getConfig` threw.
+    Unreadable,
+    /// `userSync.userIds` is not set.
+    Absent,
+    /// `userSync.userIds` is set to something other than an array.
+    Malformed,
+    /// `userSync.userIds` is an array, possibly empty.
+    Listed {
+        /// Entry `name` values in configuration order.
+        names: Vec<String>,
+        /// Entries whose name was not reported: missing, not a string, over
+        /// 128 characters, or past the 64-entry read limit.
+        unreported: usize,
+        /// Whether Prebid.js keeps modules configured by earlier `setConfig`
+        /// calls, which it does unless `userSync.retainConfig` is `false`.
+        ///
+        /// `setConfig` replaces the whole `userSync` topic, so when this is
+        /// `true` the listed names are a lower bound on the running modules.
+        #[serde(default = "retains_config_by_default")]
+        retain_config: bool,
+    },
+}
+
+/// Prebid.js's `userSync.retainConfig` default.
+fn retains_config_by_default() -> bool {
+    true
 }
 
 /// A same-origin link observed in the hydrated DOM.
@@ -223,6 +291,7 @@ mod tests {
                 gpt_slots: Vec::new(),
                 links: Vec::new(),
                 sitemap_locs: Vec::new(),
+                prebid_user_ids: PrebidUserIdEvidence::NotCollected,
                 warnings: Vec::new(),
             })
         }
