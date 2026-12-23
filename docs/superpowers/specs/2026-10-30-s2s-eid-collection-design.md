@@ -1384,9 +1384,10 @@ For each provider with a `Found` outcome and each source in its response:
 - An `OptedOut` outcome that removes a source also records the time in the
   row's `revocations` map (a later value if one from the same second is held).
   Dispatch captures the row's `revocations` and the end times in its
-  `opt_outs` map; a result for a provider whose revocation differs at the
-  write, or that holds a live recorded opt-out whose end time differs, was
-  superseded by a newer opt-out, from a cookie or a server, and is discarded.
+  `opt_outs` map. At write time, discard the provider's result if the row
+  still holds a revocation with a different timestamp or a live recorded
+  opt-out with a different end time than dispatch saw. Pruning an expired
+  revocation does not supersede the result.
   An opt-back-in forgets only the recorded opt-out its dispatch saw. An opt-out
   that removes nothing records none, so it adds no write. Revocations older
   than a day are pruned with a real change.
