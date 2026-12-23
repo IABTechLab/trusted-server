@@ -59,9 +59,9 @@
 //! - `rewrite_srcset(&Settings, &str) -> String`: Rewrites `srcset`/`imagesrcset`
 //!   values, proxying absolute candidates and preserving descriptors (`1x`,
 //!   `1.5x`, `100w`).
-//! - `split_srcset_candidates(&str) -> Vec<&str>`: Robust splitting that supports
-//!   commas with or without spaces and avoids splitting the mediatype/data comma
-//!   in a leading `data:` URL.
+//! - `split_srcset_candidates(&str) -> Vec<(&str, &str)>`: Splits a decoded value
+//!   into URL and descriptor pairs as the HTML srcset parser does, so commas
+//!   inside a URL stay in it.
 //! - `rewrite_css_body(&Settings, &str) -> Result<String, CssRewriteError>`:
 //!   Rewrites url(...) occurrences inside CSS bodies.
 //!
@@ -633,12 +633,132 @@ const LEGACY_NAMED_REFERENCES: [&str; 106] = [
     "yacute", "yen", "yuml",
 ];
 
+/// Named references that expand to two code points, grouped by the second one.
+///
+/// [`html_escape::NAMED_ENTITIES`] stores only the first code point of these.
+/// Source: the 93 two-code-point names in the WHATWG `entities.json` list.
+const SECOND_CODE_POINTS: [(char, &[&str]); 8] = [
+    ('\u{6a}', &["fjlig"]),
+    ('\u{331}', &["race"]),
+    ('\u{333}', &["acE"]),
+    (
+        '\u{338}',
+        &[
+            "NotEqualTilde",
+            "NotGreaterFullEqual",
+            "NotGreaterGreater",
+            "NotGreaterSlantEqual",
+            "NotHumpDownHump",
+            "NotHumpEqual",
+            "NotLeftTriangleBar",
+            "NotLessLess",
+            "NotLessSlantEqual",
+            "NotNestedGreaterGreater",
+            "NotNestedLessLess",
+            "NotPrecedesEqual",
+            "NotRightTriangleBar",
+            "NotSquareSubset",
+            "NotSquareSuperset",
+            "NotSucceedsEqual",
+            "NotSucceedsTilde",
+            "nGg",
+            "nGtv",
+            "nLl",
+            "nLtv",
+            "napE",
+            "napid",
+            "nbump",
+            "nbumpe",
+            "ncongdot",
+            "nedot",
+            "nesim",
+            "ngE",
+            "ngeqq",
+            "ngeqslant",
+            "nges",
+            "nlE",
+            "nleqq",
+            "nleqslant",
+            "nles",
+            "notinE",
+            "notindot",
+            "npart",
+            "npre",
+            "npreceq",
+            "nrarrc",
+            "nrarrw",
+            "nsce",
+            "nsubE",
+            "nsubseteqq",
+            "nsucceq",
+            "nsupE",
+            "nsupseteqq",
+        ],
+    ),
+    ('\u{200a}', &["ThickSpace"]),
+    (
+        '\u{20d2}',
+        &[
+            "NotSubset",
+            "NotSuperset",
+            "nGt",
+            "nLt",
+            "nang",
+            "nsubset",
+            "nsupset",
+            "nvap",
+            "nvge",
+            "nvgt",
+            "nvle",
+            "nvlt",
+            "nvltrie",
+            "nvrtrie",
+            "nvsim",
+            "vnsub",
+            "vnsup",
+        ],
+    ),
+    ('\u{20e5}', &["bne", "bnequiv", "nparsl"]),
+    (
+        '\u{fe00}',
+        &[
+            "caps",
+            "cups",
+            "gesl",
+            "gvertneqq",
+            "gvnE",
+            "lates",
+            "lesg",
+            "lvertneqq",
+            "lvnE",
+            "smtes",
+            "sqcaps",
+            "sqcups",
+            "varsubsetneq",
+            "varsubsetneqq",
+            "varsupsetneq",
+            "varsupsetneqq",
+            "vsubnE",
+            "vsubne",
+            "vsupnE",
+            "vsupne",
+        ],
+    ),
+];
+
 /// Looks up a named reference by its name without the `;`.
-fn named_reference(name: &str) -> Option<&'static str> {
-    html_escape::NAMED_ENTITIES
+fn named_reference(name: &str) -> Option<Cow<'static, str>> {
+    let index = html_escape::NAMED_ENTITIES
         .binary_search_by(|(candidate, _)| candidate.cmp(&name.as_bytes()))
-        .ok()
-        .map(|index| html_escape::NAMED_ENTITIES[index].1)
+        .ok()?;
+    let first = html_escape::NAMED_ENTITIES[index].1;
+    let second = SECOND_CODE_POINTS
+        .iter()
+        .find(|(_, names)| names.contains(&name));
+    Some(match second {
+        Some((second, _)) => Cow::Owned(format!("{first}{second}")),
+        None => Cow::Borrowed(first),
+    })
 }
 
 /// Maps a numeric character reference's value to the character a browser uses.
@@ -678,7 +798,7 @@ fn decode_attribute_value(value: &str) -> Cow<'_, str> {
     while let Some(offset) = value[index..].find('&') {
         let start = index + offset;
         index = start + 1;
-        let (character, end): (Cow<'static, str>, usize) = if bytes.get(index) == Some(&b'#') {
+        let (characters, end): (Cow<'static, str>, usize) = if bytes.get(index) == Some(&b'#') {
             let hex = matches!(bytes.get(index + 1), Some(b'x' | b'X'));
             let digits_start = index + 1 + usize::from(hex);
             let digits_end = bytes[digits_start..]
@@ -714,19 +834,19 @@ fn decode_attribute_value(value: &str) -> Cow<'_, str> {
             }
             match bytes.get(name_end) {
                 Some(b';') => match named_reference(name) {
-                    Some(character) => (Cow::Borrowed(character), name_end + 1),
+                    Some(characters) => (characters, name_end + 1),
                     None => continue,
                 },
                 Some(b'=') => continue,
                 _ if LEGACY_NAMED_REFERENCES.contains(&name) => match named_reference(name) {
-                    Some(character) => (Cow::Borrowed(character), name_end),
+                    Some(characters) => (characters, name_end),
                     None => continue,
                 },
                 _ => continue,
             }
         };
         decoded.push_str(&value[copied..start]);
-        decoded.push_str(&character);
+        decoded.push_str(&characters);
         copied = end;
         index = end;
     }
@@ -852,73 +972,48 @@ pub(super) fn proxy_if_abs(settings: &Settings, val: &str, base_origin: &str) ->
     asset_target(settings, val).map(|url| build_proxy_url(settings, url.as_str(), base_origin))
 }
 
-/// Split a srcset/imagesrcset attribute into candidate strings.
-/// - Splits on commas that separate candidates; whitespace after the comma is optional
-/// - Avoids splitting on the mediatype/data comma of a leading `data:` URL
-///   (e.g., `data:image/png;base64,AAAA 1x, ...`).
-///   Note: commas are treated as part of the `data:` URL until whitespace appears in the
-///   candidate, so a payload containing several commas stays in one candidate. A `data:`
-///   payload with whitespace before a comma is split there.
-pub(super) fn split_srcset_candidates(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
-    let mut items = Vec::new();
-    let mut start = 0_usize;
-    let mut i = 0_usize;
-    // Whether the candidate beginning at `start` uses the `data:` scheme, and whether
-    // any whitespace has followed its first non-whitespace byte. Both are properties of
-    // the candidate rather than of each comma, so they are tracked as the scan advances
-    // instead of being re-derived from the whole prefix at every comma.
-    let mut candidate_is_data_scheme = starts_with_data_scheme(&s[start..]);
-    let mut seen_non_whitespace = false;
-    let mut seen_whitespace_after_content = false;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if byte.is_ascii_whitespace() {
-            if seen_non_whitespace {
-                seen_whitespace_after_content = true;
-            }
-            i += 1;
+/// Split a decoded `srcset`/`imagesrcset` value into `(url, descriptors)` pairs.
+///
+/// Follows the HTML standard's srcset parser, so each URL is the one a browser
+/// requests:
+/// - A URL runs to the next ASCII whitespace. Commas inside it belong to it
+///   (e.g. `/a,b.png` or `data:image/png;base64,AAAA`), and so does other
+///   whitespace such as U+00A0.
+/// - Commas at the end of a URL are not part of it. They end the candidate.
+/// - Otherwise the next comma outside parentheses ends the candidate.
+pub(super) fn split_srcset_candidates(s: &str) -> Vec<(&str, &str)> {
+    let mut candidates = Vec::new();
+    let mut rest = s;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c == ',' || c.is_ascii_whitespace());
+        if rest.is_empty() {
+            return candidates;
+        }
+        let url_end = rest
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let (token, after_url) = rest.split_at(url_end);
+        let url = token.trim_end_matches(',');
+        if url.len() < token.len() {
+            candidates.push((url, ""));
+            rest = after_url;
             continue;
         }
-        if byte == b',' {
-            // A comma inside a `data:` URL that carries no whitespace yet is the
-            // mediatype/data separator, not a candidate separator.
-            if candidate_is_data_scheme && !seen_whitespace_after_content {
-                seen_non_whitespace = true;
-                i += 1;
-                continue;
-            }
-
-            // This is a candidate separator. Push item and advance start past comma and any spaces.
-            let piece = &s[start..i];
-            items.push(piece);
-            i += 1; // skip comma
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            start = i;
-            candidate_is_data_scheme = starts_with_data_scheme(&s[start..]);
-            seen_non_whitespace = false;
-            seen_whitespace_after_content = false;
-            continue;
-        }
-        seen_non_whitespace = true;
-        i += 1;
+        let mut in_parentheses = false;
+        let descriptors_end = after_url
+            .find(|c: char| {
+                match c {
+                    '(' => in_parentheses = true,
+                    ')' => in_parentheses = false,
+                    _ => {}
+                }
+                c == ',' && !in_parentheses
+            })
+            .unwrap_or(after_url.len());
+        let (descriptors, after_descriptors) = after_url.split_at(descriptors_end);
+        candidates.push((url, descriptors));
+        rest = after_descriptors;
     }
-    if start < bytes.len() {
-        items.push(&s[start..]);
-    }
-    items
-}
-
-/// Returns `true` when `candidate` begins with the `data:` scheme, ignoring leading
-/// whitespace and ASCII case.
-fn starts_with_data_scheme(candidate: &str) -> bool {
-    candidate
-        .trim_start()
-        .as_bytes()
-        .get(..5)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"data:"))
 }
 
 /// Helper: rewrite a `srcset`/`imagesrcset` attribute value.
@@ -927,14 +1022,11 @@ fn starts_with_data_scheme(candidate: &str) -> bool {
 /// - Leaves relative candidates unchanged
 pub(super) fn rewrite_srcset(settings: &Settings, srcset: &str, base_origin: &str) -> String {
     let mut out_items: Vec<String> = Vec::new();
-    for item in split_srcset_candidates(srcset) {
-        let it = item.trim();
-        if it.is_empty() {
-            continue;
-        }
-        let mut parts = it.split_whitespace();
-        let url = parts.next().unwrap_or("");
-        let descriptor = parts.collect::<Vec<_>>().join(" ");
+    for (url, descriptors) in split_srcset_candidates(srcset) {
+        let descriptor = descriptors
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         let rewritten = if let Some(target) = asset_target(settings, url) {
             build_proxy_url(settings, target.as_str(), base_origin)
         } else {
@@ -3391,6 +3483,13 @@ mod tests {
             ("&colon;", ":"),
             ("&colon", "&colon"),
             ("&unknown;", "&unknown;"),
+            ("/&fjlig;", "/fj"),
+            ("&nvlt;&bne;", "<\u{20d2}=\u{20e5}"),
+            (
+                "&acE;&race;&ThickSpace;&caps;&nGg;",
+                "\u{223e}\u{333}\u{223d}\u{331}\u{205f}\u{200a}\u{2229}\u{fe00}\u{22d9}\u{338}",
+            ),
+            ("&fjlig", "&fjlig"),
             ("&#;&#x;&", "&#;&#x;&"),
             (
                 "&#0;&#x110000;&#xD800;&#x80;",
@@ -3402,6 +3501,60 @@ mod tests {
                 expected,
                 "should decode `{raw}` as a browser does"
             );
+        }
+    }
+
+    #[test]
+    fn two_code_point_table_covers_known_references() {
+        let names = super::SECOND_CODE_POINTS
+            .iter()
+            .flat_map(|(_, names)| names.iter())
+            .collect::<std::collections::BTreeSet<_>>();
+
+        assert_eq!(names.len(), 93, "should list every two-code-point name");
+        for name in names {
+            let value = decode_attribute_value(&format!("&{name};")).into_owned();
+            assert_eq!(
+                value.chars().count(),
+                2,
+                "should decode `&{name};` to two code points"
+            );
+        }
+    }
+
+    #[test]
+    fn entity_encoded_srcset_candidates_keep_the_browser_url() {
+        // The expected targets are written out, not derived from the decoder.
+        for (encoded, expected_target) in [
+            ("a&comma;b.png", "https%3A%2F%2Fad.example%2Fa%2Cb.png"),
+            (
+                "a&nbsp;b.png",
+                "https%3A%2F%2Fad.example%2Fa%25C2%25A0b.png",
+            ),
+            ("a&fjlig;b.png", "https%3A%2F%2Fad.example%2Fafjb.png"),
+        ] {
+            for attribute in ["srcset", "imagesrcset"] {
+                let out = rewrite_srcset_attr(
+                    attribute,
+                    &format!("https://ad.example/{encoded} 2x, /local.png 1x"),
+                );
+                let value = out
+                    .split(&format!(" {attribute}=\""))
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').next())
+                    .expect("should keep the attribute");
+                let (url, rest) = value.split_once(' ').expect("should keep a descriptor");
+                assert_eq!(
+                    rest, "2x, /local.png 1x",
+                    "should keep the descriptor and next candidate for {attribute} `{encoded}`"
+                );
+                assert!(
+                    url.contains(&format!(
+                        "/first-party/proxy?tsurl={expected_target}&amp;tstoken="
+                    )),
+                    "should sign the whole URL for {attribute} `{encoded}`: {url}"
+                );
+            }
         }
     }
 
@@ -3542,48 +3695,75 @@ mod tests {
 
     #[test]
     fn splits_srcset_only_at_candidate_boundaries() {
-        let long_candidate = format!("data:image/png;base64,{} 1x", ",".repeat(100_000));
-        let long_input = format!("{long_candidate}, https://cdn.example/b.png 2x");
-        let cases: [(_, &str, &[&str]); 4] = [
+        let long_url = format!("data:image/png;base64,{}A", ",".repeat(100_000));
+        let long_input = format!("{long_url} 1x, https://cdn.example/b.png 2x");
+        type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+        let cases: [Case<'_>; 9] = [
             (
                 "single data comma",
                 "data:image/png;base64,AAAA 1x,//cdn.example/b.png 2x",
-                &["data:image/png;base64,AAAA 1x", "//cdn.example/b.png 2x"],
+                &[
+                    ("data:image/png;base64,AAAA", "1x"),
+                    ("//cdn.example/b.png", "2x"),
+                ],
             ),
             (
                 "no spaces after separators",
                 "https://cdn.example/a.png 1x,//cdn.example/b.png 2x,/local/c.png 1x",
                 &[
-                    "https://cdn.example/a.png 1x",
-                    "//cdn.example/b.png 2x",
-                    "/local/c.png 1x",
+                    ("https://cdn.example/a.png", "1x"),
+                    ("//cdn.example/b.png", "2x"),
+                    ("/local/c.png", "1x"),
                 ],
             ),
             (
                 "internal data commas",
                 "data:text/plain;charset=utf-8,a,b,c 1x, /local/b.png 2x",
-                &["data:text/plain;charset=utf-8,a,b,c 1x", "/local/b.png 2x"],
+                &[
+                    ("data:text/plain;charset=utf-8,a,b,c", "1x"),
+                    ("/local/b.png", "2x"),
+                ],
             ),
             (
                 "long comma run",
                 &long_input,
-                &[&long_candidate, "https://cdn.example/b.png 2x"],
+                &[(&long_url, "1x"), ("https://cdn.example/b.png", "2x")],
+            ),
+            (
+                "comma inside a URL",
+                "/a,b.png 2x, /c.png",
+                &[("/a,b.png", "2x"), ("/c.png", "")],
+            ),
+            (
+                "comma without whitespace does not end a URL",
+                "/a.png,/b.png 2x",
+                &[("/a.png,/b.png", "2x")],
+            ),
+            (
+                "trailing and leading commas",
+                " ,, /a.png,, /b.png 2x,",
+                &[("/a.png", ""), ("/b.png", "2x")],
+            ),
+            (
+                "non-ASCII whitespace inside a URL",
+                "/a\u{a0}b.png 2x",
+                &[("/a\u{a0}b.png", "2x")],
+            ),
+            (
+                "comma inside descriptor parentheses",
+                "/a.png x(1, 2) 1x, /b.png 2x",
+                &[("/a.png", "x(1, 2) 1x"), ("/b.png", "2x")],
             ),
         ];
         for (case, input, expected) in cases {
-            let actual = super::split_srcset_candidates(input);
-            assert_eq!(
-                actual.len(),
-                expected.len(),
-                "{case}: should split at candidate boundaries"
+            let actual = super::split_srcset_candidates(input)
+                .into_iter()
+                .map(|(url, descriptors)| (url, descriptors.trim_ascii()))
+                .collect::<Vec<_>>();
+            assert!(
+                actual == expected,
+                "{case}: should split as the HTML srcset parser does"
             );
-            for (index, (got, expected)) in actual.iter().zip(expected).enumerate() {
-                assert_eq!(
-                    got.trim(),
-                    *expected,
-                    "{case}: should retain all of candidate {index}"
-                );
-            }
         }
     }
 
