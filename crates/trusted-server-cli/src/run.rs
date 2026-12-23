@@ -159,6 +159,40 @@ pub fn run_from_env() -> Result<RunOutcome, String> {
     dispatch(Args::parse())
 }
 
+/// Deploy and rollback read the actual linked envelope, not the CLI's local
+/// TOML. Project only the two non-secret sections so older documents and
+/// unrelated provider credentials never have to be resolved by this command.
+fn event_projection(adapter: &str) -> Option<edgezero_cli::EventConfigProjection> {
+    adapter
+        .eq_ignore_ascii_case("fastly")
+        .then_some(edgezero_cli::EventConfigProjection {
+            store_alias: trusted_server_core::config_payload::DEFAULT_CONFIG_STORE_ID,
+            project: fastly_event_endpoints,
+        })
+}
+
+fn fastly_event_endpoints(data: &serde_json::Value) -> Result<Vec<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Selection {
+        #[serde(default)]
+        events: edgezero_core::events::EventBindings,
+        #[serde(default)]
+        telemetry: trusted_server_core::settings::TelemetrySettings,
+    }
+
+    let Selection { events, telemetry } = serde::Deserialize::deserialize(data)
+        .map_err(|_| "invalid event bindings or telemetry configuration".to_owned())?;
+    events
+        .resolve_fastly(&telemetry.auction.destinations)
+        .map(|targets| {
+            targets
+                .into_iter()
+                .map(|target| target.as_str().to_owned())
+                .collect()
+        })
+        .map_err(|error| format!("telemetry.auction.destinations: {error}"))
+}
+
 fn dispatch(args: Args) -> Result<RunOutcome, String> {
     match args.command {
         Command::ActiveVersion(args) => {
@@ -196,7 +230,8 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
         }
         Command::Config(ConfigCommand::Push(args)) => match adapter_support(&args.adapter) {
             AdapterSupport::ProvidersAndMtls => {
-                edgezero_cli::run_config_push_typed::<CheckedAppConfig>(&args)
+                let events = event_projection(&args.adapter);
+                edgezero_cli::run_config_push_with_events::<CheckedAppConfig>(&args, events)
             }
             AdapterSupport::ProvidersOnly => {
                 edgezero_cli::run_config_push_typed::<NoMtlsAppConfig>(&args)
@@ -210,7 +245,10 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
             edgezero_cli::run_config_validate_typed::<CheckedAppConfig>(&args)
                 .map(|()| RunOutcome::Success)
         }
-        Command::Deploy(args) => edgezero_cli::run_deploy(&args).map(|()| RunOutcome::Success),
+        Command::Deploy(args) => {
+            edgezero_cli::run_deploy_with_events(&args, event_projection(&args.adapter))
+                .map(|()| RunOutcome::Success)
+        }
         Command::Healthcheck(args) => {
             edgezero_cli::run_healthcheck(&args).map(|()| RunOutcome::Success)
         }
@@ -229,7 +267,10 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
         Command::Provision(args) => {
             edgezero_cli::run_provision(&args).map(|()| RunOutcome::Success)
         }
-        Command::Rollback(args) => edgezero_cli::run_rollback(&args).map(|()| RunOutcome::Success),
+        Command::Rollback(args) => {
+            edgezero_cli::run_rollback_with_events(&args, event_projection(&args.adapter))
+                .map(|()| RunOutcome::Success)
+        }
         Command::Serve(args) => edgezero_cli::run_serve(&args).map(|()| RunOutcome::Success),
         Command::Dev(command) => crate::commands::dev::run(command).map(|()| RunOutcome::Success),
         Command::Cache(command) => {
@@ -270,6 +311,41 @@ mod tests {
 
     fn parse(args: &[&str]) -> Args {
         Args::try_parse_from(args).expect("should parse args")
+    }
+
+    #[test]
+    fn event_projection_checks_only_the_linked_documents_active_destinations() {
+        let mut data = serde_json::json!({
+            "publisher": {"unrelated_old_field": true},
+            "events": {"destinations": {
+                "archive": {"fastly": {"endpoint": "Archive"}},
+                "warehouse": {"fastly": {"endpoint": "Warehouse"}}
+            }}
+        });
+        let projection = event_projection("fastly").expect("should opt into Fastly checks");
+        assert!(event_projection("Fastly").is_some());
+        assert!(event_projection("axum").is_none());
+        assert!(
+            (projection.project)(&data)
+                .expect("should ignore unused bindings")
+                .is_empty()
+        );
+        data["telemetry"] = serde_json::json!({"auction":{"destinations":["warehouse"]}});
+        assert_eq!(
+            (projection.project)(&data).expect("should project only warehouse"),
+            ["Warehouse"]
+        );
+        data["events"]["destinations"]["warehouse"] = serde_json::json!({});
+        assert!((projection.project)(&data).is_err());
+        data["telemetry"] = serde_json::json!({"auction":{"destinations":[]}});
+        assert!(
+            (projection.project)(&data)
+                .expect("should allow disabling")
+                .is_empty()
+        );
+        data["telemetry"] = serde_json::json!({"auction":{"destinations":"private-value"}});
+        let error = (projection.project)(&data).expect_err("malformed is not disabled");
+        assert!(!error.contains("private-value"));
     }
 
     #[test]
@@ -397,7 +473,7 @@ mod tests {
         let Command::Auth(auth) = args.command else {
             panic!("should parse the auth command");
         };
-        let edgezero_cli::args::AuthSub::Status { adapter } = auth.sub else {
+        let edgezero_cli::args::AuthSub::Status { adapter, .. } = auth.sub else {
             panic!("should parse the auth status subcommand");
         };
         assert_eq!(adapter, "fastly", "should keep the adapter");

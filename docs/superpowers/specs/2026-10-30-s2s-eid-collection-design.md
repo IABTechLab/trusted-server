@@ -1385,9 +1385,10 @@ For each provider with a `Found` outcome and each source in its response:
 - An `OptedOut` outcome that removes a source also records the time in the
   row's `revocations` map (a later value if one from the same second is held).
   Dispatch captures the row's `revocations` and the end times in its
-  `opt_outs` map; a result for a provider whose revocation differs at the
-  write, or that holds a live recorded opt-out whose end time differs, was
-  superseded by a newer opt-out, from a cookie or a server, and is discarded.
+  `opt_outs` map. At write time, discard the provider's result if the row
+  still holds a revocation with a different timestamp or a live recorded
+  opt-out with a different end time than dispatch saw. Pruning an expired
+  revocation does not supersede the result.
   An opt-back-in forgets only the recorded opt-out its dispatch saw. An opt-out
   that removes nothing records none, so it adds no write. Revocations older
   than a day are pruned with a real change.
@@ -2242,8 +2243,11 @@ with the endpoint, empty cookies, and leaks of the plain email or a session
 token through logs, `Debug` output or errors; guide and example config
 agreement.
 
-- No blocking findings. No log, error or `Debug` output carries the email or
-  the status URL; the guide and `trusted-server.example.toml` agree.
+- No blocking findings. No log or error carries the email or the status URL.
+  The `Debug` output of `HashedEmail` and `ProviderRequest` hides them too, but
+  that of `TransportResponse` includes the raw reply body, and so a plain email;
+  no production code formats it. The guide and `trusted-server.example.toml`
+  agree.
 - Non-blocking, no change: the collision check between `query` names and the
   endpoint's own parameters is case-sensitive, matching how servers usually
   treat parameter names; `hash` applies to every capability-enabled provider,

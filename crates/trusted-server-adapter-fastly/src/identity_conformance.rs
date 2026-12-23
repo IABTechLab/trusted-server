@@ -36,7 +36,7 @@ use super::{ClientRequestValues, FinalizeInputs, handle_delivery, with_finalizat
 use crate::app::assemble_app_with_middleware;
 use crate::platform::RequestGeo;
 use crate::sandbox::SandboxCounters;
-use crate::tinybird::TelemetryQueue;
+use crate::telemetry::TelemetryQueue;
 use fastly::Request as FastlyRequest;
 use trusted_server_core::geo::GeoInfo;
 use trusted_server_core::platform::{ClientInfo, GeoCoordinates};
