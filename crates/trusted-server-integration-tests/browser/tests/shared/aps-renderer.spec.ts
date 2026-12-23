@@ -43,38 +43,29 @@ function clientAuctionBundlePaths() {
     const manifestPath = resolve(TSJS_CRATE, "dist/prebid/manifest.json");
     const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
         filename: string;
+        rehostProtocolVersion: number;
     };
     return {
         core: resolve(TSJS_CRATE, "dist/tsjs-core.js"),
         gpt: resolve(TSJS_CRATE, "dist/tsjs-gpt.js"),
         prebid: resolve(TSJS_CRATE, "dist/prebid", manifest.filename),
-        prebidShim: resolve(TSJS_CRATE, "dist/tsjs-prebid.js"),
+        protocol: manifest.rehostProtocolVersion,
     };
 }
 
-/**
- * Load the client auction scripts in the order the server serves them.
- *
- * A coupled external bundle ships Prebid.js with the tsjs shim (and the
- * trustedServer adapter) already installed. A decoupled external bundle is
- * pure Prebid.js and stamps its manifest on `window.__tsjs_prebid_bundle`;
- * the shim then arrives as the separately served deferred tsjs module, so
- * this helper loads it whenever the stamp is present.
- */
+/** Load core and the packaged Prebid artifact in server execution order. */
 async function loadClientAuctionBundles(page: Page): Promise<void> {
     const bundles = clientAuctionBundlePaths();
+    await page.evaluate((rehostProtocolVersion) => {
+        Reflect.set(window, "pbjs", { que: [], cmd: [] });
+        Reflect.set(window, "__tsjs_prebid", { rehostProtocolVersion });
+    }, bundles.protocol);
     await page.addScriptTag({ path: bundles.core });
     await page.addScriptTag({ path: bundles.gpt });
     await page.addScriptTag({ path: bundles.prebid });
-    const decoupledBundle = await page.evaluate(() =>
-        Boolean(
-            (window as unknown as { __tsjs_prebid_bundle?: unknown })
-                .__tsjs_prebid_bundle,
-        ),
+    await page.waitForFunction(
+        () => Reflect.get(window, "__tsjsPrebidShimInstalled") === true,
     );
-    if (decoupledBundle) {
-        await page.addScriptTag({ path: bundles.prebidShim });
-    }
 }
 
 function descriptor(

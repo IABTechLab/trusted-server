@@ -282,9 +282,7 @@ pub(crate) fn extract_gtm_container_id(artifact: &AuditArtifact) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::audit::generate::collector::{
-        CollectedRequest, CollectedScriptTag, PrebidUserIdEvidence,
-    };
+    use crate::commands::audit::generate::collector::{CollectedRequest, CollectedScriptTag};
 
     fn page_url() -> Url {
         Url::parse("https://publisher.example/page").expect("should parse URL")
@@ -314,7 +312,6 @@ mod tests {
             gpt_slots: Vec::new(),
             links: Vec::new(),
             sitemap_locs: Vec::new(),
-            prebid_user_ids: PrebidUserIdEvidence::NotCollected,
             warnings: vec!["partial settle".to_string()],
         };
 
@@ -357,7 +354,6 @@ mod tests {
                 gpt_slots: Vec::new(),
                 links: Vec::new(),
                 sitemap_locs: Vec::new(),
-                prebid_user_ids: PrebidUserIdEvidence::NotCollected,
                 warnings: vec!["existing warning".to_string()],
             };
 
@@ -392,7 +388,6 @@ mod tests {
             gpt_slots: Vec::new(),
             links: Vec::new(),
             sitemap_locs: Vec::new(),
-            prebid_user_ids: PrebidUserIdEvidence::NotCollected,
             warnings: Vec::new(),
         };
 
@@ -413,7 +408,6 @@ mod tests {
             gpt_slots: Vec::new(),
             links: Vec::new(),
             sitemap_locs: Vec::new(),
-            prebid_user_ids: PrebidUserIdEvidence::NotCollected,
             warnings: Vec::new(),
         };
 
@@ -441,7 +435,6 @@ mod tests {
             gpt_slots: Vec::new(),
             links: Vec::new(),
             sitemap_locs: Vec::new(),
-            prebid_user_ids: PrebidUserIdEvidence::NotCollected,
             warnings: Vec::new(),
         };
 
@@ -479,7 +472,6 @@ mod tests {
             gpt_slots: Vec::new(),
             links: Vec::new(),
             sitemap_locs: Vec::new(),
-            prebid_user_ids: PrebidUserIdEvidence::NotCollected,
             warnings: Vec::new(),
         };
 
@@ -513,7 +505,6 @@ mod tests {
             gpt_slots: Vec::new(),
             links: Vec::new(),
             sitemap_locs: Vec::new(),
-            prebid_user_ids: PrebidUserIdEvidence::NotCollected,
             warnings: Vec::new(),
         };
 

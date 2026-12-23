@@ -19,15 +19,16 @@ do not share incorrect browser or edge-cache bytes.
 ## Loading modes
 
 - Immediate modules are compiled into the synchronous unified bundle.
-- Prebid's integration shim is deferred and loaded separately after the
-  immediate bundle.
+- Prebid's integration installer is not served by the TSJS routes.
+  `ts prebid client --from-bundle` packages it in front of the publisher's
+  Prebid.js, and the page loads that combined artifact as one deferred script
+  after the unified bundle. `/static/tsjs=tsjs-prebid.min.js` returns 404.
 - `gpt_diagnostics` is excluded from both unified and deferred registry
   output. When the server's request decision enables diagnostics, it injects a
   dedicated synchronous standalone tag.
 
-The first-party external Prebid.js artifact is a separate concern. When
-configured, `GET /integrations/prebid/bundle.js` proxies the operator-built
-bundle; it is not the deferred integration shim.
+When configured, `GET /integrations/prebid/bundle.js` proxies the packaged
+artifact. See [Prebid](/guide/integrations/prebid).
 
 ## Runtime contract
 

@@ -2278,12 +2278,14 @@ mod tests {
     #[test]
     fn js_module_ids_partition_bundles_and_match_enabled_integrations() {
         let external = "https://assets.example/prebid/trusted-prebid.js";
+        let sha256 = "a".repeat(64);
+        let sri = format!("sha384-{}", "A".repeat(64));
         let cases = [
             (
                 "Prebid with explicit debug and timeout",
                 vec![(
                     "prebid",
-                    serde_json::json!({"enabled": true, "external_bundle_url": external, "timeout_ms": 1000, "debug": false}),
+                    serde_json::json!({"enabled": true, "external_bundle_url": external, "external_bundle_sha256": sha256, "external_bundle_sri": sri, "timeout_ms": 1000, "debug": false}),
                 )],
                 Some(true),
                 false,
@@ -2293,7 +2295,7 @@ mod tests {
                 "Prebid with external bundle defaults",
                 vec![(
                     "prebid",
-                    serde_json::json!({"enabled": true, "external_bundle_url": external}),
+                    serde_json::json!({"enabled": true, "external_bundle_url": external, "external_bundle_sha256": sha256, "external_bundle_sri": sri}),
                 )],
                 Some(true),
                 false,
@@ -2327,6 +2329,10 @@ mod tests {
                 true,
             ),
         ];
+        assert!(
+            trusted_server_js::module_bundle("prebid").is_some(),
+            "should still embed the Prebid installer for the packager"
+        );
         for (case, configs, prebid, nextjs, mirrors) in cases {
             let mut settings = create_test_settings();
             for (integration, config) in configs {
@@ -2351,23 +2357,12 @@ mod tests {
                 !immediate.contains(&"prebid"),
                 "{case}: should never put Prebid in immediate modules"
             );
+            assert!(
+                !all.contains(&"prebid"),
+                "{case}: should not serve the packaged Prebid installer as a TSJS module"
+            );
+            assert!(deferred.is_empty(), "{case}: should not defer any module");
             if let Some(enabled) = prebid {
-                assert_eq!(
-                    all.contains(&"prebid"),
-                    enabled,
-                    "{case}: should include Prebid only when enabled"
-                );
-                assert_eq!(
-                    deferred.contains(&"prebid"),
-                    enabled,
-                    "{case}: should defer the Prebid shim when enabled"
-                );
-                if !enabled {
-                    assert!(
-                        deferred.is_empty(),
-                        "{case}: should not defer other modules"
-                    );
-                }
                 assert_eq!(
                     registry.has_route(&Method::GET, "/integrations/prebid/bundle.js"),
                     enabled,

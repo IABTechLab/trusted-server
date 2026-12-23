@@ -87,11 +87,12 @@ pub struct GptConfig {
     #[serde(default = "default_rewrite_script")]
     pub rewrite_script: bool,
 
-    /// URL for the slim-Prebid bundle loaded post-window.load.
+    /// URL of a script loaded post-window.load.
     ///
-    /// When set, `installSlimPrebidLoader()` in the GPT bundle will load this
-    /// script after `window.load`, enabling scroll/refresh client-side auctions
-    /// and userID module warm-up. Set to the publisher's tsjs-prebid bundle URL.
+    /// When set, `installSlimPrebidLoader()` in the GPT bundle appends this
+    /// script after `window.load`. It does not deliver the Trusted Server Prebid
+    /// installer, which ships inside the packaged Prebid artifact; the retired
+    /// standalone `tsjs-prebid` route returns 404.
     ///
     /// Override via env var: `TRUSTED_SERVER__INTEGRATIONS__GPT__SLIM_PREBID_URL`
     #[serde(default, skip_serializing_if = "Option::is_none")]

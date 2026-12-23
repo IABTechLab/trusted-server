@@ -54,7 +54,7 @@ commands are shown explicitly.
 | `ts keys deactivate`             | Linux + macOS | Deactivate a request-signing key, optionally deleting it from storage                            | `ts keys deactivate [OPTIONS] --service <SERVICE> --kid <KID>`                                                 |
 | `ts keys rotate`                 | Linux + macOS | Generate a new request-signing key and make it the current key                                   | `ts keys rotate [OPTIONS] --service <SERVICE>`                                                                 |
 | `ts prebid`                      | Linux + macOS | Trusted Server Prebid commands                                                                   | `ts prebid <COMMAND>`                                                                                          |
-| `ts prebid client`               | Linux + macOS | Generate a local external Prebid client bundle and update config metadata                        | `ts prebid client [OPTIONS]`                                                                                   |
+| `ts prebid client`               | Linux + macOS | Package a publisher's Prebid script with the TS installer                                        | `ts prebid client [OPTIONS]`                                                                                   |
 | `ts prebid server`               | Linux + macOS | Configure and operate a self-hosted Prebid Server deployment                                     | `ts prebid server [OPTIONS] <COMMAND>`                                                                         |
 | `ts prebid server inspect`       | Linux + macOS | Inspect local Trusted Server configuration without modifying it or contacting AWS                | `ts prebid server inspect [OPTIONS]`                                                                           |
 | `ts prebid server check`         | Linux + macOS | Validate declared PBS inputs and regional YAML merges locally, without AWS access                | `ts prebid server check [OPTIONS] --deployment <DEPLOYMENT>`                                                   |
@@ -399,37 +399,6 @@ register routes or rewrite HTML until you set
 `assets[].proxy` values to `"enabled"` or `"blocked"`. Some candidates may be
 runtime-injected scripts; JS Asset Proxy only rewrites matching script `src` URLs
 present in HTML processed by Trusted Server.
-
-When the page runs Prebid.js, the audit reads `userSync.userIds` from each
-initialized Prebid global after the page settles and maps the configured entry
-names to module stems through the checked-in `user_id_modules.json` registry.
-For example, `sharedId` and its `pubCommonId` alias both become
-`sharedIdSystem`. The draft writes the sorted, deduplicated stems to
-`user_id` under `[integrations.prebid.bundle.modules]` for `ts prebid client`,
-and the summary prints a `Prebid User ID modules` line. Only entry names are
-read; ID values, `params`, and `storage` settings stay in the page. A vendor
-script or an EID source alone does not select a module.
-
-| Page state                                                   | Draft `user_id`                                |
-| ------------------------------------------------------------ | ---------------------------------------------- |
-| At least one configured name is in the registry              | Mapped stems; other names listed in a comment  |
-| `userSync.userIds` is an empty list                          | Not written; reported as an empty list         |
-| Only unregistered names are configured                       | Not written; the names are listed in a comment |
-| Prebid not initialized, unreadable, or `userIds` not yet set | Not written; a comment and the summary say why |
-
-With several Prebid globals, a problem with one of them, such as an unreadable
-global or an empty list beside another global's names, does not stop the
-selection. The draft and the summary line note it instead.
-
-When `user_id` is not written, `ts prebid client` uses its curated default
-preset. The audit does not enable Prebid, add `managed_user_ids`, or fill the
-required `bidder` list; add the publisher's bidder adapters before running
-`ts prebid client`. The audit reads only the main frame, and configuration set
-only after a later user action is not observed. The audit never writes
-`user_id = []`: Prebid.js ignores an empty list and keeps modules from earlier
-`setConfig` calls running. A non-empty list also keeps earlier modules unless
-it sets `retainConfig: false`, and the audit sees only the latest call, so check
-the written list against the publisher's setup.
 
 While `[integrations.prebid]` is enabled, an entry whose URL matches Prebid
 `script_patterns` cannot be `"enabled"`; keep it `"disabled"` so Prebid
@@ -862,53 +831,22 @@ injected ahead of publisher scripts and records each slot as it is defined.
 it does not provision resources, push config, build, deploy, or contact platform
 APIs.
 
-## Generate an external Prebid bundle
-
-`ts prebid client` builds the local external Prebid browser bundle configured in
-`trusted-server.toml`.
-
-> This command was previously `ts prebid bundle`. Update scripts and runbooks to
-> use `ts prebid client` with the same arguments. The old spelling is retired and
-> is not accepted as an alias.
-
-```toml
-[integrations.prebid.bundle.modules]
-bidder = ["rubiconBidAdapter", "kargoBidAdapter"]
-user_id = ["sharedIdSystem"]
-analytics = ["atsAnalyticsAdapter"]
-```
-
-Module values are exact upstream Prebid filename stems without `.js`. The
-`bidder` list is required and cannot be empty. Omit `user_id` to use the curated
-default preset, or set it to `[]` to select none. Omitted and empty `analytics`
-lists both select no analytics adapters.
-
-Run the command after installing JS dependencies:
+## Package an external Prebid bundle
 
 ```bash
-cd crates/trusted-server-js/lib && npm ci
-cd ../../..
-ts prebid client
+ts prebid client --from-bundle ./publisher-prebid.min.js --out dist/prebid
 ```
 
-By default, generated artifacts are written to `dist/prebid/`. The versioned
-manifest records effective module selections, bidder and analytics runtime
-codes, the content-addressed filename, SHA-256, and SRI. The command copies the
-hash and SRI into `integrations.prebid` only after the generator and manifest
-both pass validation.
+`--from-bundle` takes a local, already-built publisher file. `--out` defaults
+to `dist/prebid`. The command prepends the TS installer and writes
+`trusted-prebid-<sha256>.js` and a manifest with the source, installer and
+combined digests plus SRI. It doesn't need npm, fetch a URL, upload a file or
+edit config.
 
-Upload the generated JavaScript file yourself, set `external_bundle_url` to its
-HTTPS asset URL, and include that host plus any redirect targets in
-`proxy.allowed_domains` before running `ts config validate` or `ts config push`.
-
-Use custom paths when needed:
-
-```bash
-ts prebid client --config publisher-a.toml --out build/prebid
-```
-
-`ts prebid client` is local-only. It has no `--adapter` option and does not
-upload, provision, deploy, or push config.
+Upload the file yourself. Copy its URL, SHA-256 and SRI to
+`[integrations.prebid]` together and allowlist the asset host and any redirect
+targets. Follow the [Prebid cutover instructions](/guide/integrations/prebid#cut-over-from-the-old-generator)
+when replacing the old generator on an existing deployment.
 
 ## Operate a self-hosted Prebid Server
 
