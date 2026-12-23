@@ -1541,6 +1541,42 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn a_consent_refresh_keeps_the_retry_memory_that_fits() {
+        for tc in ["tc-new", "tc-old"] {
+            // Arrange: a row with room, another provider's stored deadline,
+            // a miss, and a TC string that is changed or the stored one.
+            let registry = registry(&["ids.example.com"]);
+            let mut row = row_with_retry_after();
+            row.consent.tcf = Some("tc-old".to_owned());
+            let snapshot = present(&row).await;
+            let lookups = failed_lookup(LookupStatus::NoMatch);
+
+            // Act
+            let entry = updated_entry(plan_write(&WritePlanInput {
+                consent_refresh: ConsentRefresh::from_request(Some(tc), None, None),
+                ..input(&snapshot, None, &[], &lookups, &registry)
+            }));
+
+            // Assert
+            assert_eq!(
+                entry.consent.tcf.as_deref(),
+                Some(tc),
+                "should store the requested consent ({tc})"
+            );
+            assert_eq!(
+                entry.retry_after.get(&ProviderId::new("example-provider")),
+                Some(&(2000 + NO_MATCH_RETRY_SECONDS)),
+                "should record the miss's deadline beside the consent ({tc})"
+            );
+            assert_eq!(
+                entry.retry_after.get(&ProviderId::new("other-provider")),
+                Some(&6000),
+                "should keep another provider's stored deadline ({tc})"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn a_failed_refresh_of_an_expired_uid_drops_its_refresh_state() {
         // Arrange: the provider's UID expired, but its stored refresh state
         // still lets a lookup post a refresh, which fails.
