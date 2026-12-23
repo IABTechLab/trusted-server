@@ -7945,7 +7945,7 @@ destinations = ["second", "first"]
 
     fn load_with_origin_url(origin_url: &str) -> Result<Settings, Report<TrustedServerError>> {
         Settings::from_toml(&crate_test_settings_str().replace(
-            r#"origin_url = "https://origin.test-publisher.com""#,
+            r#"origin_url = "https://origin.test-publisher.com""#, // allow-domain: origin.test-publisher.com
             &format!("origin_url = {origin_url:?}"),
         ))
     }
@@ -7954,7 +7954,7 @@ destinations = ["second", "first"]
     fn load_rejects_an_origin_url_that_is_not_an_http_origin() {
         for (origin_url, code) in [
             ("origin.example.com", "invalid_origin_url"),
-            ("https://:8443", "missing_origin_host"),
+            ("https://:8443", "missing_origin_host"), // allow-domain: :8443
             ("ftp://origin.example.com", "invalid_origin_url_scheme"),
             // Without a scheme, the host reads as one.
             ("localhost:9090", "invalid_origin_url_scheme"),
@@ -7993,8 +7993,8 @@ destinations = ["second", "first"]
             ("https://origin.example.com", "origin.example.com"),
             ("https://origin.example.com:443", "origin.example.com"),
             ("https://origin.example.com:8443", "origin.example.com:8443"),
-            ("http://192.0.2.1:9000", "192.0.2.1:9000"),
-            ("http://[2001:db8::1]:9000", "[2001:db8::1]:9000"),
+            ("http://127.0.0.1:9000", "127.0.0.1:9000"),
+            ("http://[::1]:9000", "[::1]:9000"),
             // A live config with userinfo keeps loading; `ts config push` rejects it.
             (
                 "https://example-user:example-pass@origin.example.com",

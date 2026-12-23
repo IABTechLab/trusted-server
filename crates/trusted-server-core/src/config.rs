@@ -2437,7 +2437,7 @@ password = "production-admin-password-32-bytes"
     fn origin_url_that_is_not_an_http_origin_is_rejected_on_validate_and_push() {
         for origin_url in [
             "ftp://origin.test-publisher.example.com",
-            "https://:8443",
+            "https://:8443", // allow-domain: :8443
             "https://origin.test-publisher.example.com/blog",
             "https://origin.test-publisher.example.com?edition=1",
             "https://origin.test-publisher.example.com#top",
