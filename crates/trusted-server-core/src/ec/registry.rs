@@ -1509,6 +1509,46 @@ mod tests {
     }
 
     #[test]
+    fn only_a_partners_pull_sync_url_configures_its_reserved_owner() {
+        let source = "pull.example.com";
+        let owner = pull_sync_provider_id(source);
+        let uid = serde_json::from_value::<KvUid>(serde_json::json!({
+            "id": "pulled-uid", "atype": 1, "owner": owner, "exp": 5000
+        }))
+        .expect("should decode UID");
+        for (keeps_url, configured) in [(true, true), (false, false)] {
+            // Arrange: a disabled provider entry reuses the partner's reserved
+            // pull-sync owner ID and source.
+            let mut partner = make_partner(source, &valid_api_token("pull-partner"));
+            if keeps_url {
+                partner.pull_sync_url = Some("https://sync.example.com/pull".to_owned());
+                partner.pull_sync_allowed_domains = vec!["sync.example.com".to_owned()];
+                partner.ts_pull_token = Some(Redacted::new("example-pull-token".to_owned()));
+            }
+            let mut ec = crate::test_support::tests::create_test_settings().ec;
+            ec.partners = vec![partner];
+            ec.identity_providers = vec![
+                toml::from_str(&format!(
+                    "id = \"{owner}\"\nkind = \"k\"\nenabled = false\nendpoint = \"https://ids.example.com/\"\nsources = [\"{source}\"]"
+                ))
+                .expect("should parse disabled provider"),
+            ];
+
+            // Act
+            let registry = PartnerRegistry::from_ec_with_kinds(&ec, |kind| kind == "k")
+                .expect("should build registry");
+
+            // Assert
+            assert_eq!(
+                registry.uid_owner_configured(source, &uid),
+                configured,
+                "should configure the pulled UID's owner only while the partner keeps its URL \
+                 (keeps_url = {keeps_url})"
+            );
+        }
+    }
+
+    #[test]
     fn pull_sync_partner_keeps_its_token_without_an_api_token() {
         let mut pull_partner = make_partner("pull.example.com", &valid_api_token("token-p"));
         pull_partner.api_token = None;
