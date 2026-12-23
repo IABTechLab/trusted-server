@@ -730,6 +730,9 @@ fn stored_sharedid(
     consent: &ConsentContext,
     now: UnixSeconds,
 ) -> Option<String> {
+    if registry.get(source)?.owner_vendor_consent_denied(consent) {
+        return None;
+    }
     let record = entry.ids.get(source)?;
     if stored_record_policy(source, record, entry, registry, now) != StoredRecordPolicy::Eligible {
         return None;
@@ -928,7 +931,7 @@ mod tests {
     use crate::integrations::prebid::PrebidManagedUserIdStorage;
     use crate::openrtb::Uid;
     use crate::settings::EcPartner;
-    use crate::test_support::tests::create_test_settings;
+    use crate::test_support::tests::{consent_granting_vendors, create_test_settings};
 
     use super::super::kv_types::KvPartnerId;
 
@@ -1204,14 +1207,18 @@ mod tests {
 
     #[tokio::test]
     async fn write_back_applies_stored_provider_policy() {
-        for (owned, provider_written, opted_out, expected) in [
-            (false, false, false, true),
-            (true, true, false, true),
-            (true, false, false, false),
-            (true, true, true, false),
+        for (owned, provider_written, opted_out, granted_vendor, expected) in [
+            (false, false, false, 9998, true),
+            (true, true, false, 9998, true),
+            (true, false, false, 9998, false),
+            (true, true, true, 9998, false),
+            (true, true, false, 9999, false),
+            (false, false, false, 9999, false),
         ] {
             let mut settings = create_test_settings();
-            settings.ec.partners = vec![partner(SHAREDID_SOURCE)];
+            let mut source = partner(SHAREDID_SOURCE);
+            source.tcf_vendor_id = std::num::NonZeroU16::new(9998);
+            settings.ec.partners = vec![source];
             settings.ec.identity_providers = if owned {
                 vec![
                     serde_json::from_value(serde_json::json!({
@@ -1257,10 +1264,7 @@ mod tests {
                 .expect("should seed the record");
             let mut context = EcContext::new_for_test(
                 Some(ec_id.clone()),
-                ConsentContext {
-                    jurisdiction: Jurisdiction::NonRegulated,
-                    ..ConsentContext::default()
-                },
+                consent_granting_vendors(vec![granted_vendor]),
             );
             context.set_kv_snapshot(EcKvSnapshot::Present {
                 ec_id: ec_id.clone(),
@@ -1293,7 +1297,12 @@ mod tests {
                 .any(|value| value.starts_with(&format!("_pubcid={STORED_ID};")));
             assert_eq!(
                 reissued, expected,
-                "should enforce stored eligibility for owned={owned}, provider_written={provider_written}, opted_out={opted_out}"
+                "should enforce stored eligibility for owned={owned}, provider_written={provider_written}, opted_out={opted_out}, granted_vendor={granted_vendor}"
+            );
+            assert_eq!(
+                context.kept_sharedid(),
+                expected.then_some(STORED_ID),
+                "should only retain the eligible SharedID"
             );
             let (after, _) = graph
                 .get(&ec_id)

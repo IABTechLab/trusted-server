@@ -4679,6 +4679,60 @@ mod tests {
         seeded_snapshot(&entry).await
     }
 
+    struct InspectCurrent {
+        echo: EchoProvider,
+        expected_entries: usize,
+    }
+
+    impl IdentityProvider for InspectCurrent {
+        fn capabilities(&self) -> &ProviderCapabilities {
+            self.echo.capabilities()
+        }
+
+        fn build_request(
+            &self,
+            lookup: &LookupInput<'_>,
+        ) -> Result<ProviderRequest, Report<ProviderError>> {
+            assert_eq!(
+                lookup.current.iter().count(),
+                self.expected_entries,
+                "should expose only entries written by this provider"
+            );
+            self.echo.build_request(lookup)
+        }
+
+        fn parse_response<'body>(
+            &self,
+            response: ProviderResponse<'body>,
+        ) -> Result<LookupOutcome<'body>, Report<ProviderError>> {
+            self.echo.parse_response(response)
+        }
+    }
+
+    fn inspecting_coordinator(expected_entries: usize) -> ProviderCoordinator<InspectCurrent> {
+        coordinator_with(RegisteredProvider::new(
+            provider_config(""),
+            InspectCurrent {
+                echo: echo_provider(SourceInput::Anonymous),
+                expected_entries,
+            },
+        ))
+    }
+
+    #[tokio::test]
+    async fn due_refresh_includes_the_providers_own_entry() {
+        let coordinator = inspecting_coordinator(1);
+        let transport = CannedTransport::new(ok_reply);
+        let snapshot = snapshot_holding(refreshable_record(900)).await;
+
+        let results = run(&coordinator, &transport, &snapshot, &granting()).await;
+
+        assert!(
+            matches!(only_status(&results), LookupStatus::Found { .. }),
+            "should refresh the current owner's UID"
+        );
+    }
+
     #[tokio::test]
     async fn refresh_due_time_and_new_cookie_determine_outgoing_lookup() {
         let plain = coordinator("");
@@ -5071,7 +5125,7 @@ mod tests {
     async fn another_providers_refresh_state_is_never_handed_over() {
         // Arrange: a live UID with due refresh state written by a provider that
         // no longer owns the source.
-        let coordinator = coordinator("");
+        let coordinator = inspecting_coordinator(0);
         let transport = CannedTransport::new(ok_reply);
 
         // Act
@@ -6600,7 +6654,7 @@ mod tests {
     #[tokio::test]
     async fn renamed_owner_is_due_without_receiving_the_previous_owners_uid() {
         // Arrange: the row holds a live UID of the provider's former ID.
-        let coordinator = coordinator("");
+        let coordinator = inspecting_coordinator(0);
         let transport = CannedTransport::new(ok_reply);
         let snapshot = snapshot_holding(refreshable_record_owned_by("old-provider", 2000)).await;
 
