@@ -181,7 +181,10 @@ fn route_request(
         builder = builder.header(header::ORIGIN, origin);
     }
     if let Some(cookie) = cookie {
-        builder = builder.header(header::COOKIE, cookie);
+        builder = builder.header(
+            header::COOKIE,
+            HeaderValue::from_bytes(cookie.as_bytes()).expect("should build fixture Cookie field"),
+        );
     }
     let mut request = builder
         .body(Body::from(json!({}).to_string()))
@@ -262,6 +265,34 @@ async fn ec_route_refused_requests_without_identity_mint_nothing_and_call_no_pro
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn ec_post_rejects_invalid_utf8_in_a_later_cookie_field_after_checking_origin() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (app, _) = counting_app(&calls, false);
+    for (origin, expected) in [
+        ("https://publisher.example.com", StatusCode::BAD_REQUEST),
+        ("https://cross-site.example.com", StatusCode::FORBIDDEN),
+    ] {
+        let mut request = route_request(Method::POST, Some(origin), Some("other=1"), CHROMIUM_JA4);
+        request.headers_mut().append(
+            header::COOKIE,
+            HeaderValue::from_bytes(b"city=\xff").expect("should build opaque field"),
+        );
+
+        let response = app.ec_route(&located_services(), request).await;
+        assert_eq!(
+            response.status(),
+            expected,
+            "should reject POST from {origin}"
+        );
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "should not call a provider"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn ec_route_refused_client_with_existing_identity_never_calls_page_provider() {
     // A returning identity makes both a provider that sends the EC ID and one
     // that does not eligible, so the refusal must hold for each.
@@ -275,7 +306,7 @@ async fn ec_route_refused_client_with_existing_identity_never_calls_page_provide
             .create(EXISTING_EC, &row)
             .await
             .expect("should seed returning identity");
-        let cookie = format!("ts-ec={EXISTING_EC}");
+        let cookie = format!("city=Zürich; ts-ec={EXISTING_EC}");
         let request = route_request(
             Method::POST,
             Some("https://publisher.example.com"),
