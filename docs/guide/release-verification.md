@@ -378,7 +378,7 @@ The published image uses the workspace-root Dockerfile and listens on container 
 
 Download `trusted-server-fastly.tar.gz` with the other release assets and complete the provenance, SPDX, release-membership and checksum checks above before deployment. Both build jobs package their own wasm with the tracked `scripts/release/fastly.toml`: exactly `manifest_version = 3` and `name = "trusted-server-fastly"`. It contains no service ID, configuration, build hooks or credentials. The release gate compares the complete normalized tar/gzip bytes as well as the wasm; signing and publication refuse either mismatch. Owner/group, timestamp, paths, member order and permissions are fixed independently of the packing host.
 
-Use the pinned Fastly CLI 16.0.0. Select and review the destination service, integer base version and Config/Secret Store links first, as described below. In a fresh private directory containing only verified downloads:
+Use the pinned Fastly CLI 17.3.0. Select and review the destination service, integer base version and Config/Secret Store links first, as described below. In a fresh private directory containing only verified downloads:
 
 ```bash
 fastly compute validate --package ./trusted-server-fastly.tar.gz
@@ -397,7 +397,7 @@ establish equality with this release, and Phase 1 adds no `ts deploy --release`
 command. Use a prebuilt package route for the verified bytes.
 
 For a manual deployment to an **existing** Fastly service, use the Fastly CLI
-16.0.0 pinned in the release tag's `.tool-versions`. Prepare a fresh private
+17.3.0 pinned in the release tag's `.tool-versions`. Prepare a fresh private
 packaging directory containing only the verified wasm and a minimal manifest:
 
 ```toml

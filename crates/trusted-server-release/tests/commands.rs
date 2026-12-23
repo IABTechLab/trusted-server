@@ -316,7 +316,7 @@ fn ordinary_measurement_command(
     let js = checkout.join("crates/trusted-server-js");
     fs::create_dir_all(js.join("lib/src/integrations"))
         .expect("should retain an empty integration module set");
-    let out = target.join("wasm32-wasip1/release/build/trusted-server-js-fixture/out");
+    let out = target.join("wasm32-wasip1/release/build/trusted-server-js/fedcba9876543210/out");
     fs::create_dir_all(out.join("tsjs-dist")).expect("should create consumed private output");
     fs::write(
         out.join("tsjs-dist/tsjs-core.js"),

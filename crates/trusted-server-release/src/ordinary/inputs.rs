@@ -138,8 +138,10 @@ pub(super) fn javascript_identity(
     let prefix = target.join("wasm32-wasip1/release/build");
     let relative = output.strip_prefix(&prefix).map_err(|_| js_error())?;
     let parts: Vec<_> = relative.components().collect();
+    // The pinned Cargo places build-script output at
+    // `build/<package>/<16 hex digit hash>/out`.
     require(
-        matches!(parts.as_slice(), [Component::Normal(package), Component::Normal(out)] if package.to_str().is_some_and(|name| name.starts_with("trusted-server-js-") && name.len() <= 128) && *out == "out"),
+        matches!(parts.as_slice(), [Component::Normal(package), Component::Normal(hash), Component::Normal(out)] if *package == "trusted-server-js" && hash.to_str().is_some_and(is_build_hash) && *out == "out"),
         "ordinary JS output is outside the exact target-side build-script layout",
     )?;
     real_root(output)?;
@@ -183,6 +185,13 @@ pub(super) fn javascript_identity(
 fn js_error() -> Report<ReleaseError> {
     Report::new(ReleaseError::Document)
         .attach("ordinary Cargo/JS input is missing, malformed or outside its fixed profile")
+}
+
+fn is_build_hash(name: &str) -> bool {
+    name.len() == 16
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
 fn js_package<'a>(checkout: &Path, metadata: &'a Value) -> Result<&'a str, Report<ReleaseError>> {
