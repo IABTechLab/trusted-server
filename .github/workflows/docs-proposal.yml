@@ -91,6 +91,7 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
+          package-manager-cache: false
 
       - name: Install Copilot CLI
         run: npm install -g @github/copilot@1.0.90
@@ -142,6 +143,7 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
+          package-manager-cache: false
 
       - name: Download proposal
         uses: actions/download-artifact@v7
@@ -187,6 +189,7 @@ jobs:
         uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
+          package-manager-cache: false
 
       - name: Download proposal
         uses: actions/download-artifact@v7
