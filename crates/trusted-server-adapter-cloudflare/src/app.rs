@@ -46,7 +46,7 @@ use trusted_server_core::settings::Settings;
 use trusted_server_core::trace::{TraceMetadata, TracePreDispatchHook};
 
 use crate::middleware::{AuthMiddleware, FinalizeResponseMiddleware, SanitizeRequestMiddleware};
-use crate::platform::build_runtime_services;
+use crate::platform::{build_runtime_services, cloudflare_country};
 
 // ---------------------------------------------------------------------------
 // AppState
@@ -54,25 +54,19 @@ use crate::platform::build_runtime_services;
 
 #[cfg(target_arch = "wasm32")]
 thread_local! {
-    static CLOUDFLARE_CONFIG_JSON: std::cell::OnceCell<String> = const { std::cell::OnceCell::new() };
-    static CLOUDFLARE_ENV: std::cell::OnceCell<worker::Env> = const { std::cell::OnceCell::new() };
+    static CLOUDFLARE_ENV: std::cell::Cell<Option<worker::Env>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(target_arch = "wasm32")]
-pub fn set_cloudflare_config_json(value: String) {
-    CLOUDFLARE_CONFIG_JSON.with(|slot| {
-        let _ = slot.set(value);
-    });
-}
-
+/// Supplies this request's bindings to the synchronous route builder.
+///
+/// `EdgeZero` builds routes before dispatch yields. Consume the environment there
+/// so configuration and startup secrets always come from the same request.
 #[cfg(target_arch = "wasm32")]
 pub fn set_cloudflare_env(env: worker::Env) {
-    CLOUDFLARE_ENV.with(|slot| {
-        let _ = slot.set(env);
-    });
+    CLOUDFLARE_ENV.set(Some(env));
 }
 
-/// Application state built once at startup and shared across all requests.
+/// Application state built for the current Worker request.
 pub struct AppState {
     settings: Arc<Settings>,
     orchestrator: Arc<AuctionOrchestrator>,
@@ -132,8 +126,12 @@ impl core::error::Error for CloudflareConfigEnvelopeError {}
 
 #[cfg(target_arch = "wasm32")]
 fn settings_from_cloudflare_config_json() -> Result<Settings, Report<TrustedServerError>> {
-    let raw_config = CLOUDFLARE_CONFIG_JSON.with(|slot| slot.get().cloned());
-    let raw_config = raw_config.ok_or_else(|| {
+    let env = CLOUDFLARE_ENV.take().ok_or_else(|| {
+        Report::new(TrustedServerError::Configuration {
+            message: "Cloudflare Worker environment is unavailable during startup".to_string(),
+        })
+    })?;
+    let raw_config = env.var("TRUSTED_SERVER_CONFIG").map_err(|_| {
         Report::new(TrustedServerError::Configuration {
             message: "Cloudflare TRUSTED_SERVER_CONFIG is required".to_string(),
         })
@@ -141,24 +139,18 @@ fn settings_from_cloudflare_config_json() -> Result<Settings, Report<TrustedServ
             "set TRUSTED_SERVER_CONFIG to JSON containing the `{CONFIG_BLOB_KEY}` blob envelope"
         ))
     })?;
-    let value: serde_json::Value = serde_json::from_str(&raw_config).map_err(|error| {
-        Report::new(TrustedServerError::Configuration {
-            message: "invalid Cloudflare TRUSTED_SERVER_CONFIG JSON".to_string(),
-        })
-        .attach(format!("failed to parse TRUSTED_SERVER_CONFIG: {error}"))
-    })?;
+    let value: serde_json::Value =
+        serde_json::from_str(&raw_config.to_string()).map_err(|error| {
+            Report::new(TrustedServerError::Configuration {
+                message: "invalid Cloudflare TRUSTED_SERVER_CONFIG JSON".to_string(),
+            })
+            .attach(format!("failed to parse TRUSTED_SERVER_CONFIG: {error}"))
+        })?;
     let envelope = cloudflare_config_envelope(&value).map_err(|error| {
         Report::new(TrustedServerError::Configuration {
             message: error.to_string(),
         })
     })?;
-    let env = CLOUDFLARE_ENV
-        .with(|slot| slot.get().cloned())
-        .ok_or_else(|| {
-            Report::new(TrustedServerError::Configuration {
-                message: "Cloudflare Worker environment is unavailable during startup".to_string(),
-            })
-        })?;
     let secret_store = crate::platform::CloudflareSecretStoreAdapter { env };
     let default_secret_store = StoreName::from(DEFAULT_SECRET_STORE_ID);
     settings_from_config_blob(envelope, &secret_store, &default_secret_store)
@@ -213,6 +205,7 @@ fn build_state_with_services(
         .resolve_storage(trusted_server_core::ec::storage::EcRuntime::Cloudflare)?;
     trusted_server_core::ec::provider::reject_enabled_providers(&settings.ec, "Cloudflare")?;
     settings.proxy.prepare_runtime()?;
+    settings.warn_unsupported_auction_events("cloudflare");
     let plan = Arc::new(compile_auction_plan(&settings)?);
     let orchestrator = build_orchestrator_with_plan(Arc::clone(&plan), &settings)?;
     let registry = IntegrationRegistry::with_plan(&settings, plan)?;
@@ -812,12 +805,8 @@ fn trace_metadata(state: &AppState, request: &RequestParts) -> TraceMetadata {
         .get("cf-connecting-ip")
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse().ok());
-    let geo = request
-        .headers
-        .get("cf-ipcountry")
-        .and_then(|value| value.to_str().ok())
-        .filter(|country| *country != "XX")
-        .map(|country| GeoInfo::country_region(country, None));
+    let geo =
+        cloudflare_country(&request.headers).map(|country| GeoInfo::country_region(country, None));
     TraceMetadata {
         client_info: ClientInfo {
             client_ip,
@@ -1105,6 +1094,7 @@ mod trace_dispatch_tests {
     use super::*;
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::settings::TrustedClientIpConfig;
+    use trusted_server_core::test_support::logging::LogCapture;
     use trusted_server_core::trace::TraceTerminalResponse;
 
     fn trace_settings(enabled: bool) -> Settings {
@@ -1136,6 +1126,47 @@ mod trace_dispatch_tests {
     fn router(enabled: bool) -> RouterService {
         TrustedServerApp::routes_with_settings(trace_settings(enabled))
             .expect("should build adapter routes")
+    }
+
+    #[test]
+    fn unsupported_event_delivery_warns_once_and_does_not_block_startup() {
+        let mut settings = trace_settings(false);
+        settings.events = serde_json::from_value(serde_json::json!({
+            "destinations": {"warehouse": {"fastly": {"endpoint": "auction_events"}}}
+        }))
+        .expect("should parse event binding");
+        let capture = LogCapture::start();
+        let writer_warnings = || {
+            capture
+                .take_warnings()
+                .into_iter()
+                .map(|warning| warning.message)
+                .filter(|message| message.contains("event writers"))
+                .collect::<Vec<_>>()
+        };
+
+        TrustedServerApp::routes_with_settings(settings.clone())
+            .expect("should serve with an unused event binding");
+        let unused = writer_warnings();
+        settings
+            .telemetry
+            .auction
+            .destinations
+            .push("warehouse".into());
+        TrustedServerApp::routes_with_settings(settings)
+            .expect("should serve without a platform event writer");
+
+        assert!(
+            unused.is_empty(),
+            "should not warn when no destination is selected: {unused:?}"
+        );
+        assert_eq!(
+            writer_warnings(),
+            [
+                "cloudflare does not support event writers; telemetry.auction.destinations will not emit on this adapter"
+            ],
+            "should warn once per state build, naming the adapter"
+        );
     }
 
     #[tokio::test]
@@ -1311,7 +1342,7 @@ mod trace_dispatch_tests {
                     .insert("cf-connecting-ip", HeaderValue::from_static("192.0.2.99"));
                 request
                     .headers_mut()
-                    .insert("cf-ipcountry", HeaderValue::from_static("EX"));
+                    .insert("cf-ipcountry", HeaderValue::from_static("JP"));
                 let response = router
                     .oneshot(request)
                     .await
@@ -1331,7 +1362,7 @@ mod trace_dispatch_tests {
                     "should mask resolved client IP for {ip_header} with {forwarded_ip} and duplicate {duplicate:?}"
                 );
                 assert_eq!(
-                    html.contains("&quot;country&quot;:&quot;EX&quot;"),
+                    html.contains("&quot;country&quot;:&quot;JP&quot;"),
                     expected == "192.0.2.0/24",
                     "should omit runtime country when the authenticated reader differs"
                 );
@@ -1340,6 +1371,31 @@ mod trace_dispatch_tests {
                     "should omit credentials from setup"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn trace_metadata_fallback_records_only_assigned_countries() {
+        let state =
+            build_state_with_settings(trace_settings(true)).expect("should build trace state");
+        for (case, country, expected) in [
+            ("assigned", "JP", Some(GeoInfo::country_region("JP", None))),
+            ("Tor", "T1", None),
+            ("user-assigned", "XK", None),
+            ("unknown", "XX", None),
+        ] {
+            let (request, _) = edgezero_core::http::request_builder()
+                .uri("https://publisher.example.com/_ts/trace")
+                .header("cf-ipcountry", country)
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build trace request")
+                .into_parts();
+
+            assert_eq!(
+                trace_metadata(&state, &request).geo,
+                expected,
+                "{case}: should record only a country the geo lookup accepts"
+            );
         }
     }
 }

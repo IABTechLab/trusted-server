@@ -167,6 +167,106 @@ fn pushed_config_with_envs(
 }
 
 #[test]
+fn fastly_push_rejects_an_overlay_that_aliases_selected_endpoints_before_writing() {
+    let project = migrated_project();
+    let manifest = MANIFEST.replace("axum", "fastly");
+    fs::write(&project.manifest_path, manifest).expect("should select Fastly");
+    let adapter_dir = project
+        .directory
+        .path()
+        .join("crates/trusted-server-adapter-fastly");
+    fs::create_dir_all(&adapter_dir).expect("should create fixture adapter");
+    let adapter_manifest = adapter_dir.join("fastly.toml");
+    let initial = "[local_server.config_stores.trusted_server_config.contents]\n";
+    fs::write(&adapter_manifest, initial).expect("should write local manifest");
+    let mut config = fs::read_to_string(&project.config_path).expect("should read test config");
+    config.push_str(
+        r#"
+[events.destinations.warehouse.fastly]
+endpoint = "warehouse"
+[events.destinations.archive.fastly]
+endpoint = "archive"
+[telemetry.auction]
+destinations = ["warehouse", "archive"]
+"#,
+    );
+    fs::write(&project.config_path, config).expect("should write event bindings");
+    let push = |endpoint: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ts"))
+            .args([
+                "config",
+                "push",
+                "--adapter",
+                "fastly",
+                "--local",
+                "--yes",
+                "--no-diff",
+            ])
+            .current_dir(project.directory.path())
+            .env(
+                "TRUSTED_SERVER__EVENTS__DESTINATIONS__ARCHIVE__FASTLY__ENDPOINT",
+                endpoint,
+            )
+            .output()
+            .expect("should run local Fastly push")
+    };
+    let invalid = push("warehouse");
+    assert!(!invalid.status.success());
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("multiple selected event destinations")
+    );
+    assert_eq!(
+        fs::read_to_string(&adapter_manifest).expect("should read manifest"),
+        initial
+    );
+    let valid = push("new_archive");
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    assert!(
+        fs::read_to_string(&adapter_manifest)
+            .expect("should read manifest")
+            .contains("new_archive")
+    );
+}
+
+#[test]
+fn event_bindings_use_the_effective_config_and_omit_disabled_selections() {
+    let project = migrated_project();
+    let mut config = fs::read_to_string(&project.config_path).expect("should read test config");
+    config.push_str(
+        r#"
+[events.destinations.warehouse.fastly]
+endpoint = "original"
+[telemetry.auction]
+destinations = ["warehouse"]
+"#,
+    );
+    fs::write(&project.config_path, &config).expect("should add event binding");
+    let key = "TRUSTED_SERVER__EVENTS__DESTINATIONS__WAREHOUSE__FASTLY__ENDPOINT";
+    let data = pushed_config_with_env(&project, key, "selected");
+    assert_eq!(
+        data["events"]["destinations"]["warehouse"]["fastly"]["endpoint"],
+        "selected"
+    );
+    assert_eq!(
+        data["telemetry"]["auction"]["destinations"],
+        serde_json::json!(["warehouse"])
+    );
+
+    fs::write(
+        &project.config_path,
+        config.replace("[\"warehouse\"]", "[]"),
+    )
+    .expect("should disable selection");
+    let disabled = pushed_config_with_env(&project, key, "selected");
+    assert!(disabled.get("telemetry").is_none());
+    assert_eq!(disabled["events"], data["events"]);
+}
+
+#[test]
 fn config_push_applies_overrides_only_to_existing_leaves() {
     for (case, has_leaves, origin_override) in [
         ("optional leaves present", true, "http:localhost:7676"),
@@ -708,15 +808,20 @@ fn pushed_envelope_sha_is_stable_for_one_context_key_allowlist() {
 #[test]
 fn config_validate_and_push_reject_unknown_integration_ids_and_fields() {
     let cases = [
-        ("prebdi", "enabled", true, "Unknown integration IDs: prebdi"),
+        ("prebdi", "enabled", true, "Unknown integration ID"),
         (
             "gpt",
             "rewrite_scripts",
             false,
-            "unknown field `rewrite_scripts`",
+            "Invalid integration configuration",
         ),
-        ("gpt", "enable", false, "unknown field `enable`"),
-        ("osano", "made_up_key", false, "unknown field `made_up_key`"),
+        ("gpt", "enable", false, "Invalid integration configuration"),
+        (
+            "osano",
+            "made_up_key",
+            false,
+            "Invalid integration configuration",
+        ),
     ];
     for (id, field, field_value, expected) in cases {
         for command in ["validate", "push"] {
@@ -749,6 +854,11 @@ fn config_validate_and_push_reject_unknown_integration_ids_and_fields() {
             assert!(
                 stderr.contains(expected),
                 "should name {expected} during {command}: {stderr}"
+            );
+            let rejected_key = if field_value { id } else { field };
+            assert!(
+                !stderr.contains(rejected_key),
+                "should not echo untrusted integration keys during {command}: {stderr}"
             );
             assert!(
                 !project

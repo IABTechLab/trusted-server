@@ -38,6 +38,8 @@ const SLOTS: [&str; 2] = ["blue", "green"];
 enum Control {
     /// Both slots have a certificate binding and a hosts list naming the protected bidder.
     Present,
+    /// Switch to green on the second auction in the same isolate.
+    Rotate,
     /// The active slot's certificate binding is absent.
     MissingBinding,
     /// The active slot's hosts list names only the plain bidder.
@@ -309,6 +311,49 @@ fn serve_bid(
     let _ = tls.flush();
 }
 
+/// Find the package owning the executable without assuming a bin directory layout.
+fn wrangler_package(executable: &Path) -> Option<PathBuf> {
+    executable
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join("package.json"))
+        .find(|path| {
+            std::fs::read(path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .is_some_and(|manifest| manifest["name"] == "wrangler")
+        })
+}
+
+#[test]
+fn wrangler_package_skips_unrelated_manifests_cloudflare() {
+    let root = tempfile::tempdir().expect("should create fixture package");
+    let bin = root.path().join("bin");
+    std::fs::create_dir(&bin).expect("should create bin directory");
+    let executable = bin.join("wrangler");
+    std::fs::write(
+        bin.join("package.json"),
+        serde_json::json!({"name": "shim"}).to_string(),
+    )
+    .expect("should write shim manifest");
+    assert_eq!(
+        wrangler_package(&executable),
+        None,
+        "should reject an unrelated package"
+    );
+    let manifest = root.path().join("package.json");
+    std::fs::write(
+        &manifest,
+        serde_json::json!({"name": "wrangler"}).to_string(),
+    )
+    .expect("should write Wrangler manifest");
+    assert_eq!(
+        wrangler_package(&executable),
+        Some(manifest),
+        "should find the owning package"
+    );
+}
+
 /// Locates workerd: `WORKERD` when set, otherwise the binary bundled with the `wrangler`
 /// on `PATH`.
 fn workerd_path() -> PathBuf {
@@ -326,13 +371,10 @@ fn workerd_path() -> PathBuf {
         .map(|directory| directory.join("wrangler"))
         .find(|candidate| candidate.is_file())
         .expect("should find wrangler on PATH, or set WORKERD");
-    // The `wrangler` on PATH links to the package's `bin/wrangler.js`.
-    let package = std::fs::canonicalize(&wrangler)
-        .expect("should resolve the wrangler executable")
-        .parent()
-        .and_then(Path::parent)
-        .expect("should locate the wrangler package")
-        .join("package.json");
+    let executable =
+        std::fs::canonicalize(&wrangler).expect("should resolve the wrangler executable");
+    let package = wrangler_package(&executable)
+        .expect("should locate the Wrangler package; for a version manager shim, set WORKERD to the workerd executable");
     let output = Command::new("node")
         .arg("-e")
         .arg("console.log(require('module').createRequire(process.argv[1])('workerd').default)")
@@ -376,6 +418,7 @@ fn text_binding(name: &str, value: &str) -> String {
 struct WorkerSetup<'a> {
     certificates: &'a Certificates,
     config_binding: String,
+    rotated_config: Option<String>,
     protected_origin: String,
     plain_origin: String,
     slot: &'a str,
@@ -413,6 +456,36 @@ fn worker_config(setup: &WorkerSetup<'_>) -> String {
             ));
         }
     }
+    // Only the rotation test wraps the production entrypoint. A new isolate starts
+    // its counter at zero, so it cannot satisfy the second certificate assertion.
+    let entry = if let Some(config) = &setup.rotated_config {
+        bindings.push(text_binding("GREEN_CONFIG", config));
+        let wrapper = r#"
+            import Worker from './index.js';
+            let auctions = 0;
+            export default {
+                fetch(request, env, ctx) {
+                    const current = { ...env };
+                    if (request.method === 'POST') {
+                        if (++auctions === 2) current.TRUSTED_SERVER_CONFIG = env.GREEN_CONFIG;
+                    } else if (auctions === 2) {
+                        if (new URL(request.url).search === '?missing-secret') {
+                            delete current.integration_ec_passphrase;
+                        } else {
+                            delete current.TRUSTED_SERVER_CONFIG;
+                        }
+                    }
+                    return new Worker(ctx, current).fetch(request);
+                }
+            };
+        "#;
+        format!(
+            r#"(name = "rotate.js", esModule = {}),"#,
+            capnp_text(wrapper)
+        )
+    } else {
+        String::new()
+    };
     let mut identities = Vec::new();
     for (index, identity) in SLOTS.iter().enumerate() {
         let suffix = identity.to_ascii_uppercase();
@@ -448,7 +521,7 @@ fn worker_config(setup: &WorkerSetup<'_>) -> String {
          (name = \"fixture\", worker = (\n\
          compatibilityDate = {date},\n\
          compatibilityFlags = [{compatibility_flags}],\n\
-         modules = [\n\
+         modules = [{entry}\n\
          (name = \"index.js\", esModule = embed \"index.js\"),\n\
          (name = \"index_bg.wasm\", wasm = embed \"index_bg.wasm\")\n\
          ],\n\
@@ -492,11 +565,10 @@ fn watch_interrupts() {
                     _ = terminate.recv() => libc::SIGTERM,
                     _ = interrupt.recv() => libc::SIGINT,
                 };
-                for (process_id, workspace) in RUNNING_WORKERS
+                let workers = RUNNING_WORKERS
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .iter()
-                {
+                    .unwrap_or_else(PoisonError::into_inner);
+                for (process_id, workspace) in workers.iter() {
                     if let Ok(process_id) = libc::pid_t::try_from(*process_id) {
                         // The ID belongs to a workerd child this process started and has
                         // not reaped.
@@ -527,6 +599,13 @@ impl Worker {
     /// Starts workerd and returns its URL once `/ready` answers.
     fn start(setup: &WorkerSetup<'_>) -> (Self, String) {
         watch_interrupts();
+        let workerd = workerd_path();
+        let config = worker_config(setup);
+        // Exclude the watcher from workspace creation through registration. On a
+        // write or spawn failure the directory drops before the guard unlocks.
+        let mut running_workers = RUNNING_WORKERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let workspace = tempfile::Builder::new()
             .prefix("ts-worker-mtls-")
             .tempdir()
@@ -540,13 +619,9 @@ impl Worker {
                 bundle.display()
             );
         }
-        std::fs::write(workspace.path().join("worker.capnp"), worker_config(setup))
+        std::fs::write(workspace.path().join("worker.capnp"), config)
             .expect("should write the workerd config");
 
-        let workerd = workerd_path();
-        let mut running_workers = RUNNING_WORKERS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         let spawned = Command::new(&workerd)
             .args(["serve", "worker.capnp", "--control-fd=1"])
             .current_dir(workspace.path())
@@ -628,7 +703,16 @@ impl Worker {
         let client = reqwest::blocking::Client::new();
         let mut ready = false;
         while !ready && Instant::now() < deadline {
-            let exited = self.child.try_wait().ok().flatten();
+            let exited = {
+                let mut workers = RUNNING_WORKERS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let exited = self.child.try_wait().ok().flatten();
+                if exited.is_some() {
+                    self.unregister(&mut workers);
+                }
+                exited
+            };
             assert!(
                 exited.is_none(),
                 "should keep workerd running, but it exited with {exited:?}\nworkerd stderr:\n{}",
@@ -660,6 +744,14 @@ impl Worker {
         );
     }
 
+    // The watcher exits without running TempDir destructors. Remove keys before
+    // forgetting this workspace, including when workerd exits during startup.
+    fn unregister(&self, workers: &mut Vec<(u32, PathBuf)>) {
+        let workspace = self.workspace.path();
+        let _ = std::fs::remove_file(workspace.join("worker.capnp"));
+        workers.retain(|(_, path)| path != workspace);
+    }
+
     /// What workerd wrote to stderr so far.
     fn stderr(&self) -> String {
         self.stderr
@@ -678,8 +770,7 @@ impl Drop for Worker {
             .unwrap_or_else(PoisonError::into_inner);
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let workspace = self.workspace.path();
-        running_workers.retain(|(_, path)| path != workspace);
+        self.unregister(&mut running_workers);
     }
 }
 
@@ -699,19 +790,23 @@ fn run_case(slot: &str, control: Control) {
             prebid_server_bidder: None,
             mtls,
         };
-    let envelope = common::config::auction_app_config_envelope_with_mtls_slot(
-        common::runtime::origin_port(),
-        &[
-            provider("protected", &protected, true),
-            provider("plain", &plain, false),
-        ],
-        4000,
-        slot,
-    )
-    .expect("should build the Cloudflare mTLS auction config");
+    let config = |slot: &str| {
+        let envelope = common::config::auction_app_config_envelope_with_mtls_slot(
+            common::runtime::origin_port(),
+            &[
+                provider("protected", &protected, true),
+                provider("plain", &plain, false),
+            ],
+            4000,
+            slot,
+        )
+        .expect("should build the Cloudflare mTLS auction config");
+        serde_json::json!({ CONFIG_BLOB_KEY: envelope }).to_string()
+    };
     let (worker, base_url) = Worker::start(&WorkerSetup {
         certificates: &certificates,
-        config_binding: serde_json::json!({ CONFIG_BLOB_KEY: envelope }).to_string(),
+        config_binding: config(slot),
+        rotated_config: (control == Control::Rotate).then(|| config("green")),
         protected_origin: protected.origin(),
         plain_origin: plain.origin(),
         slot,
@@ -720,7 +815,7 @@ fn run_case(slot: &str, control: Control) {
 
     let response = post_auction(&base_url);
 
-    let expected_winner = if control == Control::Present {
+    let expected_winner = if matches!(control, Control::Present | Control::Rotate) {
         PROTECTED_SEAT
     } else {
         PLAIN_SEAT
@@ -741,7 +836,7 @@ fn run_case(slot: &str, control: Control) {
         "should present no client certificate to the plain bidder"
     );
     let protected_detail = provider_detail(&response, "protected");
-    if control == Control::Present {
+    if matches!(control, Control::Present | Control::Rotate) {
         assert_eq!(
             protected.certificates(),
             vec![Some(certificates.client_der(slot))],
@@ -767,7 +862,46 @@ fn run_case(slot: &str, control: Control) {
             "should fail policy before the first TCP connection to the protected bidder"
         );
     }
+    if control == Control::Rotate {
+        let rotated = post_auction(&base_url);
+        assert_eq!(
+            rotated["seatbid"][0]["bid"][0]["id"], PROTECTED_SEAT,
+            "should keep the protected bid after rotation"
+        );
+        assert!(
+            protected.certificates()
+                == vec![
+                    Some(certificates.client_der("blue")),
+                    Some(certificates.client_der("green"))
+                ],
+            "should switch from blue to green in the same isolate"
+        );
+        assert_eq!(
+            plain.certificates(),
+            vec![None, None],
+            "should keep plain requests anonymous"
+        );
+        let client = reqwest::blocking::Client::new();
+        for missing in ["secret", "config"] {
+            let ready = client
+                .get(format!("{base_url}/ready?missing-{missing}"))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .expect("should check readiness with a missing binding");
+            assert_eq!(
+                ready.status().as_u16(),
+                503,
+                "should discard the prior {missing} when its binding disappears"
+            );
+        }
+    }
     drop(worker);
+}
+
+#[test]
+#[ignore = "requires workerd from the pinned Wrangler and a prebuilt Cloudflare Workers bundle (run build.sh first)"]
+fn rotate_mtls_slot_in_one_isolate_cloudflare() {
+    run_case("blue", Control::Rotate);
 }
 
 #[test]

@@ -247,8 +247,8 @@ EDGEZERO_MTLS_HOSTS_AUCTION_PROVIDERS_GREEN = "https://pbs.example.com"
 Declare each `EDGEZERO_MTLS_CERT_*` name only as an `[[mtls_certificates]]`
 binding. The Worker presents a certificate only through a Wrangler mTLS
 binding and cannot check a binding's type at runtime, so a binding of another
-type under that name is not rejected. Confirm at the bidder that it observes the
-slot's certificate before enabling `mtls = true`.
+type under that name is not rejected. Verify the binding with a staging or
+canary auction as described below.
 
 The example above applies to the default environment. Merge the host variables
 into its existing `[vars]` table. For `wrangler deploy --env <name>`, put the
@@ -264,11 +264,14 @@ Deploy the supporting Worker with its bindings before enabling `mtls = true`
 on the HTTPS provider. Follow the [Worker configuration handoff](./cloudflare.md#configure-a-deployed-worker)
 to publish the validated app config, put the new nested envelope in the
 Worker's `TRUSTED_SERVER_CONFIG` variable, and deploy the Worker. A config push
-writes the envelope to KV. The serving Worker reads the variable at startup.
+writes the envelope to KV. Each request reads its current Worker bindings, including
+`TRUSTED_SERVER_CONFIG`, even when Cloudflare reuses a running instance.
 
-Send an auction that routes to the provider. Confirm its bid in the response
-and match the certificate fingerprint observed at the bidder to the active
-slot. A missing binding or disallowed origin fails that provider before fetch.
+First enable `mtls = true` on a staging Worker or canary provider and send
+an auction that routes to that bidder. Confirm its bid in the response and
+match the certificate fingerprint observed at the bidder to the active slot.
+Then enable mTLS for production traffic and repeat the check. A missing
+binding or disallowed origin fails that provider before fetch.
 
 For rotation, upload a replacement for the idle slot and deploy the updated
 binding. Switch `[auction] mtls_slot` after the updated Worker is serving,
@@ -276,8 +279,10 @@ then repeat the configuration handoff and deploy with the refreshed variable.
 Repeat the auction and confirm the bidder observes the new fingerprint. Keep
 the prior slot available until the switch is verified.
 
-To roll back, select the prior slot and deploy with the refreshed app config
-in `TRUSTED_SERVER_CONFIG`. Before downgrading to a Worker version that rejects
-`mtls`, clear the provider flag. Remove `[auction] mtls_slot` too if the target
-version predates that field. Deploy the updated variable with the supported
-version first.
+To roll back a rotation, select the prior slot and deploy with the refreshed
+app config in `TRUSTED_SERVER_CONFIG`. To turn off mTLS or downgrade to a Worker
+version that rejects `mtls`, first turn off client certificate verification at
+the bidder so it can accept requests without a certificate. Then clear the
+provider flag. Remove `[auction] mtls_slot` too if the target version predates
+that field. Deploy the updated variable with the supporting version before
+deploying the older one.

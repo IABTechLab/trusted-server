@@ -103,13 +103,10 @@ async fn main(
     env: worker::Env,
     ctx: worker::Context,
 ) -> worker::Result<worker::Response> {
-    if let Ok(config) = env.var("TRUSTED_SERVER_CONFIG") {
-        app::set_cloudflare_config_json(config.to_string());
-    }
-    app::set_cloudflare_env(env.clone());
     let response = if request.path().starts_with("/__runtime-kv/") {
         edgezero_adapter_cloudflare::run_app::<fixture::StoreFixture>(request, env, ctx).await
     } else {
+        app::set_cloudflare_env(env.clone());
         edgezero_adapter_cloudflare::run_app::<app::TrustedServerApp>(request, env, ctx).await
     };
     response.map_err(|error| worker::Error::RustError(format!("{error:?}")))

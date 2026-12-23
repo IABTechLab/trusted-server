@@ -675,7 +675,8 @@ fn compile_client_identity(
     if endpoint.url().scheme() != "https" {
         return Err(configuration_error(format!(
             "provider `{provider_id}` sets mtls but its endpoint is not https"
-        )));
+        ))
+        .attach_opaque(crate::config::INSECURE_AUCTION_MTLS));
     }
     let name = slot.identity_name();
     ClientIdentityName::new(name).map(Some).map_err(|error| {

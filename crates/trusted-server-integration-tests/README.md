@@ -58,8 +58,13 @@ cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml \
 The cases check that the blue and green slots each present their own
 certificate and win the auction, and that a missing certificate binding or an
 origin outside the slot's hosts list makes no TCP connection to the protected
-bidder while the plain bidder's bid is still returned. Set `WORKERD` to use a
-different workerd executable. The tests read the compatibility settings and
+bidder while the plain bidder's bid is still returned. A wrapper around the production
+Worker changes the configuration between auctions in one isolate, then
+removes a required secret and the configuration separately to check that
+the Worker discards both previous bindings.
+
+If a version manager puts a shim on `PATH`, set `WORKERD` to the absolute path
+of the workerd executable bundled with the pinned Wrangler. The tests read the compatibility settings and
 fictitious secrets from `wrangler.ci.toml`, and stop workerd and remove its
 generated keys on `SIGINT` or `SIGTERM`. The integration workflow's
 `integration tests` job runs these cases through `--include-ignored`. Hosted
