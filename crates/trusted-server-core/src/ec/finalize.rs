@@ -417,6 +417,7 @@ async fn finalize_response_inner(
             collected.push(created);
         }
         let updates = gate_eid_updates_by_consent(collected, ec_context.consent());
+        let updates = withhold_updates_by_vendor_consent(updates, registry, ec_context.consent());
         // Without the request time the row's timestamps and UID liveness
         // cannot be judged, so the navigation writes nothing rather than
         // writing time 0, and issues no generated EC: a cookie is never
@@ -777,6 +778,31 @@ fn gate_eid_updates_by_consent(
         updates.len()
     );
     Vec::new()
+}
+
+/// Drops browser-supplied updates whose source consent withholds from
+/// storage: a gating vendor's consent is denied, or a provider excludes the
+/// source under GDPR.
+///
+/// `/auction` bodies follow the same consent rule before they are stored, so a
+/// new ID is stored, or refused, the same way on both paths. IDs a row already
+/// holds are left to egress gating.
+fn withhold_updates_by_vendor_consent(
+    mut updates: Vec<PartnerIdUpdate>,
+    registry: &PartnerRegistry,
+    consent: &ConsentContext,
+) -> Vec<PartnerIdUpdate> {
+    updates.retain(|update| {
+        let withheld = registry.source_withheld_by_consent(&update.partner_id, consent);
+        if withheld {
+            log::debug!(
+                "EC KV: withholding the browser UID of '{}', vendor consent or GDPR exclusion",
+                update.partner_id
+            );
+        }
+        !withheld
+    });
+    updates
 }
 
 /// Replaces a proven-orphaned EC with a new ID whose row is created by this
@@ -1906,6 +1932,105 @@ mod tests {
         assert!(
             stored.ids.is_empty(),
             "should persist neither the auction body nor the cookie EIDs"
+        );
+    }
+
+    /// Runs a returning navigation that carries `client_eids` against a live
+    /// record and returns the sources the record holds afterwards.
+    async fn stored_sources_after_navigation(
+        consent: ConsentContext,
+        registry: &PartnerRegistry,
+        client_eids: Vec<Eid>,
+    ) -> Vec<String> {
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("pgview");
+        let graph = KvIdentityGraph::in_memory("test_store");
+        let live = KvEntry::new(&consent, None, NOW_SECS, &settings.publisher.domain);
+        graph
+            .create(&ec_id, &live)
+            .await
+            .expect("should seed the live row");
+        let mut ec_context = EcContext::new_for_test_with_cookie(
+            Some(ec_id.clone()),
+            Some(ec_id.clone()),
+            true,
+            false,
+            consent,
+        );
+        ec_context.set_kv_snapshot(graph.load_snapshot(&ec_id).await);
+        ec_context.set_eid_sync_source(EidSyncSource::Navigation);
+        ec_context.set_navigation_permit(NavigationPermit::for_test());
+        ec_context.set_client_eids(client_eids);
+        let mut response = empty_response();
+
+        ec_finalize_response(
+            &settings,
+            &mut ec_context,
+            Some(&graph),
+            registry,
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &SharedIdRequest::default(),
+                now: NOW,
+            },
+            &mut response,
+        )
+        .await;
+
+        let (stored, _) = graph
+            .get(&ec_id)
+            .await
+            .expect("should read store")
+            .expect("should keep the row");
+        stored.ids.keys().cloned().collect()
+    }
+
+    fn browser_eid(source: &str) -> Eid {
+        Eid::new(
+            source.to_owned(),
+            vec![Uid {
+                id: format!("uid-{source}"),
+                atype: Some(1),
+                ext: None,
+            }],
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn page_view_refuses_a_browser_id_that_gdpr_excludes_as_auction_does() {
+        // Arrange: a provider excludes the UID2 source under GDPR, and the
+        // visitor granted TCF Purposes 1 and 4.
+        let mut registry = PartnerRegistry::from_config(&[
+            make_partner("uidapi.com"),
+            make_partner("ids.example.com"),
+        ])
+        .expect("should build registry");
+        assert!(
+            registry.exclude_where_gdpr_applies("uidapi.com"),
+            "should mark the UID2 source"
+        );
+        let eids = || vec![browser_eid("uidapi.com"), browser_eid("ids.example.com")];
+
+        // Act
+        let under_gdpr = stored_sources_after_navigation(
+            crate::test_support::tests::consent_granting_vendors(vec![1]),
+            &registry,
+            eids(),
+        )
+        .await;
+        let elsewhere =
+            stored_sources_after_navigation(granting_consent(), &registry, eids()).await;
+
+        // Assert
+        assert_eq!(
+            under_gdpr,
+            vec!["ids.example.com"],
+            "should refuse the GDPR-excluded browser ID, as the /auction body path does"
+        );
+        assert_eq!(
+            elsewhere,
+            vec!["ids.example.com", "uidapi.com"],
+            "should store the browser ID outside GDPR"
         );
     }
 

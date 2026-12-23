@@ -756,8 +756,7 @@ pub(crate) fn filter_client_eids_by_provider_policy(
         entry.is_some_and(|entry| registry.source_owner_opted_out(source, entry, now))
             || ec_context.source_opted_out_in_cookies(source)
             || registry.get(source).is_some_and(|partner| {
-                partner.owner_vendor_consent_denied(consent)
-                    || partner.excluded_for(consent)
+                partner.withheld_by_consent(consent)
                     || ec_context.source_opted_out_in_cookies(&partner.source_domain)
             })
     };
@@ -2971,7 +2970,7 @@ routing = "explicit"
             .create(&ec_id, &live)
             .await
             .expect("should seed live row");
-        let mut ec_context = EcContext::new_for_test(Some(ec_id), vendor_denied_consent());
+        let mut ec_context = EcContext::new_for_test(Some(ec_id.clone()), vendor_denied_consent());
         let req = Request::builder()
             .method("POST")
             .uri("https://publisher.example.com/auction")
@@ -3024,6 +3023,16 @@ routing = "explicit"
             sources,
             vec!["other.example.com"],
             "should drop the body EID of the vendor-denied provider source"
+        );
+        let (stored, _) = graph
+            .get(&ec_id)
+            .await
+            .expect("should read store")
+            .expect("should keep the row");
+        assert_eq!(
+            stored.ids.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["other.example.com"],
+            "should not store the body EID of the vendor-denied provider source"
         );
     }
 
