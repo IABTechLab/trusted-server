@@ -827,6 +827,18 @@ auction_timeout_ms = 500
 #   "/news/x"    -> /123456789/example/news
 #   "/reviews/y" -> /123456789/example/reviews
 
+# Fastly auction event destinations (off by default). Provision these exact
+# endpoint names on the target Compute service version before selecting them.
+# Omit destinations or use [] to disable this path. Direct Tinybird is separate.
+# [events.destinations.warehouse.fastly]
+# endpoint = "ts_auction_events"
+#
+# [events.destinations.archive.fastly]
+# endpoint = "ts_auction_archive"
+#
+# [telemetry.auction]
+# destinations = ["warehouse", "archive"]
+
 # Direct Tinybird auction telemetry (off by default). When enabled, `api_host`
 # is required and must be a bare host (no scheme or path).
 # [tinybird]

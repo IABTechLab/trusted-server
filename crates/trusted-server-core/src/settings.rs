@@ -1,5 +1,6 @@
 #[cfg(test)]
 use config::{Config, Environment, File, FileFormat};
+use edgezero_core::events::EventBindings;
 use error_stack::{Report, ResultExt};
 use glob::{MatchOptions, Pattern};
 use regex::Regex;
@@ -2884,7 +2885,8 @@ impl Proxy {
     ///
     /// Returns a configuration error if an asset route or identity endpoint is invalid.
     pub fn prepare_runtime(&mut self) -> Result<(), Report<TrustedServerError>> {
-        self.compiled_identity_policy = CompiledProxyPolicy::compile(&self.identity_endpoints)?;
+        self.compiled_identity_policy = CompiledProxyPolicy::compile(&self.identity_endpoints)
+            .map_err(|error| error.attach_opaque(crate::config::INVALID_IDENTITY_ENDPOINT))?;
         for route in &self.asset_routes {
             route.prepare_runtime()?;
         }
@@ -2918,6 +2920,35 @@ impl Proxy {
 
         best_match
     }
+}
+
+/// Application streams selected independently of the platform bindings and Tinybird.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetrySettings {
+    #[serde(default)]
+    pub auction: AuctionTelemetrySettings,
+}
+
+impl TelemetrySettings {
+    fn is_empty(&self) -> bool {
+        self.auction.destinations.is_empty()
+    }
+}
+
+/// Logical destinations in submission order.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuctionTelemetrySettings {
+    #[serde(default)]
+    pub destinations: Vec<String>,
+}
+
+fn event_config_error(
+    error: edgezero_core::events::EventBindingError,
+) -> Report<TrustedServerError> {
+    let message = format!("telemetry.auction.destinations: {error}");
+    Report::new(error).change_context(TrustedServerError::Configuration { message })
 }
 
 /// Direct Tinybird Events API telemetry configuration.
@@ -4148,6 +4179,12 @@ pub struct Settings {
     pub image_optimizer: ImageOptimizerSettings,
     #[serde(default)]
     pub tinybird: TinybirdSettings,
+    /// Older binaries reject unknown sections. Omit defaults, but retain explicitly
+    /// configured bindings even when the last stream is disabled.
+    #[serde(default, skip_serializing_if = "EventBindings::is_empty")]
+    pub events: EventBindings,
+    #[serde(default, skip_serializing_if = "TelemetrySettings::is_empty")]
+    pub telemetry: TelemetrySettings,
     #[serde(default)]
     pub debug: DebugConfig,
 }
@@ -4273,6 +4310,32 @@ impl Settings {
         Ok(settings)
     }
 
+    /// Selected platform writers. Tinybird is configured independently.
+    #[must_use]
+    pub fn auction_event_destinations(&self) -> &[String] {
+        &self.telemetry.auction.destinations
+    }
+
+    /// Validate Fastly bindings without opening any endpoints.
+    ///
+    /// # Errors
+    /// Returns a configuration error for missing or duplicate physical targets.
+    pub fn validate_fastly_events(&self) -> Result<(), Report<TrustedServerError>> {
+        self.events
+            .resolve_fastly(self.auction_event_destinations())
+            .map(|_| ())
+            .map_err(event_config_error)
+    }
+
+    /// Report the unsupported path at adapter startup, not on each emitted row.
+    pub fn warn_unsupported_auction_events(&self, adapter: &str) {
+        if !self.telemetry.is_empty() {
+            log::warn!(
+                "{adapter} does not support event writers; telemetry.auction.destinations will not emit on this adapter"
+            );
+        }
+    }
+
     /// Eagerly prepare runtime-only settings artifacts.
     ///
     /// # Errors
@@ -4287,6 +4350,9 @@ impl Settings {
         self.cache.prepare_runtime()?;
         self.proxy.prepare_runtime()?;
         self.tinybird.prepare_runtime()?;
+        self.events
+            .validate_selection(self.auction_event_destinations())
+            .map_err(event_config_error)?;
         self.debug
             .auction_html_comment_options
             .validate_metadata_keys()?;
@@ -7057,6 +7123,65 @@ mod tests {
             value.get("auction_html_comment_options").is_some(),
             "non-default options must still serialize, got {value}"
         );
+    }
+
+    #[test]
+    fn inactive_auction_events_preserve_the_legacy_blob_shape() {
+        let base = crate_test_settings_str();
+        let legacy = Settings::from_toml(&base).expect("should load existing configuration");
+        let mut value = serde_json::to_value(&legacy).expect("should serialize defaults");
+        assert!(value.get("events").is_none());
+        assert!(value.get("telemetry").is_none());
+
+        let empty = Settings::from_toml(&format!(
+            "{base}\n[events]\n[telemetry.auction]\ndestinations = []\n"
+        ))
+        .expect("should allow explicit opt-out");
+        assert_eq!(
+            serde_json::to_value(empty).expect("should serialize"),
+            value
+        );
+
+        value["events"] =
+            serde_json::json!({"destinations":{"unused":{"fastly":{"endpoint":"Archive"}}}});
+        let unused =
+            Settings::from_json_value(value.clone()).expect("should allow unused bindings");
+        assert!(unused.auction_event_destinations().is_empty());
+        assert_eq!(
+            serde_json::to_value(unused).expect("should serialize"),
+            value
+        );
+    }
+
+    #[test]
+    fn auction_event_selection_is_ordered_and_independent_of_tinybird() {
+        let config = format!(
+            r#"{}
+[events.destinations.first.fastly]
+endpoint = "Warehouse"
+[events.destinations.second.fastly]
+endpoint = "Archive"
+[telemetry.auction]
+destinations = ["second", "first"]
+"#,
+            crate_test_settings_str()
+        );
+        let settings = Settings::from_toml(&config).expect("should load both bindings");
+        settings
+            .validate_fastly_events()
+            .expect("should resolve both");
+        assert_eq!(settings.auction_event_destinations(), ["second", "first"]);
+        assert!(!settings.tinybird.enabled);
+        for invalid in [
+            config.replace("Archive", "stdout"),
+            config.replace("\"second\", \"first\"", "\"first\", \"first\""),
+            config.replace("\"second\"", "\"unknown\""),
+        ] {
+            assert!(Settings::from_toml(&invalid).is_err());
+        }
+        let aliases = Settings::from_toml(&config.replace("Archive", "Warehouse"))
+            .expect("logical destinations are distinct");
+        assert!(aliases.validate_fastly_events().is_err());
     }
 
     #[test]
