@@ -2471,6 +2471,15 @@ describe('installTsAdInit', () => {
     expect(gamIframe.getAttribute('src')).toBe('https://cdn.example/c?x=1&amp;y=2');
   });
 
+  it('skips an iframe with an empty src', async () => {
+    const gamIframe = await fireSlotRenderWithAdm(
+      true,
+      '<iframe src=""></iframe><iframe src="https://cdn.example/creative.html"></iframe>'
+    );
+
+    expect(gamIframe.src).toBe('https://cdn.example/creative.html');
+  });
+
   it('applies the scheme check to the decoded iframe src', async () => {
     const adm = '<iframe src="javascript&colon;alert(1)"></iframe>';
     await fireSlotRenderWithAdm(true, adm);

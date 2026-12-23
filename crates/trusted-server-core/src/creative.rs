@@ -89,14 +89,15 @@ const MAX_REWRITABLE_BODY_SIZE: usize = 10 * 1024 * 1024; // 10 MB
 
 /// Normalizes a creative URL to an absolute HTTP(S) [`url::Url`].
 ///
-/// Trims surrounding whitespace, resolves a protocol-relative `//cdn.example.com/...`
+/// Trims surrounding spaces and C0 controls as browsers do (not U+00A0, which is
+/// part of the URL), resolves a protocol-relative `//cdn.example.com/...`
 /// against `https:`, and accepts only `http://` and `https://` input (ASCII
 /// case-insensitive). Returns `None` for empty, relative, non-network-scheme or
 /// unparseable input. Applies no host policy; see
 /// [`crate::settings::Rewrite::should_proxy_asset`] and
 /// [`crate::settings::Rewrite::should_wrap_click`].
 pub(super) fn normalize_creative_url(url: &str) -> Option<url::Url> {
-    let trimmed = url.trim();
+    let trimmed = url.trim_matches(|c: char| c <= ' ');
     let is_http = trimmed
         .get(..7)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
@@ -3556,6 +3557,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn no_break_space_at_a_url_edge_is_part_of_the_url() {
+        let trailing = rewrite_srcset_attr("srcset", "https://ad.example/a.png&nbsp; 2x");
+        assert!(
+            trailing.contains("tsurl=https%3A%2F%2Fad.example%2Fa.png%25C2%25A0&amp;tstoken="),
+            "should sign the trailing no-break space: {trailing}"
+        );
+
+        let leading = rewrite_srcset_attr("srcset", "&nbsp;https://ad.example/a.png 2x");
+        assert!(
+            !leading.contains("/first-party/proxy"),
+            "should leave a URL that browsers treat as relative: {leading}"
+        );
     }
 
     #[test]

@@ -553,7 +553,7 @@ export function safeAdmIframeSrc(src: string): string | undefined {
 }
 
 /**
- * Read the `src` of the first iframe in an adm, as the browser would load it.
+ * Read the first non-empty iframe `src` in an adm, as the browser would load it.
  *
  * The server escapes `&` as `&amp;` in the attributes it rewrites, so the value
  * must be entity-decoded exactly once. `DOMParser` does that, and its document
@@ -561,7 +561,7 @@ export function safeAdmIframeSrc(src: string): string | undefined {
  */
 function firstAdmIframeSrc(adm: string): string | undefined {
   const doc = new DOMParser().parseFromString(adm, 'text/html');
-  return doc.querySelector('iframe[src]')?.getAttribute('src') ?? undefined;
+  return doc.querySelector('iframe[src]:not([src=""])')?.getAttribute('src') ?? undefined;
 }
 
 /**
