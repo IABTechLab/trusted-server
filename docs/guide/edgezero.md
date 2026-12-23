@@ -8,13 +8,11 @@ stores, and the Fastly, Axum, Cloudflare, and Spin adapter commands.
 
 ## Pinned version
 
-The workspace tests all EdgeZero crates at revision
-`62553bc362950cad5abdadf5d731f90e5858b297` from
+The workspace pins all EdgeZero crates to upstream commit
+`d831254720e03843626df6b240cb5f90301f8759`, which merged
 [EdgeZero PR 571](https://github.com/IABTechLab/edgezero/pull/571).
 This revision includes `v1.1.0` and adds outbound client identities for
-Cloudflare Workers. The upstream PR is still open. Before merging this
-change, update `Cargo.toml` and `Cargo.lock` to the release or upstream
-`main` commit that includes the feature and rerun the Worker tests.
+Cloudflare Workers.
 
 ## Lifecycle
 
