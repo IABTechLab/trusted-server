@@ -2433,6 +2433,28 @@ password = "production-admin-password-32-bytes"
         }
     }
 
+    #[test]
+    fn origin_url_that_is_not_an_http_origin_is_rejected_on_validate_and_push() {
+        for origin_url in [
+            "ftp://origin.test-publisher.example.com",
+            "https://:8443",
+            "https://origin.test-publisher.example.com/blog",
+            "https://origin.test-publisher.example.com?edition=1",
+            "https://origin.test-publisher.example.com#top",
+        ] {
+            let mut settings = valid_settings();
+            settings.publisher.origin_url = origin_url.to_owned();
+
+            let error = TrustedServerAppConfig::new(settings)
+                .expect_err("should reject an origin URL that is not an HTTP origin");
+
+            assert!(
+                error.to_string().contains("publisher.origin_url: "),
+                "should name the rejected setting for {origin_url}: {error}"
+            );
+        }
+    }
+
     fn with_hashed_email_endpoint(endpoint: &str) -> Settings {
         let mut settings = valid_settings();
         settings.publisher.domain = "publisher.example.com".to_owned();
