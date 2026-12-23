@@ -17,6 +17,7 @@
 use std::borrow::Cow;
 
 use edgezero_core::app_config::{AppConfigMeta, SecretField};
+use edgezero_core::config_diagnostics::ApprovedDiagnostic;
 use error_stack::{AttachmentKind, FrameKind, Report};
 use serde::{Deserialize, Serialize};
 use trusted_server_core::auction::compile_auction_plan;
@@ -65,6 +66,10 @@ impl Validate for CheckedAppConfig {
 }
 
 impl AppConfigMeta for CheckedAppConfig {
+    fn validation_diagnostics() -> &'static [ApprovedDiagnostic] {
+        TrustedServerAppConfig::validation_diagnostics()
+    }
+
     fn secret_fields() -> Vec<SecretField> {
         TrustedServerAppConfig::secret_fields()
     }
@@ -135,6 +140,10 @@ impl Validate for NoMtlsAppConfig {
 }
 
 impl AppConfigMeta for NoMtlsAppConfig {
+    fn validation_diagnostics() -> &'static [ApprovedDiagnostic] {
+        TrustedServerAppConfig::validation_diagnostics()
+    }
+
     fn secret_fields() -> Vec<SecretField> {
         CheckedAppConfig::secret_fields()
     }
@@ -164,6 +173,10 @@ impl Validate for ProviderlessAppConfig {
 }
 
 impl AppConfigMeta for ProviderlessAppConfig {
+    fn validation_diagnostics() -> &'static [ApprovedDiagnostic] {
+        TrustedServerAppConfig::validation_diagnostics()
+    }
+
     fn secret_fields() -> Vec<SecretField> {
         NoMtlsAppConfig::secret_fields()
     }

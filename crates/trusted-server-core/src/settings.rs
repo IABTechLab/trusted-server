@@ -2885,7 +2885,8 @@ impl Proxy {
     ///
     /// Returns a configuration error if an asset route or identity endpoint is invalid.
     pub fn prepare_runtime(&mut self) -> Result<(), Report<TrustedServerError>> {
-        self.compiled_identity_policy = CompiledProxyPolicy::compile(&self.identity_endpoints)?;
+        self.compiled_identity_policy = CompiledProxyPolicy::compile(&self.identity_endpoints)
+            .map_err(|error| error.attach_opaque(crate::config::INVALID_IDENTITY_ENDPOINT))?;
         for route in &self.asset_routes {
             route.prepare_runtime()?;
         }

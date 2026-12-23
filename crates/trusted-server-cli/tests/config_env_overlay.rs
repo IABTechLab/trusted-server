@@ -786,15 +786,20 @@ fn pushed_envelope_sha_is_stable_for_one_context_key_allowlist() {
 #[test]
 fn config_validate_and_push_reject_unknown_integration_ids_and_fields() {
     let cases = [
-        ("prebdi", "enabled", true, "Unknown integration IDs: prebdi"),
+        ("prebdi", "enabled", true, "Unknown integration ID"),
         (
             "gpt",
             "rewrite_scripts",
             false,
-            "unknown field `rewrite_scripts`",
+            "Invalid integration configuration",
         ),
-        ("gpt", "enable", false, "unknown field `enable`"),
-        ("osano", "made_up_key", false, "unknown field `made_up_key`"),
+        ("gpt", "enable", false, "Invalid integration configuration"),
+        (
+            "osano",
+            "made_up_key",
+            false,
+            "Invalid integration configuration",
+        ),
     ];
     for (id, field, field_value, expected) in cases {
         for command in ["validate", "push"] {
@@ -827,6 +832,11 @@ fn config_validate_and_push_reject_unknown_integration_ids_and_fields() {
             assert!(
                 stderr.contains(expected),
                 "should name {expected} during {command}: {stderr}"
+            );
+            let rejected_key = if field_value { id } else { field };
+            assert!(
+                !stderr.contains(rejected_key),
+                "should not echo untrusted integration keys during {command}: {stderr}"
             );
             assert!(
                 !project
