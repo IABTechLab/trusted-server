@@ -10,7 +10,26 @@
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
-    "types": ["vitest/globals", "node"]
+    "types": ["vitest/globals", "node", "vite/client"]
   },
-  "include": ["src", "test"]
+  "include": ["src", "test"],
+  // Test files with type errors from before `npm run typecheck` was a CI gate.
+  // This list may only shrink: fix a file and remove it, and never add one or
+  // replace an entry with a glob. Then run `npm run build:trace-assets`: the
+  // trace manifest records a digest of this file.
+  "exclude": [
+    "test/core/first_impression.test.ts",
+    "test/integrations/aps/render.test.ts",
+    "test/integrations/google_tag_manager/script_guard.test.ts",
+    "test/integrations/gpt/ad_init.test.ts",
+    "test/integrations/gpt/gpt_bootstrap.test.ts",
+    "test/integrations/gpt/spa_hook.test.ts",
+    "test/integrations/gpt_diagnostics/api.test.ts",
+    "test/integrations/lockr/api_guard.test.ts",
+    "test/integrations/prebid/ec_route_integration.test.ts",
+    "test/integrations/prebid/index.test.ts",
+    "test/integrations/sourcepoint/gpp_cookie_bridge.test.ts",
+    "test/shared/beacon_guard.test.ts",
+    "test/shared/gpp_capture.test.ts"
+  ]
 }

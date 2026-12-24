@@ -32,15 +32,12 @@ export default defineConfig({
     execArgv: ['--no-experimental-webstorage'],
     setupFiles: [],
     // The GPT diagnostics export contract is expressed as `expectTypeOf`
-    // assertions, which `vitest run` alone never evaluates. Scope the type
-    // gate to those files: a package-wide `tsc --noEmit` still fails on
-    // pre-existing errors elsewhere.
+    // assertions, which `vitest run` alone never evaluates. Report those files
+    // as tests here; `npm run typecheck` is the package-wide type gate. Both use
+    // `tsconfig.json`, so an error in any file it covers also fails this run.
     typecheck: {
       enabled: true,
       include: ['test/**/types.test.ts'],
-      // Errors reported from files outside `include` are pre-existing and
-      // unrelated; only the type assertions in the included files gate here.
-      ignoreSourceErrors: true,
     },
     coverage: {
       provider: 'v8',

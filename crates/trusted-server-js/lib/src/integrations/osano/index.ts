@@ -265,16 +265,12 @@ function readGppSignal(win: OsanoWindow): Promise<SignalResult> {
           return;
         }
 
-        if (
-          'applicableSections' in data &&
-          data.applicableSections !== undefined &&
-          !isNumberArray(data.applicableSections)
-        ) {
+        const applicableSections = data.applicableSections;
+        if (applicableSections !== undefined && !isNumberArray(applicableSections)) {
           done(pendingResult());
           return;
         }
 
-        const applicableSections = data.applicableSections;
         if (typeof data.gppString === 'string' && data.gppString.length > 0) {
           const writes = [{ name: GPP_COOKIE_NAME, value: data.gppString }];
           const clears: string[] = [];
