@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use crate::ec::coordinator::results::DropCounts;
 use crate::ec::eid_types::{
-    AgentType, EidFields, EidValidationError, Expiry, MAX_EID_FIELD_BYTES, MatchMethod, ProviderId,
-    RawJson, SourceDomain, UidValue, UnixSeconds,
+    AgentType, EidFields, EidValidationError, Expiry, MAX_EID_FIELD_BYTES, MAX_EXPIRY_SECS,
+    MatchMethod, ProviderId, RawJson, SourceDomain, UidValue, UnixSeconds,
 };
 use crate::ec::kv_types::{KvEid, KvRefresh, KvUid};
 use crate::ec::provider::{EidLevelFields, EidShape, ProviderEid, ProviderExpiry, ProviderUid};
@@ -14,11 +14,6 @@ use crate::ec::registry::{PartnerConfig, PartnerRegistry};
 
 /// Largest private refresh state a provider may keep with one UID.
 const MAX_REFRESH_STATE_BYTES: usize = 2048;
-/// Longest a provider-stated time, absolute or relative, may lie after the
-/// request: 30 days. Cookie- and vendor-supplied times are clamped to it,
-/// except the expiry of a UID whose source has a lifetime of its own
-/// ([`PartnerConfig::uid_lifetime`]).
-const MAX_EXPIRY_SECS: u64 = 30 * 24 * 60 * 60;
 
 /// Policy one response is validated against.
 pub(crate) struct ValidationPolicy<'a> {
@@ -135,10 +130,7 @@ fn stored_uid(
     let id = UidValue::try_from(uid.id.into_owned())?;
     let atype = AgentType::try_from(uid.atype.unwrap_or(default_atype))?;
     let ext = uid.ext.as_deref().map(RawJson::try_from).transpose()?;
-    let expiry = match resolve_uid_expiry(uid.expiry, lifetime, policy.now) {
-        Some(at) => Expiry::At(at),
-        None => Expiry::Never,
-    };
+    let expiry = Expiry::At(resolve_uid_expiry(uid.expiry, lifetime, policy.now));
     if !expiry.is_live(policy.now) {
         return Err(EidValidationError::Expired);
     }
@@ -167,28 +159,32 @@ fn stored_uid(
     }
 }
 
-/// Resolves a provider-stated UID expiry against `now`. `None` when no time
-/// was stated.
+/// Resolves a provider-stated UID expiry against `now`. A UID with no
+/// stated expiry is kept for the source's `lifetime`, or for
+/// [`MAX_EXPIRY_SECS`] without one, so every provider UID is looked up again
+/// at some point.
 ///
-/// A source without a `lifetime` follows [`resolve_expiry`]. With one, a
-/// relative expiry is the provider's own choice of how long to keep the UID,
-/// so the lifetime replaces it. An exact time comes from the vendor (a token
-/// or cookie expiry), so it is kept when it is earlier than the lifetime. A
-/// zero relative expiry still reports a UID that has already expired.
+/// A source without a `lifetime` otherwise follows [`resolve_expiry`]. With
+/// one, a relative expiry is the provider's own choice of how long to keep
+/// the UID, so the lifetime replaces it. An exact time comes from the vendor
+/// (a token or cookie expiry), so it is kept when it is earlier than the
+/// lifetime. A zero relative expiry still reports a UID that has already
+/// expired.
 fn resolve_uid_expiry(
     expiry: ProviderExpiry,
     lifetime: Option<Duration>,
     now: UnixSeconds,
-) -> Option<UnixSeconds> {
+) -> UnixSeconds {
     let Some(lifetime) = lifetime else {
-        return resolve_expiry(expiry, now);
+        return resolve_expiry(expiry, now)
+            .unwrap_or_else(|| now.saturating_add_secs(MAX_EXPIRY_SECS));
     };
     let kept_until = now.saturating_add_secs(lifetime.as_secs());
     match expiry {
-        ProviderExpiry::Unspecified => None,
-        ProviderExpiry::At(at) => Some(at.min(kept_until)),
-        ProviderExpiry::After(after) if after.is_zero() => Some(now),
-        ProviderExpiry::After(_) => Some(kept_until),
+        ProviderExpiry::Unspecified => kept_until,
+        ProviderExpiry::At(at) => at.min(kept_until),
+        ProviderExpiry::After(after) if after.is_zero() => now,
+        ProviderExpiry::After(_) => kept_until,
     }
 }
 
@@ -383,7 +379,20 @@ mod tests {
             state: Cow::Borrowed("state"),
             from: relative(u64::MAX),
         });
+        let mut unstated = uid("u-unstated");
+        unstated.refresh = Some(ProviderRefresh {
+            state: Cow::Borrowed("state"),
+            from: ProviderExpiry::Unspecified,
+        });
         for (case, registry, eids, expected, expired, refresh_at) in [
+            (
+                "unspecified expiry is bounded without inventing refresh",
+                &ordinary,
+                one_eid(vec![unstated]),
+                vec![vec![cap]],
+                0,
+                None,
+            ),
             (
                 "default relative cap",
                 &ordinary,
@@ -415,7 +424,7 @@ mod tests {
                 None,
             ),
             (
-                "source caps absolute but keeps earlier and never expiry",
+                "source caps absolute, preserves earlier expiry and bounds unspecified expiry",
                 &custom,
                 vec![
                     eid(
@@ -427,7 +436,7 @@ mod tests {
                     ),
                     eid("ids.example.com", vec![uid("u-never")]),
                 ],
-                vec![vec![at(5000), lifetime], vec![Expiry::Never]],
+                vec![vec![at(5000), lifetime], vec![lifetime]],
                 0,
                 None,
             ),
@@ -478,13 +487,15 @@ mod tests {
                     "{case}: should count expired UIDs"
                 );
             }
-            if refresh_at.is_some() {
+            if let Some(uid) = entries
+                .first()
+                .and_then(|(_, eids)| eids.first())
+                .and_then(|eid| eid.uids().first())
+            {
                 assert_eq!(
-                    entries[0].1[0].uids()[0]
-                        .refresh()
-                        .map(|refresh| refresh.from),
+                    uid.refresh().map(|refresh| refresh.from),
                     refresh_at,
-                    "{case}: should use the bounded refresh time"
+                    "{case}: should preserve only an explicitly requested, bounded refresh time"
                 );
             }
         }
