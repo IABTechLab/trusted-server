@@ -4929,12 +4929,18 @@ pub async fn handle_publisher_request(
     if matches!(assembly_mode, AssemblyMode::Esi) && !reader_supports_assembly {
         log::debug!("template_cache bypass: reader accepts no representation TS can assemble");
     }
-    // Strip the internal `fastly-ssl` scheme signal before forwarding to the
-    // origin. On the EdgeZero path the entry point re-injects this header from
-    // trusted Fastly TLS metadata so in-process scheme detection works; the
-    // legacy path never sets it. Either way it is an internal edge signal that
-    // must not leak to publisher backends.
+    // Keep the Fastly scheme signal and any client-supplied TLS metadata
+    // out of the publisher request, regardless of which adapter received it.
     req.headers_mut().remove("fastly-ssl");
+    let tls_headers: Vec<_> = req
+        .headers()
+        .keys()
+        .filter(|name| name.as_str().starts_with("x-ts-tls-"))
+        .cloned()
+        .collect();
+    for name in tls_headers {
+        req.headers_mut().remove(name);
+    }
     // `ts-eids` was already read from `cookie_jar` above. Unless the operator
     // opts in, it stays out of the origin request so it cannot push the
     // origin's `Cookie` header past its size limit (#1726).
@@ -19577,6 +19583,43 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     }
 
     #[tokio::test]
+    async fn publisher_origin_request_omits_internal_tls_headers() {
+        let upstream = PublisherUpstream::new();
+        upstream.queue_origin(200, "ok", vec![("content-type", "text/plain")]);
+        let request = HttpRequest::builder()
+            .uri("https://publisher.example/article")
+            .header(header::HOST, "publisher.example")
+            .header("fastly-ssl", "1")
+            .header("X-TS-TLS-Protocol", "TLSv1.3")
+            .header("x-ts-tls-cipher", "untrusted")
+            .header("x-ts-tls-cipher", "duplicate")
+            .header("x-ts-tls-future", "untrusted")
+            .header("x-publisher", "keep")
+            .body(EdgeBody::empty())
+            .expect("should build publisher request");
+
+        run_publisher_proxy(&create_test_settings(), &upstream.services(), request).await;
+
+        let requests = upstream.origin_requests();
+        let origin = requests.first().expect("should reach the publisher origin");
+        for name in [
+            "fastly-ssl",
+            "x-ts-tls-protocol",
+            "x-ts-tls-cipher",
+            "x-ts-tls-future",
+        ] {
+            assert!(
+                !origin.headers.contains_key(name),
+                "should strip {name} before forwarding to the publisher"
+            );
+        }
+        assert_eq!(
+            origin.headers["x-publisher"], "keep",
+            "should forward unrelated publisher headers"
+        );
+    }
+
+    #[tokio::test]
     async fn publisher_origin_request_carries_configured_client_ip_header() {
         let mut settings = create_test_settings();
         settings.publisher.origin_client_ip_header = Some("fastly-client-ip".to_owned());
@@ -29799,7 +29842,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                     let graph = app.identity_graph().expect("should have shared graph");
                     let ec_id = format!("{}.mirr01", "a".repeat(64));
                     let uid = "11111111-1111-4111-8111-111111111111";
-                    let mut row = crate::ec::kv_types::KvEntry::tombstone(1000);
+                    let now = crate::ec::current_timestamp();
+                    let mut row = crate::ec::kv_types::KvEntry::tombstone(now);
                     row.consent.ok = true;
                     row.ids.insert(
                         "ids.example.com".to_owned(),
@@ -29813,10 +29857,14 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                                         .expect("should build agent type"),
                                     None,
                                     Some(crate::ec::eid_types::ProviderId::new("example-provider")),
-                                    crate::ec::eid_types::Expiry::Never,
+                                    crate::ec::eid_types::Expiry::At(
+                                        crate::ec::eid_types::UnixSeconds::new(
+                                            now + crate::ec::eid_types::MAX_EXPIRY_SECS,
+                                        ),
+                                    ),
                                 )],
                             )],
-                            crate::ec::eid_types::UnixSeconds::new(1000),
+                            crate::ec::eid_types::UnixSeconds::new(now),
                         )
                         .expect("should build live provider record"),
                     );

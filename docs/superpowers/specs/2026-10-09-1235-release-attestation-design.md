@@ -18,8 +18,10 @@ remain the reference for later phases. Each later phase lands as its own PR
 with its own specification. Requirement names below (R-CONFIG, R-SIGN and so
 on) match the destination design, so its full clauses can be found there.
 
-This document specifies only Phase 1. Phase 1 makes no reproducibility claim and
-has no custom verifier. The phase boundaries follow
+This document specifies only Phase 1. The
+[Phase 2 spec](2026-10-28-1235-binary-attestations-phase2-design.md) amends its
+Fastly build, its signed subjects and its asset count. Phase 1 makes no
+reproducibility claim and has no custom verifier. The phase boundaries follow
 [the round-1 architecture review](https://github.com/IABTechLab/trusted-server/pull/1262#pullrequestreview-5484754857):
 
 | Reviewer boundary                                     | Phase 1                                   | Later                                       |
@@ -55,13 +57,15 @@ Axum, Cloudflare and Spin.
 
 `.github/workflows/release.yml` is the caller. It runs on pushes to `main` and
 `v*` tags, never on pull requests, with `concurrency` grouped by ref and
-`cancel-in-progress: false`. Pull requests run the release Node suite in the
-`release scripts` job of `format.yml`.
+`cancel-in-progress: false`. Pull requests run the release script suites in the
+`repository scripts` job of `format.yml` and the release crate's tests in
+`test.yml`.
 
 The caller invokes the local reusable `.github/workflows/release-build.yml`,
 which owns building and signing:
 
-1. **checks** (`contents: read`) runs `node --test scripts/release/phase1.test.mjs`.
+1. **checks** (`contents: read`) runs `test-companion-workflow.sh`,
+   `test-release-workflow.sh` and `test-publish.sh` from `scripts/release`.
    On a tag it refuses a tag that is not strict SemVer, a tag reference that is
    not a lightweight tag at the built commit, and a tagged commit that is on no
    branch. All three fail before any build or signing writes public
@@ -74,12 +78,18 @@ which owns building and signing:
    accepts only two regular, non-symlink, non-empty files, records their digests,
    and runs two `actions/attest` calls: SLSA provenance over the binary and its
    SPDX file, then an SPDX SBOM attestation for the binary. It never checks out
-   or runs source.
+   or runs source. Its inline validation uses only Bash and tools on the hosted
+   runner, such as `jq` and `sha256sum`. The job installs no language runtime
+   while it holds `id-token: write`.
+
+Phase 2 moves the Fastly build into two separate jobs, compares their output
+before any signing, and signs the deployment package and the rebuild check
+alongside the wasm. The Phase 2 spec lists the Fastly subjects.
 
 The caller's **release** job (same gate, `contents: write` only) checks out only
-`scripts/release/publish.mjs`, `scripts/release/release-notes.md` and
-`.tool-versions`. It installs a checksum-verified GitHub CLI 2.102.0, asserts
-the pinned Node version, and runs the publisher.
+`publish.sh`, `release-tag.sh` and `release-notes.md` from `scripts/release`. It
+installs a checksum-verified GitHub CLI 2.102.0, asserts its version, and runs
+the publisher.
 
 A `main` push runs checks and builds, including the startup checks, without
 signing or publication.
@@ -127,10 +137,11 @@ Each `<asset>.spdx.json` is SPDX 2.3. Its single described root has the final
 binary's SHA-256 and Cargo's package version (the release tag stays external).
 It conservatively inventories the selected Cargo target and the installed npm
 build tree. The pipeline is checksum-pinned cargo-cyclonedx 0.5.9 and
-`npm sbom`, merged in `phase1.mjs`, converted by checksum-pinned cyclonedx-cli
-0.33.1 and completed and validated by `phase1.mjs validate-spdx`. The merged
-inventory records no dependency relationships. The signed SBOM predicate must equal the
-shipped SPDX file.
+`npm sbom`, merged by `trusted-server-release merge`, converted by
+checksum-pinned cyclonedx-cli 0.33.1 and completed and validated by
+`trusted-server-release validate-spdx`. The merged inventory records no
+dependency relationships. The signed SBOM predicate must equal the shipped SPDX
+file.
 
 ### R-FACTS — build facts
 
@@ -210,10 +221,12 @@ route only; no provider submission has been qualified.
 
 ## Interim implementation
 
-The release producer is Node (`scripts/release/phase1.mjs`) and Bash
-(`scripts/release/phase1-build.sh`), and the publisher is Node
-(`scripts/release/publish.mjs`). These are interim. The destination design's
-Rust producer and publication owner replace them in later phases.
+The build script (`scripts/release/phase1-build.sh`) and the publisher
+(`scripts/release/publish.sh`) are Bash. The format, startup, SBOM merge and SPDX
+checks are subcommands of the `trusted-server-release` crate. Node runs only to
+build the tsjs bundles and list their npm packages. This split is interim. The
+destination design's Rust producer and publication owner replace the scripts in
+later phases.
 
 ## Maintainer gates
 
@@ -236,20 +249,20 @@ signer identity, settings or immutable-release state.
 
 ## Test plan
 
-`node --test scripts/release/phase1.test.mjs` (the `release scripts` CI job)
-and `shellcheck scripts/release/phase1-build.sh` cover:
+The release scripts are linted with `shellcheck`. These suites cover them and the
+release crate:
 
-- canary scanning, SBOM merge, SPDX completion and validation;
-- the build script's preflight refusals, cleanup and step order, run under
-  `/bin/bash` (Bash 3.2 on macOS, where a failing `[[ ]]` alone does not stop
-  `set -e`);
-- final-byte format checks for each target, including a glibc ceiling read from
-  `readelf` output;
-- workflow structure: triggers, job permissions, gates, tag checks, the asset
-  matrix and the publisher's sparse checkout;
-- the publisher against a fixture GitHub API and GitHub CLI, including the exact
-  create and publish bodies, signing-bundle verification, every refusal before
-  creation, and the post-publish retry window.
+- `cargo test --package trusted-server-release`: canary scanning, SBOM merge,
+  SPDX completion and validation, and final-byte format checks for each target,
+  including a glibc ceiling read from `readelf` output;
+- `test-producer.sh`: the build script's preflight refusals, cleanup and step
+  order, run under `/bin/bash` (Bash 3.2 on macOS, where a failing `[[ ]]` alone
+  does not stop `set -e`);
+- `test-release-workflow.sh`: the signing and publication gates, the tools those
+  jobs may use, the tag checks and the signer's inline validation;
+- `test-publish.sh`: the publisher against a fixture GitHub API and GitHub CLI,
+  including the exact create and publish bodies, signing-bundle verification,
+  every refusal before creation, and the post-publish retries.
 
 The CLI's `release_build_facts` test checks the embedded facts in the real
 binary, and CI checks that core's build script refuses a branch name in release

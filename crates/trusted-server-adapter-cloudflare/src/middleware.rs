@@ -12,6 +12,8 @@ use trusted_server_core::geo::remove_geo_detail_headers;
 use trusted_server_core::http_util::sanitize_trusted_client_ip_headers;
 use trusted_server_core::settings::Settings;
 
+use crate::platform::cloudflare_country;
+
 // ---------------------------------------------------------------------------
 // SanitizeRequestMiddleware
 // ---------------------------------------------------------------------------
@@ -54,9 +56,10 @@ impl Middleware for SanitizeRequestMiddleware {
 
 /// Response-finalization middleware: injects all standard TS response headers.
 ///
-/// Geo availability is determined by the presence of the `cf-ipcountry` header
-/// (injected by the Cloudflare Workers runtime). On the native host target the
-/// header is absent, so `X-Geo-Info-Available: false` is emitted.
+/// Geo availability is determined by an ISO-assigned country in the
+/// `cf-ipcountry` header (injected by the Cloudflare Workers runtime), the same
+/// check the geo lookup applies. On the native host target the header is
+/// absent, so `X-Geo-Info-Available: false` is emitted.
 ///
 /// Registered directly inside [`SanitizeRequestMiddleware`] and ahead of
 /// [`AuthMiddleware`] so that every outgoing response — including auth-rejected
@@ -81,12 +84,7 @@ impl Middleware for FinalizeResponseMiddleware {
                 ctx.method(),
                 ctx.uri(),
             );
-        let geo_available = ctx
-            .headers()
-            .get("cf-ipcountry")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty() && *s != "XX")
-            .is_some();
+        let geo_available = cloudflare_country(ctx.headers()).is_some();
 
         let mut response = match next.run(ctx).await {
             Ok(response) => response,
@@ -140,7 +138,7 @@ impl Middleware for AuthMiddleware {
 /// Applies standard Trusted Server response headers to the given response.
 ///
 /// `geo_available` controls `X-Geo-Info-Available`; pass `true` when
-/// `cf-ipcountry` was present and non-`XX` in the incoming request.
+/// `cf-ipcountry` named an ISO-assigned country in the incoming request.
 /// Operator-configured `settings.response_headers` are applied last (with the
 /// shared cookie cache-privacy hardening) and can override any managed header.
 pub(crate) fn apply_finalize_headers(
@@ -278,6 +276,8 @@ mod tests {
         for (case, country, expected) in [
             ("missing", None, "false"),
             ("unknown country", Some("XX"), "false"),
+            ("Tor", Some("T1"), "false"),
+            ("user-assigned country", Some("XK"), "false"),
             ("known country", Some("US"), "true"),
         ] {
             let mut ctx = empty_ctx();
