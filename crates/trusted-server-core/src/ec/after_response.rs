@@ -101,13 +101,15 @@ async fn write_lookups(
     ec_id: &str,
     lookups: &LookupResults,
 ) -> (AfterResponseOutcome, u8) {
-    // Only found UIDs or cleared sources can change the row. A newly reported
+    // Fresh misses and failures also change retry memory. A newly reported
     // opt-out clears every source of its provider, which claims at least one;
     // a remembered one clears only sources the row still stores, so a
     // navigation that finds nothing left to clear needs no re-read.
-    let can_change = lookups
-        .iter()
-        .any(|lookup| !lookup.entries.is_empty() || !lookup.cleared.is_empty());
+    let can_change = lookups.iter().any(|lookup| {
+        !lookup.entries.is_empty()
+            || !lookup.cleared.is_empty()
+            || lookup.retry.delay_seconds().is_some()
+    });
     if !can_change {
         return (AfterResponseOutcome::Unchanged, 0);
     }
@@ -191,9 +193,12 @@ fn plan_follow_up(
 mod tests {
     use super::*;
     use crate::ec::coordinator::results::{
-        DropCounts, LookupStatus, OptOutMemory, ProviderLookup, SkipReason,
+        DropCounts, LookupStatus, OptOutMemory, ProviderLookup, RetryAction, SkipReason,
     };
-    use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue};
+    use crate::ec::eid_types::{
+        AgentType, EidFields, Expiry, MAX_EXPIRY_SECS, ProviderId, SourceDomain, UidValue,
+        UnixSeconds,
+    };
     use crate::ec::kv_backend::test_support::{
         ConflictInjectingEcKv, FailingEcKv, InMemoryEcKv, WriteFailingEcKv,
     };
@@ -256,6 +261,7 @@ mod tests {
             ),
             "should mark the provider source as owned"
         );
+        registry = registry.with_stored_owner("example-provider", &["ids.example.com"], None);
         registry
     }
 
@@ -265,13 +271,15 @@ mod tests {
         entry
     }
 
+    /// A lookup that found `id`, stored as validation stores a UID with no
+    /// stated expiry.
     fn found(ec_id: &str, id: &str) -> LookupResults {
         let uid = KvUid::new(
             UidValue::try_from(id).expect("should build uid"),
             AgentType::try_from(1).expect("should build atype"),
             None,
             Some(ProviderId::new("example-provider")),
-            Expiry::Never,
+            Expiry::At(UnixSeconds::new(current_timestamp() + MAX_EXPIRY_SECS)),
         );
         LookupResults::new(
             ec_id,
@@ -281,6 +289,7 @@ mod tests {
                     kept: 1,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![(
                     SourceDomain::try_from("ids.example.com").expect("should build source"),
                     vec![KvEid::new(EidFields::default(), vec![uid])],
@@ -306,6 +315,7 @@ mod tests {
             vec![ProviderLookup {
                 provider: ProviderId::new("example-provider"),
                 status: LookupStatus::Skipped(SkipReason::NotDue),
+                retry: RetryAction::Preserve,
                 entries: Vec::new(),
                 cleared: Vec::new(),
                 opt_out: OptOutMemory::Unchanged,
@@ -1130,6 +1140,64 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn retry_after_only_results_are_persisted_after_response() {
+        for status in [
+            LookupStatus::NoMatch,
+            LookupStatus::Timeout,
+            LookupStatus::HttpError(http::StatusCode::BAD_GATEWAY),
+        ] {
+            // Arrange
+            let graph = KvIdentityGraph::in_memory("after-response-retry");
+            graph
+                .create(EC_ID, &live_entry())
+                .await
+                .expect("should seed row");
+            let results = LookupResults::new(
+                EC_ID,
+                vec![ProviderLookup {
+                    provider: ProviderId::new("example-provider"),
+                    status,
+                    retry: status.retry_action(),
+                    entries: Vec::new(),
+                    cleared: Vec::new(),
+                    opt_out: OptOutMemory::Unchanged,
+                }],
+            );
+            let before = current_timestamp();
+            // Act
+            let outcome = commit_after_response_lookups(
+                &graph,
+                AfterResponseWrite::for_test(),
+                &registry(),
+                EC_ID,
+                &results,
+            )
+            .await;
+            // Assert
+            assert_eq!(
+                outcome,
+                AfterResponseOutcome::Written,
+                "should not discard a retry-only outcome"
+            );
+            let snapshot = graph.load_snapshot(EC_ID).await;
+            let entry = snapshot.entry_for(EC_ID).expect("should hold updated row");
+            let json = serde_json::to_value(entry).expect("should serialize");
+            let until = json["retry_after"]["example-provider"]
+                .as_u64()
+                .expect("should store retry deadline");
+            let seconds = if status == LookupStatus::NoMatch {
+                60 * 60
+            } else {
+                5 * 60
+            };
+            assert!(
+                (before + seconds..=current_timestamp() + seconds).contains(&until),
+                "should persist the distinct duration for this outcome"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn an_opt_out_alone_still_re_reads_and_clears_the_source() {
         // Arrange: the provider's UID is stored, then it reports an opt-out.
         let graph = KvIdentityGraph::in_memory("after-response");
@@ -1254,6 +1322,7 @@ mod tests {
             vec![ProviderLookup {
                 provider: ProviderId::new("example-provider"),
                 status,
+                retry: status.retry_action(),
                 entries: Vec::new(),
                 cleared,
                 opt_out: OptOutMemory::Unchanged,

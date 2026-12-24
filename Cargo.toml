@@ -14,6 +14,7 @@ members = [
     # Manual protobuf codegen tool — a member so it shares workspace settings,
     # but no default member or alias builds it. Run it explicitly with `-p`.
     "crates/trusted-server-openrtb-codegen",
+    "crates/trusted-server-release",
 ]
 
 # Viceroy (cargo test-fastly runner) calls `cargo run --bin trusted-server-adapter-fastly`
@@ -113,6 +114,7 @@ sha2 = "0.11"
 similar = "2.7"
 spin-sdk = { version = "=8.0.0", default-features = false, features = ["http", "key-value", "variables"] }
 subtle = "2.6"
+tar = { version = "0.4.46", default-features = false }
 temp-env = "0.3.6"
 tempfile = "3.24"
 testcontainers = { version = "0.25", features = ["blocking"] }
@@ -130,6 +132,7 @@ url = "2.5.9"
 urlencoding = "2.1"
 uuid = { version = "1.18", features = ["v4"] }
 validator = { version = "0.21", features = ["derive"] }
+wasmparser = { version = "0.262.0", default-features = false }
 web-time = "1"
 webpki-roots = "1"
 which = "8"
