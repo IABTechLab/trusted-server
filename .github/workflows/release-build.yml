@@ -14,23 +14,15 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Read pinned Node version
-        id: tools
-        run: echo "node=$(awk '$1 == "nodejs" { print $2 }' .tool-versions)" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v5
-        with:
-          node-version: ${{ steps.tools.outputs.node }}
-      - run: node --test scripts/release/phase1.test.mjs
+      - run: bash scripts/release/test-companion-workflow.sh
+      - run: bash scripts/release/test-release-workflow.sh
+      - run: bash scripts/release/test-publish.sh
       # Refuse a tag the publisher would reject before building and signing.
       - name: Refuse non-SemVer release tags
         if: startsWith(github.ref, 'refs/tags/')
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          node --input-type=module -e "
-          import { isReleaseTag } from './scripts/release/publish.mjs'
-          if (!isReleaseTag(process.env.RELEASE_TAG)) throw Error('Release tags must be vMAJOR.MINOR.PATCH[-PRERELEASE]')
-          "
+        run: bash scripts/release/release-tag.sh "$RELEASE_TAG"
       # The publisher requires a lightweight tag at the built commit. Refuse an
       # annotated tag here, before signing writes public attestations for it.
       - name: Refuse annotated release tags
@@ -56,6 +48,171 @@ jobs:
             exit 1
           fi
           printf 'Tagged commit is on:\n%s\n' "$branches"
+  fastly-canonical:
+    needs: checks
+    name: Build trusted-server-fastly.wasm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: ordinary-canonical-source
+    outputs:
+      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
+      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
+      observation-id: ${{ steps.observation.outputs.artifact-id }}
+      observation-digest: ${{ steps.observation.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          path: ordinary-canonical-source
+      - name: Read pinned toolchains
+        id: tools
+        run: |
+          set -euo pipefail
+          echo "node=$(awk '$1 == "nodejs" { print $2 }' .tool-versions)" >> "$GITHUB_OUTPUT"
+          echo "rust=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ steps.tools.outputs.node }}
+      - name: Install the pinned Rust toolchain without build caches
+        env:
+          RUST_VERSION: ${{ steps.tools.outputs.rust }}
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --target wasm32-wasip1
+      - name: Build the ordinary measurement tool separately
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/ordinary-producer-target
+        run: |
+          set -euo pipefail
+          test ! -e "$CARGO_TARGET_DIR"
+          cargo build --package trusted-server-release --release --target x86_64-unknown-linux-gnu --locked
+      - name: Build and observe the actual canonical Fastly release bytes
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+          RELEASE_ASSET: trusted-server-fastly.wasm
+          ORDINARY_RELEASE_PRODUCER: ${{ runner.temp }}/ordinary-producer-target/x86_64-unknown-linux-gnu/release/trusted-server-release
+        run: |
+          set -euo pipefail
+          env -i PATH="$PATH" HOME="$HOME" \
+            RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+            TMPDIR="${TMPDIR:-/tmp}" RUNNER_TEMP="$RUNNER_TEMP" \
+            SOURCE_COMMIT="$SOURCE_COMMIT" \
+            ORDINARY_RELEASE_PRODUCER="$ORDINARY_RELEASE_PRODUCER" \
+            bash scripts/release/phase1-build.sh trusted-server-adapter-fastly wasm32-wasip1 "$RELEASE_ASSET" canonical
+      - name: Verify the pinned manual Fastly route offline
+        timeout-minutes: 5
+        env:
+          ORDINARY_RELEASE_PRODUCER: ${{ runner.temp }}/ordinary-producer-target/x86_64-unknown-linux-gnu/release/trusted-server-release
+        run: bash scripts/release/validate-fastly-package.sh
+      - name: Upload canonical release artifact
+        id: artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-trusted-server-fastly.wasm
+          path: ordinary-canonical-source/release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload canonical observation
+        id: observation
+        uses: actions/upload-artifact@v6
+        with:
+          name: fastly-observation-canonical
+          path: ${{ runner.temp }}/fastly-observation/*
+          if-no-files-found: error
+          retention-days: 7
+      # Keep the matching DWARF for symbolication outside the signing inputs.
+      - name: Upload unsigned Fastly diagnostics
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v6
+        with:
+          name: fastly-diagnostics
+          path: ${{ runner.temp }}/fastly-diagnostics/
+          if-no-files-found: error
+          retention-days: 90
+
+  fastly-reproduction:
+    # Deliberately after canonical: the comparison rejects a pair whose
+    # whole-second start times match, and parallel jobs can start together.
+    needs: [checks, fastly-canonical]
+    name: Reproduce trusted-server-fastly.wasm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: ordinary-reproduction-source
+    outputs:
+      artifact-id: ${{ steps.artifact.outputs.artifact-id }}
+      artifact-digest: ${{ steps.artifact.outputs.artifact-digest }}
+      observation-id: ${{ steps.observation.outputs.artifact-id }}
+      observation-digest: ${{ steps.observation.outputs.artifact-digest }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          path: ordinary-reproduction-source
+      - name: Read pinned toolchains
+        id: tools
+        run: |
+          set -euo pipefail
+          echo "node=$(awk '$1 == "nodejs" { print $2 }' .tool-versions)" >> "$GITHUB_OUTPUT"
+          echo "rust=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ steps.tools.outputs.node }}
+      - name: Install the pinned Rust toolchain without build caches
+        env:
+          RUST_VERSION: ${{ steps.tools.outputs.rust }}
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal --target wasm32-wasip1
+      - name: Build the ordinary measurement tool separately
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/ordinary-producer-target
+        run: |
+          set -euo pipefail
+          test ! -e "$CARGO_TARGET_DIR"
+          cargo build --package trusted-server-release --release --target x86_64-unknown-linux-gnu --locked
+      - name: Build and observe the actual reproduction Fastly release bytes
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+          RELEASE_ASSET: trusted-server-fastly.wasm
+          ORDINARY_RELEASE_PRODUCER: ${{ runner.temp }}/ordinary-producer-target/x86_64-unknown-linux-gnu/release/trusted-server-release
+        run: |
+          set -euo pipefail
+          env -i PATH="$PATH" HOME="$HOME" \
+            RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+            TMPDIR="${TMPDIR:-/tmp}" RUNNER_TEMP="$RUNNER_TEMP" \
+            SOURCE_COMMIT="$SOURCE_COMMIT" \
+            ORDINARY_RELEASE_PRODUCER="$ORDINARY_RELEASE_PRODUCER" \
+            bash scripts/release/phase1-build.sh trusted-server-adapter-fastly wasm32-wasip1 "$RELEASE_ASSET" reproduction
+      - name: Verify the pinned manual Fastly route offline
+        timeout-minutes: 5
+        env:
+          ORDINARY_RELEASE_PRODUCER: ${{ runner.temp }}/ordinary-producer-target/x86_64-unknown-linux-gnu/release/trusted-server-release
+        run: bash scripts/release/validate-fastly-package.sh
+      - name: Upload reproduction release artifact
+        id: artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: reproduction-trusted-server-fastly.wasm
+          path: ordinary-reproduction-source/release-assets/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload reproduction observation
+        id: observation
+        uses: actions/upload-artifact@v6
+        with:
+          name: fastly-observation-reproduction
+          path: ${{ runner.temp }}/fastly-observation/*
+          if-no-files-found: error
+          retention-days: 7
+
   build:
     needs: checks
     name: Build ${{ matrix.asset }}
@@ -67,10 +224,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            package: trusted-server-adapter-fastly
-            target: wasm32-wasip1
-            asset: trusted-server-fastly.wasm
           - os: ubuntu-24.04
             package: trusted-server-cli
             target: x86_64-unknown-linux-gnu
@@ -102,6 +255,14 @@ jobs:
           RUST_VERSION: ${{ steps.tools.outputs.rust }}
           BUILD_TARGET: ${{ matrix.target }}
         run: rustup toolchain install "$RUST_VERSION" --profile minimal --target "$BUILD_TARGET"
+      - name: Build the release producer separately
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/release-producer-target
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          test ! -e "$CARGO_TARGET_DIR"
+          cargo build --package trusted-server-release --release --target "$BUILD_TARGET" --locked
       - name: Build and generate the build inventory in a clean environment
         shell: bash
         env:
@@ -109,22 +270,15 @@ jobs:
           BUILD_TARGET: ${{ matrix.target }}
           RELEASE_ASSET: ${{ matrix.asset }}
           SOURCE_COMMIT: ${{ github.sha }}
+          ORDINARY_RELEASE_PRODUCER: ${{ runner.temp }}/release-producer-target/${{ matrix.target }}/release/trusted-server-release
         run: |
           set -euo pipefail
           env -i PATH="$PATH" HOME="$HOME" \
             CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
             RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
             TMPDIR="${TMPDIR:-/tmp}" RUNNER_TEMP="$RUNNER_TEMP" \
-            SOURCE_COMMIT="$SOURCE_COMMIT" \
+            SOURCE_COMMIT="$SOURCE_COMMIT" ORDINARY_RELEASE_PRODUCER="$ORDINARY_RELEASE_PRODUCER" \
             bash scripts/release/phase1-build.sh "$BUILD_PACKAGE" "$BUILD_TARGET" "$RELEASE_ASSET"
-      # Keep the matching DWARF for symbolication outside the signing inputs.
-      - uses: actions/upload-artifact@v6
-        if: startsWith(github.ref, 'refs/tags/v') && matrix.target == 'wasm32-wasip1'
-        with:
-          name: fastly-diagnostics
-          path: ${{ runner.temp }}/fastly-diagnostics/
-          if-no-files-found: error
-          retention-days: 90
       # Only the tag-triggered signing job reads these; a main push is a build
       # and smoke check.
       - uses: actions/upload-artifact@v6
@@ -135,9 +289,132 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  fastly-comparison:
+    needs: [fastly-canonical, fastly-reproduction]
+    name: Compare ordinary Fastly release bytes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Read pinned toolchains
+        id: tools
+        run: |
+          set -euo pipefail
+          echo "node=$(awk '$1 == "nodejs" { print $2 }' .tool-versions)" >> "$GITHUB_OUTPUT"
+          echo "rust=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ steps.tools.outputs.node }}
+      - name: Install the pinned Rust toolchain
+        env:
+          RUST_VERSION: ${{ steps.tools.outputs.rust }}
+        run: rustup toolchain install "$RUST_VERSION" --profile minimal
+      - name: Build the ordinary comparison tool from the expected source
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/ordinary-compare-tool
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          test ! -e "$CARGO_TARGET_DIR"
+          cargo build --package trusted-server-release --release --target x86_64-unknown-linux-gnu --locked
+      - name: Retain the invocation and all eight direct upload outputs
+        env:
+          SOURCE_COMMIT: ${{ github.sha }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          # Expected value, not a self-check: the comparator matches it against
+          # each artifact's API-reported workflow_run.head_repository_id. This
+          # workflow only runs on push and tag events, whose head repository is
+          # always this repository, so a fork-headed run's uploads are rejected.
+          HEAD_REPOSITORY_ID: ${{ github.repository_id }}
+          A_ARTIFACT_ID: ${{ needs.fastly-canonical.outputs.artifact-id }}
+          A_ARTIFACT_DIGEST: ${{ needs.fastly-canonical.outputs.artifact-digest }}
+          A_OBSERVATION_ID: ${{ needs.fastly-canonical.outputs.observation-id }}
+          A_OBSERVATION_DIGEST: ${{ needs.fastly-canonical.outputs.observation-digest }}
+          B_ARTIFACT_ID: ${{ needs.fastly-reproduction.outputs.artifact-id }}
+          B_ARTIFACT_DIGEST: ${{ needs.fastly-reproduction.outputs.artifact-digest }}
+          B_OBSERVATION_ID: ${{ needs.fastly-reproduction.outputs.observation-id }}
+          B_OBSERVATION_DIGEST: ${{ needs.fastly-reproduction.outputs.observation-digest }}
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$RUNNER_TEMP/ordinary-inputs"
+          (set -o noclobber; umask 077; jq -nc \
+            --arg repository "$GITHUB_REPOSITORY" --argjson repository_id "$REPOSITORY_ID" \
+            --argjson head_repository_id "$HEAD_REPOSITORY_ID" --arg source_commit "$SOURCE_COMMIT" \
+            --argjson run_id "$GITHUB_RUN_ID" --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --argjson a_id "$A_ARTIFACT_ID" --arg a_digest "$A_ARTIFACT_DIGEST" \
+            --argjson a_obs "$A_OBSERVATION_ID" --arg a_obs_digest "$A_OBSERVATION_DIGEST" \
+            --argjson b_id "$B_ARTIFACT_ID" --arg b_digest "$B_ARTIFACT_DIGEST" \
+            --argjson b_obs "$B_OBSERVATION_ID" --arg b_obs_digest "$B_OBSERVATION_DIGEST" \
+            '{$repository, $repository_id, $head_repository_id, $source_commit, $run_id, $run_attempt,
+              canonical: {artifact_id: $a_id, artifact_digest: $a_digest, observation_id: $a_obs, observation_digest: $a_obs_digest},
+              reproduction: {artifact_id: $b_id, artifact_digest: $b_digest, observation_id: $b_obs, observation_digest: $b_obs_digest}}' \
+            > "$RUNNER_TEMP/ordinary-inputs/context.json")
+      - name: Acquire only current-run bound archives through read-only APIs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          env -i GH_TOKEN="$GH_TOKEN" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
+            GITHUB_RUN_ID="$GITHUB_RUN_ID" GITHUB_RUN_ATTEMPT="$GITHUB_RUN_ATTEMPT" LC_ALL=C TZ=UTC \
+            "$RUNNER_TEMP/ordinary-compare-tool/x86_64-unknown-linux-gnu/release/trusted-server-release" \
+            ordinary-fetch --input "$RUNNER_TEMP/ordinary-inputs" --archives "$RUNNER_TEMP/ordinary-archives"
+      - name: Compare every final byte and seal only a real matched companion
+        id: comparison
+        run: |
+          set -euo pipefail
+          if ! env -i PATH="$PATH" LC_ALL=C TZ=UTC \
+            "$RUNNER_TEMP/ordinary-compare-tool/x86_64-unknown-linux-gnu/release/trusted-server-release" \
+            ordinary-compare --input "$RUNNER_TEMP/ordinary-inputs" \
+            --archives "$RUNNER_TEMP/ordinary-archives" --source "$PWD" \
+            --output "$RUNNER_TEMP/ordinary-comparison" \
+            2> "$RUNNER_TEMP/ordinary-comparison-failure.txt"; then
+            head -c 16384 "$RUNNER_TEMP/ordinary-comparison-failure.txt"
+            exit 1
+          fi
+          echo 'SUCCESS: actual canonical and reproduction Fastly bytes match; ordinary unqualified companion sealed'
+      - name: Upload the real Fastly rebuild check
+        if: steps.comparison.outcome == 'success'
+        uses: actions/upload-artifact@v6
+        with:
+          name: fastly-rebuild-check
+          path: ${{ runner.temp }}/ordinary-comparison/trusted-server-fastly.wasm.rebuild-check.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain bounded nonpublishable comparison diagnostics
+        if: failure()
+        run: |
+          set -euo pipefail
+          diagnostic="$RUNNER_TEMP/ordinary-diagnostics/ordinary-comparison-diagnostic.json"
+          if ! test -f "$diagnostic"; then
+            (umask 077; mkdir -p "$RUNNER_TEMP/ordinary-diagnostics")
+            (set -o noclobber; umask 077; printf '%s\n' '{"code":"transfer_unavailable","facts":{"canonical_artifact_id":"unavailable","canonical_observation_artifact_id":"unavailable","canonical_sha256":"unavailable","canonical_size":"unavailable","canonical_window":"unavailable","first_difference_offset":"unavailable","reproduction_artifact_id":"unavailable","reproduction_observation_artifact_id":"unavailable","reproduction_sha256":"unavailable","reproduction_size":"unavailable","reproduction_window":"unavailable"},"kind":"ordinary-comparison-diagnostic","outcome":"unavailable","stage":"transfer","version":1}' > "$diagnostic")
+          fi
+          if test -f "$RUNNER_TEMP/ordinary-comparison-failure.txt"; then
+            head -c 16384 "$RUNNER_TEMP/ordinary-comparison-failure.txt" > "$RUNNER_TEMP/ordinary-comparison-diagnostic.txt"
+          else
+            echo 'Ordinary inputs unavailable; no publishable equality result' > "$RUNNER_TEMP/ordinary-comparison-diagnostic.txt"
+          fi
+      - name: Upload only the failed comparison diagnostic
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: fastly-comparison-failure
+          path: |
+            ${{ runner.temp }}/ordinary-comparison-diagnostic.txt
+            ${{ runner.temp }}/ordinary-diagnostics/ordinary-comparison-diagnostic.json
+          if-no-files-found: error
+          retention-days: 7
+
   sign:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.RELEASE_PUBLICATION_ENABLED == 'true'
-    needs: build
+    needs: [checks, build, fastly-comparison]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -155,32 +432,108 @@ jobs:
             ts-x86_64-unknown-linux-gnu,
           ]
     steps:
-      # Only fixed inline checks execute here; never checkout or execute build inputs.
+      # Only fixed inline checks execute here. The job does not check out or
+      # execute build inputs.
       - uses: actions/download-artifact@v7
         with:
           name: release-${{ matrix.asset }}
           path: release-assets
+      - uses: actions/download-artifact@v7
+        if: matrix.asset == 'trusted-server-fastly.wasm'
+        with:
+          name: fastly-rebuild-check
+          path: comparison
       - name: Validate signing inputs and retain their digests
+        id: inputs
         env:
           ASSET: ${{ matrix.asset }}
+          SOURCE_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          cd release-assets
-          test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 2
-          for file in "$ASSET" "$ASSET.spdx.json"; do test -f "$file" && test ! -L "$file" && test -s "$file" || exit 1; done
-          sha256sum "$ASSET" "$ASSET.spdx.json" > ../inputs.sha256
+          fail() { echo "$1" >&2; exit 1; }
+          fastly=trusted-server-fastly.wasm
+          package=trusted-server-fastly.tar.gz
+          case "$ASSET" in
+            "$fastly" | ts-aarch64-apple-darwin | ts-x86_64-apple-darwin | ts-x86_64-unknown-linux-gnu) ;;
+            *) fail 'Invalid signing identity' ;;
+          esac
+          [[ "$SOURCE_COMMIT" =~ ^[a-f0-9]{40}$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || fail 'Invalid signing identity'
+          size() { wc -c < "$1" | tr -d '[:space:]'; }
+          regular() {
+            [[ -f "$1" && ! -L "$1" ]] || fail 'Invalid signing input'
+            (($(size "$1") > 0 && $(size "$1") <= $2)) || fail 'Invalid signing input'
+          }
+          exact() {
+            local dir=$1 name
+            shift
+            [[ -d "$dir" && ! -L "$dir" ]] || fail 'Unexpected signing inputs'
+            local entries
+            shopt -s nullglob dotglob
+            entries=("$dir"/*)
+            (( ${#entries[@]} == $# )) || fail 'Unexpected signing inputs'
+            for name in "$@"; do
+              [[ -e "$dir/$name" || -L "$dir/$name" ]] || fail 'Unexpected signing inputs'
+            done
+          }
+          sha() { sha256sum "$1" | cut -d' ' -f1; }
+          inputs=("$ASSET" "$ASSET.spdx.json")
+          [[ "$ASSET" != "$fastly" ]] || inputs+=("$package")
+          exact release-assets "${inputs[@]}"
+          regular "release-assets/$ASSET" $((512 * 1024 * 1024))
+          regular "release-assets/$ASSET.spdx.json" $((32 * 1024 * 1024))
+          if [[ "$ASSET" == "$fastly" ]]; then
+            companion="$ASSET.rebuild-check.json"
+            exact comparison "$companion"
+            regular "comparison/$companion" $((32 * 1024 * 1024))
+            # jq -cS re-serializes with sorted keys; any other byte form (or a duplicate key) differs.
+            jq -csS 'if length == 1 then .[0] else error("Expected one receipt") end' "comparison/$companion" | cmp -s - "comparison/$companion" || fail 'Noncanonical or ambiguous rebuild check'
+            # Every receipt number is an unsigned integer; jq 1.7 keeps literals such as 1.0 that Node would rewrite.
+            jq -e 'all(.. | numbers; tojson | test("^(0|[1-9][0-9]*)$"))' "comparison/$companion" > /dev/null || fail 'Noncanonical or ambiguous rebuild check'
+            regular "release-assets/$package" $((768 * 1024 * 1024))
+            jq -e \
+              --arg source "$SOURCE_COMMIT" --arg asset "$ASSET" \
+              --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+              --arg wasm "$(sha "release-assets/$ASSET")" --argjson wasm_size "$(size "release-assets/$ASSET")" \
+              --arg spdx "$(sha "release-assets/$ASSET.spdx.json")" \
+              --arg pkg "$(sha "release-assets/$package")" --argjson pkg_size "$(size "release-assets/$package")" \
+              --arg manifest "$(printf 'manifest_version = 3\nname = "trusted-server-fastly"\n' | sha256sum | cut -d' ' -f1)" '
+              def id: type == "number" and . == floor and . > 0 and . <= 9007199254740991;
+              .version == 1 and .profile == "ordinary-release-fastly-byte-equality-v1"
+              and .release_qualification == false and .source_commit == $source and .asset == $asset
+              and .target == "wasm32-wasip1" and .variant == "default" and .outcome == "matched"
+              and .canonical_sha256 == $wasm and .reproduction_sha256 == $wasm
+              and ([.canonical, .reproduction] | all(
+                type == "object" and .run_id == $run and (.run_attempt | id and . <= $attempt)
+                and (.job_id | id) and .size == $wasm_size and .sha256 == $wasm
+                and .package.size == $pkg_size and .package.sha256 == $pkg))
+              and .canonical.job_id != .reproduction.job_id and .canonical.spdx_sha256 == $spdx
+              and (.package | type == "object" and .asset == "trusted-server-fastly.tar.gz" and .size == $pkg_size
+                and .canonical_sha256 == $pkg and .reproduction_sha256 == $pkg and .manifest_sha256 == $manifest)
+            ' "comparison/$companion" > /dev/null || fail 'Rebuild check identity or equality mismatch'
+            (set -o noclobber; cat "comparison/$companion" > "release-assets/$companion")
+            inputs+=("$companion")
+          fi
+          exact release-assets "${inputs[@]}"
+          (set -o noclobber; (cd release-assets && sha256sum -- "${inputs[@]}") > inputs.sha256)
+          {
+            echo 'subjects<<PROVENANCE_SUBJECTS'
+            printf 'release-assets/%s\n' "${inputs[@]}"
+            echo PROVENANCE_SUBJECTS
+            echo 'sbom_subjects<<SBOM_SUBJECTS'
+            echo "release-assets/$ASSET"
+            [[ "$ASSET" != "$fastly" ]] || echo "release-assets/$package"
+            echo SBOM_SUBJECTS
+          } >> "$GITHUB_OUTPUT"
       - name: Attest SLSA build provenance
         id: provenance
         uses: actions/attest@v4
         with:
-          subject-path: |
-            release-assets/${{ matrix.asset }}
-            release-assets/${{ matrix.asset }}.spdx.json
-      - name: Attest the binary's SPDX SBOM
+          subject-path: ${{ steps.inputs.outputs.subjects }}
+      - name: Attest the binary and package SPDX SBOM
         id: sbom
         uses: actions/attest@v4
         with:
-          subject-path: release-assets/${{ matrix.asset }}
+          subject-path: ${{ steps.inputs.outputs.sbom_subjects }}
           sbom-path: release-assets/${{ matrix.asset }}.spdx.json
       - name: Retain only this run's real bundles and signed-input digests
         env:
@@ -195,6 +548,9 @@ jobs:
           mkdir signed-assets
           cp "$PROVENANCE" "signed-assets/$ASSET.provenance.sigstore.json"
           cp "$SBOM" "signed-assets/$ASSET.sbom.sigstore.json"
+          if [[ "$ASSET" == trusted-server-fastly.wasm ]]; then
+            cp "release-assets/$ASSET.rebuild-check.json" "signed-assets/$ASSET.rebuild-check.json"
+          fi
           cp inputs.sha256 signed-assets/SHA256SUMS
           (cd signed-assets && sha256sum "$ASSET.provenance.sigstore.json" "$ASSET.sbom.sigstore.json" >> SHA256SUMS)
       - uses: actions/upload-artifact@v6

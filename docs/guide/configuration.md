@@ -225,6 +225,7 @@ prevent startup and cause the service to return its startup-error response.
 | `[creative_opportunities]` | Server-side page ad opportunities and templates                         |
 | `[debug]`                  | Explicit non-production diagnostics                                     |
 | `[ec]`                     | Edge Cookie identity, persistence, and partner sync                     |
+| `[events.destinations.*]`  | Bindings from logical event destination names to platform endpoints     |
 | `[[handlers]]`             | Ordered HTTP Basic-auth rules                                           |
 | `[image_optimizer]`        | Reusable Fastly Image Optimizer profiles                                |
 | `[integrations.*]`         | Typed partner and browser integration settings                          |
@@ -233,6 +234,7 @@ prevent startup and cause the service to return its startup-error response.
 | `[request_signing]`        | Outbound Ed25519 request signing and management-store IDs               |
 | `[response_headers]`       | Headers added to Trusted Server responses                               |
 | `[rewrite]`                | First-party URL rewrite exclusions                                      |
+| `[telemetry.auction]`      | Ordered selection of platform destinations for auction events           |
 | `[tester_cookie]`          | Optional tester-cookie endpoints                                        |
 | `[tinybird]`               | Direct Tinybird auction telemetry                                       |
 | `[trusted_forwarder]`      | Authenticated browser-facing host and scheme forwarding                 |
@@ -765,6 +767,11 @@ Omitted configuration stays omitted from serialized blobs. Deploy a compatible
 server before enabling this section, and remove it before rolling back to an
 older server.
 
+Behind a fronting Fastly service, the request origin is the Compute domain
+unless this section is configured. See
+[CDN-fronted public origin](./fastly.md#cdn-fronted-public-origin) for the
+front-door setup and how to verify it.
+
 ### `[trusted_client_ip]`
 
 | Field           | Type   | Required | Description                                                      |
@@ -1141,7 +1148,8 @@ first-party cookies or a provider's server on eligible publisher document
 navigations and admitted EC POSTs. On publisher navigations, lookups run beside
 the origin fetch. Lookups share the `identity_budget_ms` budget and are collected
 before finalization. Results go into that request's single EC row write. A lookup that
-times out or fails leaves the row unchanged.
+times out or fails preserves the stored provider IDs and records a retry
+deadline, subject to the pruning and row-size limits described below.
 
 Lookups run only when consent allows EID persistence, and, when
 `tcf_vendor_id` is set and TCF applies to the request, only with TCF vendor
@@ -1167,6 +1175,60 @@ stored UIDs may still be live. Without `tcf_vendor_id`, a provider is gated by
 the EID-persistence purposes alone, so set it for any provider that has a TCF
 vendor ID, and set the partner's own `tcf_vendor_id` on its `[[ec.partners]]`
 entry.
+
+A stored provider UID must also pass its recorded `owner`: that owner must
+still be configured for the source, and its own vendor consent applies as well.
+Disabled providers remain configured and retain their consent gate. Renaming or
+removing a provider immediately withholds its old UIDs even when the partner
+remains; the next successful row write prunes them. A new owner becomes due
+without receiving the former owner's UID or refresh state. Ownerless browser
+and batch IDs retain their source-level consent gates. Auction `user.eids`
+(including publisher HTML auctions), `x-ts-eids`, identify's `uid` and `eid`,
+the `__Host-ts-eids-mirror` cookie and admin row exports all check stored
+ownership. Pull-sync requests send the EC ID, not a stored provider UID.
+Pruning accompanies writes and does not add a separate cleanup write.
+Unparseable admin row bodies are omitted because their UID ownership cannot be
+checked; parse errors remain available.
+
+The `__Host-ts-eids-mirror` cookie does not record UID owners. When the server
+rebuilds it on an eligible page navigation or EC consent POST, it checks each
+UID's recorded owner and that owner's vendor consent. When it cannot rebuild
+the mirror, it may leave the carried cookie unchanged. Removing or renaming a
+provider does not by itself expire that cookie. Neither does refusing consent
+to an alias owner's vendor if that vendor does not gate a source in the cookie.
+The existing consent, source and opt-out expiry checks still apply, and readers
+drop UIDs past their `exp`.
+
+A partner's generated pull-sync owner stays configured while the
+`[[ec.partners]]` entry keeps a `pull_sync_url`, even with
+`pull_sync_enabled = false`. Turning pull sync off
+keeps the 365-day stable default while the URL remains and no enabled identity
+provider owns the source. An explicit `uid_lifetime_days` takes precedence.
+Removing the URL or the partner withholds the UIDs pull sync stored and prunes
+them on the next write. The generated pull-sync owner ID includes the configured
+spelling of `source_domain`. Changing only its capitalization or trailing dot
+counts as an owner rename, so previously pulled UIDs are withheld and pruned
+even when the normalized source and URL are the same.
+
+Every provider UID expires. One whose provider states no expiry, such as a
+pulled UID, is kept for its source's UID lifetime, or 30 days without one, and
+then looked up again. A provider UID that an older build stored without an
+expiry expires at its row's creation time plus that lifetime; reading the row
+again never extends it. A legacy pulled UID refiled between SharedID aliases
+uses the lifetime of the partner that pulled it. The row stores that bound as
+the UID's `exp` on its next write that has room for every bound the row
+derives. Until then every read derives it again, so it never takes the place
+of a stored ID, an older build does not see it, and a `uid_lifetime_days`
+change moves it.
+
+The first deploy of a build with this bound expires every such UID at once in
+rows created longer ago than their source's lifetime: in practice, pulled UIDs
+in rows more than a year old, or older than a shorter `uid_lifetime_days`. Each
+of those sources is due again on that EC's next eligible navigation, so
+returning readers bring a rise in pull-sync calls and provider lookups for them
+after the deploy. `rate_limit_per_hour` and `pull_sync_rate_limit` count per EC
+hash, and only Fastly enforces them, so they do not bound the total. Tell the
+affected partners before deploying.
 
 Identity providers run through the shared application on Fastly and Axum.
 `ts config validate`, `push` and `diff` build every enabled provider and reject
@@ -1214,15 +1276,41 @@ a slower lookup dispatched before it cannot restore the source. A slower lookup
 that saw an opt-back-in in the vendor's cookies cannot erase an opt-out the
 vendor's server reported after it was dispatched either.
 
+A `NoMatch` result (including a 404 in the core framework) records a
+per-provider retry-after for one hour. A request-build, transport, HTTP or
+parse failure, or a timeout, records five minutes instead. Five minutes allows
+recovery from transient failures; an hour reduces repeated anonymous misses,
+at the cost of delaying discovery of a newly available ID. These intervals
+apply to both page and after-response collection. The lookup outcome itself
+does not clear stored IDs. Retry memory never takes room from an ID under the
+row-size cap. IDs are sized without it, including by pull sync and batch sync.
+Page-load and after-response writes keep it only as far as it still fits beside
+them, and a batch-sync write whose ID fits only without it drops all of it, so
+a full row may not retain backoff. A row already over the cap is never
+rewritten for retry memory alone, and a change the cap rejects never writes
+just to remove backoff.
+Recording a miss or failure writes the EC row, so an EC for which a provider
+finds no ID causes a row write about once an hour for that provider, or every
+five minutes while the vendor is failing. Existing expiry pruning still
+applies. While the retry-after is live the provider is skipped, including
+refresh lookups. At its deadline the provider becomes eligible again. A
+successful lookup or generated result, or a fresh opt-out, clears that
+provider's retry-after. Cookie-only updates preserve it. An ID read from the
+vendor's cookies does not make another source's failed lookup successful, so
+that lookup's miss or failure interval is still recorded. Ordinary skips never
+renew it.
+
+The optional `rate_limit_per_hour` default remains unlimited; it is a
+separate traffic control, shared by ECs behind one IP.
+
 Some kinds keep private refresh state with a UID, such as a vendor refresh
 token, and refresh it server side once it is due, also after the UID expires
-while the state is still held. A failing refresh is retried on later
-navigations, bounded only by `rate_limit_per_hour`. A failing lookup is the
-same: a timeout, a transport error or any non-`2xx` reply, `429` and `5xx`
-included, leaves nothing behind, so the next navigation that finds the source
-due calls the vendor again. Trusted Server does not read `Retry-After` or back
-off, and `rate_limit_per_hour` counts lookups per EC hash, not per vendor, so it
-does not slow the calls during a vendor-wide outage or quota breach.
+while the state is still held. A failing refresh or lookup, a timeout, a
+transport error or any non-`2xx` reply, `429` and `5xx` included, records the
+retry deadline described above, so later navigations skip the vendor for that
+EC until it passes. Trusted Server does not read `Retry-After`, and the deadline
+is kept per EC and provider, so it bounds repeat calls for one EC but not the
+total during a vendor-wide outage or quota breach.
 Refresh state is never served, mirrored, forwarded or shown: the admin view
 shows it as `[redacted]`. Kinds without a vendor server may generate an ID into
 the EC row when the cookies hold none; only `sharedid` then sets a cookie, by
@@ -1372,7 +1460,10 @@ budget to a non-default value, cannot be loaded by a build from before
 identity providers. Roll the runtime back only with a blob that leaves them
 out. Rows holding a provider UID over 512 bytes also fail to load on such a
 build, and an older writer drops a row's `eids` and provider opt-outs when it
-rewrites the row.
+rewrites the row. Rows without `retry_after` load with empty retry state.
+Builds from before the retry-after fix ignore the new field and discard it
+when rewriting a row, so rollback or mixed-version writers lose retry
+suppression even though the row remains readable.
 :::
 
 `ts config validate`, `ts config push` and `ts config diff` also build every
@@ -1446,6 +1537,8 @@ endpoint in `[ec.hashed_email]`:
 endpoint = "https://www.example.com/api/user/status"
 # Optional cutoff, 1–1000 ms (default 100); below the phase's identity budget.
 timeout_ms = 100
+# Optional: the endpoint returns the plain email; Trusted Server hashes it.
+# hash = "sha256"
 # Optional: "GET" (default) or "POST".
 # method = "POST"
 # Optional, POST only: sent as is, as application/json unless a
@@ -1455,6 +1548,10 @@ timeout_ms = 100
 # visitor's cookies (unquoted).
 # [ec.hashed_email.headers]
 # x-session = { cookie = "session" }
+# Optional query parameters, in the same two forms, appended to the
+# endpoint.
+# [ec.hashed_email.query]
+# session = { cookie = "session" }
 ```
 
 The endpoint receives the cookies a browser sends to `publisher.domain`, so it
@@ -1485,7 +1582,24 @@ and `[index]`, for example `.user.hashes.sha256`. The value is sent as
 returned: return what the vendor expects, for LiveRamp and ID5 the lowercase
 hex SHA-256 of the normalised email. A value holding `@` or whitespace cannot
 be a digest, so Trusted Server refuses it as a likely plain email address and
-logs a warning that names the provider, never the value. A non-`2xx` reply, a
+logs a warning that names the provider, never the value.
+
+An endpoint that takes the session token in its query string rather than a
+header can take it from a cookie the same way, under `[ec.hashed_email.query]`,
+for example `session = { cookie = "session" }`. The parameters are appended to
+the endpoint, form-encoded; a parameter the endpoint already carries fails
+validation, and a missing cookie means no call. Trusted Server never logs the
+status call's URL.
+
+An endpoint that returns the signed-in visitor's plain email but no hash of it
+can be used with `hash = "sha256"`. Each provider's `path` then points at the
+email; Trusted Server trims it, lowercases it and sends the lowercase hex
+SHA-256 of the result. A value that is not an email (no `@`, more than one, an
+empty side, or whitespace inside) is refused with a warning that names the
+provider, never the value. The email is held only while it is hashed and is
+never sent, stored or logged.
+
+A non-`2xx` reply, a
 timeout, a body that is not JSON, a missing path or a refused value means no
 hashed email: a `liveramp` lookup is
 skipped and an `id5` fetch is sent without one. The hashed email is used for
@@ -1584,7 +1698,10 @@ Reads the UID2 SDK's `__uid_2` identity, then Prebid's
 localStorage by default, which the server never sees: enable cookie storage.
 With an `endpoint` (the operator's `/v2/token/refresh`), the cookie's refresh
 token is kept privately and the token is refreshed server side from
-`refresh_from`, with no API key or email. Tokens are never generated.
+`refresh_from`, with no API key or email. Tokens are never generated. A failed
+refresh is retried after five minutes. Once the token is past its
+`identity_expires`, though, the write that records that delay also drops the
+expired token and its refresh token, so only the browser's cookies can renew it.
 
 ### Field Details
 
@@ -1625,6 +1742,15 @@ consent decision comes from its live signals.
 | `us_privacy_defaults.gpc_implies_optout`       | Boolean       | `true`                      | Treat `Sec-GPC: 1` as sale opt-out                                    |
 | `conflict_resolution.mode`                     | String        | `"restrictive"`             | `restrictive`, `newest`, or `permissive`                              |
 | `conflict_resolution.freshness_threshold_days` | Integer       | `30`                        | Age difference required by `newest`                                   |
+
+`conflict_resolution` applies when a request carries both a standalone TC
+string and a GPP EU TCF section that disagree on storage (Purpose 1) or on EID
+transmission (Purposes 1 and 4). `restrictive` picks the string that grants
+less, `permissive` the one that grants more, and `newest` the string newer by
+more than `freshness_threshold_days`, falling back to `restrictive` otherwise.
+With `check_expiration = true`, each string older than `max_consent_age_days`
+is dropped before conflict resolution, so an expired string never replaces a
+fresh one.
 
 In `proxy` mode Trusted Server does not decode the TC string, so it cannot
 confirm TCF Purpose 1 + 4. When a TC cookie is present, it fails closed:
@@ -2491,10 +2617,70 @@ when_missing = "smart"
 
 See [Asset Routes](/guide/asset-routes) for request flow, S3 auth details, and Image Optimizer behavior.
 
+## Fastly auction event destinations
+
+For a first deployment, follow the [BigQuery quickstart](/guide/auction-bigquery).
+
+Use `[events.destinations.<name>.fastly]` to bind a logical name to an
+existing Fastly Compute log endpoint. Select the bindings in
+`[telemetry.auction].destinations` to send auction events to them:
+
+```toml
+[events.destinations.warehouse.fastly]
+endpoint = "ts_auction_events"
+
+[events.destinations.archive.fastly]
+endpoint = "ts_auction_archive"
+
+[telemetry.auction]
+destinations = ["warehouse", "archive"]
+```
+
+`endpoint` is the exact, case-sensitive name in the Fastly service version.
+The destination list is ordered. It may not repeat a logical name or select
+multiple bindings to the same physical endpoint. Unselected, structurally
+valid bindings can remain configured without provisioning their endpoints.
+Omit the list or set `destinations = []` to disable platform delivery. This
+does not change direct Tinybird delivery, and platform-only delivery needs no
+Tinybird token. Adapters without a platform event writer warn at startup and
+skip platform delivery; they do not fall back to application logs.
+
+Bindings and selections are published together in app config, not compiled
+into the manifest. Reusable Fastly sandboxes keep the settings they loaded.
+Allow for store propagation and old sandboxes draining when changing destinations. To use an environment override for an endpoint, declare
+its `endpoint` leaf in the base TOML before running `ts config push`. Edit the
+base TOML to change the destination array. With environment overlays enabled,
+avoid names containing `__` or differing only by case: they cannot be mapped
+unambiguously, even if no override is set.
+
+For Fastly publication with a nonempty list, target the active production or
+currently staged version and the physical Config Store linked under the
+expected logical ID. `--staging` does not select a separate Config Store;
+explicitly set the physical staging store name. The publication check covers
+the selected endpoints on the target version and other live versions on the
+service that consume that store. Known cross-service sharing is rejected;
+scoped credentials can limit what sharing is visible. Managed deploy checks
+the reconciled draft, and rollback checks the actual target's linked config.
+Missing endpoints and unavailable required checks block publication. Removing
+the last active platform destination does not require an endpoint check.
+
+Managed Fastly deploy and rollback need read access to the linked config
+document even when no endpoints are selected. A missing or unreadable document
+blocks publication. Publish a base config before your first managed deploy.
+
+Before publishing either new section, upgrade all consumers of the store or
+isolate them. Endpoint checks cannot tell whether another binary understands
+the document. Before rolling back to a binary that predates these settings, restore a
+compatible blob that omits the new `events` and `telemetry` sections, and
+allow it to propagate. An empty destination list alone is not sufficient if
+new binding keys remain. See [Auction Telemetry](/guide/telemetry) for endpoint
+setup and staging qualification.
+
 ## Tinybird Configuration
 
 `[tinybird]` sends auction events directly to the Tinybird Events API. The
-emitter is active only when `enabled = true`; access-log emission is not wired.
+emitter is active only when `enabled = true`, regardless of the Fastly
+auction destination list. Access-log emission is not wired.
 
 ### `[tinybird]`
 
@@ -2885,6 +3071,7 @@ overrides, and notification suppression belong under `[auction]`.
 | `account_id`                         | String        | `None`                                                                 | Optional account value injected into browser Prebid configuration              |
 | `timeout_ms`                         | Integer       | `1000`                                                                 | Browser Prebid.js timeout; independent of every server provider timeout        |
 | `debug`                              | Boolean       | `false`                                                                | Browser Prebid.js debug flag; independent of server profile debug              |
+| `relay_soft_vendor_exception`        | Boolean       | `false`                                                                | Testing-only relay basic-ads soft vendor exception; omit in production         |
 | `client_side_bidders`                | Array[String] | `[]`                                                                   | Bidders kept on native browser adapters                                        |
 | `excluded_gam_ad_unit_path_suffixes` | Array[String] | `[]`                                                                   | GAM suffixes excluded from Trusted Server refresh auctions                     |
 | `script_patterns`                    | Array[String] | `["/prebid.js", "/prebid.min.js", "/prebidjs.js", "/prebidjs.min.js"]` | Publisher Prebid script paths intercepted by Trusted Server                    |

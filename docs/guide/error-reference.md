@@ -351,6 +351,41 @@ cookie_domain = ".example.com"  # Leading dot for subdomains
 - Cookie domain must be parent of request domain
 - Don't include protocol or port
 
+### Same-origin consent update rejected
+
+**Log Message:**
+
+```text
+same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://ts.example.com scheme_match=true authority_match=false forwarder=no_credential
+```
+
+**Cause:** `POST /_ts/consent` or `POST /_ts/api/v1/ec` failed the
+same-origin check. The `Origin` header was missing, unparseable or more than
+an origin, Trusted Server could not resolve the request origin, or the two
+differed. The response is an empty `403` with no `Set-Cookie`. Each rejected
+request, including an expected cross-site rejection, logs one `info` line
+with target `trusted_server::same_origin`.
+
+| Field             | Meaning                                                                                                                                                                                                                                 |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `reason`          | `missing_origin`, `invalid_origin`, `non_origin_url`, `unresolved_request_origin`, `scheme_mismatch` or `authority_mismatch`                                                                                                            |
+| `source`          | Where the request origin came from: `forwarder`, `ingress`, `runtime` or `host`                                                                                                                                                         |
+| `expected`        | The resolved request origin                                                                                                                                                                                                             |
+| `scheme_match`    | Whether the `Origin` scheme matched, for a mismatch                                                                                                                                                                                     |
+| `authority_match` | Whether the `Origin` host and written port matched, for a mismatch. A scheme's default port counts as no port.                                                                                                                          |
+| `forwarder`       | Why `[trusted_forwarder]` accepted or declined the forwarding: `accepted`, `no_credential`, `bad_credential`, `missing_field`, `repeated_field`, `invalid_field` or `outside_publisher_domain`. `-` when the section is not configured. |
+
+With `source=host`, `expected` can reflect the syntax-validated `Host` or
+URI authority. The line never includes the received `Origin`, unauthenticated
+forwarded values, cookies, the body or credentials.
+
+**Solution:** A cross-site caller is expected to fail this check. When the
+browser's own page fails it with `source=ingress` and a Compute domain as
+`expected`, a fronting service is hiding the page origin. Configure
+[CDN-fronted public origin](./fastly.md#cdn-fronted-public-origin). Once it is
+configured, `forwarder` names why the handoff was declined; see
+[Verify the request origin](./fastly.md#verify-the-request-origin).
+
 ---
 
 ## Integration Errors
@@ -701,7 +736,8 @@ TSJS_PREBUILT_DIR="$PWD/crates/trusted-server-js/dist" cargo build-fastly
 ```
 
 `TSJS_PREBUILT_DIR` is checked the same way as a normal build: every expected
-bundle must be present and non-empty. `TSJS_SKIP_BUILD` is no longer supported.
+bundle must be present and non-empty. Development builds ignore unrelated entries
+such as an external Prebid directory.
 
 ---
 
@@ -712,18 +748,27 @@ directory under Cargo's `OUT_DIR` and fails rather than embed an incomplete
 set. It never reads `crates/trusted-server-js/dist`, which only `npm run build`
 writes.
 
-| Error message contains                                           | Cause and fix                                                                                                                                                                                                                      |
-| ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tsjs: npm not found on PATH`                                    | Node.js is not installed or not on `PATH`. Install Node.js, or set `TSJS_PREBUILT_DIR` as shown above.                                                                                                                             |
-| `tsjs: TSJS_PREBUILT_DIR must be an absolute path`               | Cargo runs build scripts from `crates/trusted-server-js`, so a relative path would resolve there. Pass an absolute path, for example `"$PWD/crates/trusted-server-js/dist"`.                                                       |
-| `tsjs: TSJS_SKIP_BUILD is no longer supported`                   | `TSJS_SKIP_BUILD=1` no longer skips the build. Unset it and use `TSJS_PREBUILT_DIR` instead.                                                                                                                                       |
-| `tsjs: node_modules is out of date with package-lock.json`       | Dependencies changed, for example after switching branches. Run `npm ci` in `crates/trusted-server-js/lib`. The check compares file times, so a checkout that rewrites an unchanged lockfile also triggers it; `npm ci` clears it. |
-| `tsjs: npm ci failed`                                            | `node_modules` was missing and the automatic install failed. Run `npm ci` in `crates/trusted-server-js/lib` to see the error.                                                                                                      |
-| `tsjs: invalid bundle set ... missing bundles` / `empty bundles` | The Node build or the `TSJS_PREBUILT_DIR` directory did not produce one `tsjs-<id>.js` per `core` and `lib/src/integrations/<id>/index.ts`.                                                                                        |
-| `tsjs: invalid bundle set ... unexpected bundles`                | `TSJS_PREBUILT_DIR` holds bundles from a different source tree. Rebuild it with `npm run build`.                                                                                                                                   |
+| Error message contains                                                                                       | Cause and fix                                                                                                                                                                                                                      |
+| ------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tsjs: npm not found on PATH`                                                                                | Node.js is not installed or not on `PATH`. Install Node.js, or set `TSJS_PREBUILT_DIR` as shown above.                                                                                                                             |
+| `tsjs: TSJS_PREBUILT_DIR must be an absolute path`                                                           | Cargo runs build scripts from `crates/trusted-server-js`, so a relative path would resolve there. Pass an absolute path, for example `"$PWD/crates/trusted-server-js/dist"`.                                                       |
+| `tsjs: TSJS_SKIP_BUILD is no longer supported`                                                               | A development build set `TSJS_SKIP_BUILD=1` while asking Cargo to run npm. Unset it, or explicitly select a prebuilt directory for a development build.                                                                            |
+| `tsjs: node_modules is out of date with package-lock.json`                                                   | Dependencies changed, for example after switching branches. Run `npm ci` in `crates/trusted-server-js/lib`. The check compares file times, so a checkout that rewrites an unchanged lockfile also triggers it; `npm ci` clears it. |
+| `tsjs: npm ci failed`                                                                                        | `node_modules` was missing and the automatic install failed. Run `npm ci` in `crates/trusted-server-js/lib` to see the error.                                                                                                      |
+| `tsjs: invalid bundle set` or `tsjs: invalid prebuilt bundle set`, with `missing bundles` or `empty bundles` | The Node build or prebuilt directory did not produce one `tsjs-<id>.js` per expected module.                                                                                                                                       |
+| `tsjs: invalid prebuilt bundle set: unexpected bundles`                                                      | `TSJS_PREBUILT_DIR` holds bundles from a different source tree. Rebuild it with `npm run build`.                                                                                                                                   |
 
-Set `TSJS_TEST=1` to run the TypeScript tests before the build; a failing test
-fails the build.
+When `TRUSTED_SERVER__RELEASE_BUILD=1`, the source must be a full lowercase
+40-character `TRUSTED_SERVER__GIT_VERSION`; missing/malformed source and other
+present release-control values fail without Git fallback. Release builds generate
+fresh private bundles. Unset `TSJS_PREBUILT_DIR` and `TSJS_SKIP_BUILD` when
+building a release.
+
+Canonical `x-ts-version` reports that full source commit, while the external
+release tag belongs to immutable release metadata. The header alone does not
+authenticate executable bytes. See [release verification](/guide/release-verification).
+
+Set `TSJS_TEST=1` to run the TypeScript tests before the build.
 
 ---
 

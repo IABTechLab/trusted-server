@@ -11,7 +11,7 @@ out of the public release. Use the pinned Rust, Node, Viceroy and Fastly CLI.
 - [x] Compare the four Cargo settings independently with the design baseline.
       Capture section sizes with `wasm-objdump -h`, total bytes, elapsed times
       and `shasum -a 256`. Keep the full linked module for symbolication.
-- [x] In `scripts/release/phase1.test.mjs` test the actual packaging operation
+- [x] In `crates/trusted-server-release/src/strip/tests.rs` test the actual packaging operation
       with a small module containing debug, name and code sections. Reject
       malformed input and changes to preserved bytes. Confirm the default
       release currently retains debug sections.
@@ -20,7 +20,7 @@ out of the public release. Use the pinned Rust, Node, Viceroy and Fastly CLI.
       inventory generation. Keep the original and paired hashes in separate
       diagnostics storage in `.github/workflows/release-build.yml`. Verify
       neither signature inputs nor CLI packaging pick up the original.
-- [x] Run `node --test scripts/release/phase1.test.mjs`, shellcheck and
+- [x] Run `cargo test -p trusted-server-release`, shellcheck and
       `WASM_BINARY_PATH="$artifact" scripts/smoke-fastly.sh` on both artifacts.
       Require exact non-debug equality and successful startup controls.
 
@@ -56,9 +56,9 @@ out of the public release. Use the pinned Rust, Node, Viceroy and Fastly CLI.
 
 ## Tool and integrity controls
 
-- [x] Use Node's Wasm validator and preserve the encoded non-debug sections
-      in `scripts/release/phase1.mjs`. This keeps the release runner on its
-      existing tools. Independently compare the bytes on macOS with the
+- [x] Validate the module and preserve the encoded non-debug sections in the
+      `strip-fastly-wasm` command of `trusted-server-release`. The first version
+      used Node in `scripts/release/phase1.mjs`, which #1449 removed. Independently compare the bytes on macOS with the
       pinned Rust toolchain's `rust-objcopy --strip-debug`. Check a source
       address with `llvm-addr2line` on the matching linked file.
 - [x] Add a tampered mode in `scripts/smoke-fixtures.mjs` with a test in
@@ -165,8 +165,7 @@ digest. Run both sides with the same client for fresh comparisons. Do not
 combine client timings across implementations.
 
 1. Keep the linked files. For the combined measurement run
-   `node scripts/release/phase1.mjs strip-fastly "$linked" "$asset"` and
-   `node scripts/release/phase1.mjs verify-fastly "$linked" "$asset"`.
+   `cargo run -p trusted-server-release --target <host-triple> -- strip-fastly-wasm --linked "$linked" --output "$asset"`.
    Compare the original baseline with the packaged candidate.
 2. For stage timings, use Git and tar to export each trusted commit with
    `target/instrument-fastly "$revision" "$out/probed-$revision"`. The destination

@@ -37,7 +37,7 @@ Verify a code address resolves to the expected source using the original.
 If adopted, retain that same-link original for diagnostics outside
 `release-assets/`, with both digests recorded. Keep native CLI behavior
 and workspace defaults intact. Check the native-only Cargo strip rule in
-`scripts/release/phase1.test.mjs`, inventory, canaries and final asset checksum.
+`scripts/release/test-producer.sh`, inventory, canaries and final asset checksum.
 
 The release format smoke checks only the Wasm header. Run
 `scripts/smoke-fastly.sh` with `WASM_BINARY_PATH` set to the absolute measured
