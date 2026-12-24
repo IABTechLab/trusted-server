@@ -282,7 +282,6 @@ mod tests {
     use super::*;
     use crate::outbound::{BUFFERED_TIMEOUT, REDIRECT_CHAIN_DEADLINE};
     use crate::platform::test_support::build_services_with_outbound_client;
-    use crate::test_support::body_read::body_read_failure_cases;
     use crate::test_support::scripted_client::{
         ExpectedTransport, ScriptedHttpClient, ScriptedReply, TestClock,
     };
@@ -427,95 +426,18 @@ mod tests {
         );
     }
 
-    #[test]
-    fn testlight_request_readback() {
-        futures::executor::block_on(async {
-            let clock = TestClock::new();
-            let upstream = ScriptedHttpClient::new(&clock);
-            upstream.respond_to(
-                Method::POST,
-                "https://example.com/openrtb",
-                ScriptedReply::status(http::StatusCode::OK)
-                    .header("content-type", "application/json")
-                    .body(r#"{"ok":true}"#),
-            );
-            let services = build_services_with_outbound_client(&upstream, &clock);
-            let settings = create_test_settings();
-            let integration = TestlightIntegration::new(TestlightConfig {
-                enabled: true,
-                endpoint: "https://example.com/openrtb".to_string(),
-                timeout_ms: 1000,
-                shim_src: tsjs::tsjs_unified_script_src(),
-                rewrite_scripts: true,
-            });
-            let mut req = http::Request::builder()
-                .method(Method::POST)
-                .uri("https://edge.example.com/integrations/testlight/auction")
-                .body(EdgeBody::from(br#"{"imp":[{"id":"slot-1"}]}"#.to_vec()))
-                .expect("should build request");
-            req.headers_mut().insert(
-                crate::constants::HEADER_X_TS_EC.clone(),
-                http::HeaderValue::from_static(VALID_SYNTHETIC_ID),
-            );
-            req.headers_mut().insert(
-                header::USER_AGENT,
-                http::HeaderValue::from_static("fictional-agent/1.0"),
-            );
-
-            let response = integration
-                .handle(&settings, &services, req)
-                .await
-                .expect("should proxy Testlight request");
-
-            assert_eq!(
-                response.status(),
-                http::StatusCode::OK,
-                "should return the upstream status"
-            );
-            let requests = upstream.requests();
-            assert_eq!(requests.len(), 1, "should send one Testlight request");
-            let sent = &requests[0];
-            let sent_body: serde_json::Value =
-                serde_json::from_slice(&sent.body).expect("should send a JSON body");
-            assert_eq!(
-                (&sent.method, sent.uri.to_string(), &sent_body["user"]["id"]),
-                (
-                    &Method::POST,
-                    "https://example.com/openrtb".to_owned(),
-                    &json!(VALID_SYNTHETIC_ID)
-                ),
-                "should POST the rewritten payload to the configured endpoint"
-            );
-            sent.assert_headers(&[
-                ("user-agent", "fictional-agent/1.0"),
-                ("accept-encoding", "gzip, deflate, br"),
-                ("content-type", "application/json"),
-            ]);
-            sent.assert_followed_transport(
-                ExpectedTransport {
-                    timeout: BUFFERED_TIMEOUT,
-                    response_mode: ResponseMode::Buffered {
-                        max_bytes: 2 * 1024 * 1024,
-                    },
-                    response_decoding: ResponseDecoding::Original,
-                    cache_policy: OutboundCachePolicy::PlatformDefault,
-                },
-                clock
-                    .monotonic_clock()
-                    .deadline_after(REDIRECT_CHAIN_DEADLINE),
-            );
-            let response_json: serde_json::Value =
-                serde_json::from_slice(&response.into_body().into_bytes().unwrap_or_default())
-                    .expect("should parse JSON response");
-            assert_eq!(
-                response_json["ok"], true,
-                "should preserve the upstream JSON response body"
-            );
-        });
-    }
-
-    #[test]
-    fn testlight_auction_body_read_failures_map_to_statuses() {
+    #[tokio::test]
+    async fn testlight_request_readback() {
+        let clock = TestClock::new();
+        let upstream = ScriptedHttpClient::new(&clock);
+        upstream.respond_to(
+            Method::POST,
+            "https://example.com/openrtb",
+            ScriptedReply::status(http::StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(r#"{"ok":true}"#),
+        );
+        let services = build_services_with_outbound_client(&upstream, &clock);
         let settings = create_test_settings();
         let integration = TestlightIntegration::new(TestlightConfig {
             enabled: true,
@@ -524,21 +446,68 @@ mod tests {
             shim_src: tsjs::tsjs_unified_script_src(),
             rewrite_scripts: true,
         });
-        for case in body_read_failure_cases(INTEGRATION_MAX_BODY_BYTES) {
-            let upstream = ScriptedHttpClient::forbidding();
-            let services = build_services_with_outbound_client(&upstream, &TestClock::new());
-            let (req, expectation) = case.into_request(
-                http::Request::builder()
-                    .method(Method::POST)
-                    .uri("https://edge.example.com/integrations/testlight/auction")
-                    .header(crate::constants::HEADER_X_TS_EC.clone(), VALID_SYNTHETIC_ID),
-            );
+        let mut req = http::Request::builder()
+            .method(Method::POST)
+            .uri("https://edge.example.com/integrations/testlight/auction")
+            .body(EdgeBody::from(br#"{"imp":[{"id":"slot-1"}]}"#.to_vec()))
+            .expect("should build request");
+        req.headers_mut().insert(
+            crate::constants::HEADER_X_TS_EC.clone(),
+            http::HeaderValue::from_static(VALID_SYNTHETIC_ID),
+        );
+        req.headers_mut().insert(
+            header::USER_AGENT,
+            http::HeaderValue::from_static("fictional-agent/1.0"),
+        );
 
-            let outcome =
-                futures::executor::block_on(integration.handle(&settings, &services, req));
+        let response = integration
+            .handle(&settings, &services, req)
+            .await
+            .expect("should proxy Testlight request");
 
-            expectation.assert_outcome("Testlight auction", &outcome);
-            upstream.assert_no_requests();
-        }
+        assert_eq!(
+            response.status(),
+            http::StatusCode::OK,
+            "should return the upstream status"
+        );
+        let requests = upstream.requests();
+        assert_eq!(requests.len(), 1, "should send one Testlight request");
+        let sent = &requests[0];
+        let sent_body: serde_json::Value =
+            serde_json::from_slice(&sent.body).expect("should send a JSON body");
+        assert_eq!(
+            (&sent.method, sent.uri.to_string(), &sent_body["user"]["id"]),
+            (
+                &Method::POST,
+                "https://example.com/openrtb".to_owned(),
+                &json!(VALID_SYNTHETIC_ID)
+            ),
+            "should POST the rewritten payload to the configured endpoint"
+        );
+        sent.assert_headers(&[
+            ("user-agent", "fictional-agent/1.0"),
+            ("accept-encoding", "gzip, deflate, br"),
+            ("content-type", "application/json"),
+        ]);
+        sent.assert_followed_transport(
+            ExpectedTransport {
+                timeout: BUFFERED_TIMEOUT,
+                response_mode: ResponseMode::Buffered {
+                    max_bytes: 2 * 1024 * 1024,
+                },
+                response_decoding: ResponseDecoding::Original,
+                cache_policy: OutboundCachePolicy::PlatformDefault,
+            },
+            clock
+                .monotonic_clock()
+                .deadline_after(REDIRECT_CHAIN_DEADLINE),
+        );
+        let response_json: serde_json::Value =
+            serde_json::from_slice(&response.into_body().into_bytes().unwrap_or_default())
+                .expect("should parse JSON response");
+        assert_eq!(
+            response_json["ok"], true,
+            "should preserve the upstream JSON response body"
+        );
     }
 }

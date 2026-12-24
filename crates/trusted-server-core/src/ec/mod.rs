@@ -94,7 +94,7 @@ use http::Request;
 
 use crate::consent::{self as consent_mod, ConsentContext, ConsentPipelineInput};
 use crate::constants::{COOKIE_TS_EC, COOKIE_TS_EC_PULL_COMPLETE, COOKIE_TS_EIDS_MIRROR};
-use crate::cookies::handle_request_cookies;
+use crate::cookies::{cookie_value_all_fields, handle_request_cookies};
 use crate::ec::cookies::ec_id_has_only_allowed_chars;
 use crate::error::TrustedServerError;
 use crate::geo::GeoInfo;
@@ -210,20 +210,7 @@ struct RequestEc {
     jar: Option<CookieJar>,
 }
 
-/// Returns the value of the first cookie named `name` across every Cookie
-/// header field of `req`.
-fn find_cookie_in_any_field(req: &Request<EdgeBody>, name: &str) -> Option<String> {
-    req.headers()
-        .get_all(http::header::COOKIE)
-        .iter()
-        .filter_map(crate::cookies::cookie_field_text)
-        .flat_map(cookie::Cookie::split_parse)
-        .filter_map(Result::ok)
-        .find(|cookie| cookie.name() == name)
-        .map(|cookie| cookie.value().to_owned())
-}
-
-/// Parses EC identity from request cookies in a single pass.
+/// Parses EC identity from request cookies.
 ///
 /// # Errors
 ///
@@ -235,11 +222,12 @@ fn parse_ec_from_request(req: &Request<EdgeBody>) -> Result<RequestEc, Report<Tr
         .and_then(|j| j.get(COOKIE_TS_EC))
         .map(cookie::Cookie::value)
         .and_then(|value| request_ec_id_if_allowed(value, "ts-ec cookie"));
-    // Browsers may split cookies across several Cookie fields, and the jar
-    // holds only the first, so every field is searched: a mirror or retired
-    // marker missed here would not be expired.
-    let pull_marker_present = find_cookie_in_any_field(req, COOKIE_TS_EC_PULL_COMPLETE).is_some();
-    let mirror_cookie = find_cookie_in_any_field(req, COOKIE_TS_EIDS_MIRROR);
+    let pull_marker_present = jar
+        .as_ref()
+        .is_some_and(|jar| jar.get(COOKIE_TS_EC_PULL_COMPLETE).is_some());
+    // Keep the first match so consolidating the jar's fields does not change
+    // which mirror is selected when more than one appears.
+    let mirror_cookie = cookie_value_all_fields(req, COOKIE_TS_EIDS_MIRROR).map(str::to_owned);
 
     Ok(RequestEc {
         cookie_ec,
@@ -959,6 +947,8 @@ pub(crate) fn std_system_time_now() -> std::time::SystemTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::header::HeaderValue;
+
     use crate::consent::jurisdiction::Jurisdiction;
     use crate::consent::types::{ConsentContext, ConsentSource};
     use crate::platform::test_support::noop_services;
@@ -974,9 +964,7 @@ mod tests {
 
     #[test]
     fn generate_if_needed_completes_under_futures_block_on() {
-        // Fastly's dispatch runs under `futures::executor::block_on`, which
-        // panics if an awaited step nests a second blocking executor. Tokio
-        // tests tolerate that nesting.
+        // Keep Fastly's executor to catch nested block_on or Tokio runtime assumptions.
         futures::executor::block_on(async {
             let settings = create_test_settings();
             let mut ec = EcContext::new_for_test_with_ip(
@@ -1083,7 +1071,8 @@ mod tests {
     fn create_test_request(headers: &[(&str, &str)]) -> Request<EdgeBody> {
         let mut builder = Request::builder().method("GET").uri("http://example.com");
         for &(key, value) in headers {
-            builder = builder.header(key, value);
+            let field = HeaderValue::from_bytes(value.as_bytes()).expect("should build test field");
+            builder = builder.header(key, field);
         }
         builder
             .body(EdgeBody::empty())
@@ -1116,32 +1105,37 @@ mod tests {
 
     #[test]
     fn kv_snapshot_present_state_is_bound_to_ec_id() {
-        let consent = ConsentContext::default();
-        let entry = KvEntry::new(&consent, None, 1_000, "example.com");
-        let snapshot = EcKvSnapshot::Present {
-            ec_id: "ec-1".to_owned(),
-            entry: Box::new(entry.clone()),
-            generation: Some(7),
-        };
+        let entry = KvEntry::new(&ConsentContext::default(), None, 1_000, "example.com");
+        for (case, generation) in [
+            ("versioned record", Some(7)),
+            ("record without generation", None),
+        ] {
+            let snapshot = EcKvSnapshot::Present {
+                ec_id: "ec-1".to_owned(),
+                entry: Box::new(entry.clone()),
+                generation,
+            };
 
-        assert_eq!(snapshot.entry_for("ec-1"), Some(&entry));
-        assert_eq!(snapshot.generation_for("ec-1"), Some(7));
-        assert!(snapshot.entry_for("ec-2").is_none());
-        assert_eq!(snapshot.generation_for("ec-2"), None);
-    }
-
-    #[test]
-    fn kv_snapshot_retains_persisted_entry_without_generation() {
-        let consent = ConsentContext::default();
-        let entry = KvEntry::new(&consent, None, 1_000, "example.com");
-        let snapshot = EcKvSnapshot::Present {
-            ec_id: "ec-1".to_owned(),
-            entry: Box::new(entry.clone()),
-            generation: None,
-        };
-
-        assert_eq!(snapshot.entry_for("ec-1"), Some(&entry));
-        assert_eq!(snapshot.generation_for("ec-1"), None);
+            assert_eq!(
+                snapshot.entry_for("ec-1"),
+                Some(&entry),
+                "{case}: should keep matching entry"
+            );
+            assert_eq!(
+                snapshot.generation_for("ec-1"),
+                generation,
+                "{case}: should preserve optional generation"
+            );
+            assert!(
+                snapshot.entry_for("ec-2").is_none(),
+                "{case}: should reject another ID"
+            );
+            assert_eq!(
+                snapshot.generation_for("ec-2"),
+                None,
+                "{case}: should not give another ID the generation"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1181,25 +1175,15 @@ mod tests {
     }
 
     #[test]
-    fn read_from_request_ignores_header_ec() {
-        let settings = create_test_settings();
-        let ec_id = valid_ec_id("a", "HdrEc1");
-        let req = create_test_request(&[("x-ts-ec", &ec_id)]);
-
-        let ec = EcContext::read_from_request(&settings, &req, &noop_services())
-            .expect("should read EC context");
-
-        assert!(ec.ec_value().is_none(), "should ignore EC from header");
-        assert!(!ec.ec_was_present(), "should not detect EC from header");
-        assert!(!ec.cookie_was_present(), "should not detect cookie");
-        assert!(!ec.ec_generated(), "should not mark as generated");
-    }
-
-    #[test]
     fn read_from_request_finds_the_pull_marker_in_a_later_cookie_field() {
         let settings = create_test_settings();
         let marker = format!("{COOKIE_TS_EC_PULL_COMPLETE}=1");
-        let req = create_test_request(&[("cookie", "other=1"), ("cookie", &marker)]);
+        let mirror = format!("{COOKIE_TS_EIDS_MIRROR}=m-1");
+        let req = create_test_request(&[
+            ("cookie", "other=1"),
+            ("cookie", &marker),
+            ("cookie", &mirror),
+        ]);
 
         let ec = EcContext::read_from_request(&settings, &req, &noop_services())
             .expect("should read EC context");
@@ -1207,6 +1191,11 @@ mod tests {
         assert!(
             ec.pull_marker_present(),
             "should detect the retired pull marker in a later Cookie field"
+        );
+        assert_eq!(
+            ec.mirror_cookie(),
+            Some("m-1"),
+            "should capture the mirror from a later Cookie field"
         );
     }
 
@@ -1234,107 +1223,96 @@ mod tests {
     }
 
     #[test]
-    fn read_from_request_finds_the_mirror_in_a_later_cookie_field() {
+    fn split_cookie_fields_resolve_the_same_identity_and_consent_as_one_field() {
         let settings = create_test_settings();
-        let mirror = format!("{COOKIE_TS_EIDS_MIRROR}=m-1");
-        let req = create_test_request(&[("cookie", "other=1"), ("cookie", &mirror)]);
-
-        let ec = EcContext::read_from_request(&settings, &req, &noop_services())
-            .expect("should read EC context");
-
-        assert_eq!(
-            ec.mirror_cookie(),
-            Some("m-1"),
-            "should capture the mirror from a later Cookie field"
-        );
+        let id = valid_ec_id("b", "CkEc01");
+        let stale = valid_ec_id("a", "CkEc02");
+        let last = format!("ts-ec={id}; __gpp=DBABLA~BVQqAAAAAgA.QA; __gpp_sid=7");
+        for first in [
+            "city=Zürich".to_owned(),
+            format!("ts-ec={stale}; __gpp_sid=9"),
+        ] {
+            for req in [
+                create_test_request(&[("cookie", &first), ("cookie", &last)]),
+                create_test_request(&[("cookie", &format!("{first}; {last}"))]),
+            ] {
+                let ec = EcContext::read_from_request(&settings, &req, &noop_services())
+                    .expect("should read EC context");
+                assert_eq!(ec.ec_value(), Some(id.as_str()), "should keep the last EC");
+                assert_eq!(
+                    ec.consent().raw_gpp_string.as_deref(),
+                    Some("DBABLA~BVQqAAAAAgA.QA"),
+                    "should read consent from the later field"
+                );
+                assert_eq!(
+                    ec.consent().applicable_sections.as_deref(),
+                    Some([7].as_slice()),
+                    "should keep the last section list"
+                );
+            }
+        }
     }
 
     #[test]
-    fn read_from_request_with_cookie_ec() {
-        let settings = create_test_settings();
-        let ec_id = valid_ec_id("b", "CkEc01");
-        let cookie = format!("ts-ec={ec_id}");
-        let req = create_test_request(&[("cookie", &cookie)]);
-
-        let ec = EcContext::read_from_request(&settings, &req, &noop_services())
-            .expect("should read EC context");
-
-        assert_eq!(ec.ec_value(), Some(ec_id.as_str()));
-        assert!(ec.ec_was_present(), "should detect EC from cookie");
-        assert!(ec.cookie_was_present(), "should detect cookie");
-        assert!(!ec.ec_generated(), "should not mark as generated");
-    }
-
-    #[test]
-    fn read_from_request_cookie_is_authoritative_when_header_present() {
+    fn read_from_request_uses_only_valid_cookie_identity() {
         let settings = create_test_settings();
         let header_id = valid_ec_id("a", "Hdr001");
         let cookie_id = valid_ec_id("b", "Ck0001");
         let cookie = format!("ts-ec={cookie_id}");
-        let req = create_test_request(&[("x-ts-ec", &header_id), ("cookie", &cookie)]);
+        let cases: [(_, &[(&str, &str)], _, _); 6] = [
+            (
+                "cookie only",
+                &[("cookie", &cookie)],
+                Some(cookie_id.as_str()),
+                true,
+            ),
+            ("header only", &[("x-ts-ec", &header_id)], None, false),
+            (
+                "conflicting header",
+                &[("x-ts-ec", &header_id), ("cookie", &cookie)],
+                Some(cookie_id.as_str()),
+                true,
+            ),
+            ("no identity", &[], None, false),
+            (
+                "malformed header",
+                &[("x-ts-ec", "malformed-header"), ("cookie", &cookie)],
+                Some(cookie_id.as_str()),
+                true,
+            ),
+            (
+                "malformed header and cookie",
+                &[("x-ts-ec", "bad-header"), ("cookie", "ts-ec=bad-cookie")],
+                None,
+                true,
+            ),
+        ];
+        for (case, headers, expected, carried) in cases {
+            let request = create_test_request(headers);
 
-        let ec = EcContext::read_from_request(&settings, &req, &noop_services())
-            .expect("should read EC context");
+            let context = EcContext::read_from_request(&settings, &request, &noop_services())
+                .expect("should read EC context");
 
-        assert_eq!(
-            ec.ec_value(),
-            Some(cookie_id.as_str()),
-            "should use cookie instead of header"
-        );
-        assert!(ec.cookie_was_present(), "should still detect cookie");
-    }
-
-    #[test]
-    fn read_from_request_no_ec() {
-        let settings = create_test_settings();
-        let req = create_test_request(&[]);
-
-        let ec = EcContext::read_from_request(&settings, &req, &noop_services())
-            .expect("should read EC context");
-
-        assert!(ec.ec_value().is_none(), "should have no EC value");
-        assert!(!ec.ec_was_present(), "should not detect EC");
-        assert!(!ec.cookie_was_present(), "should not detect cookie");
-    }
-
-    #[test]
-    fn read_from_request_uses_cookie_when_malformed_header_present() {
-        let settings = create_test_settings();
-        let cookie_id = valid_ec_id("c", "FbCk01");
-        let cookie = format!("ts-ec={cookie_id}");
-        let req = create_test_request(&[("x-ts-ec", "malformed-header"), ("cookie", &cookie)]);
-
-        let ec = EcContext::read_from_request(&settings, &req, &noop_services())
-            .expect("should read EC context");
-
-        assert_eq!(
-            ec.ec_value(),
-            Some(cookie_id.as_str()),
-            "should use cookie when header is malformed"
-        );
-        assert!(ec.cookie_was_present(), "should detect cookie");
-    }
-
-    #[test]
-    fn read_from_request_discards_malformed_header_and_cookie() {
-        let settings = create_test_settings();
-        let req = create_test_request(&[("x-ts-ec", "bad-header"), ("cookie", "ts-ec=bad-cookie")]);
-
-        let ec = EcContext::read_from_request(&settings, &req, &noop_services())
-            .expect("should read EC context");
-
-        assert!(
-            ec.ec_value().is_none(),
-            "should discard both malformed header and cookie"
-        );
-        assert!(
-            !ec.ec_was_present(),
-            "ec_was_present should be false when no valid EC found"
-        );
-        assert!(
-            ec.cookie_was_present(),
-            "cookie_was_present should still be true for withdrawal path"
-        );
+            assert_eq!(
+                context.ec_value(),
+                expected,
+                "{case}: should trust only a valid cookie ID"
+            );
+            assert_eq!(
+                context.ec_was_present(),
+                expected.is_some(),
+                "{case}: should report valid identity presence"
+            );
+            assert_eq!(
+                context.cookie_was_present(),
+                carried,
+                "{case}: should detect carried cookie for withdrawal"
+            );
+            assert!(
+                !context.ec_generated(),
+                "{case}: should not mark a request ID as generated"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

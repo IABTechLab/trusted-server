@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// Points the smoke workspace's copy of edgezero.toml at the repository and the
-// smoke's Axum binary, for smoke-axum.sh.
+// Points the smoke workspace's copy of edgezero.toml at the smoke's Axum
+// binary, for smoke-axum.sh. Adapter paths stay project-relative, as EdgeZero
+// `config push` requires; smoke-axum.sh mirrors the manifests they name.
 //
 // Only one-line string assignments are rewritten. Every other byte of the
 // manifest is kept, and anything this bounded editor cannot identify exactly
 // once fails rather than being guessed at.
 
-import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
-import path from 'node:path'
+import { readFileSync, writeFileSync } from 'node:fs'
 
 /** A manifest the bounded editor cannot rewrite safely. */
 export class ManifestError extends Error {}
@@ -83,40 +83,19 @@ export function stringValues(source) {
   return values
 }
 
-/**
- * Rewrites the Axum serve command and the app and adapter fixture paths.
- *
- * Relative paths resolve against `repository`, as the manifest's own location.
- */
-export function rewriteAxumManifest(source, repository) {
+/** Rewrites the Axum serve command to launch the smoke's binary. */
+export function rewriteAxumManifest(source) {
   const lines = source.split(/(?<=\n)/)
-  const { found, tables } = assignments(lines)
-  const replacements = new Map([[SERVE, 'exec "$AXUM_SMOKE_BINARY"']])
-  single(found, SERVE)
-  replacements.set('app.entry', path.resolve(repository, single(found, 'app.entry').value))
-  const adapters = new Set(
-    [...tables].filter((table) => table.startsWith('adapters.')).map((table) => table.split('.')[1])
-  )
-  for (const adapter of adapters) {
-    for (const key of ['crate', 'manifest']) {
-      const where = `adapters.${adapter}.adapter.${key}`
-      replacements.set(where, path.resolve(repository, single(found, where).value))
-    }
-  }
-  for (const [key, value] of replacements) {
-    const { entry } = single(found, key)
-    lines[entry.index] = `${entry.indent}${entry.name} = ${JSON.stringify(value)}\n`
-  }
+  const { found } = assignments(lines)
+  const { entry } = single(found, SERVE)
+  lines[entry.index] = `${entry.indent}${entry.name} = ${JSON.stringify('exec "$AXUM_SMOKE_BINARY"')}\n`
   return lines.join('')
 }
 
 if (import.meta.main) {
   try {
-    const [source, destination, repository] = process.argv.slice(2)
-    writeFileSync(
-      destination,
-      rewriteAxumManifest(readFileSync(source, 'utf8'), realpathSync(repository))
-    )
+    const [source, destination] = process.argv.slice(2)
+    writeFileSync(destination, rewriteAxumManifest(readFileSync(source, 'utf8')))
   } catch (error) {
     process.stderr.write(`smoke-axum-manifest: ${error.message}\n`)
     process.exitCode = 1

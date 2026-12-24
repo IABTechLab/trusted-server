@@ -19,7 +19,7 @@ use crate::redacted::Redacted;
 use crate::settings::{Ec, EcPartner, UidLifetimeDays};
 
 use super::eid_types::{ProviderId, UnixSeconds};
-use super::kv_types::KvEntry;
+use super::kv_types::{KvEntry, KvUid};
 use super::partner::{hash_api_key, normalize_partner_source_domain};
 use super::sharedid::{LEGACY_SHAREDID_SOURCE, SHAREDID_SOURCE, is_sharedid_source};
 
@@ -72,6 +72,8 @@ pub struct PartnerConfig {
     pub pull_sync_rate_limit: u32,
     /// Outbound bearer token for pull sync requests.
     pub ts_pull_token: Option<Redacted<String>>,
+    /// The partner's own TCF vendor ID ([`EcPartner::tcf_vendor_id`]).
+    pub tcf_vendor_id: Option<NonZeroU16>,
     /// Whether the partner runs pull sync as an identity provider
     /// ([`EcPartner::runs_pull_sync`]). Browser ingest and batch sync still
     /// fill its source.
@@ -80,8 +82,8 @@ pub struct PartnerConfig {
     /// unique per exact source; `SharedID` aliases can have distinct owners.
     owner_provider_id: Option<ProviderId>,
     /// TCF vendor IDs of the configured providers, enabled or disabled, that
-    /// claim this source. Its UIDs leave the server only while every one of
-    /// these vendors has consent.
+    /// claim this source. Its UIDs, owned or not, leave the server only while
+    /// every one of these vendors has consent.
     pub owner_tcf_vendor_ids: Vec<NonZeroU16>,
     /// Whether a configured provider, enabled or disabled, excludes this
     /// source where GDPR applies. Its UIDs then never leave the server for a
@@ -100,13 +102,17 @@ impl PartnerConfig {
     ///
     /// The configured `uid_lifetime_days` wins. Without one, a stable source
     /// keeps its UIDs for [`UidLifetimeDays::STABLE`]: a source marked with
-    /// [`PartnerRegistry::mark_stable_uids`], or a pull-sync partner's source
-    /// that no enabled provider owns. A pull-sync UID carries no expiry,
-    /// since pull sync fills a missing UID and never refreshes one. `None`
-    /// means the provider's stated expiry applies, up to the 30-day default.
+    /// [`PartnerRegistry::mark_stable_uids`], or the source of a partner with
+    /// a `pull_sync_url` that no enabled provider owns. That holds while pull
+    /// sync is turned off too, as its owner stays configured, so the UIDs it
+    /// pulled keep their lifetime. A pull-sync UID states no expiry, so it
+    /// is kept for this lifetime and pulled again after it. `None` means the
+    /// provider's stated expiry applies, up to the 30-day default, which also
+    /// bounds a UID with no stated expiry.
     #[must_use]
     pub fn uid_lifetime(&self) -> Option<Duration> {
-        let stable = self.stable_uids || (self.runs_pull_sync && self.owner_provider_id.is_none());
+        let pull_sync_source = self.pull_sync_url.is_some() && self.owner_provider_id.is_none();
+        let stable = self.stable_uids || pull_sync_source;
         self.uid_lifetime_days
             .or(stable.then_some(UidLifetimeDays::STABLE))
             .map(UidLifetimeDays::as_duration)
@@ -120,13 +126,20 @@ impl PartnerConfig {
             .is_some_and(|owner| entry.opted_out(owner, now))
     }
 
+    /// Every TCF vendor that gates this source: the partner's own vendor and
+    /// those of the providers that claim the source.
+    pub fn gating_tcf_vendor_ids(&self) -> impl Iterator<Item = NonZeroU16> + '_ {
+        self.tcf_vendor_id
+            .into_iter()
+            .chain(self.owner_tcf_vendor_ids.iter().copied())
+    }
+
     /// Whether the effective TCF consent denies any vendor that gates this
-    /// source.
+    /// source ([`Self::gating_tcf_vendor_ids`]).
     #[must_use]
     pub fn owner_vendor_consent_denied(&self, consent: &ConsentContext) -> bool {
-        self.owner_tcf_vendor_ids
-            .iter()
-            .any(|vendor| tcf_vendor_consent_denied(consent, *vendor))
+        self.gating_tcf_vendor_ids()
+            .any(|vendor| tcf_vendor_consent_denied(consent, vendor))
     }
 
     /// Whether this source's UIDs are withheld because a provider excludes it
@@ -134,6 +147,95 @@ impl PartnerConfig {
     #[must_use]
     pub fn excluded_for(&self, consent: &ConsentContext) -> bool {
         self.excluded_where_gdpr_applies && matches!(consent.jurisdiction, Jurisdiction::Gdpr)
+    }
+}
+
+/// Configuration for every provider owner, disabled instances included.
+/// Duplicate disabled IDs retain all matching vendor gates instead of
+/// overwriting the enabled instance's policy.
+#[derive(Debug, Clone, Default)]
+struct ConfiguredProviders(HashMap<ProviderId, Vec<ConfiguredOwner>>);
+
+#[derive(Debug, Clone)]
+struct ConfiguredOwner {
+    sources: HashSet<String>,
+    vendor: Option<NonZeroU16>,
+}
+
+impl ConfiguredProviders {
+    /// Adds the configured identity providers, including disabled instances.
+    ///
+    /// An entry with a reserved pull-sync owner ID is skipped: that owner is
+    /// configured only by its partner's `pull_sync_url`, so removing the URL
+    /// withholds what it pulled.
+    fn register_identity_providers(&mut self, ec: &Ec) {
+        for provider in ec
+            .identity_providers
+            .iter()
+            .filter(|provider| !provider.id.starts_with(PULL_SYNC_PROVIDER_ID_PREFIX))
+        {
+            self.insert(
+                ProviderId::new(&provider.id),
+                provider.sources.iter().map(String::as_str),
+                provider.tcf_vendor_id,
+            );
+        }
+    }
+
+    fn insert<'s>(
+        &mut self,
+        owner: ProviderId,
+        sources: impl IntoIterator<Item = &'s str>,
+        vendor: Option<NonZeroU16>,
+    ) {
+        self.0.entry(owner).or_default().push(ConfiguredOwner {
+            sources: sources
+                .into_iter()
+                .filter_map(|source| normalize_partner_source_domain(source).ok())
+                .collect(),
+            vendor,
+        });
+    }
+
+    /// Configured instances of `owner` that claim `source`.
+    fn claiming<'a>(
+        &'a self,
+        owner: &ProviderId,
+        source: &'a str,
+    ) -> impl Iterator<Item = &'a ConfiguredOwner> {
+        self.0
+            .get(owner)
+            .into_iter()
+            .flatten()
+            .filter(move |policy| Self::claims(&policy.sources, source))
+    }
+
+    /// Whether `uid` may stay stored for `source`: it has no recorded owner,
+    /// or a configured instance of its owner still claims `source`.
+    fn contains_uid(&self, source: &str, uid: &KvUid) -> bool {
+        uid.owner()
+            .is_none_or(|owner| self.claiming(owner, source).next().is_some())
+    }
+
+    /// Whether `uid` may leave the server for `source`: it may stay stored,
+    /// and every configured instance of its owner that claims `source` has
+    /// its TCF vendor's consent.
+    fn allows(&self, source: &str, uid: &KvUid, consent: &ConsentContext) -> bool {
+        self.contains_uid(source, uid)
+            && uid.owner().is_none_or(|owner| {
+                self.claiming(owner, source).all(|policy| {
+                    policy
+                        .vendor
+                        .is_none_or(|vendor| !tcf_vendor_consent_denied(consent, vendor))
+                })
+            })
+    }
+
+    /// Whether `sources` claims `source`; either `SharedID` source claims both.
+    fn claims(sources: &HashSet<String>, source: &str) -> bool {
+        sources.contains(source)
+            || (is_sharedid_source(source)
+                && sources.iter().any(|claimed| is_sharedid_source(claimed)))
     }
 }
 
@@ -148,6 +250,8 @@ pub struct PartnerRegistry {
     by_api_key_hash: HashMap<String, String>,
     /// Normalized source domains in `[[ec.partners]]` order.
     order: Vec<String>,
+    /// Every configured provider owner, disabled ones included.
+    providers: ConfiguredProviders,
 }
 
 impl PartnerRegistry {
@@ -282,6 +386,7 @@ impl PartnerRegistry {
         let mut by_source_domain = HashMap::with_capacity(partners.len());
         let mut by_api_key_hash = HashMap::with_capacity(partners.len());
         let mut order = Vec::with_capacity(partners.len());
+        let mut providers = ConfiguredProviders::default();
 
         for partner in partners {
             let normalized_source = normalize_partner_source_domain(&partner.source_domain)
@@ -337,6 +442,17 @@ impl PartnerRegistry {
             if let Some(api_key_hash) = api_key_hash {
                 by_api_key_hash.insert(api_key_hash, normalized_source.clone());
             }
+            // A disabled pull-sync owner stays configured while its URL remains.
+            // Its ID retains the configured spelling used by the provider. The
+            // partner's own vendor gates what it pulled, also once a UID is
+            // refiled under the other `SharedID` alias.
+            if config.pull_sync_url.is_some() {
+                providers.insert(
+                    ProviderId::new(&pull_sync_provider_id(&partner.source_domain)),
+                    [normalized_source.as_str()],
+                    config.tcf_vendor_id,
+                );
+            }
             order.push(normalized_source.clone());
             by_source_domain.insert(normalized_source, config);
         }
@@ -345,6 +461,7 @@ impl PartnerRegistry {
             by_source_domain,
             by_api_key_hash,
             order,
+            providers,
         })
     }
 
@@ -360,6 +477,7 @@ impl PartnerRegistry {
     /// Returns the same errors as [`Self::from_config`].
     pub fn from_ec(ec: &Ec) -> Result<Self, Report<TrustedServerError>> {
         let mut registry = Self::from_config(&ec.partners)?;
+        registry.providers.register_identity_providers(ec);
         registry.keep_default_vendor_gates();
         Ok(registry)
     }
@@ -426,7 +544,44 @@ impl PartnerRegistry {
             by_source_domain: HashMap::new(),
             by_api_key_hash: HashMap::new(),
             order: Vec::new(),
+            providers: ConfiguredProviders::default(),
         }
+    }
+
+    /// Whether `uid` may stay stored for `source`: it has no recorded owner,
+    /// or a configured provider, enabled or disabled, with that ID still
+    /// claims `source`.
+    pub(crate) fn uid_owner_configured(&self, source: &str, uid: &KvUid) -> bool {
+        self.providers.contains_uid(source, uid)
+    }
+
+    /// Whether a stored UID's recorded owner is still configured for its
+    /// source and permits egress.
+    ///
+    /// This layers on the source's aggregate vendor gates, which each caller
+    /// applies first: an owned UID must also pass its own owner's configured
+    /// claim and TCF vendor consent. Ownerless legacy UIDs pass here.
+    pub(crate) fn uid_allowed(&self, source: &str, uid: &KvUid, consent: &ConsentContext) -> bool {
+        self.providers.allows(source, uid, consent)
+    }
+
+    /// Configures `owner` as a provider that claims `sources` and gates them
+    /// behind `tcf_vendor_id`, without marking the sources provider-owned,
+    /// as a disabled provider does.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_stored_owner(
+        mut self,
+        owner: &str,
+        sources: &[&str],
+        tcf_vendor_id: Option<u16>,
+    ) -> Self {
+        self.providers.insert(
+            ProviderId::new(owner),
+            sources.iter().copied(),
+            tcf_vendor_id.and_then(NonZeroU16::new),
+        );
+        self
     }
 
     /// Looks up a partner by canonical source domain.
@@ -449,8 +604,8 @@ impl PartnerRegistry {
         self.get(domain)
     }
 
-    /// Marks `source` as owned by an enabled identity provider, recording the
-    /// provider's TCF vendor ID, if any.
+    /// Marks `source` as owned by an enabled identity provider, registering
+    /// the owner for stored UIDs and recording its TCF vendor ID, if any.
     ///
     /// Returns `false` when the source has no `[[ec.partners]]` entry.
     ///
@@ -489,6 +644,14 @@ impl PartnerRegistry {
         };
         match self.by_source_domain.get_mut(&normalized) {
             Some(partner) => {
+                // Full EC construction already registered this owner's exact
+                // source and vendor. Manual registration must do so as well.
+                if !self.providers.claiming(&owner, &normalized).any(|policy| {
+                    policy.sources.contains(&normalized) && policy.vendor == tcf_vendor_id
+                }) {
+                    self.providers
+                        .insert(owner.clone(), [normalized.as_str()], tcf_vendor_id);
+                }
                 partner.owner_provider_id = Some(owner);
                 partner.owner_tcf_vendor_ids.extend(tcf_vendor_id);
                 true
@@ -558,6 +721,24 @@ impl PartnerRegistry {
             .filter_map(|source| self.by_source_domain.get(source))
     }
 
+    /// Partners, in `[[ec.partners]]` order, that set no `tcf_vendor_id` and
+    /// are therefore not withheld for a TCF vendor refusal everywhere.
+    ///
+    /// A partner whose source a provider's vendor already gates is left out,
+    /// unless it runs pull sync: pull sync checks only the partner's own
+    /// vendor. So is a `SharedID` source: the publisher's own first-party ID
+    /// has no vendor to consent to. A source withheld wherever GDPR applies
+    /// still counts: that withholds only its stored UIDs from egress, while
+    /// identify and pull sync still give the partner the EC and batch sync
+    /// still accepts its mappings.
+    pub fn partners_without_tcf_vendor(&self) -> impl Iterator<Item = &PartnerConfig> {
+        self.in_config_order().filter(|partner| {
+            partner.tcf_vendor_id.is_none()
+                && !is_sharedid_source(&partner.source_domain)
+                && (partner.owner_tcf_vendor_ids.is_empty() || partner.runs_pull_sync)
+        })
+    }
+
     /// Returns an iterator over all configured partners.
     ///
     /// Iteration order is unspecified; callers that need determinism should
@@ -621,6 +802,7 @@ fn build_partner_config(
         pull_sync_ttl_sec: partner.pull_sync_ttl_sec,
         pull_sync_rate_limit: partner.pull_sync_rate_limit,
         ts_pull_token: partner.ts_pull_token.clone(),
+        tcf_vendor_id: partner.tcf_vendor_id,
         runs_pull_sync: partner.runs_pull_sync(),
         owner_provider_id: None,
         owner_tcf_vendor_ids: Vec::new(),
@@ -783,7 +965,81 @@ mod tests {
             pull_sync_ttl_sec: EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: None,
+            tcf_vendor_id: None,
         }
+    }
+
+    #[test]
+    fn partner_vendor_gates_its_source_without_a_provider() {
+        let mut partner = make_partner("ssp.example.com", &valid_api_token("ssp-partner"));
+        partner.tcf_vendor_id = NonZeroU16::new(9999);
+        let registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
+        let config = registry
+            .get("ssp.example.com")
+            .expect("should find partner");
+
+        assert!(
+            config.owner_vendor_consent_denied(
+                &crate::test_support::tests::consent_granting_vendors(vec![1])
+            ),
+            "should deny the source while the partner's vendor lacks consent"
+        );
+        assert!(
+            !config.owner_vendor_consent_denied(
+                &crate::test_support::tests::consent_granting_vendors(vec![9999])
+            ),
+            "should allow the source once the partner's vendor has consent"
+        );
+    }
+
+    #[test]
+    fn partners_without_tcf_vendor_skip_gated_sources_unless_they_pull() {
+        // Arrange: `vendor` sets its own ID; `owned` is gated by a provider's
+        // vendor; `pull` is gated too but pulls; `bare` has no gate at all;
+        // `first_party` has its UIDs withheld wherever GDPR applies, but its
+        // partner still receives the EC; the two `SharedID` sources have no
+        // vendor to set.
+        let mut vendor = make_partner("vendor.example.com", &valid_api_token("vendor-partner"));
+        vendor.tcf_vendor_id = NonZeroU16::new(7);
+        let owned = make_partner("owned.example.com", &valid_api_token("owned-partner"));
+        let mut pull = make_partner("pull.example.com", &valid_api_token("pulling-partner"));
+        pull.pull_sync_enabled = true;
+        pull.pull_sync_url = Some("https://sync.example.com/pull".to_owned());
+        pull.pull_sync_allowed_domains = vec!["sync.example.com".to_owned()];
+        pull.ts_pull_token = Some(Redacted::new("example-pull-token".to_owned()));
+        let bare = make_partner("bare.example.com", &valid_api_token("bare-partner"));
+        let first_party = make_partner("first.example.com", &valid_api_token("first-partner"));
+        let sharedid = make_partner(SHAREDID_SOURCE, &valid_api_token("sharedid-partner"));
+        let legacy_sharedid = make_partner(
+            LEGACY_SHAREDID_SOURCE,
+            &valid_api_token("legacy-sharedid-partner"),
+        );
+        let mut registry = PartnerRegistry::from_config(&[
+            vendor,
+            owned,
+            pull,
+            bare,
+            first_party,
+            sharedid,
+            legacy_sharedid,
+        ])
+        .expect("should build");
+        registry.keep_vendor_gate("owned.example.com", NonZeroU16::new(42));
+        registry.keep_vendor_gate("pull.example.com", NonZeroU16::new(42));
+        registry.exclude_where_gdpr_applies("first.example.com");
+
+        // Act
+        let flagged: Vec<&str> = registry
+            .partners_without_tcf_vendor()
+            .map(|partner| partner.source_domain.as_str())
+            .collect();
+
+        // Assert
+        assert_eq!(
+            flagged,
+            vec!["pull.example.com", "bare.example.com", "first.example.com"],
+            "should flag only partners that a vendor refusal does not fully withhold"
+        );
     }
 
     #[test]
@@ -1032,77 +1288,50 @@ mod tests {
     }
 
     #[test]
-    fn lookup_by_source_domain_returns_configured_partner() {
-        let partners = vec![make_partner("ssp.example.com", &valid_api_token("token-a"))];
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
-
-        let found = registry.get("ssp.example.com");
-        assert!(found.is_some(), "should find partner by source domain");
-        assert_eq!(
-            found.expect("should exist").source_domain,
-            "ssp.example.com",
-            "should match source domain"
-        );
+    fn lookup_by_source_domain_normalizes_configuration_and_query() {
+        for (configured, query) in [
+            ("ssp.example.com", "ssp.example.com"),
+            ("SSP.Example.Com.", "ssp.example.com"),
+            ("ssp.example.com", "SSP.Example.Com."),
+        ] {
+            let partners = [make_partner(configured, &valid_api_token("token-a"))];
+            let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
+            let found = registry.find_by_source_domain(query);
+            assert_eq!(
+                found.map(|partner| partner.source_domain.as_str()),
+                Some("ssp.example.com"),
+                "{configured}/{query}: should find partner by normalized source domain"
+            );
+        }
     }
 
     #[test]
-    fn lookup_by_api_key_hash_returns_partner() {
-        let partners = vec![make_partner(
-            "ssp.example.com",
-            &valid_api_token("my-secret"),
-        )];
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
+    fn api_index_includes_only_partners_with_a_token() {
+        let token = valid_api_token("my-secret");
+        let hash = hash_api_key(&token);
+        for (case, has_token) in [("token configured", true), ("token omitted", false)] {
+            let mut partner = make_partner("ssp.example.com", &token);
+            if !has_token {
+                partner.api_token = None;
+            }
+            let registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
 
-        let hash = hash_api_key(&valid_api_token("my-secret"));
-        let found = registry.find_by_api_key_hash(&hash);
-        assert!(found.is_some(), "should find partner by API key hash");
-        assert_eq!(
-            found.expect("should exist").source_domain,
-            "ssp.example.com",
-            "should match source domain"
-        );
-    }
-
-    #[test]
-    fn partner_without_api_token_is_only_indexed_by_source_domain() {
-        let mut partner = make_partner("ssp.example.com", &valid_api_token("unused"));
-        partner.api_token = None;
-        let registry =
-            PartnerRegistry::from_config(&[partner]).expect("should build registry without token");
-
-        let found = registry
-            .find_by_source_domain("ssp.example.com")
-            .expect("should find partner by source domain");
-        assert!(
-            found.api_key_hash.is_none(),
-            "should not assign an API key hash"
-        );
-        assert!(
-            registry
-                .find_by_api_key_hash(&hash_api_key(&valid_api_token("unused")))
-                .is_none(),
-            "should not authenticate omitted API token"
-        );
-    }
-
-    #[test]
-    fn lookup_by_source_domain_normalizes_input() {
-        let partners = vec![make_partner(
-            "SSP.Example.Com.",
-            &valid_api_token("token-a"),
-        )];
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
-
-        let found = registry.find_by_source_domain("ssp.example.com");
-        assert!(
-            found.is_some(),
-            "should find partner by normalized source domain"
-        );
-        assert_eq!(
-            found.expect("should exist").source_domain,
-            "ssp.example.com",
-            "should store normalized source domain"
-        );
+            let source = registry
+                .find_by_source_domain("ssp.example.com")
+                .expect("should find both partners by source");
+            assert_eq!(
+                source.api_key_hash.is_some(),
+                has_token,
+                "{case}: should hash only a configured token"
+            );
+            assert_eq!(
+                registry
+                    .find_by_api_key_hash(&hash)
+                    .map(|partner| partner.source_domain.as_str()),
+                has_token.then_some("ssp.example.com"),
+                "{case}: should authenticate only configured credentials"
+            );
+        }
     }
 
     #[test]
@@ -1129,10 +1358,7 @@ mod tests {
 
         assert!(message.contains("first.example.com"));
         assert!(message.contains("second.example.com"));
-    }
 
-    #[test]
-    fn deploy_validation_allows_distinct_api_tokens_and_shared_pull_token_references() {
         let mut first = make_partner("first.example.com", "first_partner_api_token");
         first.pull_sync_enabled = true;
         first.pull_sync_url = Some("https://first.example.com/sync".to_owned());
@@ -1170,7 +1396,13 @@ mod tests {
         let error = PartnerRegistry::from_config(std::slice::from_ref(&pull_partner))
             .expect_err("should reject a pull token that is not a valid header value");
         assert!(
-            format!("{error:?}").contains("Authorization header"),
+            error
+                .frames()
+                .filter_map(|frame| frame.downcast_ref::<TrustedServerError>())
+                .any(
+                    |cause| matches!(cause, TrustedServerError::Configuration { message }
+                    if message.contains("Authorization header"))
+                ),
             "should name the header problem"
         );
 
@@ -1256,6 +1488,77 @@ mod tests {
     }
 
     #[test]
+    fn manually_marked_provider_owner_can_serve_its_stored_uid() {
+        // Arrange
+        let source = "ids.example.com";
+        let partner = make_partner(source, &valid_api_token("example-partner"));
+        let mut registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
+        let owner = ProviderId::new("example-provider");
+        let uid = serde_json::from_value::<KvUid>(serde_json::json!({
+            "id": "provider-uid", "atype": 1, "owner": "example-provider", "exp": 5000
+        }))
+        .expect("should decode UID");
+
+        // Act
+        let marked = registry.mark_provider_owned(source, owner, None);
+
+        // Assert
+        assert!(marked, "should mark registered source");
+        assert!(
+            registry.is_provider_owned(source),
+            "should block browser ingest"
+        );
+        assert!(
+            registry.uid_owner_configured(source, &uid),
+            "should retain the marked owner's UID"
+        );
+        assert!(
+            registry.uid_allowed(source, &uid, &ConsentContext::default()),
+            "should permit egress with the recorded owner"
+        );
+    }
+
+    #[test]
+    fn only_a_partners_pull_sync_url_configures_its_reserved_owner() {
+        let source = "pull.example.com";
+        let owner = pull_sync_provider_id(source);
+        let uid = serde_json::from_value::<KvUid>(serde_json::json!({
+            "id": "pulled-uid", "atype": 1, "owner": owner, "exp": 5000
+        }))
+        .expect("should decode UID");
+        for (keeps_url, configured) in [(true, true), (false, false)] {
+            // Arrange: a disabled provider entry reuses the partner's reserved
+            // pull-sync owner ID and source.
+            let mut partner = make_partner(source, &valid_api_token("pull-partner"));
+            if keeps_url {
+                partner.pull_sync_url = Some("https://sync.example.com/pull".to_owned());
+                partner.pull_sync_allowed_domains = vec!["sync.example.com".to_owned()];
+                partner.ts_pull_token = Some(Redacted::new("example-pull-token".to_owned()));
+            }
+            let mut ec = crate::test_support::tests::create_test_settings().ec;
+            ec.partners = vec![partner];
+            ec.identity_providers = vec![
+                toml::from_str(&format!(
+                    "id = \"{owner}\"\nkind = \"k\"\nenabled = false\nendpoint = \"https://ids.example.com/\"\nsources = [\"{source}\"]"
+                ))
+                .expect("should parse disabled provider"),
+            ];
+
+            // Act
+            let registry = PartnerRegistry::from_ec_with_kinds(&ec, |kind| kind == "k")
+                .expect("should build registry");
+
+            // Assert
+            assert_eq!(
+                registry.uid_owner_configured(source, &uid),
+                configured,
+                "should configure the pulled UID's owner only while the partner keeps its URL \
+                 (keeps_url = {keeps_url})"
+            );
+        }
+    }
+
+    #[test]
     fn pull_sync_partner_keeps_its_token_without_an_api_token() {
         let mut pull_partner = make_partner("pull.example.com", &valid_api_token("token-p"));
         pull_partner.api_token = None;
@@ -1317,82 +1620,78 @@ mod tests {
     }
 
     #[test]
-    fn empty_api_token_is_rejected() {
-        let partner = make_partner("ssp.example.com", "   ");
-
-        let result = PartnerRegistry::from_config(&[partner]);
-        assert!(result.is_err(), "should reject empty api_token");
-    }
-
-    #[test]
-    fn short_api_token_is_rejected() {
-        let partner = make_partner("ssp.example.com", "short-token");
-
-        let result = PartnerRegistry::from_config(&[partner]);
-        assert!(result.is_err(), "should reject short api_token");
-    }
-
-    #[test]
-    fn api_token_at_minimum_length_is_accepted() {
-        let token = "x".repeat(MIN_API_TOKEN_LENGTH);
-        let partners = vec![make_partner("ssp.example.com", &token)];
-
-        let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
-        assert!(
-            registry.get("ssp.example.com").is_some(),
-            "should accept minimum-length token"
-        );
-    }
-
-    #[test]
-    fn mirror_without_bidstream_is_rejected() {
-        let mut partner = make_partner("ids.example.com", &valid_api_token("token-m"));
-        partner.mirror_enabled = true;
-
-        let runtime = PartnerRegistry::from_config(std::slice::from_ref(&partner))
-            .expect_err("should reject mirror_enabled without bidstream_enabled at startup");
-        let deploy = PartnerRegistry::validate_config_for_deploy(std::slice::from_ref(&partner))
-            .expect_err("should reject mirror_enabled without bidstream_enabled at push");
-
-        for error in [runtime, deploy] {
-            assert!(
-                format!("{error:?}").contains("mirror_enabled without bidstream_enabled"),
-                "should name the misconfiguration: {error:?}"
+    fn api_token_must_meet_the_minimum_nonblank_length() {
+        let minimum = "x".repeat(MIN_API_TOKEN_LENGTH);
+        for (case, token, accepted) in [
+            ("blank", "   ", false),
+            ("short", "short-token", false),
+            ("minimum", minimum.as_str(), true),
+        ] {
+            let result = PartnerRegistry::from_config(&[make_partner("ssp.example.com", token)]);
+            assert_eq!(
+                result.is_ok(),
+                accepted,
+                "{case}: should validate token length"
             );
+            if let Ok(registry) = result {
+                assert!(
+                    registry.get("ssp.example.com").is_some(),
+                    "{case}: should register partner"
+                );
+            }
         }
     }
 
     #[test]
-    fn mirror_with_bidstream_is_accepted() {
-        let mut partner = make_partner("ids.example.com", &valid_api_token("token-m"));
-        partner.mirror_enabled = true;
-        partner.bidstream_enabled = true;
+    fn mirror_configuration_requires_bidstream_at_deploy_and_runtime() {
+        for (case, bidstream) in [("bidstream enabled", true), ("bidstream disabled", false)] {
+            let mut partner = make_partner("ids.example.com", &valid_api_token("token-m"));
+            partner.mirror_enabled = true;
+            partner.bidstream_enabled = bidstream;
+            let partners = [partner];
 
-        PartnerRegistry::from_config(std::slice::from_ref(&partner))
-            .expect("should accept mirror_enabled with bidstream_enabled");
-        PartnerRegistry::validate_config_for_deploy(std::slice::from_ref(&partner))
-            .expect("should accept mirror_enabled with bidstream_enabled at push");
+            for (phase, result) in [
+                (
+                    "startup",
+                    PartnerRegistry::from_config(&partners).map(|_| ()),
+                ),
+                (
+                    "deploy",
+                    PartnerRegistry::validate_config_for_deploy(&partners),
+                ),
+            ] {
+                assert_eq!(
+                    result.is_ok(),
+                    bidstream,
+                    "{case}/{phase}: should accept mirroring only for bidstream"
+                );
+                if let Err(error) = result {
+                    assert!(
+                        matches!(error.current_context(), TrustedServerError::Configuration { message }
+                        if message.contains("mirror_enabled without bidstream_enabled")),
+                        "{case}/{phase}: should identify the exact configuration conflict"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn zero_batch_rate_limit_is_rejected() {
-        let mut partner = make_partner("ssp.example.com", &valid_api_token("token-a"));
-        partner.batch_rate_limit = 0;
+    fn registry_rejects_zero_batch_and_pull_rate_limits() {
+        let mut batch = make_partner("ssp.example.com", &valid_api_token("token-a"));
+        batch.batch_rate_limit = 0;
+        let mut pull = make_partner("pull.example.com", &valid_api_token("token-p"));
+        pull.pull_sync_enabled = true;
+        pull.pull_sync_url = Some("https://pull.example.com/sync".to_owned());
+        pull.pull_sync_allowed_domains = vec!["pull.example.com".to_owned()];
+        pull.pull_sync_rate_limit = 0;
+        pull.ts_pull_token = Some(Redacted::new("outbound-token".to_owned()));
 
-        let result = PartnerRegistry::from_config(&[partner]);
-        assert!(result.is_err(), "should reject zero batch_rate_limit");
-    }
-
-    #[test]
-    fn zero_pull_sync_rate_limit_is_rejected() {
-        let mut partner = make_partner("pull.example.com", &valid_api_token("token-p"));
-        partner.pull_sync_enabled = true;
-        partner.pull_sync_url = Some("https://pull.example.com/sync".to_owned());
-        partner.pull_sync_allowed_domains = vec!["pull.example.com".to_owned()];
-        partner.pull_sync_rate_limit = 0;
-        partner.ts_pull_token = Some(Redacted::new("outbound-token".to_owned()));
-
-        let result = PartnerRegistry::from_config(&[partner]);
-        assert!(result.is_err(), "should reject zero pull_sync_rate_limit");
+        for (case, partner) in [("batch_rate_limit", batch), ("pull_sync_rate_limit", pull)] {
+            assert!(
+                PartnerRegistry::from_config(&[partner]).is_err(),
+                "{case}: should reject zero"
+            );
+        }
     }
 }
