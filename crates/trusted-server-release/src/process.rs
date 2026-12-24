@@ -32,16 +32,15 @@
 //! holding the output pipes is reported as
 //! [`ProcessFailure::DescendantEscaped`] instead of hanging the producer.
 //!
-//! # Residuals delegated to the Task 7 OS boundary
+//! # Limits
 //!
 //! This module does **not** contain a descendant that calls `setsid()` and
 //! closes its stdio (a daemon): it leaves no group membership or pipe for the
-//! supervisor to observe, and the run reports only the leader's outcome. The
-//! Task 7 boundary must provide that containment — on Linux a container
-//! private PID namespace with an init process (`docker run --init`), whose
-//! teardown kills every namespace member; on macOS the sandbox profile.
-//! macOS has no subreaper, and this module deliberately does not change
-//! process-wide state such as `PR_SET_CHILD_SUBREAPER`.
+//! supervisor to observe, and the run reports only the leader's outcome.
+//! Nothing else in this crate contains such a daemon either; it lives until
+//! the hosted runner is torn down. macOS has no subreaper, and this module
+//! deliberately does not change process-wide state such as
+//! `PR_SET_CHILD_SUBREAPER`.
 //!
 //! # Platform notes
 //!
@@ -64,20 +63,15 @@
 //!
 //! # Environment
 //!
-//! The environment denylist is a backstop, not the policy: the Task 7
-//! boundary and preparation callers move to per-tool environment allowlists.
-//! Compiler and tool selection (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`,
-//! `CARGO_BUILD_RUSTC`, `CARGO_BUILD_RUSTDOC`, `CARGO_BUILD_RUSTFLAGS` and
-//! the wrappers) is denied here; recipes may set compiler flags only through a
-//! future reviewed API.
+//! Children start with an empty environment and get only the variables their
+//! caller names. The denylist is a backstop for that list: it rejects
+//! credentials, code injection, and compiler and tool selection
+//! (`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTC`,
+//! `CARGO_BUILD_RUSTDOC`, `CARGO_BUILD_RUSTFLAGS` and the wrappers).
 //!
-//! Configuration redirectors need the same pinning. `HOME`, `CARGO_HOME` and
-//! `XDG_CONFIG_HOME` are accepted here but choose where tools read
-//! configuration; `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTC`
-//! and `CARGO_BUILD_RUSTDOC` select compiler flags and tools and are denied
-//! here until that reviewed API exists. Callers' per-tool allowlists (Task 7
-//! boundary and preparation) must pin every such redirector to authenticated
-//! private paths.
+//! `HOME`, `CARGO_HOME` and `XDG_CONFIG_HOME` are accepted, although they
+//! choose where a tool reads its configuration. A caller that sets one is
+//! responsible for the path.
 //!
 //! A timeout is the [`ProcessOutcome::TimedOut`] outcome; errnos are recorded
 //! only from the operating system and never synthesized.
