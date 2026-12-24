@@ -93,6 +93,19 @@ fn pushed_config_with_env(
     pushed_config_with_envs(project, &[(key, raw_value)], key)
 }
 
+fn push_with_overlays(project: &MigratedProject, overlays: &[(&str, &str)]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ts"))
+        .args(["config", "push", "--adapter", "axum", "--manifest"])
+        .arg(&project.manifest_path)
+        .arg("--app-config")
+        .arg(&project.config_path)
+        .args(["--local", "--yes", "--no-diff"])
+        .current_dir(project.directory.path())
+        .envs(overlays.iter().copied())
+        .output()
+        .expect("should run ts config push")
+}
+
 #[allow(
     clippy::panic,
     reason = "integration test setup reports the case on failure"
@@ -102,16 +115,7 @@ fn pushed_config_with_envs(
     overlays: &[(&str, &str)],
     case: &str,
 ) -> serde_json::Value {
-    let output = Command::new(env!("CARGO_BIN_EXE_ts"))
-        .args(["config", "push", "--adapter", "axum", "--manifest"])
-        .arg(&project.manifest_path)
-        .arg("--app-config")
-        .arg(&project.config_path)
-        .args(["--yes", "--no-diff"])
-        .current_dir(project.directory.path())
-        .envs(overlays.iter().copied())
-        .output()
-        .unwrap_or_else(|error| panic!("{case}: should run ts config push: {error}"));
+    let output = push_with_overlays(project, overlays);
     assert!(
         output.status.success(),
         "{case}: config push should succeed: {}",
@@ -142,6 +146,52 @@ fn pushed_config_with_envs(
         );
     }
     config
+}
+
+#[test]
+fn config_push_ignores_indexed_overrides_and_preserves_secret_references() {
+    let project = migrated_project();
+    let config = pushed_config_with_envs(
+        &project,
+        &[
+            (
+                "TRUSTED_SERVER__PUBLISHER__ORIGIN_URL",
+                "https://updated.example.com",
+            ),
+            ("TRUSTED_SERVER__HANDLERS__0__PATH", "("),
+            ("TRUSTED_SERVER__HANDLERS__0__USERNAME", "other"),
+            ("TRUSTED_SERVER__HANDLERS__0__PASSWORD", "other_password"),
+            ("TRUSTED_SERVER__EC__PARTNERS__0__NAME", "Other"),
+            ("TRUSTED_SERVER__EC__PARTNERS__1__API_TOKEN", "other_token"),
+        ],
+        "indexed overrides",
+    );
+
+    assert_eq!(
+        config["publisher"]["origin_url"], "https://updated.example.com",
+        "should apply the scalar override in the same push"
+    );
+    let handler = &config["handlers"][0];
+    assert_eq!(
+        handler["path"], "^/_ts/admin",
+        "should ignore even an invalid indexed regex"
+    );
+    assert_eq!(
+        handler["username"], "admin",
+        "should preserve the configured username"
+    );
+    assert_eq!(
+        handler["password"], "integration_admin_password",
+        "should publish the original secret key"
+    );
+    assert_eq!(
+        config["ec"]["partners"][0]["name"], "Integration Test Partner",
+        "should preserve the first partner"
+    );
+    assert_eq!(
+        config["ec"]["partners"][1]["api_token"], "integration_partner_token_bravo",
+        "should preserve the second partner's token key"
+    );
 }
 
 #[test]
@@ -208,6 +258,151 @@ destinations = ["warehouse", "archive"]
             .expect("should read manifest")
             .contains("new_archive")
     );
+}
+
+#[test]
+fn config_push_requires_an_array_for_handler_secret_validation() {
+    let project = migrated_project();
+    let source = fs::read_to_string(&project.config_path).expect("should read config");
+    fs::write(
+        &project.config_path,
+        source.replace("[[handlers]]", "[handlers.0]"),
+    )
+    .expect("should write numbered handler table");
+
+    let output = push_with_overlays(&project, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("expected an array at `handlers`"),
+        "should reject the numbered table during secret validation: {stderr}"
+    );
+}
+
+#[test]
+fn config_push_checks_handler_patterns_from_toml() {
+    for pattern in ["(", "^/other"] {
+        let project = migrated_project();
+        let source = fs::read_to_string(&project.config_path).expect("should read config");
+        fs::write(&project.config_path, source.replace("^/_ts/admin", pattern))
+            .expect("should change handler pattern");
+        let output = push_with_overlays(&project, &[]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("app config failed validation"),
+            "should reject {pattern} during validation: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn config_push_rejects_whole_array_overrides() {
+    let project = migrated_project();
+    let mut document = fs::read_to_string(&project.config_path)
+        .expect("should read config")
+        .parse::<DocumentMut>()
+        .expect("should parse config");
+    document["creative_opportunities"]["slot"] = value(Array::new());
+    fs::write(&project.config_path, document.to_string()).expect("should seed slot array");
+    for key in [
+        "TRUSTED_SERVER__HANDLERS",
+        "TRUSTED_SERVER__CREATIVE_OPPORTUNITIES__SLOT",
+    ] {
+        let output = push_with_overlays(&project, &[(key, "[]")]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success()
+                && stderr.contains(key)
+                && stderr.contains("scalar leaves only"),
+            "should reject replacing {key} before deserialization: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn config_push_overlays_existing_scalar_fields_and_normalizes_proxy_domains() {
+    let project = migrated_project();
+    let mut document = fs::read_to_string(&project.config_path)
+        .expect("should read config")
+        .parse::<DocumentMut>()
+        .expect("should parse config");
+    document["publisher"]["origin_host_header_override"] = value("original.example.com");
+    let source = document.to_string()
+        + r#"
+[response_headers]
+X-Label = "original"
+
+[proxy]
+allowed_domains = [" AD.EXAMPLE.COM ", " ", "*.CDN.Example.Com"]
+
+[[proxy.asset_routes]]
+prefix = "/images/"
+origin_url = "https://assets.example.com"
+
+[proxy.asset_routes.image_optimizer]
+enabled = true
+region = "us_east"
+profile_set = "images"
+
+[image_optimizer.profile_sets.images]
+default_profile = "medium"
+
+[image_optimizer.profile_sets.images.profiles]
+medium = "width=100"
+"#;
+    fs::write(&project.config_path, source).expect("should write overlay targets");
+    let config = pushed_config_with_envs(
+        &project,
+        &[
+            (
+                "TRUSTED_SERVER__PUBLISHER__ORIGIN_HOST_HEADER_OVERRIDE",
+                "new.example.com",
+            ),
+            (
+                "TRUSTED_SERVER__PUBLISHER__ORIGIN_HOST_HEADER_OVERIDE",
+                "typo.example.com",
+            ),
+            ("TRUSTED_SERVER__RESPONSE_HEADERS", "ignored"),
+            ("TRUSTED_SERVER__RESPONSE_HEADERS__X-LABEL", "updated"),
+            (
+                "TRUSTED_SERVER__PROXY__ASSET_ROUTES__0__IMAGE_OPTIMIZER__ENABLED",
+                "false",
+            ),
+            (
+                "TRUSTED_SERVER__IMAGE_OPTIMIZER__PROFILE_SETS__IMAGES__PROFILES__MEDIUM",
+                "width=200",
+            ),
+            ("TRUSTED_SERVER__GIT_VERSION", "v0.0.0-example"),
+            ("TRUSTED_SERVER__RELEASE_BUILD", "1"),
+        ],
+        "existing scalar fields",
+    );
+    assert_eq!(
+        config["publisher"]["origin_host_header_override"], "new.example.com",
+        "should apply only the correctly spelled override"
+    );
+    assert_eq!(
+        config["response_headers"]["X-Label"], "updated",
+        "should update an existing header by name"
+    );
+    assert_eq!(
+        config["proxy"]["allowed_domains"],
+        serde_json::json!(["ad.example.com", "*.cdn.example.com"]),
+        "should publish normalized domains"
+    );
+    assert_eq!(
+        config["proxy"]["asset_routes"][0]["image_optimizer"]["enabled"], true,
+        "should ignore indexed route changes"
+    );
+    assert_eq!(
+        config["image_optimizer"]["profile_sets"]["images"]["profiles"]["medium"], "width=200",
+        "should update the existing profile"
+    );
+    for field in ["git_version", "release_build"] {
+        assert!(
+            config.get(field).is_none(),
+            "should omit build input {field}"
+        );
+    }
 }
 
 #[test]

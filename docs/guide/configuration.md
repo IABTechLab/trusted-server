@@ -298,9 +298,10 @@ base TOML configuration by `ts config validate`, `ts config diff`, and
 stored in the app-config blob. Changing an environment variable requires
 rerunning validation and pushing the resolved config, not rebuilding the binary.
 
-The pinned EdgeZero loader only overrides leaves that already exist in the
-parsed TOML; it does not create missing fields. Add newly introduced defaulted
-fields to an existing config before relying on their environment overrides.
+The pinned EdgeZero loader only overrides existing scalar fields in the parsed
+TOML. It ignores missing fields and indexed paths into arrays. Trying to replace
+an entire array through the environment causes an error. Add defaulted fields
+to the file before relying on their environment overrides.
 Secret overlays still contain key names, never secret values. Pass `--no-env`
 to use file values without the overlay.
 
@@ -2028,19 +2029,19 @@ username = "api-user"
 password = "api_handler_password"
 ```
 
-**Environment Override**:
+::: warning Handler password rotation
+The CLI ignores indexed environment overrides for `[[handlers]]` without a
+warning. A successful push can leave the original password key in place.
+Keep the array of tables in TOML. A numbered table such as `[handlers.0]`
+fails secret validation during `ts config push`.
 
-```bash
-# Handler 0
-TRUSTED_SERVER__HANDLERS__0__PATH="^/_ts/admin"
-TRUSTED_SERVER__HANDLERS__0__USERNAME="admin"
-TRUSTED_SERVER__HANDLERS__0__PASSWORD="admin_password"
-
-# Handler 1
-TRUSTED_SERVER__HANDLERS__1__PATH="^/api/private"
-TRUSTED_SERVER__HANDLERS__1__USERNAME="api-user"
-TRUSTED_SERVER__HANDLERS__1__PASSWORD="api_handler_password"
-```
+Environment overrides apply when publishing configuration. Serving adapters
+use snapshots of the published configuration and secrets. To rotate a password,
+update its value in `trusted_server_secrets` and restart or redeploy the serving
+instances. If the key name changes, provision the new key, edit `password` in
+the corresponding `[[handlers]]` entry, then run `ts config validate` and
+`ts config push` before restarting or redeploying.
+:::
 
 ### Path Patterns
 
@@ -4330,14 +4331,13 @@ trusted-server.dev.toml      # Development overrides
 
 **"Integration configuration could not be parsed"**:
 
-- Check JSON syntax in env vars
-- Verify indexed arrays (0, 1, 2...)
+- Check table and array syntax in `trusted-server.toml`
 - Check field names match exactly
 
 **Environment Variables Not Applied**:
 
 - Run the override through `ts config validate`, `ts config diff`, or `ts config push`
-- Verify the target leaf already exists in `trusted-server.toml`; the pinned EdgeZero loader does not create missing fields
+- Verify the target is an existing scalar field in `trusted-server.toml` outside any array
 - Verify prefix: `TRUSTED_SERVER__`
 - Check separator: `__` (double underscore)
 - Confirm the variable is exported: `echo $VARIABLE_NAME`

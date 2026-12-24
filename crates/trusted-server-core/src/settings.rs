@@ -1,5 +1,3 @@
-#[cfg(test)]
-use config::{Config, Environment, File, FileFormat};
 use edgezero_core::events::EventBindings;
 use error_stack::{Report, ResultExt};
 use glob::{MatchOptions, Pattern};
@@ -35,20 +33,6 @@ use crate::integrations::prebid::PrebidIntegrationConfig;
 use crate::proxy::{is_host_allowed, is_host_permitted};
 use crate::proxy_policy::{CompiledProxyPolicy, ProxyIdentityEndpoint};
 use crate::redacted::Redacted;
-
-#[cfg(test)]
-pub const ENVIRONMENT_VARIABLE_PREFIX: &str = "TRUSTED_SERVER";
-#[cfg(test)]
-pub const ENVIRONMENT_VARIABLE_SEPARATOR: &str = "__";
-/// Build inputs that share the settings prefix but are not settings.
-///
-/// Cargo sets the source version through `cargo:rustc-env`; release controls
-/// may also be inherited by test processes. Neither is runtime configuration.
-#[cfg(test)]
-const BUILD_ENVIRONMENT_VARIABLES: [&str; 2] = [
-    "TRUSTED_SERVER__GIT_VERSION",
-    "TRUSTED_SERVER__RELEASE_BUILD",
-];
 
 #[derive(Debug, Clone, Deserialize, Serialize, Validate)]
 #[serde(deny_unknown_fields)]
@@ -4264,51 +4248,6 @@ impl Settings {
         Self::finalize_deserialized(settings, "Configuration")
     }
 
-    /// Creates a new [`Settings`] instance from a TOML string with legacy
-    /// test-only `TRUSTED_SERVER__` environment variable overrides.
-    ///
-    /// Runtime loading does not use this legacy helper; `EdgeZero` CLI app-config
-    /// overlays are applied before deserializing [`crate::config::TrustedServerAppConfig`].
-    /// This helper remains available to existing tests that exercise legacy
-    /// parsing behavior. Build inputs such as `TRUSTED_SERVER__GIT_VERSION`
-    /// are not treated as overrides.
-    ///
-    /// # Errors
-    ///
-    /// - [`TrustedServerError::Configuration`] if the TOML is invalid or missing required fields
-    #[cfg(test)]
-    pub fn from_toml_and_env(toml_str: &str) -> Result<Self, Report<TrustedServerError>> {
-        let overrides = std::env::vars_os()
-            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-            .filter(|(key, _)| {
-                !BUILD_ENVIRONMENT_VARIABLES
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(key))
-            })
-            .collect();
-        let environment = Environment::default()
-            .prefix(ENVIRONMENT_VARIABLE_PREFIX)
-            .separator(ENVIRONMENT_VARIABLE_SEPARATOR)
-            .source(Some(overrides));
-
-        let toml = File::from_str(toml_str, FileFormat::Toml);
-        let config = Config::builder()
-            .add_source(toml)
-            .add_source(environment)
-            .build()
-            .change_context(TrustedServerError::Configuration {
-                message: "Failed to build configuration".to_string(),
-            })?;
-        let settings: Self =
-            config
-                .try_deserialize()
-                .change_context(TrustedServerError::Configuration {
-                    message: "Failed to deserialize configuration".to_string(),
-                })?;
-
-        Self::finalize_deserialized(settings, "Build-time configuration")
-    }
-
     /// Normalize settings after deserialization.
     ///
     /// # Errors
@@ -5186,17 +5125,7 @@ where
     }
 }
 
-// Helper: allow Vec fields to deserialize from either a JSON array or a map of numeric indices.
-// This lets env vars such as
-// TRUSTED_SERVER__INTEGRATIONS__PREBID__CLIENT_SIDE_BIDDERS__0=example-browser work;
-// the config env source represents the value as an object rather than a sequence.
-// String inputs may also be JSON arrays or comma-separated values.
-/// Deserializes a `HashMap<String, String>` from either:
-/// - A TOML table / JSON object (standard deserialization)
-/// - A JSON string (e.g. from env var: `'{"Key": "value"}'`)
-///
-/// This allows setting map fields via environment variables while
-/// preserving key casing and special characters like hyphens.
+/// Deserializes a TOML table, JSON object or JSON-encoded string into a header map.
 pub(crate) fn map_from_obj_or_str<'de, D>(
     deserializer: D,
 ) -> Result<HashMap<String, String>, D::Error>
@@ -8806,284 +8735,6 @@ source_domain = "partner.example.com"
     }
 
     #[test]
-    fn test_handlers_override_with_env() {
-        let toml_str = crate_test_settings_str();
-
-        let origin_key = format!(
-            "{}{}PUBLISHER{}ORIGIN_URL",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        // Override handler 0 via env vars
-        let path_key_0 = format!(
-            "{}{}HANDLERS{}0{}PATH",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        let username_key_0 = format!(
-            "{}{}HANDLERS{}0{}USERNAME",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        let password_key_0 = format!(
-            "{}{}HANDLERS{}0{}PASSWORD",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        // Admin handler at index 1 (required for admin endpoint coverage)
-        let path_key_1 = format!(
-            "{}{}HANDLERS{}1{}PATH",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        let username_key_1 = format!(
-            "{}{}HANDLERS{}1{}USERNAME",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        let password_key_1 = format!(
-            "{}{}HANDLERS{}1{}PASSWORD",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-
-        temp_env::with_vars(
-            [
-                (origin_key, Some("https://origin.test-publisher.com")),
-                (path_key_0, Some("^/env-handler")),
-                (username_key_0, Some("env-user")),
-                (password_key_0, Some("env-pass")),
-                (path_key_1, Some("^/_ts/admin")),
-                (username_key_1, Some("admin")),
-                (password_key_1, Some("admin-pass")),
-            ],
-            || {
-                let settings =
-                    Settings::from_toml_and_env(&toml_str).expect("Settings should load from env");
-                assert_eq!(settings.handlers.len(), 2);
-                let handler = &settings.handlers[0];
-                assert_eq!(handler.path, "^/env-handler");
-                assert_eq!(handler.username.expose(), "env-user");
-                assert_eq!(handler.password.expose(), "env-pass");
-            },
-        );
-    }
-
-    #[test]
-    fn test_ec_partners_override_with_indexed_env() {
-        let toml_str = crate_test_settings_str();
-
-        let origin_key = format!(
-            "{}{}PUBLISHER{}ORIGIN_URL",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        let partner_0_name_key = format!(
-            "{}{}EC{}PARTNERS{}0{}NAME",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        let partner_0_source_domain_key = format!(
-            "{}{}EC{}PARTNERS{}0{}SOURCE_DOMAIN",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        let partner_0_openrtb_atype_key = format!(
-            "{}{}EC{}PARTNERS{}0{}OPENRTB_ATYPE",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        let partner_0_bidstream_enabled_key = format!(
-            "{}{}EC{}PARTNERS{}0{}BIDSTREAM_ENABLED",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        let partner_0_api_token_key = format!(
-            "{}{}EC{}PARTNERS{}0{}API_TOKEN",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        let partner_1_name_key = format!(
-            "{}{}EC{}PARTNERS{}1{}NAME",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        let partner_1_source_domain_key = format!(
-            "{}{}EC{}PARTNERS{}1{}SOURCE_DOMAIN",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        let partner_1_openrtb_atype_key = format!(
-            "{}{}EC{}PARTNERS{}1{}OPENRTB_ATYPE",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        let partner_1_bidstream_enabled_key = format!(
-            "{}{}EC{}PARTNERS{}1{}BIDSTREAM_ENABLED",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        let partner_1_api_token_key = format!(
-            "{}{}EC{}PARTNERS{}1{}API_TOKEN",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-
-        temp_env::with_vars(
-            [
-                (origin_key, Some("https://origin.test-publisher.com")),
-                (partner_0_name_key, Some("Env Partner 0")),
-                (partner_0_source_domain_key, Some("envpartner0.example.com")),
-                (partner_0_openrtb_atype_key, Some("571187")),
-                (partner_0_bidstream_enabled_key, Some("true")),
-                (partner_0_api_token_key, Some("env-token-0")),
-                (partner_1_name_key, Some("Env Partner 1")),
-                (partner_1_source_domain_key, Some("envpartner1.example.com")),
-                (partner_1_openrtb_atype_key, Some("3")),
-                (partner_1_bidstream_enabled_key, Some("false")),
-                (partner_1_api_token_key, Some("env-token-1")),
-            ],
-            || {
-                let settings = Settings::from_toml_and_env(&toml_str)
-                    .expect("Settings should load indexed EC partners from env");
-
-                assert_eq!(settings.ec.partners.len(), 2);
-                assert_eq!(settings.ec.partners[0].name, "Env Partner 0");
-                assert_eq!(
-                    settings.ec.partners[0].source_domain,
-                    "envpartner0.example.com"
-                );
-                assert_eq!(settings.ec.partners[0].openrtb_atype, 571187);
-                assert!(settings.ec.partners[0].bidstream_enabled);
-                assert_eq!(
-                    settings.ec.partners[0]
-                        .api_token
-                        .as_ref()
-                        .map(Redacted::expose)
-                        .map(String::as_str),
-                    Some("env-token-0")
-                );
-                assert_eq!(settings.ec.partners[1].name, "Env Partner 1");
-                assert_eq!(
-                    settings.ec.partners[1].source_domain,
-                    "envpartner1.example.com"
-                );
-                assert_eq!(settings.ec.partners[1].openrtb_atype, 3);
-                assert!(!settings.ec.partners[1].bidstream_enabled);
-                assert_eq!(
-                    settings.ec.partners[1]
-                        .api_token
-                        .as_ref()
-                        .map(Redacted::expose)
-                        .map(String::as_str),
-                    Some("env-token-1")
-                );
-            },
-        );
-    }
-
-    #[test]
-    fn test_invalid_handler_override_fails_during_runtime_preparation() {
-        let toml_str = crate_test_settings_str();
-
-        let origin_key = format!(
-            "{}{}PUBLISHER{}ORIGIN_URL",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        let path_key = format!(
-            "{}{}HANDLERS{}0{}PATH",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-
-        temp_env::with_var(
-            origin_key,
-            Some("https://origin.test-publisher.com"),
-            || {
-                temp_env::with_var(path_key, Some("("), || {
-                    let _ = Settings::from_toml_and_env(&toml_str)
-                        .expect_err("should reject invalid handler regex override");
-                });
-            },
-        );
-    }
-
-    #[test]
-    fn test_response_headers_override_with_json_env() {
-        let toml_str = crate_test_settings_str();
-        let env_key = format!(
-            "{}{}RESPONSE_HEADERS",
-            ENVIRONMENT_VARIABLE_PREFIX, ENVIRONMENT_VARIABLE_SEPARATOR,
-        );
-
-        temp_env::with_var(
-            env_key,
-            Some(r#"{"X-Robots-Tag": "noindex", "X-Custom-Header": "custom value"}"#),
-            || {
-                let settings = Settings::from_toml_and_env(&toml_str)
-                    .expect("Settings should parse with JSON response_headers env");
-                assert_eq!(settings.response_headers.len(), 2);
-                assert_eq!(
-                    settings.response_headers.get("X-Robots-Tag"),
-                    Some(&"noindex".to_string())
-                );
-                assert_eq!(
-                    settings.response_headers.get("X-Custom-Header"),
-                    Some(&"custom value".to_string())
-                );
-            },
-        );
-    }
-
-    #[test]
     fn response_headers_accept_non_ascii_values() {
         let toml_str = crate_test_settings_str() + "\n[response_headers]\nX-Label = \"Zürich\"\n";
 
@@ -9106,88 +8757,6 @@ source_domain = "partner.example.com"
             settings.is_err(),
             "unknown top-level fields should be rejected"
         );
-    }
-
-    #[test]
-    fn test_set_env() {
-        temp_env::with_var(
-            format!(
-                "{}{}PUBLISHER{}ORIGIN_URL",
-                ENVIRONMENT_VARIABLE_PREFIX,
-                ENVIRONMENT_VARIABLE_SEPARATOR,
-                ENVIRONMENT_VARIABLE_SEPARATOR
-            ),
-            Some("https://change-publisher.com"),
-            || {
-                let settings = Settings::from_toml_and_env(&crate_test_settings_str());
-
-                assert!(settings.is_ok(), "Settings should load from embedded TOML");
-                assert_eq!(
-                    settings.expect("should load settings").publisher.origin_url,
-                    "https://change-publisher.com"
-                );
-            },
-        );
-    }
-
-    #[test]
-    fn legacy_env_loader_ignores_build_time_inputs() {
-        let toml_str = crate_test_settings_str();
-
-        for key in [
-            "TRUSTED_SERVER__GIT_VERSION",
-            "trusted_server__git_version",
-            "Trusted_Server__Git_Version",
-            "TRUSTED_SERVER__RELEASE_BUILD",
-            "trusted_server__release_build",
-            "Trusted_Server__Release_Build",
-        ] {
-            for value in ["v0.0.0-example", "1", ""] {
-                temp_env::with_var(key, Some(value), || {
-                    Settings::from_toml_and_env(&toml_str)
-                        .expect("should ignore build-time inputs regardless of case");
-                });
-            }
-        }
-    }
-
-    #[test]
-    fn test_origin_host_header_override_env() {
-        let env_key = format!(
-            "{}{}PUBLISHER{}ORIGIN_HOST_HEADER_OVERRIDE",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-
-        temp_env::with_var(env_key, Some("www.example.com"), || {
-            let settings = Settings::from_toml_and_env(&crate_test_settings_str())
-                .expect("should load settings with host header override env");
-
-            assert_eq!(
-                settings.publisher.origin_host_header_override.as_deref(),
-                Some("www.example.com")
-            );
-        });
-    }
-
-    #[test]
-    fn test_origin_host_header_override_env_typo_fails_closed() {
-        let env_key = format!(
-            "{}{}PUBLISHER{}ORIGIN_HOST_HEADER_OVERIDE",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-
-        temp_env::with_var(env_key, Some("www.example.com"), || {
-            let err = Settings::from_toml_and_env(&crate_test_settings_str())
-                .expect_err("misspelled host override env var should fail configuration loading");
-            assert!(
-                format!("{err:?}").contains("origin_host_header_overide"),
-                "error should identify the misspelled publisher env field: {err:?}"
-            );
-        });
     }
 
     #[test]
@@ -9497,12 +9066,7 @@ source_domain = "partner.example.com"
         let toml_str = crate_test_settings_str();
 
         temp_env::with_var(
-            format!(
-                "{}{}PUBLISHER{}DOMAIN",
-                ENVIRONMENT_VARIABLE_PREFIX,
-                ENVIRONMENT_VARIABLE_SEPARATOR,
-                ENVIRONMENT_VARIABLE_SEPARATOR,
-            ),
+            "TRUSTED_SERVER__PUBLISHER__DOMAIN",
             Some("env-override.com"),
             || {
                 let settings = Settings::from_toml(&toml_str).expect("should parse");
@@ -10513,146 +10077,6 @@ source_domain = "partner.example.com"
     }
 
     #[test]
-    fn proxy_asset_route_image_optimizer_env_accepts_nested_bool_strings_and_arrays() {
-        let toml_str = crate_test_settings_str();
-        let separator = ENVIRONMENT_VARIABLE_SEPARATOR;
-        let vars = [
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}PROXY{separator}ASSET_ROUTES{separator}0{separator}PREFIX"
-                ),
-                Some("/.image/"),
-            ),
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}PROXY{separator}ASSET_ROUTES{separator}0{separator}ORIGIN_URL"
-                ),
-                Some("https://bucket.s3.us-west-2.amazonaws.com"),
-            ),
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}PROXY{separator}ASSET_ROUTES{separator}0{separator}AUTH{separator}TYPE"
-                ),
-                Some("s3_sigv4"),
-            ),
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}PROXY{separator}ASSET_ROUTES{separator}0{separator}AUTH{separator}REGION"
-                ),
-                Some("us-west-2"),
-            ),
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}PROXY{separator}ASSET_ROUTES{separator}0{separator}AUTH{separator}ORIGIN_QUERY"
-                ),
-                Some("strip"),
-            ),
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}PROXY{separator}ASSET_ROUTES{separator}0{separator}IMAGE_OPTIMIZER{separator}ENABLED"
-                ),
-                Some("true"),
-            ),
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}PROXY{separator}ASSET_ROUTES{separator}0{separator}IMAGE_OPTIMIZER{separator}REGION"
-                ),
-                Some("us_west"),
-            ),
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}PROXY{separator}ASSET_ROUTES{separator}0{separator}IMAGE_OPTIMIZER{separator}PROFILE_SET"
-                ),
-                Some("default_images"),
-            ),
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}IMAGE_OPTIMIZER{separator}PROFILE_SETS{separator}DEFAULT_IMAGES{separator}BASE_PARAMS"
-                ),
-                Some("quality=70&resize-filter=bicubic"),
-            ),
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}IMAGE_OPTIMIZER{separator}PROFILE_SETS{separator}DEFAULT_IMAGES{separator}DEFAULT_PROFILE"
-                ),
-                Some("w828"),
-            ),
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}IMAGE_OPTIMIZER{separator}PROFILE_SETS{separator}DEFAULT_IMAGES{separator}PROFILES{separator}W828"
-                ),
-                Some("format=auto&width=828"),
-            ),
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}IMAGE_OPTIMIZER{separator}PROFILE_SETS{separator}DEFAULT_IMAGES{separator}PROFILES{separator}W1536"
-                ),
-                Some("format=auto&width=1536"),
-            ),
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}IMAGE_OPTIMIZER{separator}PROFILE_SETS{separator}DEFAULT_IMAGES{separator}ASPECT_RATIOS{separator}ALLOWED"
-                ),
-                Some("[\"1-1\",\"16-9\"]"),
-            ),
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}IMAGE_OPTIMIZER{separator}PROFILE_SETS{separator}DEFAULT_IMAGES{separator}ASPECT_RATIOS{separator}PROFILES"
-                ),
-                Some("[\"w828\",\"w1536\"]"),
-            ),
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}IMAGE_OPTIMIZER{separator}PROFILE_SETS{separator}DEFAULT_IMAGES{separator}CROP_OFFSETS{separator}ENABLED"
-                ),
-                Some("true"),
-            ),
-            (
-                format!(
-                    "{ENVIRONMENT_VARIABLE_PREFIX}{separator}IMAGE_OPTIMIZER{separator}PROFILE_SETS{separator}DEFAULT_IMAGES{separator}CROP_OFFSETS{separator}BUCKETS"
-                ),
-                Some("[10,30,50,70,90]"),
-            ),
-        ];
-
-        temp_env::with_vars(vars, || {
-            let settings = Settings::from_toml_and_env(&toml_str)
-                .expect("should parse image optimizer env overrides");
-            let route = settings
-                .asset_route_for_path("/.image/id/example.jpg")
-                .expect("should match image optimizer asset route");
-            assert!(route.image_optimizer_enabled());
-
-            let image_optimizer = route
-                .image_optimizer
-                .as_ref()
-                .expect("should configure image optimizer");
-            assert!(image_optimizer.enabled);
-            assert_eq!(image_optimizer.region, "us_west");
-            assert_eq!(image_optimizer.profile_set, "default_images");
-
-            let profile_set = settings
-                .image_optimizer
-                .profile_sets
-                .get("default_images")
-                .expect("should configure default image profiles");
-            assert_eq!(profile_set.profiles["w828"], "format=auto&width=828");
-            let aspect_ratios = profile_set
-                .aspect_ratios
-                .as_ref()
-                .expect("should configure aspect ratios");
-            assert_eq!(aspect_ratios.allowed, vec!["1-1", "16-9"]);
-            assert_eq!(aspect_ratios.profiles, vec!["w828", "w1536"]);
-            let crop_offsets = profile_set
-                .crop_offsets
-                .as_ref()
-                .expect("should configure crop offsets");
-            assert!(crop_offsets.enabled);
-            assert_eq!(crop_offsets.buckets, vec![10, 30, 50, 70, 90]);
-        });
-    }
-
-    #[test]
     fn proxy_asset_route_validation_rejects_image_optimizer_preserve_query() {
         let toml_str = crate_test_settings_str()
             + r#"
@@ -10885,37 +10309,6 @@ source_domain = "partner.example.com"
                 );
             }
         }
-    }
-
-    #[test]
-    fn proxy_normalize_applied_by_from_toml_and_env() {
-        let toml_str = crate_test_settings_str()
-            + r#"
-            [proxy]
-            allowed_domains = ["  AD.EXAMPLE.COM  ", "  ", "*.CDN.Example.Com"]
-            "#;
-        let origin_key = format!(
-            "{}{}PUBLISHER{}ORIGIN_URL",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        temp_env::with_var(
-            origin_key,
-            Some("https://origin.test-publisher.com"),
-            || {
-                let settings =
-                    Settings::from_toml_and_env(&toml_str).expect("should parse TOML with env");
-                assert_eq!(
-                    settings.proxy.allowed_domains,
-                    vec![
-                        "ad.example.com".to_string(),
-                        "*.cdn.example.com".to_string()
-                    ],
-                    "from_toml_and_env should normalize allowed_domains"
-                );
-            },
-        );
     }
 
     // --- admin endpoint coverage ---
@@ -11248,32 +10641,6 @@ source_domain = "partner.example.com"
     }
 
     #[test]
-    fn from_toml_and_env_rejects_config_without_admin_handler() {
-        let origin_key = format!(
-            "{}{}PUBLISHER{}ORIGIN_URL",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        temp_env::with_var(
-            origin_key,
-            Some("https://origin.test-publisher.com"),
-            || {
-                let result = Settings::from_toml_and_env(&settings_str_without_admin_handler());
-                assert!(
-                    result.is_err(),
-                    "should reject configuration when admin endpoints are not covered"
-                );
-                let err = format!("{:?}", result.unwrap_err());
-                assert!(
-                    err.contains("No handler covers admin endpoint"),
-                    "error should mention uncovered admin endpoints, got: {err}"
-                );
-            },
-        );
-    }
-
-    #[test]
     fn from_toml_accepts_non_placeholder_admin_password() {
         let settings = Settings::from_toml(&crate_test_settings_str())
             .expect("should accept non-placeholder admin password");
@@ -11344,32 +10711,6 @@ formats = [{ width = 300, height = 250 }]
     }
 
     #[test]
-    fn legacy_settings_loader_applies_creative_opportunity_enabled_environment_override() {
-        let toml = format!(
-            "{}\n[creative_opportunities]\nenabled = true\ngam_network_id = \"21765378893\"\n",
-            crate_test_settings_str()
-        );
-        let env_key = format!(
-            "{}{}CREATIVE_OPPORTUNITIES{}ENABLED",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-
-        temp_env::with_var(env_key, Some("false"), || {
-            let settings = Settings::from_toml_and_env(&toml)
-                .expect("should parse template enabled environment override");
-            assert!(
-                !settings
-                    .creative_opportunities
-                    .expect("should have creative opportunities")
-                    .enabled,
-                "legacy settings loader should disable template delivery"
-            );
-        });
-    }
-
-    #[test]
     fn settings_rejects_invalid_creative_opportunity_slot_id() {
         let toml = r#"
 [[handlers]]
@@ -11398,52 +10739,6 @@ formats = [{ width = 300, height = 250 }]
         assert!(
             format!("{err:?}").contains("Invalid creative opportunity slot config"),
             "error should mention the invalid slot id, got: {err:?}"
-        );
-    }
-
-    #[test]
-    fn settings_rejects_env_injected_invalid_creative_opportunity_slot_id() {
-        // A TRUSTED_SERVER__CREATIVE_OPPORTUNITIES__SLOT override must go through
-        // the same runtime slot validation as a TOML-defined slot, so an invalid
-        // id injected via env is rejected by from_toml_and_env (the build-time
-        // path uses the same validation against the merged config).
-        let toml = r#"
-[[handlers]]
-path = "^/_ts/admin"
-username = "admin"
-password = "unit-test-admin-secret"
-
-[publisher]
-domain = "example.com"
-cookie_domain = ".example.com"
-origin_url = "https://origin.example.com"
-proxy_secret = "secret"
-
-[ec]
-passphrase = "test-secret-key-32-bytes-minimum"
-
-[creative_opportunities]
-gam_network_id = "21765378893"
-"#;
-        let slot_key = format!(
-            "{}{}CREATIVE_OPPORTUNITIES{}SLOT",
-            ENVIRONMENT_VARIABLE_PREFIX,
-            ENVIRONMENT_VARIABLE_SEPARATOR,
-            ENVIRONMENT_VARIABLE_SEPARATOR
-        );
-        temp_env::with_var(
-            slot_key,
-            Some(
-                r#"[{"id":"bad id","page_patterns":["/"],"formats":[{"width":300,"height":250}]}]"#,
-            ),
-            || {
-                let err = Settings::from_toml_and_env(toml)
-                    .expect_err("should reject env-injected invalid slot id");
-                assert!(
-                    format!("{err:?}").contains("Invalid creative opportunity slot config"),
-                    "error should mention the invalid slot id, got: {err:?}"
-                );
-            },
         );
     }
 
