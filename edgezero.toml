@@ -14,8 +14,7 @@ kind = "http"
 version = "0.1.0"
 
 # -- Capabilities ------------------------------------------------------------
-# Client identities are optional: only the Fastly adapter presents them, and
-# the other adapters refuse a config whose auction providers set `mtls`.
+# Fastly and Cloudflare present optional client identities for auction providers.
 
 [capabilities]
 optional = ["outbound-client-identity"]
@@ -28,10 +27,10 @@ hosts = ["*"]
 
 # The client certificates that auction providers with `mtls = true` present,
 # one identity per rotation slot. `auction.mtls_slot` selects the active slot
-# (`blue` by default). Each binds to the [stores.config] and [stores.secrets] defaults,
-# which hold `<identity>.certificate`, `<identity>.hosts` and
-# `<identity>.private-key`. Rotate by filling the idle slot, then switching
-# `auction.mtls_slot`. See the auction orchestration guide.
+# (`blue` by default). Fastly reads certificate and host material from the
+# default config store and the private key from the default secret store.
+# Cloudflare uses Wrangler certificate and host bindings. Rotate by filling
+# the idle slot, then switching `auction.mtls_slot`.
 [capabilities.outbound.client-identities.auction-providers-blue]
 
 [capabilities.outbound.client-identities.auction-providers-green]

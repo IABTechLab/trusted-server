@@ -41,6 +41,35 @@ dependencies, and generated configuration remain for reuse. Tests use an
 isolated readable app-config fixture and do not consume an operator's
 gitignored `trusted-server.toml`.
 
+## Cloudflare auction mTLS
+
+`tests/cloudflare_auction_mtls/` runs the Worker bundle under the workerd that
+the pinned Wrangler bundles, because `wrangler dev` does not present
+`[[mtls_certificates]]` bindings. Each slot's certificate binding is a workerd
+network service with a generated client keypair, and the bidders are loopback
+HTTPS origins that trust only the generated CA:
+
+```bash
+bash crates/trusted-server-adapter-cloudflare/build.sh
+cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml \
+  --test integration cloudflare_auction_mtls -- --ignored
+```
+
+The cases check that the blue and green slots each present their own
+certificate and win the auction, and that a missing certificate binding or an
+origin outside the slot's hosts list makes no TCP connection to the protected
+bidder while the plain bidder's bid is still returned. A wrapper around the production
+Worker changes the configuration between auctions in one isolate, then
+removes a required secret and the configuration separately to check that
+the Worker discards both previous bindings.
+
+If a version manager puts a shim on `PATH`, set `WORKERD` to the absolute path
+of the workerd executable bundled with the pinned Wrangler. The tests read the compatibility settings and
+fictitious secrets from `wrangler.ci.toml`, and stop workerd and remove its
+generated keys on `SIGINT` or `SIGTERM`. The integration workflow's
+`integration tests` job runs these cases through `--include-ignored`. Hosted
+managed certificate bindings require separate verification.
+
 ## Creative proxy policy qualification
 
 The Fastly network fixture is separate from native route parity:

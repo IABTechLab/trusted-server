@@ -24,6 +24,7 @@ mod fixture {
     use edgezero_core::context::RequestContext;
     use edgezero_core::error::EdgeError;
     use edgezero_core::http::{Method, Response};
+    use edgezero_core::manifest::BakedManifest;
     use edgezero_core::router::RouterService;
     use trusted_server_core::platform::{KvError, StoreName};
 
@@ -35,11 +36,21 @@ mod fixture {
     pub(crate) struct StoreFixture;
 
     impl Hooks for StoreFixture {
+        fn manifest() -> BakedManifest {
+            TrustedServerApp::manifest()
+        }
+
         fn stores() -> StoresMetadata {
             TrustedServerApp::stores()
         }
 
         fn routes() -> Result<RouterService, EdgeError> {
+            assert!(
+                matches!(Self::manifest(), BakedManifest::Present(manifest)
+                    if manifest.stores.kv.as_ref().is_some_and(|store|
+                        store.ids.iter().any(|id| id == "trusted_server_kv"))),
+                "should exercise the production KV declaration"
+            );
             Ok(RouterService::builder()
                 .route("/__runtime-kv/{operation}", Method::GET, exercise)
                 .build())
@@ -103,13 +114,10 @@ async fn main(
     env: worker::Env,
     ctx: worker::Context,
 ) -> worker::Result<worker::Response> {
-    if let Ok(config) = env.var("TRUSTED_SERVER_CONFIG") {
-        app::set_cloudflare_config_json(config.to_string());
-    }
-    app::set_cloudflare_env(env.clone());
     let response = if request.path().starts_with("/__runtime-kv/") {
         edgezero_adapter_cloudflare::run_app::<fixture::StoreFixture>(request, env, ctx).await
     } else {
+        app::set_cloudflare_env(env.clone());
         edgezero_adapter_cloudflare::run_app::<app::TrustedServerApp>(request, env, ctx).await
     };
     response.map_err(|error| worker::Error::RustError(format!("{error:?}")))

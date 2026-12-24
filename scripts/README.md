@@ -182,3 +182,8 @@ close and reopen it, or push to its branch, before merging. To retry a run,
 dispatch it again with the same `since` and `sha`, both recorded in the
 proposal's body; publication refuses a retry whose range differs from an open
 proposal's.
+
+## Cloudflare auction client certificates
+
+The Cloudflare auction mTLS cases are Rust integration tests; see
+[Cloudflare auction mTLS](../crates/trusted-server-integration-tests/README.md#cloudflare-auction-mtls).

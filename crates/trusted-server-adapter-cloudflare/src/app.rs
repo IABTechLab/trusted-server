@@ -54,25 +54,19 @@ use crate::platform::{build_runtime_services, cloudflare_country};
 
 #[cfg(target_arch = "wasm32")]
 thread_local! {
-    static CLOUDFLARE_CONFIG_JSON: std::cell::OnceCell<String> = const { std::cell::OnceCell::new() };
-    static CLOUDFLARE_ENV: std::cell::OnceCell<worker::Env> = const { std::cell::OnceCell::new() };
+    static CLOUDFLARE_ENV: std::cell::Cell<Option<worker::Env>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(target_arch = "wasm32")]
-pub fn set_cloudflare_config_json(value: String) {
-    CLOUDFLARE_CONFIG_JSON.with(|slot| {
-        let _ = slot.set(value);
-    });
-}
-
+/// Supplies this request's bindings to the synchronous route builder.
+///
+/// `EdgeZero` builds routes before dispatch yields. Consume the environment there
+/// so configuration and startup secrets always come from the same request.
 #[cfg(target_arch = "wasm32")]
 pub fn set_cloudflare_env(env: worker::Env) {
-    CLOUDFLARE_ENV.with(|slot| {
-        let _ = slot.set(env);
-    });
+    CLOUDFLARE_ENV.set(Some(env));
 }
 
-/// Application state built once at startup and shared across all requests.
+/// Application state built for the current Worker request.
 pub struct AppState {
     settings: Arc<Settings>,
     orchestrator: Arc<AuctionOrchestrator>,
@@ -132,8 +126,12 @@ impl core::error::Error for CloudflareConfigEnvelopeError {}
 
 #[cfg(target_arch = "wasm32")]
 fn settings_from_cloudflare_config_json() -> Result<Settings, Report<TrustedServerError>> {
-    let raw_config = CLOUDFLARE_CONFIG_JSON.with(|slot| slot.get().cloned());
-    let raw_config = raw_config.ok_or_else(|| {
+    let env = CLOUDFLARE_ENV.take().ok_or_else(|| {
+        Report::new(TrustedServerError::Configuration {
+            message: "Cloudflare Worker environment is unavailable during startup".to_string(),
+        })
+    })?;
+    let raw_config = env.var("TRUSTED_SERVER_CONFIG").map_err(|_| {
         Report::new(TrustedServerError::Configuration {
             message: "Cloudflare TRUSTED_SERVER_CONFIG is required".to_string(),
         })
@@ -141,24 +139,18 @@ fn settings_from_cloudflare_config_json() -> Result<Settings, Report<TrustedServ
             "set TRUSTED_SERVER_CONFIG to JSON containing the `{CONFIG_BLOB_KEY}` blob envelope"
         ))
     })?;
-    let value: serde_json::Value = serde_json::from_str(&raw_config).map_err(|error| {
-        Report::new(TrustedServerError::Configuration {
-            message: "invalid Cloudflare TRUSTED_SERVER_CONFIG JSON".to_string(),
-        })
-        .attach(format!("failed to parse TRUSTED_SERVER_CONFIG: {error}"))
-    })?;
+    let value: serde_json::Value =
+        serde_json::from_str(&raw_config.to_string()).map_err(|error| {
+            Report::new(TrustedServerError::Configuration {
+                message: "invalid Cloudflare TRUSTED_SERVER_CONFIG JSON".to_string(),
+            })
+            .attach(format!("failed to parse TRUSTED_SERVER_CONFIG: {error}"))
+        })?;
     let envelope = cloudflare_config_envelope(&value).map_err(|error| {
         Report::new(TrustedServerError::Configuration {
             message: error.to_string(),
         })
     })?;
-    let env = CLOUDFLARE_ENV
-        .with(|slot| slot.get().cloned())
-        .ok_or_else(|| {
-            Report::new(TrustedServerError::Configuration {
-                message: "Cloudflare Worker environment is unavailable during startup".to_string(),
-            })
-        })?;
     let secret_store = crate::platform::CloudflareSecretStoreAdapter { env };
     let default_secret_store = StoreName::from(DEFAULT_SECRET_STORE_ID);
     settings_from_config_blob(envelope, &secret_store, &default_secret_store)
@@ -215,7 +207,6 @@ fn build_state_with_services(
     settings.proxy.prepare_runtime()?;
     settings.warn_unsupported_auction_events("cloudflare");
     let plan = Arc::new(compile_auction_plan(&settings)?);
-    trusted_server_core::auction::plan::reject_auction_mtls(&plan, "Cloudflare")?;
     let orchestrator = build_orchestrator_with_plan(Arc::clone(&plan), &settings)?;
     let registry = IntegrationRegistry::with_plan(&settings, plan)?;
 
@@ -395,6 +386,10 @@ fn startup_error_router() -> RouterService {
 pub struct TrustedServerApp;
 
 impl Hooks for TrustedServerApp {
+    fn manifest() -> edgezero_core::manifest::BakedManifest {
+        trusted_server_core::edgezero_manifest::baked_edgezero_manifest()
+    }
+
     fn configure(app: &mut App) -> Result<(), EdgeError> {
         install_edge_policies(app, synthesized_response_headers())
     }
@@ -848,44 +843,65 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_providers_fail_startup() {
-        for (case, use_mtls, diagnostic) in [
-            (
-                "mTLS auction provider",
-                true,
-                &[
-                    "example-mtls",
-                    "Cloudflare adapter cannot present client certificates",
-                ][..],
-            ),
-            (
-                "identity provider",
-                false,
-                &["example-provider", "Cloudflare"],
-            ),
-        ] {
-            let mut settings = aps_profile_settings();
-            if use_mtls {
-                let (id, provider) =
-                    trusted_server_core::test_support::fixtures::mtls_auction_provider();
-                settings.auction.providers.insert(id, provider);
-            } else {
-                settings.ec.identity_providers =
-                    vec![trusted_server_core::test_support::fixtures::enabled_identity_provider()];
-            }
+    fn https_mtls_auction_provider_starts() {
+        let mut settings = aps_profile_settings();
+        let (id, provider) = trusted_server_core::test_support::fixtures::mtls_auction_provider();
+        settings.auction.providers.insert(id, provider);
 
-            let Err(error) = build_state_with_settings(settings) else {
-                panic!("{case}: should reject unsupported provider at startup");
-            };
+        build_state_with_settings(settings)
+            .expect("should start with an HTTPS mTLS auction provider");
+    }
 
-            let message = format!("{error:?}");
-            for expected in diagnostic {
-                assert!(
-                    message.contains(expected),
-                    "{case}: should report {expected}: {message}"
-                );
-            }
+    #[test]
+    fn assembled_app_declares_both_auction_client_identity_slots() {
+        let app = App::build::<TrustedServerApp>(edgezero_adapter_cloudflare::CLOUDFLARE_PLATFORM)
+            .expect("should assemble the Cloudflare app");
+
+        for slot in trusted_server_core::auction::plan::MtlsSlot::ALL {
+            let name = edgezero_core::outbound::ClientIdentityName::new(slot.identity_name())
+                .expect("should accept the identity name");
+            assert!(
+                app.client_identity_policy().identity(&name).is_some(),
+                "should attach the manifest's {} identity to the assembled app",
+                slot.identity_name()
+            );
         }
+    }
+
+    #[test]
+    fn http_mtls_auction_provider_fails_startup() {
+        let mut settings = aps_profile_settings();
+        let (id, mut provider) =
+            trusted_server_core::test_support::fixtures::mtls_auction_provider();
+        provider.endpoint = "http://127.0.0.1/openrtb2/auction".to_owned();
+        settings.auction.providers.insert(id, provider);
+
+        let error = build_state_with_settings(settings)
+            .err()
+            .expect("should refuse to start with an HTTP mTLS provider");
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("example-mtls")
+                && message.contains("sets mtls but its endpoint is not https"),
+            "should name the provider and require HTTPS: {message}"
+        );
+    }
+
+    #[test]
+    fn enabled_identity_provider_fails_startup() {
+        let mut settings = aps_profile_settings();
+        settings.ec.identity_providers =
+            vec![trusted_server_core::test_support::fixtures::enabled_identity_provider()];
+
+        let Err(error) = build_state_with_settings(settings) else {
+            panic!("should refuse to start with an enabled identity provider");
+        };
+
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("example-provider") && message.contains("Cloudflare"),
+            "should name the provider and the adapter: {message}"
+        );
     }
 
     fn aps_profile_settings() -> Settings {
