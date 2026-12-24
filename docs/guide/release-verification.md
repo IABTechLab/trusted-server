@@ -137,8 +137,9 @@ the first completes, and a read-only comparison. Both full final Wasm files must
 match byte for byte. A mismatch fails the run: on `main` it leaves that commit
 without the passing release checks required before tagging, and on a tag it
 prevents all signing and publication. Debug information and custom sections are
-retained. The CLI binaries have no A/B release gate; native reproduction remains
-later measured coverage.
+retained. The CLI binaries have no A/B release gate. The macOS CLI builds at
+fixed paths so you can rebuild it yourself; see
+[Rebuild the macOS CLI](#rebuild-the-macos-cli).
 
 The builds vary physical source/target directories, Cargo home, job count,
 umask and start time. Each role fetches its dependency sources into its own
@@ -301,6 +302,51 @@ the `gh attestation verify` and `gh release verify-asset` commands above, then
 copy that verified file into a directory on their `PATH` as `ts` and make it
 executable. Verify before first execution. Individual commands may still require
 a source checkout and provider tools; see [CLI](./cli.md).
+
+## Rebuild the macOS CLI
+
+The release workflow builds `ts-aarch64-apple-darwin` and
+`ts-x86_64-apple-darwin` under `/private/tmp/ts-release`, because the macOS
+linker records the paths of every linked object, including the Rust standard
+library, in the binary's `LC_UUID`. Rebuilding at the same paths produces the
+same bytes, so you can compare your build with the signed release asset.
+
+Use the Xcode version that the release job's **Choose the build root** step
+printed, and a Mac of the same architecture. For the Intel binary on Apple
+silicon, run the commands under `arch -x86_64 /bin/bash` with an x86-64 Node.
+The pinned Node from `.tool-versions` must be first on `PATH`.
+`/private/tmp/ts-release` must not exist yet. Use the same `COMMIT` and `TARGET`
+as for verification.
+
+```bash
+set -euo pipefail
+COMMIT=0123456789abcdef0123456789abcdef01234567
+TARGET=aarch64-apple-darwin
+ROOT=/private/tmp/ts-release
+[[ ! -e "$ROOT" ]] || exit 1
+mkdir -p "$ROOT/cargo-home" "$ROOT/rustup" "$ROOT/temp"
+git clone --quiet https://github.com/IABTechLab/trusted-server.git "$ROOT/source"
+git -C "$ROOT/source" checkout --quiet --detach "$COMMIT"
+cd "$ROOT/source"
+RUST=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)
+RUSTUP_HOME="$ROOT/rustup" rustup set default-host "$TARGET"
+RUSTUP_HOME="$ROOT/rustup" rustup toolchain install "$RUST" --profile minimal --target "$TARGET"
+# The build script's checks need the release producer; build it elsewhere,
+# with the target also installed in the default toolchain home, as CI does.
+rustup toolchain install "$RUST" --profile minimal --target "$TARGET"
+CARGO_TARGET_DIR="$HOME/ts-release-producer" \
+  cargo build --package trusted-server-release --release --target "$TARGET" --locked
+env -i PATH="$PATH" HOME="$HOME" CARGO_HOME="$ROOT/cargo-home" \
+  RUSTUP_HOME="$ROOT/rustup" TMPDIR=/tmp RUNNER_TEMP="$ROOT/temp" SOURCE_COMMIT="$COMMIT" \
+  ORDINARY_RELEASE_PRODUCER="$HOME/ts-release-producer/$TARGET/release/trusted-server-release" \
+  bash scripts/release/phase1-build.sh trusted-server-cli "$TARGET" "ts-$TARGET"
+shasum -a 256 "release-assets/ts-$TARGET"
+```
+
+Compare the printed hash with the verified release asset's entry in
+`SHA256SUMS`. A match shows that the published binary is the output of that
+source with these tools. A different Xcode version changes the bytes. Delete
+`/private/tmp/ts-release` before rebuilding another target.
 
 ## Deploy the verified Fastly package
 
