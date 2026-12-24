@@ -282,3 +282,15 @@ awk '
 ' docs/guide/release-verification.md > "$root/verification.sh"
 test -s "$root/verification.sh"
 bash -n "$root/verification.sh"
+
+# The package validator runs only in release builds, after merge. Compare its
+# Fastly CLI pins with .tool-versions and with the archive that pull request CI
+# downloads, so a version bump that misses the validator fails here first.
+validator=scripts/release/validate-fastly-package.sh
+cli_version=$(awk '$1 == "fastly" { print $2 }' .tool-versions)
+cli_sha=$(sed -n 's/^ *echo "\([0-9a-f]\{64\}\)  [^ ]*fastly\.tar\.gz" | sha256sum --check$/\1/p' \
+  .github/workflows/health-startup-contract.yml)
+[[ -n "$cli_version" && ${#cli_sha} == 64 ]] || fail 'Missing the pinned Fastly CLI version or checksum'
+for pin in "test \"\$fastly_version\" = $cli_version" "v${cli_version//./\\.}( |" "$cli_sha"; do
+  grep -Fq -- "$pin" "$validator" || fail "$validator does not match the pinned Fastly CLI: $pin"
+done

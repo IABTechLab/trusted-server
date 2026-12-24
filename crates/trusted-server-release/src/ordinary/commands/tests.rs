@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 
-use super::{compare_transfers, transfer_plan};
+use super::compare_transfers;
 
 struct Fixture {
     _temporary: tempfile::TempDir,
@@ -59,28 +59,6 @@ impl Fixture {
             output: root.join("output"),
         }
     }
-}
-
-#[test]
-fn validated_download_plan_uses_four_fixed_names_and_direct_upload_ids() {
-    let fixture = Fixture::new();
-    let value = transfer_plan(&fixture.input).expect("should validate exact current-run metadata");
-    assert_eq!(value["version"], 1, "should version the private handoff");
-    let archives = value["archives"]
-        .as_array()
-        .expect("should list exact downloads");
-    assert_eq!(archives.len(), 4, "should plan only four bound archives");
-    assert_eq!(
-        archives[0]["file"], "canonical.zip",
-        "should use a fixed local name"
-    );
-    assert!(
-        archives
-            .iter()
-            .all(|item| item["id"].as_u64().is_some_and(|id| id > 0)
-                && item["size"].as_u64().is_some_and(|size| size > 0)),
-        "should retain service-correlated IDs and sizes"
-    );
 }
 
 #[test]
@@ -157,20 +135,18 @@ fn aliased_metadata_and_archive_roots_are_rejected() {
         .expect("should retain fixture parent");
     symlink(&fixture.input, root.join("input-alias")).expect("should alias metadata root");
     symlink(&fixture.archives, root.join("archive-alias")).expect("should alias archive root");
-    assert!(
-        transfer_plan(&root.join("input-alias")).is_err(),
-        "should reject a metadata root alias"
-    );
-    assert!(
-        compare_transfers(
-            &fixture.input,
-            &root.join("archive-alias"),
-            &fixture.source.checkout,
-            &fixture.output
-        )
-        .is_err(),
-        "should reject an archive root alias"
-    );
+    for (input, archives) in [
+        (root.join("input-alias"), fixture.archives.clone()),
+        (fixture.input.clone(), root.join("archive-alias")),
+    ] {
+        let error = compare_transfers(&input, &archives, &fixture.source.checkout, &fixture.output)
+            .expect_err("should reject an aliased transfer root");
+        assert!(
+            format!("{error:?}")
+                .contains("ordinary command input root must be a canonical directory"),
+            "should name the aliased root as the cause: {error:?}"
+        );
+    }
     assert!(
         !fixture.output.exists(),
         "should leave no output after rejection"

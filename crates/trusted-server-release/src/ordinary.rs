@@ -27,7 +27,7 @@ mod run;
 mod transfer;
 
 pub(crate) use acquire::acquire_transfers;
-pub(crate) use commands::{compare_transfers, measure_build, prepare_rustflags, transfer_plan};
+pub(crate) use commands::{compare_transfers, measure_build, prepare_rustflags};
 
 const PROFILE: &str = "ordinary-release-fastly-byte-equality-v1";
 const ASSET: &str = "trusted-server-fastly.wasm";

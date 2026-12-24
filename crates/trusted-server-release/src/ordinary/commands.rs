@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use error_stack::Report;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{diagnostic, inputs, normalization, output, require, root, run, transfer};
 use crate::documents::{self, Role};
@@ -81,30 +81,6 @@ fn transfer_read(path: &Path, role: Role) -> Result<documents::RawBytes, Report<
     available(path)?;
     documents::read_bounded(path, role)
         .map_err(|report| diagnostic::tag(report, diagnostic::Code::TransferRejected))
-}
-
-/// Plans exact-ID downloads only after joining direct outputs and service records.
-///
-/// # Errors
-///
-/// Rejects aliased roots, unsafe/oversized metadata and any invalid current-run
-/// identity. The caller must obtain service bytes over authenticated transport.
-pub(crate) fn transfer_plan(input: &Path) -> Result<Value, Report<ReleaseError>> {
-    let bindings = bind(input)?;
-    let [canonical, reproduction] = bindings.builds();
-    let archives: Vec<_> = [
-        &canonical.artifact,
-        &canonical.observation,
-        &reproduction.artifact,
-        &reproduction.observation,
-    ]
-    .into_iter()
-    .zip(ARCHIVES)
-    .map(|(archive, file)| {
-        json!({"id":archive.id,"size":archive.size,"sha256":archive.sha256,"file":file})
-    })
-    .collect();
-    Ok(json!({"version":1,"archives":archives}))
 }
 
 /// Compares retained transfer archives and writes only an actual matched companion.

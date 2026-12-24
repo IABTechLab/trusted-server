@@ -1,7 +1,7 @@
 //! Environment validation for [`BoundedCommand`].
 //!
-//! The denylists are a backstop; the Task 7 boundary and preparation callers
-//! supply per-tool allowlists.
+//! The denylists are a backstop. Children get only the variables their caller
+//! names.
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;

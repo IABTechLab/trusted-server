@@ -1,14 +1,9 @@
 //! Core WebAssembly inspection for the Fastly Compute artifact.
 
-use std::collections::BTreeSet;
-
 use error_stack::Report;
-use wasmparser::types::{EntityType, Types};
-use wasmparser::{CompositeInnerType, Parser, Payload, TypeRef, Validator, WasmFeatures};
+use wasmparser::{Parser, Payload, TypeRef, Validator, WasmFeatures};
 
-use super::{
-    Violation, WasmCustomSection, WasmExport, WasmExportKind, WasmFacts, rejected, sha256_hex,
-};
+use super::{Violation, rejected};
 use crate::error::ReleaseError;
 
 /// Reviewed import modules of the Fastly Compute host ABI.
@@ -50,7 +45,7 @@ const FEATURES: WasmFeatures = WasmFeatures::WASM2;
 /// validation under [`WasmFeatures::WASM2`] ([`Violation::Validation`]),
 /// or import a non-function item or from a module outside
 /// [`FASTLY_IMPORT_MODULES`] ([`Violation::Import`]).
-pub(crate) fn inspect_wasm(bytes: &[u8]) -> Result<WasmFacts, Report<ReleaseError>> {
+pub(crate) fn inspect_wasm(bytes: &[u8]) -> Result<(), Report<ReleaseError>> {
     if Parser::is_component(bytes) {
         return Err(rejected(
             Violation::Encoding,
@@ -60,83 +55,15 @@ pub(crate) fn inspect_wasm(bytes: &[u8]) -> Result<WasmFacts, Report<ReleaseErro
     if !Parser::is_core_wasm(bytes) {
         return Err(rejected(Violation::Encoding, "missing core module header"));
     }
-    let types = Validator::new_with_features(FEATURES)
+    Validator::new_with_features(FEATURES)
         .validate_all(bytes)
         .map_err(|error| rejected(Violation::Validation, error))?;
-    let exports = exports(&types)?;
-    let (import_modules, function_imports) = imports(bytes)?;
-    if let Some(module) = import_modules
-        .iter()
-        .find(|module| !FASTLY_IMPORT_MODULES.contains(&module.as_str()))
-    {
-        return Err(rejected(
-            Violation::Import,
-            format!("import module {module:?}"),
-        ));
-    }
-    Ok(WasmFacts {
-        sha256: sha256_hex(bytes),
-        import_modules: import_modules.into_iter().collect(),
-        function_imports,
-        custom_sections: custom_sections(bytes)?,
-        exports,
-    })
+    require_reviewed_imports(bytes)
 }
 
-/// Returns every export of the validated module in module order.
-fn exports(types: &Types) -> Result<Vec<WasmExport>, Report<ReleaseError>> {
-    let types = types.as_ref();
-    let Some(exports) = types.core_exports() else {
-        return Err(rejected(
-            Violation::Encoding,
-            "validated types describe a component",
-        ));
-    };
-    Ok(exports
-        .map(|(name, entity)| {
-            let kind = match entity {
-                EntityType::Func(id) | EntityType::FuncExact(id) => {
-                    match &types[id].composite_type.inner {
-                        CompositeInnerType::Func(function) => WasmExportKind::Function {
-                            params: function.params().len(),
-                            results: function.results().len(),
-                        },
-                        _ => WasmExportKind::Other,
-                    }
-                }
-                EntityType::Memory(_) => WasmExportKind::Memory,
-                EntityType::Table(_) | EntityType::Global(_) | EntityType::Tag(_) => {
-                    WasmExportKind::Other
-                }
-            };
-            WasmExport {
-                name: name.to_owned(),
-                kind,
-            }
-        })
-        .collect())
-}
-
-/// Returns every custom section in file order.
-fn custom_sections(bytes: &[u8]) -> Result<Vec<WasmCustomSection>, Report<ReleaseError>> {
-    let mut sections = Vec::new();
-    for payload in Parser::new(0).parse_all(bytes) {
-        let payload = payload.map_err(|error| rejected(Violation::Validation, error))?;
-        if let Payload::CustomSection(reader) = payload {
-            sections.push(WasmCustomSection {
-                name: reader.name().to_owned(),
-                size: reader.data().len(),
-            });
-        }
-    }
-    Ok(sections)
-}
-
-/// Returns the distinct import modules and the function import count.
-fn imports(bytes: &[u8]) -> Result<(BTreeSet<String>, usize), Report<ReleaseError>> {
+/// Rejects every import that is not a function from [`FASTLY_IMPORT_MODULES`].
+fn require_reviewed_imports(bytes: &[u8]) -> Result<(), Report<ReleaseError>> {
     let parse_error = |error| rejected(Violation::Validation, error);
-    let mut modules = BTreeSet::new();
-    let mut functions = 0;
     for payload in Parser::new(0).parse_all(bytes) {
         let Payload::ImportSection(reader) = payload.map_err(parse_error)? else {
             continue;
@@ -149,9 +76,13 @@ fn imports(bytes: &[u8]) -> Result<(BTreeSet<String>, usize), Report<ReleaseErro
                     format!("non-function import {}::{}", import.module, import.name),
                 ));
             }
-            modules.insert(import.module.to_owned());
-            functions += 1;
+            if !FASTLY_IMPORT_MODULES.contains(&import.module) {
+                return Err(rejected(
+                    Violation::Import,
+                    format!("import module {:?}", import.module),
+                ));
+            }
         }
     }
-    Ok((modules, functions))
+    Ok(())
 }
