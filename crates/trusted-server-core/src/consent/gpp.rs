@@ -21,10 +21,14 @@
 //! - [IAB GPP specification](https://github.com/InteractiveAdvertisingBureau/Global-Privacy-Platform)
 //! - [`iab_gpp` crate docs](https://docs.rs/iab_gpp)
 
+mod posted_tcf;
+
+use std::collections::HashSet;
+
 use error_stack::Report;
-use iab_gpp::sections::Section;
 use iab_gpp::sections::us_common::{Consent, OptOut};
 use iab_gpp::sections::usnat::Core as UsNatCore;
+use iab_gpp::sections::{Section, SectionId};
 
 use super::types::{ConsentDecodeError, GppConsent, TcfConsent};
 
@@ -72,12 +76,26 @@ pub(crate) fn valid_posted_gpp_string(value: &str) -> bool {
     let Ok(parsed) = iab_gpp::v1::GPPString::parse_str(value) else {
         return false;
     };
+    // Repeated IDs resolve to the same last mapped value in GPPString.
+    let mut seen = HashSet::new();
+    for &id in parsed.section_ids() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let valid = match id {
+            SectionId::TcfEuV1 | SectionId::TcfEuV2 | SectionId::TcfCaV1 => parsed
+                .section(id)
+                .and_then(|section| posted_tcf::validate(id, section))
+                .is_some(),
+            _ => parsed.decode_section(id).is_ok(),
+        };
+        if !valid {
+            return false;
+        }
+    }
     parsed
-        .section_ids()
-        .all(|id| parsed.decode_section(*id).is_ok())
-        && parsed
-            .section(iab_gpp::sections::SectionId::TcfEuV2)
-            .is_none_or(|tcf| super::tcf::decode_tc_string(tcf).is_ok())
+        .section(SectionId::TcfEuV2)
+        .is_none_or(|tcf| super::tcf::decode_tc_string(tcf).is_ok())
 }
 
 /// Whether `applicableSections` posted by a browser CMP snapshot may replace
@@ -736,6 +754,131 @@ pub(crate) mod tests {
         let header = encode_header(&ids);
         let section_payloads = sections.iter().map(|(_, raw)| *raw).collect::<Vec<_>>();
         format!("{header}~{}", section_payloads.join("~"))
+    }
+
+    #[test]
+    fn posted_tcf_checks_the_last_mapped_section() {
+        // The pinned header decoder maps three consecutive singleton
+        // deltas of one to IDs [1, 2, 2]. GPPString keeps the last value.
+        let eu_v1 = format!("B{}", "A".repeat(29));
+        let eu_v2 = format!("C{}", "A".repeat(43));
+        let value = gpp_with_sections(&[(1, &eu_v1), (2, "A"), (3, &eu_v2)]);
+        assert_eq!(
+            header_section_ids(&value),
+            Some(vec![1, 2, 2]),
+            "should exercise a repeated section ID"
+        );
+        assert!(
+            valid_posted_gpp_string(&value),
+            "should validate the mapped section"
+        );
+        let invalid = gpp_with_sections(&[(1, &eu_v1), (2, &eu_v2), (3, "A")]);
+        assert!(
+            !valid_posted_gpp_string(&invalid),
+            "should reject the malformed mapped section"
+        );
+    }
+
+    #[test]
+    fn posted_tcf_matches_pinned_section_decoding() {
+        // Only use small vendor sets with the expanding reference decoder.
+        let bitfield = "00000000000000110101";
+        let ranges = format!(
+            "{:016b}1{:012b}1{:016b}{:016b}0{:016b}1{:016b}{:016b}",
+            4, 3, 1, 4, 2, 4, 1
+        );
+        let publisher = bits_to_base64url(format!("011{}0000101010", "0".repeat(48)));
+        let disclosed = bits_to_base64url(format!("001{ranges}"));
+        let allowed = bits_to_base64url(format!("010{ranges}"));
+        let ca_disclosed = bits_to_base64url(format!("0011{:012b}1111101011", 2));
+        let ca_bitfield = bits_to_base64url(format!("0010{:016b}101", 3));
+        for (id, offset) in [(1, 156), (2, 213), (5, 199)] {
+            let version = if id == 2 { 2 } else { 1 };
+            let prefix = format!("{version:06b}{}", "0".repeat(offset - 6));
+            let mut v1 = ranges.clone();
+            v1.insert(17, '1');
+            let fields = match id {
+                1 => vec![v1, bitfield.to_owned()],
+                2 => vec![
+                    format!("{ranges}{bitfield}{:012b}{:08b}{ranges}", 1, 5),
+                    format!("{bitfield}{ranges}{:012b}", 0),
+                ],
+                _ => vec![
+                    format!("{ranges}{bitfield}"),
+                    format!("{bitfield}{ranges}{:012b}", 1),
+                ],
+            };
+            for field in fields {
+                let mut bits = format!("{prefix}{field}");
+                while !bits.len().is_multiple_of(24) {
+                    bits.push('0');
+                }
+                let core = bits_to_base64url(bits);
+                let mut cases = vec![
+                    core.clone(),
+                    format!("{core}="),
+                    format!("{core}."),
+                    format!("{core}.A"),
+                    format!("{core}.{publisher}"),
+                    format!("{core}.{publisher}.{publisher}"),
+                ];
+                match id {
+                    2 => {
+                        cases.push(format!("{core}.{disclosed}.{allowed}.{publisher}"));
+                        cases.push(format!("{core}.{allowed}.{allowed}"));
+                        let mut invalid = core.clone();
+                        invalid.replace_range(18..19, "_");
+                        cases.push(invalid);
+                    }
+                    5 => {
+                        cases.push(format!("{core}.{ca_disclosed}.{publisher}"));
+                        cases.push(format!("{core}.{ca_bitfield}"));
+                        cases.push(format!("{core}.{allowed}"));
+                    }
+                    _ => {}
+                }
+                for (index, case) in cases.iter().enumerate() {
+                    for end in 0..=case.len() {
+                        let section = &case[..end];
+                        let value = gpp_with_sections(&[(id, section)]);
+                        let parsed = iab_gpp::v1::GPPString::parse_str(&value)
+                            .expect("should parse fixture header");
+                        let expected = parsed
+                            .section_ids()
+                            .all(|id| parsed.decode_section(*id).is_ok())
+                            && (id != 2 || super::super::tcf::decode_tc_string(section).is_ok());
+                        if index == 0 && end == case.len() {
+                            assert!(expected, "should construct valid section {id}");
+                        }
+                        assert_eq!(
+                            valid_posted_gpp_string(&value),
+                            expected,
+                            "should match section {id} for {section}"
+                        );
+                    }
+                }
+            }
+        }
+        // EU v1 needs 176 bits here. At 174 bits EOF completes the last
+        // byte, whereas an invalid sextet interrupts that same byte.
+        let partial = bits_to_base64url(format!("000001{}{bitfield}", "0".repeat(150)));
+        let partial = &partial[..29];
+        assert!(
+            valid_posted_gpp_string(&gpp_with_sections(&[(1, partial)])),
+            "should zero-pad the final two bits"
+        );
+        assert!(
+            !valid_posted_gpp_string(&gpp_with_sections(&[(1, &format!("{partial}="))])),
+            "should reject an interrupted byte"
+        );
+        assert!(
+            valid_posted_gpp_string(GPP_TCF_AND_USP),
+            "should accept mixed sections"
+        );
+        assert!(
+            !valid_posted_gpp_string(&GPP_TCF_AND_USP.replace("1YNN", "X")),
+            "should check non-TCF sections too"
+        );
     }
 
     #[test]

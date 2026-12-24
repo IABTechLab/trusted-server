@@ -10,8 +10,8 @@
 //! Mapping timestamps are retained in the request schema for client
 //! compatibility, but the EC identity graph no longer stores per-partner sync
 //! timestamps. The last valid mapping in request order supplies each group's
-//! UID; unchanged UIDs are accepted without a write, and different UIDs replace
-//! the stored value regardless of timestamp.
+//! UID; matching live UIDs are accepted without a write, and expired or
+//! different UIDs replace the stored value regardless of timestamp.
 
 use std::collections::HashMap;
 use std::num::NonZeroU16;
@@ -968,6 +968,93 @@ mod tests {
         assert_eq!(errors[1].index, 1);
         assert_eq!(errors[1].reason, REASON_INELIGIBLE);
         assert_eq!(writer.calls().len(), 2, "should exercise both outcomes");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn batch_sync_replaces_an_expired_matching_uid_but_keeps_a_live_match() {
+        let ec_id = format!("{}.ABC123", "a".repeat(64));
+        let source = "ids.example.com";
+        let now = crate::ec::current_timestamp();
+        for (expiry, should_write) in [(now - 1, true), (now + 3600, false)] {
+            // Arrange: another live UID must not make the expired matching UID live.
+            let mut partner = make_test_partner(source, "fictional-partner-token-0123456789");
+            partner.pull_sync_url = Some("https://sync.example.com/pull".to_owned());
+            let ec = crate::settings::Ec {
+                partners: vec![partner],
+                ..crate::settings::Ec::default()
+            };
+            let registry = PartnerRegistry::from_ec(&ec).expect("should build registry");
+            let graph = KvIdentityGraph::in_memory("batch-expiry")
+                .with_registry(std::sync::Arc::new(registry));
+            let mut row = serde_json::to_value(crate::ec::kv_types::KvEntry::minimal(
+                source,
+                "matching-uid",
+                now - 3600,
+            ))
+            .expect("should encode row");
+            row["ids"][source]["eids"] = serde_json::json!([{"uids": [
+                {
+                    "id": "matching-uid", "atype": 1,
+                    "owner": "pull-sync:ids.example.com", "exp": expiry
+                },
+                {
+                    "id": "another-uid", "atype": 1,
+                    "owner": "pull-sync:ids.example.com", "exp": now + 3600
+                }
+            ]}]);
+            let row = serde_json::from_value(row).expect("should decode row");
+            graph.create(&ec_id, &row).await.expect("should seed row");
+            let (_, generation) = graph
+                .get(&ec_id)
+                .await
+                .expect("should read")
+                .expect("should have row");
+            let mappings = [mapping(&ec_id, "matching-uid", now)];
+
+            // Act
+            let (accepted, errors) =
+                process_mappings(&graph, source, &[], &ConsentConfig::default(), &mappings).await;
+            let (stored, next_generation) = graph
+                .get(&ec_id)
+                .await
+                .expect("should read")
+                .expect("should have row");
+
+            // Assert
+            assert_eq!(accepted, 1, "should accept the mapping");
+            assert!(errors.is_empty(), "should report no errors");
+            assert_eq!(
+                next_generation != generation,
+                should_write,
+                "should write only for the expired matching UID"
+            );
+            assert_eq!(
+                stored.ids[source].uid, "matching-uid",
+                "should retain the submitted value"
+            );
+            assert_eq!(
+                stored.ids[source].is_provider_written(),
+                !should_write,
+                "should replace the expired value with a batch mapping"
+            );
+            assert_eq!(
+                process_mappings(&graph, source, &[], &ConsentConfig::default(), &mappings)
+                    .await
+                    .0,
+                1,
+                "should accept the repeated mapping"
+            );
+            assert_eq!(
+                graph
+                    .get(&ec_id)
+                    .await
+                    .expect("should read")
+                    .expect("should have row")
+                    .1,
+                next_generation,
+                "should skip a repeat write"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
