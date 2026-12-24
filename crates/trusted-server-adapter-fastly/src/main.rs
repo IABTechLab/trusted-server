@@ -40,6 +40,7 @@ mod deadline_network;
 mod delivery;
 mod ec_record_store;
 mod esi_assembly;
+mod events;
 #[cfg(test)]
 mod identity_conformance;
 mod management_api;
@@ -50,6 +51,7 @@ mod post_delivery;
 mod proxy_policy_runtime;
 mod rate_limiter;
 mod sandbox;
+mod telemetry;
 mod template_cache;
 mod tinybird;
 
@@ -68,7 +70,7 @@ use crate::sandbox::{
     LogContext, RetainedApp, Sandbox, SandboxCounters, ServeMode, StartupDiagnostics, instance_id,
     metrics_enabled,
 };
-use crate::tinybird::TelemetryQueue;
+use crate::telemetry::TelemetryQueue;
 // Only the reuse path builds a serving loop, so the retirement snapshots have
 // no consumer in the default build.
 #[cfg(feature = "reusable-sandbox")]
@@ -389,7 +391,7 @@ fn serve(
         )
     });
     handle_delivery(delivery, counters, |finalized| {
-        run_post_delivery(finalized, &queue, settings, &counters.log_context());
+        run_post_delivery(finalized, &queue, state, &counters.log_context());
     });
 }
 
@@ -444,21 +446,9 @@ impl ClientRequestValues {
                 req.set_header("fastly-ssl", "1");
             }
 
-            // Strip any client-supplied x-ts-tls-* headers before injecting the trusted
-            // values from the Fastly SDK. Must run after sanitize_fastly_forwarded_headers.
+            // TLS protocol and cipher belong in ClientInfo, never in request headers.
             req.remove_header("x-ts-tls-protocol");
             req.remove_header("x-ts-tls-cipher");
-            if let Some(proto) = req.get_tls_protocol().ok().flatten().map(str::to_owned) {
-                req.set_header("x-ts-tls-protocol", proto);
-            }
-            if let Some(cipher) = req
-                .get_tls_cipher_openssl_name()
-                .ok()
-                .flatten()
-                .map(str::to_owned)
-            {
-                req.set_header("x-ts-tls-cipher", cipher);
-            }
         }
 
         // These accessors only return real values on the client request, so they
@@ -833,13 +823,15 @@ pub(crate) fn require_identity_graph(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use base64::Engine as _;
     use edgezero_core::app::App;
     use edgezero_core::body::Body as EdgeBody;
     use edgezero_core::context::RequestContext;
+    use edgezero_core::events::EventRegistry;
+    use edgezero_core::events::testing::RecordingEventWriter;
     use edgezero_core::http::response_builder;
     use edgezero_core::http::{HeaderValue, Method, StatusCode};
     use edgezero_core::ingress::{
@@ -852,6 +844,7 @@ mod tests {
     use fastly::mime;
     use std::net::{IpAddr, Ipv4Addr};
 
+    use trusted_server_core::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink as _};
     use trusted_server_core::error::{TrustedServerError, startup_error};
     use trusted_server_core::integrations::HeaderMutation;
     use trusted_server_core::redacted::Redacted;
@@ -860,7 +853,11 @@ mod tests {
     use trusted_server_core::test_support::scripted_client::ScriptedHttpClient;
     use trusted_server_core::trace::TracePreDispatchHook;
 
-    use crate::delivery::tests::{committed, committed_then_failed};
+    use crate::delivery::tests::{committed, committed_fallback, committed_then_failed};
+    use crate::events::tests::select_destinations;
+    use crate::post_delivery::post_delivery_work;
+    use crate::telemetry::QueueingTelemetrySink;
+    use crate::tinybird::tests::{test_row, test_services};
 
     fn test_settings() -> Settings {
         Settings::from_toml(
@@ -1001,6 +998,7 @@ mod tests {
             .route("/", method.clone(), route.clone())
             .route("/{*rest}", method, route)
             .build();
+        // Drive trace ingress without Tokio, as Fastly does in its request callback.
         let response = futures::executor::block_on(router.oneshot(request))
             .expect("should build local trace response");
         assert!(
@@ -1129,6 +1127,7 @@ mod tests {
                 "should emit only one deliberate action cookie and none on reads or errors"
             );
             if head {
+                // Drain the terminal body with the same runtime-free executor as Fastly egress.
                 let body = futures::executor::block_on(response.into_body().into_bytes_bounded(1))
                     .expect("should read the trace HEAD body");
                 assert!(body.is_empty(), "should keep the trace HEAD bodiless");
@@ -1224,26 +1223,55 @@ mod tests {
     }
 
     #[test]
-    fn reused_sandbox_keeps_serving_after_delivery_failure() {
+    fn reused_sandbox_keeps_serving_and_does_not_replay_fallback_telemetry() {
         let mut sandbox = Sandbox::default();
-        let settings = test_settings();
+        let mut settings = test_settings();
+        select_destinations(&mut settings, &["warehouse"]);
         let mut statuses = Vec::new();
-        let mut post_delivery = 0;
+        let writer = RecordingEventWriter::default();
+        let recorded = writer.clone();
+        let resolutions = Arc::new(AtomicUsize::new(0));
+        let resolved = Arc::clone(&resolutions);
+        let registry = EventRegistry::new(move |name| {
+            assert_eq!(name, "warehouse", "should resolve the selected binding");
+            resolved.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(recorded.clone()))
+        });
+        let client = ScriptedHttpClient::forbidding();
+        let mut expected = Vec::new();
 
-        // Two requests through one sandbox, each the way `handle_request`
-        // runs them. The first fails after commitment, which must neither
-        // end serving nor drop the retained app.
-        for request in 0..2 {
+        // A committed stream failure still sends; a fallback drops its queue;
+        // then a new application body sends only its own records.
+        for request in 0..3 {
             sandbox
-                .initialize(|| assemble_app(Ok(test_settings()), &""))
+                .initialize(|| assemble_app(Ok(settings.clone()), &""))
                 .expect("should assemble or reuse the app");
             let retained = retained_app(&sandbox).expect("should retain the app");
+            #[cfg(all(target_arch = "wasm32", target_env = "p1"))]
+            assert!(
+                retained.state.event_registry.is_supported(),
+                "should retain Fastly bindings"
+            );
             let counters = SandboxCounters::capture(&sandbox, request + 1, "request-example");
             let inputs = FinalizeInputs {
-                state: &app_state(&settings),
+                state: &retained.state,
                 geo: None,
                 counters: &counters,
             };
+            let queue = TelemetryQueue::default();
+            let sink = QueueingTelemetrySink::new(queue.clone());
+            let mut row = test_row();
+            row.auction_id = format!("550e8400-e29b-41d4-a716-{request:012}");
+            if request != 1 {
+                expected.push(row.to_compact_json().expect("should serialize the row"));
+            }
+            futures::executor::block_on(
+                sink.emit_auction_events(
+                    &test_services(&client),
+                    AuctionEventBatch::new(vec![row]),
+                ),
+            )
+            .expect("should queue one distinctive row per routed request");
 
             let delivery =
                 edgezero_adapter_fastly::request::run_request_with_registries_and_hooks_for_test(
@@ -1255,39 +1283,54 @@ mod tests {
                     |_req, extensions| {
                         extensions.insert(ClientInfo::default());
                         extensions.insert(RequestGeo::default());
+                        extensions.insert(queue.clone());
                     },
                     |response: &mut HttpResponse| {
                         statuses.push(response.status());
                         finalize_response(response, &inputs)
                     },
-                    |envelope| {
-                        if request == 0 {
-                            committed_then_failed(
-                                envelope,
-                                edgezero_adapter_fastly::delivery::DeliveryError::Transport,
-                            )
-                        } else {
-                            committed(envelope)
-                        }
+                    |envelope| match request {
+                        0 => committed_then_failed(
+                            envelope,
+                            edgezero_adapter_fastly::delivery::DeliveryError::Transport,
+                        ),
+                        1 => committed_fallback(envelope),
+                        _ => committed(envelope),
                     },
                 );
-            handle_delivery(delivery, &counters, |_state| post_delivery += 1);
+            handle_delivery(delivery, &counters, |state| {
+                futures::executor::block_on(post_delivery_work(
+                    state,
+                    &queue,
+                    &retained.state.settings,
+                    &client.http_client(),
+                    &registry,
+                    &"",
+                ));
+            });
+            assert_eq!(
+                resolutions.load(Ordering::Relaxed),
+                expected.len(),
+                "should resolve one fresh writer per committed application response"
+            );
+            assert_eq!(
+                writer.records(),
+                expected,
+                "should only submit the committed application records so far"
+            );
         }
 
         assert_eq!(
             statuses,
-            [StatusCode::OK, StatusCode::OK],
-            "should route both requests through the retained app"
+            [StatusCode::OK; 3],
+            "should route all requests through the retained app"
         );
         assert_eq!(
             sandbox.initialization_attempts(),
             1,
-            "should serve the second request from the first build"
+            "should serve all requests from the first build"
         );
-        assert_eq!(
-            post_delivery, 2,
-            "should run post-delivery work after each committed application body, the one that failed after commitment included"
-        );
+        client.assert_no_requests();
     }
 
     #[test]
@@ -1349,6 +1392,23 @@ mod tests {
     }
 
     #[test]
+    fn client_request_values_strip_spoofed_tls_headers() {
+        let mut req = FastlyRequest::get("https://publisher.example/article");
+        req.set_header("X-TS-TLS-Protocol", "untrusted");
+        req.set_header("x-ts-tls-cipher", "untrusted");
+        req.append_header("x-ts-tls-cipher", "duplicate");
+
+        ClientRequestValues::read(&mut req, &test_settings(), false);
+
+        for name in ["x-ts-tls-protocol", "x-ts-tls-cipher"] {
+            assert!(
+                req.get_header(name).is_none(),
+                "should strip client-supplied {name} before dispatch"
+            );
+        }
+    }
+
+    #[test]
     fn client_request_values_carry_the_trusted_client_ip_to_client_info_and_geo() {
         let mut settings = test_settings();
         settings.trusted_client_ip = Some(TrustedClientIpConfig {
@@ -1386,68 +1446,57 @@ mod tests {
     }
 
     #[test]
-    fn health_response_short_circuits_get_health() {
-        let req = FastlyRequest::get("https://example.com/health");
-
-        let mut response = health_response(&req).expect("should build health response");
-
-        assert_eq!(
-            response.get_status(),
-            fastly::http::StatusCode::OK,
-            "should return 200 OK"
-        );
-        assert_eq!(
-            response.take_body_str(),
-            "ok",
-            "should return the health body"
-        );
-    }
-
-    #[test]
-    fn health_response_reports_git_version_only() {
-        let req = FastlyRequest::get("https://example.com/health");
-
-        let response = health_response(&req).expect("should build health response");
-
-        assert_eq!(
-            response.get_header_str("x-ts-version"),
-            Some(
-                trusted_server_core::constants::TS_GIT_VERSION
-                    .expect("should compile a git version into the test build")
+    fn native_health_short_circuits_get_and_head_only() {
+        let version = trusted_server_core::constants::TS_GIT_VERSION
+            .expect("should compile a git version into the test build");
+        for (case, request, expected_body) in [
+            (
+                "GET health",
+                FastlyRequest::get("https://example.com/health"),
+                Some("ok"),
             ),
-            "should report the compiled-in git version on /health"
-        );
-        assert!(
-            response.get_header("x-ts-fastly-version").is_none(),
-            "should keep x-ts-fastly-version off the /health fast path"
-        );
-    }
-
-    #[test]
-    fn health_response_ignores_non_health_paths() {
-        let req = FastlyRequest::get("https://example.com/auction");
-
-        assert!(
-            health_response(&req).is_none(),
-            "should only short-circuit /health"
-        );
-    }
-
-    #[test]
-    fn take_finalize_sentinel_strips_sentinel() {
-        let mut response = HttpResponse::new(EdgeBody::empty());
-        response
-            .headers_mut()
-            .insert("x-ts-finalized", HeaderValue::from_static("1"));
-
-        assert!(
-            take_finalize_sentinel(&mut response),
-            "should detect middleware-finalized responses"
-        );
-        assert!(
-            response.headers().get("x-ts-finalized").is_none(),
-            "sentinel should not be sent to clients"
-        );
+            (
+                "HEAD health with query",
+                FastlyRequest::head("https://example.com/health?probe=1"),
+                Some(""),
+            ),
+            (
+                "non-health path",
+                FastlyRequest::get("https://example.com/auction"),
+                None,
+            ),
+        ] {
+            let actual = health_response(&request);
+            let Some(body) = expected_body else {
+                assert!(actual.is_none(), "{case}: should continue to routing");
+                continue;
+            };
+            let mut response = actual.expect("should build native health response");
+            assert_eq!(
+                response.get_status().as_u16(),
+                200,
+                "{case}: should report liveness"
+            );
+            assert_eq!(
+                response.get_header_str("cache-control"),
+                Some("no-store"),
+                "{case}: should avoid caching"
+            );
+            assert_eq!(
+                response.get_header_str("x-ts-version"),
+                Some(version),
+                "{case}: should report the git version"
+            );
+            assert!(
+                response.get_header("x-ts-fastly-version").is_none(),
+                "{case}: should omit runtime version"
+            );
+            assert_eq!(
+                response.take_body_bytes().as_slice(),
+                body.as_bytes(),
+                "{case}: should send the expected body"
+            );
+        }
     }
 
     fn sample_geo() -> GeoInfo {
@@ -2101,58 +2150,23 @@ mod tests {
 
         let body = response.take_body_str();
 
-        assert!(
-            body.contains("ja4:         unavailable"),
-            "should include JA4 fallback"
-        );
-        assert!(
-            body.contains("h2_fp:       unavailable"),
-            "should include H2 probabilistic identifier fallback"
-        );
-        assert!(
-            body.contains("cipher:      unavailable"),
-            "should include cipher fallback"
-        );
-        assert!(
-            body.contains("tls_version: unavailable"),
-            "should include TLS version fallback"
-        );
-        assert!(
-            body.contains("user-agent:  none"),
-            "should include user-agent fallback"
-        );
-        assert!(
-            body.contains("ch-mobile:   not sent"),
-            "should include sec-ch-ua-mobile fallback"
-        );
-        assert!(
-            body.contains("ch-platform: not sent"),
-            "should include sec-ch-ua-platform fallback"
-        );
-    }
-
-    #[test]
-    fn native_head_health_is_local_and_uncacheable() {
-        let request = FastlyRequest::head("https://example.com/health?probe=1");
-        let mut response = health_response(&request).expect("should answer HEAD health locally");
-        assert_eq!(
-            response.get_status().as_u16(),
-            200,
-            "should report liveness"
-        );
-        assert_eq!(
-            response.get_header_str("cache-control"),
-            Some("no-store"),
-            "should prevent caching"
-        );
-        assert!(
-            response.get_header("x-ts-fastly-version").is_none(),
-            "should omit runtime version"
-        );
-        assert!(
-            response.take_body_bytes().is_empty(),
-            "should send no HEAD body"
-        );
+        for (label, fallback) in [
+            ("ja4", "unavailable"),
+            ("h2_fp", "unavailable"),
+            ("cipher", "unavailable"),
+            ("tls_version", "unavailable"),
+            ("user-agent", "none"),
+            ("ch-mobile", "not sent"),
+            ("ch-platform", "not sent"),
+        ] {
+            assert_eq!(
+                body.lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find_map(|(name, value)| (name.trim() == label).then(|| value.trim())),
+                Some(fallback),
+                "{label}: should report the fallback value"
+            );
+        }
     }
 
     #[test]

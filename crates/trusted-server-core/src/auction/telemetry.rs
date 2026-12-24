@@ -11,7 +11,7 @@ use serde::Serialize;
 use uuid::Uuid;
 use web_time::Instant;
 
-use crate::auction::orchestrator::OrchestrationResult;
+use crate::auction::orchestrator::{OrchestrationResult, is_routing_placeholder};
 use crate::auction::types::{AuctionRequest, AuctionResponse, Bid, BidStatus, MediaType};
 use crate::ec::EcContext;
 use crate::error::TrustedServerError;
@@ -19,7 +19,9 @@ use crate::platform::RuntimeServices;
 
 const MAX_PAGE_PATH_BYTES: usize = 256;
 const DYNAMIC_SEGMENT_REPLACEMENT: &str = ":id";
-#[cfg(test)]
+/// Provider-call status for a provider whose request failed to launch.
+const PROVIDER_STATUS_LAUNCH_ERROR: &str = "launch_error";
+#[cfg(any(test, feature = "test-utils"))]
 const TEST_USER_AGENT: &str =
     "FictionalBrowser/123.4 (FictionalOS 10.2; FictionalDevice) ExampleRenderer/567.8";
 
@@ -221,7 +223,7 @@ impl AuctionObservationContext {
         u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn for_test(
         auction_source: AuctionSource,
         page_path: &str,
@@ -378,6 +380,33 @@ pub struct AuctionEventRow {
 }
 
 impl AuctionEventRow {
+    /// Serialize this row as one compact JSON object without a trailing newline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the row cannot be serialized.
+    pub fn to_compact_json(&self) -> Result<String, Report<TrustedServerError>> {
+        serde_json::to_string(self).map_err(|err| {
+            Report::new(TrustedServerError::Proxy {
+                message: format!("failed to serialize auction telemetry row: {err}"),
+            })
+        })
+    }
+
+    /// Serialize this row as one NDJSON line, trailing newline included.
+    ///
+    /// [`AuctionEventBatch::to_ndjson`] joins these lines, so a sink that packs
+    /// rows itself produces the same bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the row cannot be serialized.
+    pub fn to_ndjson_line(&self) -> Result<String, Report<TrustedServerError>> {
+        let mut line = self.to_compact_json()?;
+        line.push('\n');
+        Ok(line)
+    }
+
     fn base(observation: &AuctionObservationContext, event_kind: &str, event_ts: &str) -> Self {
         Self {
             event_ts: event_ts.to_owned(),
@@ -422,13 +451,32 @@ impl AuctionEventRow {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AuctionEventBatch {
     rows: Vec<AuctionEventRow>,
+    synchronous_launch_failure: bool,
 }
 
 impl AuctionEventBatch {
     /// Create a batch from rows.
+    ///
+    /// The batch is never a synchronous launch failure: only
+    /// [`build_auction_events`] marks one.
     #[must_use]
     pub fn new(rows: Vec<AuctionEventRow>) -> Self {
-        Self { rows }
+        Self {
+            rows,
+            synchronous_launch_failure: false,
+        }
+    }
+
+    /// Return whether this batch records a synchronous auction in which every
+    /// called bidder failed to launch.
+    ///
+    /// When true, the first row is the auction's summary and every other row
+    /// is a bidder launch failure. A sink may split such a batch across
+    /// requests to keep the summary when the batch exceeds its body limit.
+    /// Split-phase dispatch failures and every other outcome return false.
+    #[must_use]
+    pub fn is_synchronous_launch_failure(&self) -> bool {
+        self.synchronous_launch_failure
     }
 
     /// Return rows in this batch.
@@ -457,13 +505,7 @@ impl AuctionEventBatch {
     pub fn to_ndjson(&self, max_body_bytes: usize) -> Result<String, Report<TrustedServerError>> {
         let mut body = String::new();
         for row in &self.rows {
-            let line = serde_json::to_string(row).map_err(|err| {
-                Report::new(TrustedServerError::Proxy {
-                    message: format!("failed to serialize auction telemetry row: {err}"),
-                })
-            })?;
-            body.push_str(&line);
-            body.push('\n');
+            body.push_str(&row.to_ndjson_line()?);
             if body.len() > max_body_bytes {
                 return Err(Report::new(TrustedServerError::Proxy {
                     message: format!(
@@ -557,6 +599,7 @@ pub fn build_auction_events(
 ) -> AuctionEventBatch {
     let event_ts = current_event_timestamp();
     let mut rows = Vec::new();
+    let mut synchronous_launch_failure = false;
 
     match terminal {
         AuctionTerminalOutcome::Completed {
@@ -620,6 +663,12 @@ pub fn build_auction_events(
                 provider_responses,
                 "bidder",
             );
+            let mut called = provider_responses
+                .iter()
+                .filter(|response| !is_routing_placeholder(response))
+                .peekable();
+            synchronous_launch_failure = called.peek().is_some()
+                && called.all(|response| provider_status(response) == PROVIDER_STATUS_LAUNCH_ERROR);
         }
         AuctionTerminalOutcome::DispatchFailed {
             request: _,
@@ -690,7 +739,10 @@ pub fn build_auction_events(
         }
     }
 
-    AuctionEventBatch::new(rows)
+    AuctionEventBatch {
+        rows,
+        synchronous_launch_failure,
+    }
 }
 
 fn push_summary(
@@ -718,7 +770,11 @@ fn push_provider_rows(
     responses: &[AuctionResponse],
     role: &str,
 ) {
-    for response in responses {
+    // A provider that routing skipped was never called, so it has no call to record.
+    for response in responses
+        .iter()
+        .filter(|response| !is_routing_placeholder(response))
+    {
         push_provider_row(rows, observation, event_ts, response, role);
     }
 }
@@ -748,6 +804,9 @@ fn push_bid_rows(
     result: &OrchestrationResult,
     delivered_winner_slots: Option<&HashSet<String>>,
 ) {
+    // Every provider bid produces a row. Avoid doubling the row allocation
+    // just to accommodate the last bid of a large auction.
+    rows.reserve_exact(result.total_bids());
     let mut matched_wins = HashSet::new();
     // Local ranking clones the selected bid, so its winner has an exact provider
     // match. Mediation may rewrite the ID or price; only those slots fall back to
@@ -892,7 +951,7 @@ fn provider_status(response: &AuctionResponse) -> &'static str {
             .get("error_type")
             .and_then(serde_json::Value::as_str)
         {
-            Some("launch_failed") => "launch_error",
+            Some("launch_failed") => PROVIDER_STATUS_LAUNCH_ERROR,
             Some("parse_response") => "parse_error",
             Some("transport") => "transport_error",
             Some("timeout") => "timeout",
@@ -1009,8 +1068,12 @@ mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
 
-    use serde_json::json;
+    use chrono::NaiveDateTime;
+    use serde_json::{Value, json};
 
+    use crate::auction::orchestrator::{
+        provider_launch_failed_response, provider_skipped_response,
+    };
     use crate::auction::types::{AdFormat, AdSlot, DeviceInfo, PublisherInfo, UserInfo};
 
     use super::*;
@@ -1131,15 +1194,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn emit_lazy_skips_builder_when_sink_is_disabled() {
+    #[tokio::test]
+    async fn emit_lazy_skips_builder_when_sink_is_disabled() {
         let services = crate::platform::test_support::noop_services();
         let builder_called = Cell::new(false);
 
-        futures::executor::block_on(emit_auction_events_best_effort_lazy(&services, || {
+        emit_auction_events_best_effort_lazy(&services, || {
             builder_called.set(true);
             AuctionEventBatch::default()
-        }));
+        })
+        .await;
 
         assert!(
             !builder_called.get(),
@@ -1747,6 +1811,380 @@ mod tests {
         assert!(
             !body.contains("ts-ec-derived-id") && !body.contains("ec-value-that-must-not-leak"),
             "should not serialize internal auction request IDs or EC values"
+        );
+    }
+
+    #[test]
+    fn auction_rows_match_tinybird_and_bigquery_schemas() {
+        let tinybird =
+            include_str!("../../../../tinybird/datasources/auction_events_raw.datasource");
+        let fixture = include_str!("../../../../tinybird/fixtures/auction_events_raw.ndjson");
+        let bigquery = include_str!("../../../../bigquery/auction_events_raw.sql");
+        let (_, tinybird) = tinybird
+            .split_once("SCHEMA >\n")
+            .expect("should have a schema");
+        let (tinybird, _) = tinybird.split_once("\n\n").expect("should end the schema");
+        let (_, bigquery) = bigquery
+            .split_once(" (\n")
+            .expect("should open the table schema");
+        let (bigquery, _) = bigquery
+            .split_once("\n)")
+            .expect("should close the table schema");
+        let mut tinybird = field_definitions(tinybird);
+        let mut bigquery = field_definitions(bigquery);
+
+        // Tinybird derives this from event_ts. BigQuery partitions by DATE(event_ts)
+        // without declaring a separate column. Neither expects event_date in JSON.
+        assert_eq!(
+            tinybird.remove("event_date"),
+            Some("Date DEFAULT toDate(event_ts)"),
+            "should derive Tinybird's event_date from the wire timestamp"
+        );
+        let mut wire_fields = HashMap::new();
+        for (name, definition) in tinybird {
+            let definition = unwrap_type(definition, "LowCardinality(").unwrap_or(definition);
+            let nullable_type = unwrap_type(definition, "Nullable(");
+            let nullable = nullable_type.is_some();
+            let data_type = nullable_type.unwrap_or(definition);
+            let bigquery_type = match data_type {
+                "String" | "UUID" => "STRING",
+                "DateTime64(3)" => "TIMESTAMP",
+                "UInt8" | "UInt16" | "UInt32" => "INT64",
+                "Float64" => "FLOAT64",
+                other => panic!("should account for Tinybird type {other} on {name}"),
+            };
+            let bigquery_definition = if nullable {
+                bigquery_type.to_owned()
+            } else {
+                format!("{bigquery_type} NOT NULL")
+            };
+            assert_eq!(
+                bigquery.remove(name),
+                Some(bigquery_definition.as_str()),
+                "should match type and nullability for BigQuery column {name}"
+            );
+            wire_fields.insert(name, (data_type, nullable));
+        }
+        assert!(
+            bigquery.is_empty(),
+            "should not declare extra BigQuery wire columns: {bigquery:?}"
+        );
+
+        let completed = build_schema_fixture();
+        let mut observation = test_observation();
+        observation.region = None;
+        observation.user_agent = None;
+        observation.is_mobile = 2;
+        observation.is_known_browser = 2;
+        let skipped = build_auction_events(
+            observation,
+            AuctionTerminalOutcome::Skipped {
+                reason: "consent_denied",
+                elapsed_ms: 0,
+            },
+        )
+        .to_ndjson(4096)
+        .expect("should serialize skipped auction");
+        let summary: Value =
+            serde_json::from_str(&skipped).expect("should have a single skipped summary");
+        assert_eq!(summary["is_mobile"], 2);
+        assert_eq!(summary["is_known_browser"], 2);
+        let mut observed_nulls = HashSet::new();
+        let mut observed_values = HashSet::new();
+        for (source, rows) in [
+            ("producer completed", completed.as_str()),
+            ("producer skipped", skipped.as_str()),
+            ("Tinybird fixture", fixture),
+        ] {
+            assert!(!rows.is_empty(), "should have rows from {source}");
+            for (index, line) in rows.lines().enumerate() {
+                let value: Value = serde_json::from_str(line).expect("should parse telemetry row");
+                let row = value.as_object().expect("should serialize a JSON object");
+                assert_eq!(
+                    row.len(),
+                    wire_fields.len(),
+                    "should have only wire columns in {source} line {}",
+                    index + 1
+                );
+                for (&name, &(data_type, nullable)) in &wire_fields {
+                    let field = row.get(name).unwrap_or_else(|| {
+                        panic!("should have field {name} in {source} line {}", index + 1)
+                    });
+                    let compatible = if field.is_null() {
+                        if source != "Tinybird fixture" {
+                            observed_nulls.insert(name);
+                        }
+                        nullable
+                    } else {
+                        if source != "Tinybird fixture" {
+                            observed_values.insert(name);
+                        }
+                        matches_wire_type(name, data_type, field)
+                    };
+                    assert!(
+                        compatible,
+                        "should have compatible type or null for {name} in {source} line {}: {field}",
+                        index + 1
+                    );
+                }
+            }
+        }
+        for (name, (_, nullable)) in wire_fields {
+            assert!(
+                observed_values.contains(name),
+                "should exercise a populated producer field for {name}"
+            );
+            assert_eq!(
+                observed_nulls.contains(name),
+                nullable,
+                "should exercise producer nulls for nullable fields only: {name}"
+            );
+        }
+    }
+
+    fn field_definitions(block: &str) -> HashMap<&str, &str> {
+        let mut fields = HashMap::new();
+        for line in block.lines() {
+            let (name, definition) = line
+                .trim()
+                .trim_end_matches(',')
+                .split_once(' ')
+                .expect("should declare one named field per line");
+            assert!(
+                fields.insert(name.trim_matches('`'), definition).is_none(),
+                "should declare {name} only once"
+            );
+        }
+        fields
+    }
+
+    fn unwrap_type<'a>(definition: &'a str, prefix: &str) -> Option<&'a str> {
+        definition.strip_prefix(prefix)?.strip_suffix(')')
+    }
+
+    fn matches_wire_type(name: &str, data_type: &str, field: &Value) -> bool {
+        match data_type {
+            "String" => field.is_string(),
+            "UUID" => field.as_str().is_some_and(|text| {
+                Uuid::parse_str(text).is_ok_and(|uuid| uuid.to_string() == text)
+            }),
+            "DateTime64(3)" => field.as_str().is_some_and(|text| {
+                let format = "%Y-%m-%d %H:%M:%S%.3f";
+                NaiveDateTime::parse_from_str(text, format)
+                    .is_ok_and(|time| time.format(format).to_string() == text)
+            }),
+            "UInt8" => {
+                let max = match name {
+                    "is_mobile" | "is_known_browser" => 2,
+                    "gdpr_applies" | "consent_present" | "is_win" | "origin_cache_shareable" => 1,
+                    _ => u64::from(u8::MAX),
+                };
+                field.as_u64().is_some_and(|value| value <= max)
+            }
+            "UInt16" => field
+                .as_u64()
+                .is_some_and(|value| u16::try_from(value).is_ok()),
+            "UInt32" => field
+                .as_u64()
+                .is_some_and(|value| u32::try_from(value).is_ok()),
+            "Float64" => field.is_number(),
+            _ => false,
+        }
+    }
+
+    fn build_schema_fixture() -> String {
+        let request = test_request("ts-ec-derived-id");
+        let winning = bid("slot-1", "example-seat", Some("ad-1"), Some(1.25));
+        let result = OrchestrationResult {
+            provider_responses: vec![AuctionResponse::success(
+                "prebid",
+                vec![winning.clone()],
+                42,
+            )],
+            mediator_response: None,
+            winning_bids: HashMap::from([("slot-1".to_owned(), winning)]),
+            total_time_ms: 99,
+            metadata: HashMap::new(),
+        };
+        let mut observation = test_observation();
+        observation.set_origin_cache_shareable(false);
+        build_auction_events(
+            observation,
+            AuctionTerminalOutcome::Completed {
+                request: &request,
+                result: &result,
+                delivered_winner_slots: None,
+            },
+        )
+        .to_ndjson(4096)
+        .expect("should serialize completed auction")
+    }
+
+    #[test]
+    fn only_synchronous_launch_failures_are_marked_for_splitting() {
+        let request = test_request("ts-ec-derived-id");
+        let skipped = provider_skipped_response("skipped");
+        let launch_failures = vec![
+            provider_launch_failed_response("first", 0),
+            skipped.clone(),
+            provider_launch_failed_response("second", 0),
+        ];
+        let with_called_bidder = vec![
+            provider_launch_failed_response("first", 0),
+            AuctionResponse::no_bid("called", 10),
+        ];
+        fn execution_failed(provider_responses: &[AuctionResponse]) -> AuctionTerminalOutcome<'_> {
+            AuctionTerminalOutcome::ExecutionFailed {
+                request: None,
+                provider_responses,
+                reason: "execution_failed",
+                elapsed_ms: 0,
+            }
+        }
+        for (case, outcome, expected) in [
+            (
+                "every called bidder failed to launch",
+                execution_failed(&launch_failures),
+                true,
+            ),
+            (
+                "a called bidder answered",
+                execution_failed(&with_called_bidder),
+                false,
+            ),
+            ("no bidder", execution_failed(&[]), false),
+            (
+                "only skipped bidders",
+                execution_failed(std::slice::from_ref(&skipped)),
+                false,
+            ),
+            (
+                "split-phase dispatch failure",
+                AuctionTerminalOutcome::DispatchFailed {
+                    request: &request,
+                    provider_responses: &launch_failures,
+                    reason: "dispatch_failed",
+                    elapsed_ms: 0,
+                },
+                false,
+            ),
+        ] {
+            let batch = build_auction_events(test_observation(), outcome);
+
+            assert_eq!(
+                batch.is_synchronous_launch_failure(),
+                expected,
+                "{case}: should mark only synchronous launch failures"
+            );
+        }
+        assert!(
+            !AuctionEventBatch::new(Vec::new()).is_synchronous_launch_failure(),
+            "should never mark a hand-built batch"
+        );
+    }
+
+    #[test]
+    fn routing_skipped_bidders_get_no_provider_row() {
+        let request = test_request("ts-ec-derived-id");
+        let responses = vec![
+            provider_skipped_response("skipped"),
+            AuctionResponse::no_bid("called", 10),
+        ];
+        let result = OrchestrationResult {
+            provider_responses: responses.clone(),
+            mediator_response: None,
+            winning_bids: HashMap::new(),
+            total_time_ms: 10,
+            metadata: HashMap::new(),
+        };
+        for (case, outcome) in [
+            (
+                "completed",
+                AuctionTerminalOutcome::Completed {
+                    request: &request,
+                    result: &result,
+                    delivered_winner_slots: None,
+                },
+            ),
+            (
+                "execution failure",
+                AuctionTerminalOutcome::ExecutionFailed {
+                    request: None,
+                    provider_responses: &responses,
+                    reason: "execution_failed",
+                    elapsed_ms: 10,
+                },
+            ),
+            (
+                "split-phase dispatch failure",
+                AuctionTerminalOutcome::DispatchFailed {
+                    request: &request,
+                    provider_responses: &responses,
+                    reason: "dispatch_failed",
+                    elapsed_ms: 10,
+                },
+            ),
+            (
+                "abandoned",
+                AuctionTerminalOutcome::Abandoned {
+                    request: &request,
+                    provider_responses: &responses,
+                    abandoned_providers: &[],
+                    reason: "abandoned",
+                    elapsed_ms: 10,
+                },
+            ),
+        ] {
+            let batch = build_auction_events(test_observation(), outcome);
+
+            let providers = batch
+                .rows()
+                .iter()
+                .filter(|row| row.event_kind == "provider_call")
+                .filter_map(|row| row.provider.as_deref())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                providers,
+                ["called"],
+                "{case}: should record only the bidder that was called"
+            );
+        }
+    }
+
+    #[test]
+    fn ndjson_body_joins_the_row_lines() {
+        let responses = vec![
+            provider_launch_failed_response("first", 0),
+            provider_launch_failed_response("second", 0),
+        ];
+        let batch = build_auction_events(
+            test_observation(),
+            AuctionTerminalOutcome::ExecutionFailed {
+                request: None,
+                provider_responses: &responses,
+                reason: "execution_failed",
+                elapsed_ms: 0,
+            },
+        );
+
+        let lines = batch
+            .rows()
+            .iter()
+            .map(|row| {
+                let record = row.to_compact_json().expect("should encode the record");
+                let line = row.to_ndjson_line().expect("should encode the row");
+                assert!(!record.contains('\n'), "should not frame the JSON record");
+                assert_eq!(line, format!("{record}\n"), "should add exactly one LF");
+                line
+            })
+            .collect::<String>();
+
+        assert_eq!(
+            batch
+                .to_ndjson(usize::MAX)
+                .expect("should encode the batch"),
+            lines,
+            "should encode rows identically in the batch body and alone"
         );
     }
 }

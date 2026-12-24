@@ -323,6 +323,16 @@ impl From<MatchMethod> for i32 {
     }
 }
 
+/// Longest a provider-stated time, absolute or relative, may lie after the
+/// request: 30 days. Validation clamps cookie- and vendor-supplied times to
+/// it, and keeps a provider UID with no stated expiry for it, unless the
+/// UID's source has a lifetime of its own
+/// ([`PartnerConfig::uid_lifetime`]). A provider UID stored with no expiry
+/// by an older build is bounded the same way from its row's creation.
+///
+/// [`PartnerConfig::uid_lifetime`]: crate::ec::registry::PartnerConfig::uid_lifetime
+pub(crate) const MAX_EXPIRY_SECS: u64 = 30 * 24 * 60 * 60;
+
 /// When a stored UID stops being served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Expiry {
@@ -560,63 +570,44 @@ mod tests {
     }
 
     #[test]
-    fn raw_json_accepts_small_objects_only() {
-        let object =
-            serde_json::value::to_raw_value(&json!({ "k": 1 })).expect("should encode object");
-        let raw = RawJson::try_from(object.as_ref()).expect("should accept object");
-        assert_eq!(raw.as_str(), r#"{"k":1}"#, "should keep raw bytes");
-        let array = serde_json::value::to_raw_value(&json!([1])).expect("should encode array");
-        assert!(
-            RawJson::try_from(array.as_ref()).is_err(),
-            "should reject non-object"
-        );
-        let big = serde_json::value::to_raw_value(&json!({ "k": "x".repeat(MAX_EXT_BYTES) }))
-            .expect("should encode big object");
-        assert!(
-            RawJson::try_from(big.as_ref()).is_err(),
-            "should reject oversized ext"
-        );
-    }
-
-    #[test]
-    fn raw_json_rejects_ext_nested_past_the_parse_limit() {
-        let depth = 150;
-        let text = format!("{}1{}", r#"{"a":"#.repeat(depth), "}".repeat(depth));
-        let raw: Box<RawValue> =
-            serde_json::from_str(&text).expect("should read deep JSON as a raw value");
-        assert!(
-            text.len() <= MAX_EXT_BYTES,
-            "should fit the size limit so only the depth is under test"
-        );
-
-        assert!(
-            RawJson::try_from(raw).is_err(),
-            "should reject an ext that cannot be parsed into a value"
-        );
-    }
-
-    #[test]
-    fn raw_json_bounds_ext_nesting_depth() {
-        let nested = |depth: usize| -> Box<RawValue> {
-            let text = format!("{}1{}", r#"{"a":"#.repeat(depth), "}".repeat(depth));
-            serde_json::from_str(&text).expect("should read JSON as a raw value")
-        };
-
-        assert!(
-            RawJson::try_from(nested(MAX_EXT_DEPTH)).is_ok(),
-            "should accept an ext at the depth limit"
-        );
-        assert!(
-            RawJson::try_from(nested(MAX_EXT_DEPTH + 1)).is_err(),
-            "should reject an ext past the depth limit"
-        );
-        let braces_in_string: Box<RawValue> =
-            serde_json::from_str(&format!(r#"{{"a":"{}\""}}"#, "{[".repeat(50)))
-                .expect("should read JSON as a raw value");
-        assert!(
-            RawJson::try_from(braces_in_string).is_ok(),
-            "should not count brackets inside strings"
-        );
+    fn raw_json_requires_a_small_bounded_object() {
+        let nested = |depth: usize| format!("{}1{}", r#"{"a":"#.repeat(depth), "}".repeat(depth));
+        for (case, text, valid, size_bounded) in [
+            ("small object", json!({"k": 1}).to_string(), true, true),
+            ("array", json!([1]).to_string(), false, true),
+            (
+                "oversized object",
+                json!({"k": "x".repeat(MAX_EXT_BYTES)}).to_string(),
+                false,
+                false,
+            ),
+            ("at depth cap", nested(MAX_EXT_DEPTH), true, true),
+            ("past depth cap", nested(MAX_EXT_DEPTH + 1), false, true),
+            ("past parser limit", nested(150), false, true),
+            (
+                "brackets within string",
+                format!(r#"{{"a":"{}\""}}"#, "{[".repeat(50)),
+                true,
+                true,
+            ),
+        ] {
+            let raw: Box<RawValue> =
+                serde_json::from_str(&text).expect("should read JSON as raw value");
+            assert_eq!(
+                text.len() <= MAX_EXT_BYTES,
+                size_bounded,
+                "{case}: should isolate the intended bound"
+            );
+            let result = RawJson::try_from(raw);
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "{case}: should accept only small, bounded JSON objects"
+            );
+            if let Ok(result) = result {
+                assert_eq!(result.as_str(), text, "{case}: should keep raw bytes");
+            }
+        }
     }
 
     #[test]
