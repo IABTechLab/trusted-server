@@ -2892,7 +2892,7 @@ impl Proxy {
 
         if self.allowed_domains.is_empty() {
             log::debug!(
-                "proxy.allowed_domains is empty: all signing, initial fetch, and redirect hosts are permitted (open mode)"
+                "proxy.allowed_domains is empty: signing, initial fetch, and redirect hosts are permitted except non-public IP literals (open mode)"
             );
         }
 

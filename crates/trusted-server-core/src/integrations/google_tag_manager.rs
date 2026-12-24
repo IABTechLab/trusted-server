@@ -436,8 +436,9 @@ pub struct GoogleTagManagerIntegration {
     /// redirect.
     ///
     /// `ProxyRequestConfig` follows redirects by default and treats an empty
-    /// allowlist as "any host", so without this a 3xx from the upstream would
-    /// let an arbitrary origin's body be re-served as first-party JavaScript.
+    /// allowlist as every host except a non-public IP literal, so without this a
+    /// 3xx from the upstream would let an arbitrary origin's body be re-served as
+    /// first-party JavaScript.
     proxy_allowed_domains: Vec<String>,
 }
 
