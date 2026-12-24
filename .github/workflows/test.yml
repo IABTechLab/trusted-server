@@ -282,6 +282,13 @@ jobs:
         shell: bash
         run: |
           cargo build --locked --package trusted-server-adapter-fastly --release --target wasm32-wasip1
+          # `ordinary-measure` accepts only this build-script layout and runs only after merge,
+          # so catch a Cargo layout change here.
+          js_build=target/wasm32-wasip1/release/build/trusted-server-js
+          if ! find "$js_build" -mindepth 3 -maxdepth 3 -name tsjs-dist | grep -E '/[0-9a-f]{16}/out/tsjs-dist$'; then
+            echo "::error::Cargo no longer writes $js_build/<hash>/out; update ordinary/inputs.rs with the toolchain"
+            exit 1
+          fi
           # Cargo can hard-link its build output. Stage a fresh file as the release build does.
           package_dir=$(mktemp -d "$RUNNER_TEMP/fastly-package.XXXXXX")
           cp target/wasm32-wasip1/release/trusted-server-adapter-fastly.wasm "$package_dir/trusted-server-fastly.wasm"
