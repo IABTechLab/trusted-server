@@ -145,6 +145,15 @@ describe('Beacon Guard', () => {
         ['https://analytics.example.com/collect', 'http://localhost/proxy/collect'],
         ['https://other.example.com/track', 'http://localhost/other-proxy/track'],
         ['https://publisher.example/track', 'https://publisher.example/track'],
+        // Longer hosts that contain a target host must pass through unchanged.
+        [
+          'https://analytics.example.com.lookalike.example/collect',
+          'https://analytics.example.com.lookalike.example/collect',
+        ],
+        [
+          'https://other.example.com.lookalike.example/track',
+          'https://other.example.com.lookalike.example/track',
+        ],
       ];
       for (const [url, expected] of cases) {
         navigator.sendBeacon(url, 'payload');
