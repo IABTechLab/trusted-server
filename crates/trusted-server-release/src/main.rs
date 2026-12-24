@@ -93,11 +93,6 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Validate current-run upload bindings before downloading exact artifact IDs.
-    OrdinaryTransferPlan {
-        #[arg(long)]
-        input: PathBuf,
-    },
     /// Compare the four bound archives and seal only actual ordinary equality.
     OrdinaryCompare {
         #[arg(long)]
@@ -124,10 +119,10 @@ enum Command {
 
 /// Writes one human-readable diagnostic line to stderr.
 ///
-/// The `log` facade is deliberately not used: no logger is installed before
-/// the environment audit runs, and configuring one from inherited variables
-/// such as `RUST_LOG` would itself be an unaudited input channel. Write
-/// failures are ignored because diagnostics never change the outcome.
+/// The `log` facade is deliberately not used: this binary installs no logger,
+/// because configuring one from inherited variables such as `RUST_LOG` would
+/// add an unchecked input channel. Write failures are ignored because
+/// diagnostics never change the outcome.
 pub(crate) fn notice(message: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr(), "{message}");
 }
@@ -209,14 +204,6 @@ fn run(
         }
         Command::OrdinaryMeasure { request, output } => {
             ordinary::measure_build(&request, &output)?;
-            Ok(ExitCode::SUCCESS)
-        }
-        Command::OrdinaryTransferPlan { input } => {
-            let value = ordinary::transfer_plan(&input)?;
-            let bytes = documents::canonical_json(&value, documents::Role::Metadata)?;
-            std::io::stdout().write_all(&bytes).map_err(|_| {
-                Report::new(ReleaseError::Document).attach("cannot write ordinary transfer plan")
-            })?;
             Ok(ExitCode::SUCCESS)
         }
         Command::OrdinaryCompare {

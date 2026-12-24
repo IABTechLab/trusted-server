@@ -158,9 +158,9 @@ fn escaped_descendant_holding_pipes_is_reported() {
     );
 }
 
-/// Documents a residual this module cannot close: a `setsid()` daemon with
-/// closed stdio leaves no observable trace for the supervisor. The Task 7 OS
-/// boundary (container PID namespace, macOS sandbox) must contain it.
+/// Documents a limit of this module: a `setsid()` daemon with closed stdio
+/// leaves no observable trace for the supervisor, and nothing else in the crate
+/// contains it.
 #[test]
 fn closed_stdio_daemon_escape_is_not_detected_here() {
     let dir = workspace();
@@ -179,7 +179,7 @@ fn closed_stdio_daemon_escape_is_not_detected_here() {
     );
     assert!(
         survived,
-        "should leave the escaped daemon to the OS boundary (documented residual)"
+        "should leave the escaped daemon running (documented limit)"
     );
 }
 
