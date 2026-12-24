@@ -298,9 +298,25 @@ fn write_module_table(expected: &[String], bundle_dir: &Path, out_dir: &Path) {
         expected.len()
     )
     .expect("should write generated module header");
+    // Discovery orders core first. Match the exact separators used by concatenate_modules.
+    let mut all = Sha256::new();
+    let mut default_bundle = Sha256::new();
     for id in expected {
         let filename = bundle_file_name(id);
-        let sha256 = bundle_sha256(&bundle_dir.join(&filename));
+        let path = bundle_dir.join(&filename);
+        let bytes = fs::read(&path)
+            .unwrap_or_else(|err| panic!("tsjs: failed to read bundle {}: {err}", path.display()));
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        if id != "core" {
+            all.update(b";\n");
+        }
+        all.update(&bytes);
+        if id == "core" {
+            default_bundle.update(&bytes);
+        } else if id == "creative" {
+            default_bundle.update(b";\n");
+            default_bundle.update(&bytes);
+        }
         writeln!(
             codegen,
             "    TsjsModuleMeta {{\n        bundle: include_str!(concat!(env!(\"OUT_DIR\"), \"/tsjs-dist/{filename}\")),\n        id: \"{id}\",\n        sha256: \"{sha256}\",\n    }},\n"
@@ -320,6 +336,14 @@ fn write_module_table(expected: &[String], bundle_dir: &Path, out_dir: &Path) {
     codegen.push_str("    pub sha256: &'static str,\n");
     codegen.push_str("}\n");
 
+    writeln!(
+        codegen,
+        "const DEFAULT_HASH: &str = {:?};\nconst ALL_HASH: &str = {:?};",
+        hex::encode(default_bundle.finalize()),
+        hex::encode(all.finalize())
+    )
+    .expect("should write precomputed bundle hashes");
+
     let generated_path = out_dir.join("tsjs_modules.rs");
     fs::write(&generated_path, &codegen).unwrap_or_else(|err| {
         panic!(
@@ -327,16 +351,6 @@ fn write_module_table(expected: &[String], bundle_dir: &Path, out_dir: &Path) {
             generated_path.display()
         );
     });
-}
-
-fn bundle_sha256(path: &Path) -> String {
-    let content = fs::read(path).unwrap_or_else(|err| {
-        panic!(
-            "tsjs: failed to read bundle {} for hashing: {err}",
-            path.display()
-        );
-    });
-    hex::encode(Sha256::digest(&content))
 }
 
 fn embed_trace_assets(ts_dir: &Path, dist_dir: &Path, out_dir: &Path, rebuilt: bool) {

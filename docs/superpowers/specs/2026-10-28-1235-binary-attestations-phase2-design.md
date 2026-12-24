@@ -12,7 +12,7 @@ The [Phase 1 spec](2026-10-09-1235-release-attestation-design.md) remains the ba
 
 ## Release path and authority
 
-Canonical and reproduction jobs execute the same ordinary release procedure from the exact source commit. They vary physical roots (including a private Cargo home per role), start time, job count and umask. Approved target-scoped compiler path remapping normalizes source identity before compilation; comparison retains debug information and excludes no final bytes.
+Canonical and reproduction jobs execute the same ordinary release procedure from the exact source commit. They vary physical roots (including a private Cargo home per role), start time, job count and umask. Approved target-scoped compiler path remapping normalizes source identity before compilation; comparison excludes no final bytes (see the [debug information amendment](#debug-information-amendment)).
 
 Read-only comparison checks current run/attempt, expected successful jobs, direct upload-action outputs, artifact API identities/digests and bounded archive contents. It joins retained build observations to both actual binaries, compares complete bytes and writes only a genuine matched companion. Failure cannot leave a publishable matched output. Observation, comparison and writer types confer no controlled-recipe qualification.
 
@@ -60,6 +60,14 @@ The isolated signer admits four Fastly inputs, rechecks the package against the 
 Phase 3 #1463 must restore its required deferred producer helpers in its own scope, reconcile the additive package evidence and update the index before landing. Packages PR #1543 must reconcile the extra release asset/subjects. Neither dependent branch is modified by this amendment. The optional GitHub custom-predicate redesign is deferred: it would change the reviewed transport/observation trust boundary and permanent companion contract.
 
 Regression coverage must reject a package-only mismatch despite equal wasm, changed observed package bytes, omitted package inputs/subjects and post-signing corruption. Metadata variation must preserve complete package bytes. The pinned Fastly CLI must accept the new writer's output; hosted CI and exact-input signed publication rehearsal remain separate verification obligations. Earlier `.39` evidence applies only to its original head and wasm-only release contract.
+
+## Debug information amendment
+
+The 2026-12-24 amendment for #855 releases the Fastly module without DWARF. `strip-fastly-wasm` copies the linked module and omits only its `.debug_*` custom sections; code, the name section, other custom sections and their original encoding stay byte-identical. The package contains the stripped module.
+
+Each role still scans the linked module for physical roots, DWARF and the normalized source identity. Measurement then derives the stripped module again and requires it to equal the released file. The private observation gains `linked` with the linked module's `size` and `sha256`, and comparison requires both roles to agree, so equality still covers debug information. After transfer, comparison scans the released bytes for physical roots, rejects any remaining debug section and requires the name section.
+
+The published companion, its version and profile, the 19 release files and the verification commands are unchanged. The canonical build of a tag uploads the linked module and checksums as the unsigned `fastly-diagnostics` workflow artifact for 90 days. It is outside the signing inputs and the release. Rehearsals before this amendment do not cover it.
 
 ## Verification and readiness
 

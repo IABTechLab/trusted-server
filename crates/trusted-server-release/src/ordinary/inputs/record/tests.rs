@@ -113,9 +113,12 @@ impl CaptureFixture {
         fs::create_dir(files.checkout.join("release-assets")).expect("should create artifact root");
         fs::write(
             files.checkout.join("release-assets").join(ASSET),
-            crate::ordinary::normalization::TEST_WASM,
+            crate::ordinary::normalization::TEST_RELEASED_WASM,
         )
         .expect("should write final artifact");
+        let linked = files.target.join("linked.wasm");
+        fs::write(&linked, crate::ordinary::normalization::TEST_WASM)
+            .expect("should retain linked module");
         fs::write(
             files
                 .checkout
@@ -183,6 +186,7 @@ impl CaptureFixture {
             cargo_messages,
             cargo_metadata,
             rustflags,
+            linked,
         };
         let captured =
             capture(&serde_json::to_vec(&request).expect("should encode explicit capture"))
@@ -256,8 +260,15 @@ fn assembles_only_whitelisted_ordinary_facts_from_retained_inputs() {
     );
     assert_eq!(
         observed.value()["artifact"]["sha256"],
-        hex::encode(Sha256::digest(crate::ordinary::normalization::TEST_WASM)),
+        hex::encode(Sha256::digest(
+            crate::ordinary::normalization::TEST_RELEASED_WASM
+        )),
         "should bind final retained bytes"
+    );
+    assert_eq!(
+        observed.value()["linked"]["sha256"],
+        hex::encode(Sha256::digest(crate::ordinary::normalization::TEST_WASM)),
+        "should bind the linked module that carries debug information"
     );
 }
 
@@ -323,11 +334,16 @@ fn rejects_changed_retained_arguments_and_unmapped_or_stripped_final_wasm() {
                 bytes.extend(data);
                 bytes
             };
-            fs::write(
-                fixture.files.checkout.join("release-assets").join(ASSET),
-                bytes,
-            )
-            .expect("should alter final Wasm evidence");
+            // Keep the released file consistent so only the linked scan can refuse it.
+            if let Ok(released) = crate::strip::release_module(&bytes) {
+                fs::write(
+                    fixture.files.checkout.join("release-assets").join(ASSET),
+                    released,
+                )
+                .expect("should derive the released module");
+            }
+            fs::write(&fixture.captured.request.linked, bytes)
+                .expect("should alter linked Wasm evidence");
         }
         assert!(
             finish(
@@ -338,6 +354,35 @@ fn rejects_changed_retained_arguments_and_unmapped_or_stripped_final_wasm() {
             )
             .is_err(),
             "should refuse altered retained argument bytes or debug/path evidence"
+        );
+    }
+}
+
+#[test]
+fn rejects_a_released_module_not_derived_from_the_linked_one() {
+    let extra = [
+        crate::ordinary::normalization::TEST_RELEASED_WASM,
+        b"\0\x02\x01x",
+    ]
+    .concat();
+    for released in [crate::ordinary::normalization::TEST_WASM, &extra] {
+        let fixture = CaptureFixture::new();
+        fs::write(
+            fixture.files.checkout.join("release-assets").join(ASSET),
+            released,
+        )
+        .expect("should replace the released module");
+        let error = finish(
+            &fixture.captured,
+            &fixture.initial,
+            &fixture.pins,
+            &fixture.tools(),
+        )
+        .err()
+        .expect("should refuse an unrelated released module");
+        assert!(
+            format!("{error:?}").contains("not the linked module without debug sections"),
+            "should name the derivation failure: {error:?}"
         );
     }
 }

@@ -7,6 +7,7 @@ mod ordinary;
 mod package;
 mod phase1;
 mod process;
+mod strip;
 
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -67,6 +68,13 @@ enum Command {
         input: PathBuf,
         #[arg(long)]
         archives: PathBuf,
+    },
+    /// Remove DWARF from the linked Fastly module, keeping every other byte.
+    StripFastlyWasm {
+        #[arg(long)]
+        linked: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
     },
     /// Package the exact Wasm with the fixed service-neutral release manifest.
     PackFastlyPackage {
@@ -183,6 +191,10 @@ fn run(
         }
         Command::OrdinaryFetch { input, archives } => {
             ordinary::acquire_transfers(&input, &archives)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::StripFastlyWasm { linked, output } => {
+            strip::strip_module(&linked, &output)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::PackFastlyPackage { wasm, output } => {

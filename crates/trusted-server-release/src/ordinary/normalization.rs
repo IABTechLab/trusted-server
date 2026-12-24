@@ -15,6 +15,7 @@ use super::cargo as recipe;
 use super::{require, root};
 use crate::documents::{self, Role};
 use crate::error::ReleaseError;
+use crate::strip::DEBUG_PREFIX;
 
 /// Closed six-map argument plan; it constructs no qualified recipe.
 pub(super) struct Flags {
@@ -261,19 +262,50 @@ pub(super) fn validate_configuration(
     Ok(())
 }
 
-/// Checks complete raw bytes and retained debug/name sections after compilation.
-///
-/// # Errors
-///
-/// Rejects raw physical roots, malformed Wasm, missing/duplicate debug sections,
-/// or absent normalized source identity. No section is changed or excluded.
-pub(super) fn scan(bytes: &[u8], flags: &Flags) -> Result<(), Report<ReleaseError>> {
+/// Requires bounded core Wasm whose raw bytes name no physical build root.
+fn reject_roots(bytes: &[u8], flags: &Flags) -> Result<(), Report<ReleaseError>> {
     require(
         bytes.len() as u64 <= Role::Executable.limit() && Parser::is_core_wasm(bytes),
         "ordinary normalized artifact is not bounded core Wasm",
     )?;
     let forbidden: Vec<_> = flags.roots.iter().map(String::as_str).collect();
-    recipe::reject_execution_prefixes(bytes, &forbidden)?;
+    recipe::reject_execution_prefixes(bytes, &forbidden)
+}
+
+/// Checks the released module: no physical roots, no DWARF, one name section.
+///
+/// # Errors
+///
+/// Rejects raw physical roots, malformed Wasm, any remaining debug section, or
+/// a missing, empty or duplicate name section.
+pub(super) fn scan_released(bytes: &[u8], flags: &Flags) -> Result<(), Report<ReleaseError>> {
+    reject_roots(bytes, flags)?;
+    let mut names = 0;
+    for payload in Parser::new(0).parse_all(bytes) {
+        if let Payload::CustomSection(section) = payload.map_err(|_| rejected())? {
+            require(
+                !section.name().starts_with(DEBUG_PREFIX),
+                "ordinary released Wasm retains debug sections",
+            )?;
+            if section.name() == "name" && !section.data().is_empty() {
+                names += 1;
+            }
+        }
+    }
+    require(
+        names == 1,
+        "ordinary released Wasm needs exactly one name section",
+    )
+}
+
+/// Checks the linked module's complete raw bytes and debug/name sections.
+///
+/// # Errors
+///
+/// Rejects raw physical roots, malformed Wasm, missing/duplicate debug sections,
+/// or absent normalized source identity. No section is changed or excluded.
+pub(super) fn scan_linked(bytes: &[u8], flags: &Flags) -> Result<(), Report<ReleaseError>> {
+    reject_roots(bytes, flags)?;
     let mut sections = BTreeSet::new();
     let mut mapped_source = false;
     for payload in Parser::new(0).parse_all(bytes) {
@@ -312,3 +344,7 @@ mod tests;
 
 #[cfg(test)]
 pub(super) const TEST_WASM: &[u8] = b"\0asm\x01\0\0\0\0\x0d\x0b.debug_info\0\0\x1b\x0a.debug_str/trusted-server\0\0\x0d\x0b.debug_line\0\0\x06\x04name\0";
+
+/// [`TEST_WASM`] without its debug sections.
+#[cfg(test)]
+pub(super) const TEST_RELEASED_WASM: &[u8] = b"\0asm\x01\0\0\0\0\x06\x04name\0";

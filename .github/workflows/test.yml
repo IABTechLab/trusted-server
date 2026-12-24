@@ -218,6 +218,9 @@ jobs:
           cargo test -p trusted-server-core --lib identity_conformance
           cargo test -p trusted-server-core --lib geo_consent
 
+      - name: Verify all immediate JS module combinations natively
+        run: cargo test --locked -p trusted-server-core --lib tsjs_dynamic_matches_injected_immediate_bundles
+
       - name: Run protected CloudFront Geo tests
         run: cargo test --locked -p trusted-server-adapter-axum --features geo-cloudfront
 
@@ -289,9 +292,11 @@ jobs:
             echo "::error::Cargo no longer writes $js_build/<hash>/out; update ordinary/inputs.rs with the toolchain"
             exit 1
           fi
-          # Cargo can hard-link its build output. Stage a fresh file as the release build does.
+          # Cargo can hard-link its build output. Stage a fresh file and strip it as the release build does.
           package_dir=$(mktemp -d "$RUNNER_TEMP/fastly-package.XXXXXX")
-          cp target/wasm32-wasip1/release/trusted-server-adapter-fastly.wasm "$package_dir/trusted-server-fastly.wasm"
+          cp target/wasm32-wasip1/release/trusted-server-adapter-fastly.wasm "$package_dir/linked.wasm"
+          cargo run --locked --package trusted-server-release --target x86_64-unknown-linux-gnu -- \
+            strip-fastly-wasm --linked "$package_dir/linked.wasm" --output "$package_dir/trusted-server-fastly.wasm"
           cargo run --locked --package trusted-server-release --target x86_64-unknown-linux-gnu -- \
             pack-fastly-package --wasm "$package_dir/trusted-server-fastly.wasm" \
             --output "$package_dir/trusted-server-fastly.tar.gz"
@@ -397,6 +402,7 @@ jobs:
       - name: Set up Rust toolchain
         uses: ./.github/actions/setup-rust
         with:
+          target: wasm32-wasip1
           components: clippy, rustfmt
           # Restore-only: test-axum is the saver.
           cache-key: rust-native
@@ -416,6 +422,17 @@ jobs:
 
       - name: Format check (parity test crate)
         run: cargo fmt --manifest-path crates/trusted-server-integration-tests/Cargo.toml -- --check
+
+      - name: Check Fastly measurement tools
+        run: |
+          cargo test --locked -p trusted-server-integration-tests --example measure_fastly
+          rustfmt --edition 2024 --check scripts/instrument-fastly.rs
+          rustc --edition 2024 -D warnings scripts/instrument-fastly.rs -o "$RUNNER_TEMP/instrument-fastly"
+          "$RUNNER_TEMP/instrument-fastly" HEAD "$RUNNER_TEMP/probed"
+          # Link the generated guest in isolation. Never publish this diagnostic build.
+          TRUSTED_SERVER__GIT_VERSION="$GITHUB_SHA" CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked \
+            --manifest-path "$RUNNER_TEMP/probed/Cargo.toml" --target-dir "$RUNNER_TEMP/probed/target" \
+            -p trusted-server-adapter-fastly --target wasm32-wasip1 --features reusable-sandbox
 
       - name: Run cross-adapter parity tests
         run: cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --test parity

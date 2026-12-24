@@ -124,6 +124,15 @@ jobs:
           path: ${{ runner.temp }}/fastly-observation/*
           if-no-files-found: error
           retention-days: 7
+      # Keep the matching DWARF for symbolication outside the signing inputs.
+      - name: Upload unsigned Fastly diagnostics
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v6
+        with:
+          name: fastly-diagnostics
+          path: ${{ runner.temp }}/fastly-diagnostics/
+          if-no-files-found: error
+          retention-days: 90
 
   fastly-reproduction:
     # Deliberately after canonical: the comparison rejects a pair whose
