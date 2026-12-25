@@ -38,13 +38,13 @@ Each PR says "Part of #1903", and none uses a closing keyword. The last step of 
 - **The first development version follows spec decision 8:** `X.Y.(Z+1)-dev` after the newest release tag, which is `1.2.1-dev` after `v1.2.0`. Task 1 step 0 prints the newest release tag with `git ls-remote --tags --refs --sort=-v:refname origin | sed 's#.*refs/tags/##' | grep -Ex 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' | head -1`. If it prints a newer tag, Task 1 uses the version, changelog section and date that tag gives.
 - **No build rewrites the version.** `Cargo.toml`, `Cargo.lock` and `edgezero.toml` reach every build as committed (spec decision 2).
 - **Action pins:**
-  - `actions/*` references are pinned by major tag, `@v<N>`.
+  - `actions/*` references are pinned by major tag, `@v<N>`, except in `release-finish.yml`'s `finish` job. That job holds the App's key, so every action in it is pinned by full SHA with its tag in a comment, as EdgeZero pins its own.
   - EdgeZero action references are `IABTechLab/edgezero/.github/actions/<name>@<40 hex characters> # vA.B.C`, where `vA.B.C` equals the `tag` of every `edgezero-*` dependency in `Cargo.toml`.
 - **Workflows:**
   - checkouts use `persist-credentials: false`.
   - inputs and tag names reach scripts through `env:`, never interpolated into `run:`.
-  - every job sets `timeout-minutes`, as `scripts/check-ci-concurrency.sh` requires.
-- **These version strings stay as they are:** `crates/trusted-server-js/lib/package.json`, the `[app] version` in `axum.toml` and `cloudflare.toml`, the `[application] version` in `spin.toml`, and test fixtures.
+  - every job sets `timeout-minutes`. `scripts/check-ci-concurrency.sh` checks only PR-triggered workflows, so the workflow tests in Tasks 7 and 8 check it for the new ones.
+- **These version strings stay as they are:** `crates/trusted-server-js/lib/package.json`, the `[app] version` in `edgezero.toml`, `axum.toml` and `cloudflare.toml`, the `[application] version` in `spin.toml`, and test fixtures.
 - **Docs and examples** use only example values, such as `example.com` hosts and `example/project` repositories. Docs pass Prettier with `docs/.prettierrc`.
 - **Writing rules:**
   - no em dashes in code comments or test titles.
@@ -64,7 +64,7 @@ Each PR says "Part of #1903", and none uses a closing keyword. The last step of 
 
 **Files:**
 
-- Modify: `Cargo.toml:37`
+- Modify: `Cargo.toml:38`
 - Modify: `Cargo.lock`, written by Cargo
 - Modify: `CHANGELOG.md`, the `[1.2.0]` section and the link definitions
 
@@ -106,6 +106,7 @@ Each PR says "Part of #1903", and none uses a closing keyword. The last step of 
   - `crates/trusted-server-js/build.rs`: its `rerun-if-changed` list and its `TSJS_PREBUILT_DIR` branch.
   - `crates/trusted-server-js/build/bundle_set.rs`: a new check and its tests.
   - `crates/trusted-server-js/lib/test/core/index.test.ts:25`
+  - `crates/trusted-server-js/tests/release_prebuilt.rs`, the build-script tests that CI runs with `--test release_prebuilt` (`test.yml:273`).
   - `crates/trusted-server-js/src/bundle.rs`: its test module.
   - `docs/guide/error-reference.md`: its `TSJS_PREBUILT_DIR` paragraph and the build script error table.
 
@@ -131,6 +132,10 @@ Each PR says "Part of #1903", and none uses a closing keyword. The last step of 
     - `core_bundle_from_a_dev_build_fails_for_its_release`: a bundle with `\"1.2.1-dev\"` and the version `1.2.1` gives an `Err`.
   - `index.test.ts`: replace `expect(api.version).toEqual(expect.any(String))` with `expect(api.version).toBe(workspaceVersion())`.
   - `bundle.rs`: add `core_bundle_reports_the_workspace_version`. Get the bundle with `let core = module_bundle("core").expect("should embed the core bundle");`, then `assert!(core.contains(&format!("\"{}\"", env!("CARGO_PKG_VERSION"))), "should embed the workspace version as tsjs.version");`.
+  - `release_prebuilt.rs`, whose `Fixture::command()` runs the real build script with a cleared environment:
+    - `command()` sets `CARGO_PKG_VERSION` to `env!("CARGO_PKG_VERSION")`, as Cargo does for a real build script.
+    - the fixture's prebuilt core bundle becomes `console.log("<that version>");`, so `development_prebuilt_ignores_unrelated_entries` still succeeds.
+    - add `development_prebuilt_from_another_version_is_rejected`: the core bundle says `"0.0.0-stale"`, and `rejected()` sees a diagnostic containing `does not report the workspace version`.
 - [ ] **Step 2: Run the tests and confirm they fail.**
       Run: `cd crates/trusted-server-js/lib && npx vitest run test/workspace-version.test.mjs test/core/index.test.ts`
       Expected: failures, because the module is missing and `api.version` is `0.1.0`.
@@ -144,7 +149,8 @@ Each PR says "Part of #1903", and none uses a closing keyword. The last step of 
 - [ ] **Step 4: Run the tests and confirm they pass.**
       Run: `cd crates/trusted-server-js/lib && npx vitest run && npm run lint && npm run format`
       Then run: `cargo test --package trusted-server-js --target <host-triple> core_bundle`
-      Expected: all pass. The filter runs `core_bundle_reports_the_workspace_version` and the four `bundle_set.rs` cases.
+      Then run: `cargo test --package trusted-server-js --target <host-triple> --locked --test release_prebuilt`, as `test.yml:273` does.
+      Expected: all pass. The filter runs `core_bundle_reports_the_workspace_version` and the four `bundle_set.rs` cases, and the second command runs every `release_prebuilt.rs` case, the new one included.
       Then check a prebuilt directory of the right version and a stale one, from the repository root. Each command builds its own directory.
       Run: `bundle_dir="$(mktemp -d)" && node crates/trusted-server-js/lib/build-all.mjs --out-dir "$bundle_dir" && TSJS_PREBUILT_DIR="$bundle_dir" cargo check-axum --locked`
       Expected: exit 0, as in the `test.yml` step that builds its bundles from the tree.
@@ -173,7 +179,7 @@ Each PR says "Part of #1903", and none uses a closing keyword. The last step of 
   - that `v1.0.0`, `v1.1.0` and `v1.2.0` say `0.1.0`, and that `v1.1.0` and `v1.2.0` shipped breaking changes in minor releases.
 - [ ] **Step 2: Write `docs/guide/releasing.md`** for maintainers. It holds the spec's "Releases before Phase C", in substance:
   - choose `patch`, `minor` or `major` from `[Unreleased]`, and compute the next tag from the newest one.
-  - publish it from the Releases page, targeting a commit on `main` whose `main` push build passed.
+  - publish it from the Releases page, targeting `main`'s current tip, so the tag's `[Unreleased]` matches the tip's.
   - open and merge the `Finish v<V>` PR: the next `-dev` version when it is higher, `Cargo.lock`, and for a release the cut `[V]` section and link definitions.
   - the candidate variant, with "Set as a pre-release" and a version-only PR.
 - [ ] **Step 3: Add both pages to the sidebar.** In the `Operator` group of `docs/.vitepress/config.mts`, add `{ text: 'Versioning', link: '/guide/versioning' }` and `{ text: 'Releasing', link: '/guide/releasing' }` after the Release Verification entry.
@@ -188,13 +194,13 @@ Each PR says "Part of #1903", and none uses a closing keyword. The last step of 
       Expected: exit 0. Fix any finding in a follow-up commit.
 - [ ] **Step 8: Run the full CI gate list** in `CLAUDE.md`. This is the first `-dev` version through every gate.
       Expected: every gate passes.
-- [ ] **Step 9: Check the vendor fields on a test service.** Deploy the PR's build to a Fastly test service with ID5 and DataDome configured against their test endpoints. Load a page twice with the same Edge Cookie. The ID5 lookup runs after the response and is skipped for a new EC (`crates/trusted-server-core/src/ec/app/lookups.rs`, `after_response_lookups_allowed`), so only the second load calls ID5. DataDome fails open, so a page that loads proves nothing.
+- [ ] **Step 9: Check the vendor fields on a test service.** Deploy the PR's build to a Fastly test service with ID5 and DataDome configured against their test endpoints. Load a page twice with the same Edge Cookie. The ID5 lookup runs after the response and is skipped for a new EC (`after_response_lookups_allowed` in `crates/trusted-server-core/src/ec/after_response.rs`), so only the second load calls ID5. DataDome fails open, so a page that loads proves nothing.
       Expected, in the service log at info level:
   - `[datadome] protection decision=allowed api_status=200`, not `decision=failed_open` and no 4xx `api_status`.
   - `Identity lookup: provider=id5 outcome=found kept=1` after the second load, not `outcome=http_error status=4xx`. Both come from `log_outcome` in `crates/trusted-server-core/src/ec/coordinator/mod.rs`.
 - [ ] **Step 10: If a vendor rejects the suffix,** send only the `X.Y.Z` part of `CARGO_PKG_VERSION` in that one field.
   - The field is `MODULE_VERSION` in `crates/trusted-server-core/src/integrations/datadome/protection.rs` or `INTEGRATION_VERSION` in `crates/trusted-server-identity-providers/src/id5.rs`.
-  - Add a unit test that `1.2.1-dev` and `1.3.0-rc.1` give `1.2.1` and `1.3.0`.
+  - Add a unit test that `1.2.1-dev` and `1.3.1-dev` give `1.2.1` and `1.3.1`.
   - Record the vendor's answer in the PR.
   - Commit with `git commit -am "Send only the release part of the version to <vendor>"`, then rerun step 8 and step 9.
 
@@ -230,8 +236,8 @@ This is PR B. It starts once EdgeZero has tagged `vA.B.C`, its first release aft
 **Files:**
 
 - Modify:
-  - `Cargo.toml:63-70`, all eight `edgezero-*` dependencies.
-  - the exact `bytes`, `fastly` and `worker` pins that the comment at `Cargo.toml:49-50` names.
+  - `Cargo.toml:64-71`, all eight `edgezero-*` dependencies.
+  - the exact `bytes`, `fastly` and `worker` pins that the comment at `Cargo.toml:50-51` names.
   - `Cargo.lock`.
   - `docs/guide/edgezero.md:11-15`:
     - "all six EdgeZero crates" becomes "all eight".
@@ -249,10 +255,12 @@ This is PR B. It starts once EdgeZero has tagged `vA.B.C`, its first release aft
 
 **Files:**
 
+- Create: `scripts/release/changelog-section.sh`
 - Modify:
   - `scripts/release/release-tag.sh`
   - `scripts/release/publish.sh`
   - `.github/workflows/release.yml`: the publisher's sparse checkout.
+  - `.github/workflows/release-build.yml`: a new `checks` step.
   - `scripts/release/test-publish.sh`
   - `scripts/release/test-release-workflow.sh`
 
@@ -260,11 +268,14 @@ This is PR B. It starts once EdgeZero has tagged `vA.B.C`, its first release aft
 
 - Produces:
   - `is_release_tag` in `release-tag.sh` accepts only `^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$`. Run directly, it prints `Release tags must be vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N` on refusal. `publish.sh` still marks a `-rc.N` tag as a prerelease.
-  - `publish.sh` reads the changelog from `${RELEASE_CHANGELOG:-$script_dir/../../CHANGELOG.md}`, the file at the root of the publisher's sparse checkout, so tests can pass a fixture.
-    - It extracts the `## [Unreleased]` section, up to the next `## [`, and trims surrounding blank lines.
-    - It fails with `CHANGELOG.md has no [Unreleased] entries` when the heading is missing or the section is empty.
+  - `changelog-section.sh` follows `release-tag.sh`'s shape:
+    - it defines `unreleased_section <file>`, which prints the `## [Unreleased]` section up to the next `## [`, trimmed of surrounding blank lines, and returns 1 when the heading is missing or the section is empty.
+    - run directly as `bash changelog-section.sh <file>`, it prints `CHANGELOG.md has no [Unreleased] entries` to stderr and exits 1 when that function fails.
+  - `publish.sh` sources `changelog-section.sh` and reads the changelog from `${RELEASE_CHANGELOG:-$script_dir/../../CHANGELOG.md}`, the file at the root of the publisher's sparse checkout, so tests can pass a fixture.
+    - It fails with `CHANGELOG.md has no [Unreleased] entries` when `unreleased_section` fails.
     - It does this right after its tag check and before its first API call, so a missing section creates nothing.
     - The release body is that section, a blank line, then the filled template.
+  - In `release-build.yml`'s `checks` job, a step named `Refuse a tag whose changelog has no unreleased entries` runs `bash scripts/release/changelog-section.sh CHANGELOG.md > /dev/null`, with `if: startsWith(github.ref, 'refs/tags/v') && vars.RELEASE_PUBLICATION_ENABLED == 'true'`. So with publication on, an empty section fails before `sign`.
 
 - [ ] **Step 1: Write the failing tests.**
   - In `test-publish.sh`:
@@ -273,16 +284,19 @@ This is PR B. It starts once EdgeZero has tagged `vA.B.C`, its first release aft
     - Give every `run_case` a changelog fixture through `RELEASE_CHANGELOG`: `## [Unreleased]\n\n### Added\n\n- Unreleased entry\n\n## [1.2.0] - 2026-12-23\n\n- Old entry\n`.
     - Extend the body check (the `jq` at lines 54-57) so the body starts with `### Added`, contains `- Unreleased entry`, and does not contain `Old entry`.
     - Add the case `missing-changelog`, whose fixture is `# Changelog\n`, and `empty-changelog`, whose fixture is `## [Unreleased]\n\n## [1.2.0] - 2026-12-23\n\n- Old entry\n`. Each fails naming `CHANGELOG.md has no [Unreleased] entries`, and `check_count` shows no listing or create request.
-  - In `test-release-workflow.sh`, assert that the publisher's sparse checkout lists exactly `scripts/release/publish.sh`, `scripts/release/release-tag.sh`, `scripts/release/release-notes.md` and `CHANGELOG.md`.
+    - Run `bash changelog-section.sh` directly on both bad fixtures and on the good one, and expect exit 1, 1 and 0.
+  - In `test-release-workflow.sh`:
+    - assert that the publisher's sparse checkout lists exactly `scripts/release/publish.sh`, `scripts/release/release-tag.sh`, `scripts/release/changelog-section.sh`, `scripts/release/release-notes.md` and `/CHANGELOG.md`. The leading `/` keeps the non-cone pattern to the root file.
+    - assert that the `checks` job has the changelog step with that exact `if:`.
 - [ ] **Step 2: Run the tests and confirm they fail.**
       Run: `bash scripts/release/test-publish.sh; bash scripts/release/test-release-workflow.sh`
       Expected: failures for the new cases.
-- [ ] **Step 3: Implement** the narrowed pattern and message, the changelog read and section in `publish.sh`, and `CHANGELOG.md` in `release.yml`'s sparse checkout.
-- [ ] **Step 4: Run the release script gate,** as `format.yml` runs it.
-      Run: `shellcheck scripts/release/phase1-build.sh scripts/release/validate-fastly-package.sh scripts/release/publish.sh scripts/release/release-tag.sh scripts/release/test-*.sh && bash scripts/release/test-companion-workflow.sh && bash scripts/release/test-release-workflow.sh && bash scripts/release/test-publish.sh && bash scripts/release/test-producer.sh`
-      Expected: exit 0.
+- [ ] **Step 3: Implement** the narrowed pattern and message, `changelog-section.sh`, the changelog read and section in `publish.sh`, the `checks` step, and the sparse checkout in `release.yml`.
+- [ ] **Step 4: Run the release script gate,** as `format.yml` runs it, adding the new script to the `shellcheck` list.
+      Run: `shellcheck scripts/release/phase1-build.sh scripts/release/validate-fastly-package.sh scripts/release/publish.sh scripts/release/release-tag.sh scripts/release/changelog-section.sh scripts/release/test-*.sh && bash scripts/release/test-companion-workflow.sh && bash scripts/release/test-release-workflow.sh && bash scripts/release/test-publish.sh && bash scripts/release/test-producer.sh`
+      Expected: exit 0. Add `scripts/release/changelog-section.sh` to the `shellcheck` step in `format.yml` too.
 - [ ] **Step 5: Commit.**
-      `git add scripts/release .github/workflows/release.yml && git commit -m "Accept only release and candidate tags and start release notes with the changelog"`
+      `git add scripts/release .github/workflows/release.yml .github/workflows/release-build.yml .github/workflows/format.yml && git commit -m "Accept only release and candidate tags and start release notes with the changelog"`
 
 ### Task 7: The finish workflow and the tag check
 
@@ -301,20 +315,22 @@ This is PR B. It starts once EdgeZero has tagged `vA.B.C`, its first release aft
   - **`release-finish.yml` triggers and permissions.** Its triggers are `push` of `tags: ['v*']`, and `workflow_dispatch` with a required `tag` input and an optional `release-date` input. Its workflow-level `permissions` is `{}`.
   - **The `start` job:**
     - has `if: github.event_name == 'push'`, `permissions: actions: write`, no `actions/checkout` and no `secrets.`.
-    - runs `gh workflow run release-finish.yml --ref main` with the tag from `env:` (`TAG: ${{ github.ref_name }}`).
+    - runs `gh workflow run release-finish.yml --ref main` with the tag and date as `-f` inputs. Its `env:` has `GH_TOKEN: ${{ github.token }}`, `GH_REPO: ${{ github.repository }}` and `TAG: ${{ github.ref_name }}`. `GH_REPO` is needed because the job checks nothing out.
     - none of its `run:` lines contains `${{`.
   - **The `finish` job:**
     - has `if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'`, `environment: release`, `permissions: contents: read`, and `concurrency` group `release-finish` with `cancel-in-progress: false`.
     - checks out with `persist-credentials: false`.
     - has `client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}`, `private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}` and `permission-contents: write`, and no other `permission-` line.
     - has one `uses:` of `IABTechLab/edgezero/.github/actions/finish-release@<40 hex> # v<X.Y.Z>`.
+    - pins every one of its `uses:` lines, `actions/checkout` and `actions/create-github-app-token` included, by a 40-hex SHA followed by `# v<tag>`.
   - **Every job** has `timeout-minutes`.
   - **Pins.** Every EdgeZero `uses:` line in `release-finish.yml` and `release-build.yml` has the same SHA, and its `# v<X.Y.Z>` comment equals the `tag` of `edgezero-core` in `Cargo.toml`.
   - **`release-build.yml`, `checks` job.** A `verify-release-tag` step has `if: startsWith(github.ref, 'refs/tags/v')` and comes before `Refuse non-SemVer release tags`.
 - [ ] **Step 2: Run them and confirm they fail.**
       Run: `bash scripts/release/test-release-workflow.sh`
 - [ ] **Step 3: Write `release-finish.yml` and the `checks` step,** as the spec's Phase C describes:
-  - `actions/create-github-app-token` at its current major tag.
+  - in the `finish` job, `actions/checkout` and `actions/create-github-app-token` at the full SHA of their current release tags, with the tag in a comment. `start` uses no action.
+  - the comment above `release-build.yml`'s branch check (lines 39-41) says that releases come only from `main`, instead of leaving it to a maintainer.
   - Rust installed from `rust-toolchain.toml`, the way `release-build.yml` installs it.
   - no Node.
   - a header comment that says why the key never runs on the tag event, and that the `release` environment must exist first.
@@ -356,17 +372,20 @@ The preview build repeats the release build's `fastly-canonical` and `build` job
 
 - [ ] **Step 1: Update `release-verification.md`.** Line numbers are as of `534d2f2d`.
   - **Line 62:** the tag rule names a release tag `vX.Y.Z` or a candidate tag `vX.Y.Z-rc.N` that passes the tag check, instead of "a strict SemVer `v` tag".
-  - **Lines 70-71 and 528-531:** a rehearsal uses a fresh candidate tag, such as `v0.1.0-rc.N` with `N` one higher each attempt, never `v0.0.0-rehearsal.N`.
-  - **Lines 438-441:** the sentence that leaves rc-branch tags to a maintainer's decision goes. Tags go only on commits on `main`.
-  - **The ruleset bullet (lines 542-547):** it names the tag ruleset of Task 4 step 4 instead of one ruleset with a maintainers' team bypass.
-  - **Unchanged:** the immutable-release precondition, the `main` build check before tagging, and every other publication precondition.
+  - **Lines 70-71 and 528-531:** a rehearsal pushes the commit to the sandbox repository's `main`, not "a branch", and uses a fresh candidate tag, such as `v0.1.0-rc.N` with `N` one higher each attempt, never `v0.0.0-rehearsal.N`. Its outputs go in the PR that turns publication on, not in a "release PR".
+  - **Lines 438-441 and 555-558:** the sentences that leave rc-branch tags to a maintainer's decision, and that rehearse an rc-branch commit, go. Tags go only on commits on `main`.
+  - **Line 561:** "a branch, normally `main`" becomes `main`, because the tag check refuses a commit that isn't on it.
+  - **The ruleset bullet (lines 542-547) and its check (lines 594-595):** they name two rulesets:
+    - "Release tags are permanent" from Task 4 step 4, whose update and deletion rules only a repository admin may bypass.
+    - a creation ruleset for `refs/tags/v*` that only the release maintainers' team may bypass. It goes on before publication is turned on.
+  - **Unchanged:** the immutable-release precondition, the `main` build check before tagging, restricted tag creation, and every other publication precondition.
 - [ ] **Step 2: Add the "what vouches for a tag" topic to `versioning.md`:**
   - write access to create one.
   - the tag ruleset.
   - the tag check, run by the finish workflow and the release build.
   - once publication is on, the immutable release and the signed binaries described in `release-verification.md`.
 - [ ] **Step 3: Rewrite `releasing.md`** for the workflow. Replace the interim procedure with these topics from the spec's Documentation section:
-  - publish the next tag from the Releases page, and check that the finish run moved `main`.
+  - publish the next tag from the Releases page targeting `main`'s tip, and check that the finish run moved `main`.
   - cut a candidate.
   - publish one release at a time.
   - while publication is on, create only the tag with `gh api`, and change the publication switch only between releases.
@@ -385,7 +404,7 @@ The preview build repeats the release build's `fastly-canonical` and `build` job
 
 This task runs on `IABTechLab/trusted-server` after PR C merges and Task 4 is done, with publication off. It produces no code. Record each result in a comment on PR C.
 
-- [ ] **Step 1: Publish a candidate.** Read `[Unreleased]`, choose the size against the four surfaces, and publish the next candidate from the Releases page with "Set as a pre-release", targeting a commit on `main` whose `main` push build passed, such as `v1.3.0-rc.1` after `v1.2.0`.
+- [ ] **Step 1: Publish a candidate.** Read `[Unreleased]`, choose the size against the four surfaces, and publish the next candidate from the Releases page with "Set as a pre-release", targeting `main`'s tip, such as `v1.3.0-rc.1` after `v1.2.0`.
       Expected:
   - The tag run of `release.yml` passes every step of `checks`, `verify-release-tag` included, and its publisher job is skipped.
   - `release-finish.yml`'s `start` job starts a `finish` run on `main`.
