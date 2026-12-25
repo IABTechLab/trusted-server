@@ -117,7 +117,7 @@ Each PR says "Part of #1903", and none uses a closing keyword. The last step of 
   - `workspaceVersion(cargoTomlPath = <repository root>/Cargo.toml): string` reads that file and parses it. The default path resolves from the module's own directory as `../../../Cargo.toml`. When the file is missing it throws an error that names the path.
   - The build-time constant `__TSJS_VERSION__`, a string, is set through Vite's and vitest's `define` to `JSON.stringify(workspaceVersion())`.
   - `check_core_bundle_version(core_bundle: &str, version: &str) -> Result<(), String>` in `build/bundle_set.rs`, which stays `std`-only. It returns `Ok(())` when `core_bundle` contains `version` in double quotes, the marker the `bundle.rs` test checks. Otherwise it returns `Err` with a message that names the expected version, such as `core bundle does not report the workspace version "1.2.1-dev"`.
-  - In `build.rs`, the `TSJS_PREBUILT_DIR` branch reads `tsjs-core.js` from the prebuilt directory after `validate_bundle_dir`, and calls `check_core_bundle_version` with `env::var("CARGO_PKG_VERSION")`. An `Err` panics with `tsjs: TSJS_PREBUILT_DIR <directory>: <message>. Rebuild the bundles from this tree with npm run build.`
+  - In `build.rs`, when a `TSJS_PREBUILT_DIR` was used, the check runs after `validate_bundle_dir` (`build.rs:115`), which runs after the prebuilt branch (`:97-113`) has copied the bundles. It reads `tsjs-core.js` from that private copy and calls `check_core_bundle_version` with `env::var("CARGO_PKG_VERSION")`, before `write_module_table` (`:122`), so a rejected directory writes no `tsjs_modules.rs`. An `Err` panics with `tsjs: TSJS_PREBUILT_DIR <directory>: <message>. Rebuild the bundles from this tree with npm run build.`
 
 - [ ] **Step 1: Write the failing tests.**
   - `workspace-version.test.mjs`:
@@ -135,7 +135,7 @@ Each PR says "Part of #1903", and none uses a closing keyword. The last step of 
   - `release_prebuilt.rs`, whose `Fixture::command()` runs the real build script with a cleared environment:
     - `command()` sets `CARGO_PKG_VERSION` to `env!("CARGO_PKG_VERSION")`, as Cargo does for a real build script.
     - the fixture's prebuilt core bundle becomes `console.log("<that version>");`, so `development_prebuilt_ignores_unrelated_entries` still succeeds.
-    - add `development_prebuilt_from_another_version_is_rejected`: the core bundle says `"0.0.0-stale"`, and `rejected()` sees a diagnostic containing `does not report the workspace version`.
+    - add `development_prebuilt_from_another_version_is_rejected`: the core bundle says `"0.0.0-stale"`, and `rejected()` sees a diagnostic containing `does not report the workspace version`. Like `development_prebuilt_ignores_unrelated_entries`, it calls `.env_remove("TRUSTED_SERVER__RELEASE_BUILD")`, because `command()` sets it and the release branch refuses `TSJS_PREBUILT_DIR` (`build.rs:74-78`) before the version check could run.
 - [ ] **Step 2: Run the tests and confirm they fail.**
       Run: `cd crates/trusted-server-js/lib && npx vitest run test/workspace-version.test.mjs test/core/index.test.ts`
       Expected: failures, because the module is missing and `api.version` is `0.1.0`.
@@ -143,7 +143,7 @@ Each PR says "Part of #1903", and none uses a closing keyword. The last step of 
   - Write `workspace-version.mjs` with the two functions above.
   - Add `define: { __TSJS_VERSION__: JSON.stringify(workspaceVersion()) }` to the options `moduleBuildOptions` returns, and to the top level of `vitest.config.ts`.
   - In `index.ts`, add `declare const __TSJS_VERSION__: string;` and replace line 19 with `const VERSION = __TSJS_VERSION__;`.
-  - Add `"../../Cargo.toml"` and `"lib/workspace-version.mjs"` to the `rerun-if-changed` path list in `build.rs`, so a version change or a change to the reader rebuilds the bundle.
+  - Add `"lib/workspace-version.mjs"` to the `rerun-if-changed` path list in `build.rs`, so a change to the reader rebuilds the bundle. A version change already reruns the build script, because Cargo's build directory hash includes the package version. Watching the root `Cargo.toml` would rerun the npm build on every edit to it, Dependabot's included.
   - Add the `TSJS_PREBUILT_DIR` check above.
   - `vite.config.ts` stays unchanged, because `build-all.mjs` passes `configFile: false`.
 - [ ] **Step 4: Run the tests and confirm they pass.**
@@ -325,7 +325,7 @@ This is PR B. It starts once EdgeZero has tagged `vA.B.C`, its first release aft
     - pins every one of its `uses:` lines, `actions/checkout` and `actions/create-github-app-token` included, by a 40-hex SHA followed by `# v<tag>`.
   - **Every job** has `timeout-minutes`.
   - **Pins.** Every EdgeZero `uses:` line in `release-finish.yml` and `release-build.yml` has the same SHA, and its `# v<X.Y.Z>` comment equals the `tag` of `edgezero-core` in `Cargo.toml`.
-  - **`release-build.yml`, `checks` job.** A `verify-release-tag` step has `if: startsWith(github.ref, 'refs/tags/v')` and comes before `Refuse non-SemVer release tags`.
+  - **`release-build.yml`, `checks` job.** A `verify-release-tag` step has `if: startsWith(github.ref, 'refs/tags/v')`, and it is the first step whose `if:` names `refs/tags/`, so it runs before Task 6's changelog step and `Refuse non-SemVer release tags`.
 - [ ] **Step 2: Run them and confirm they fail.**
       Run: `bash scripts/release/test-release-workflow.sh`
 - [ ] **Step 3: Write `release-finish.yml` and the `checks` step,** as the spec's Phase C describes:
@@ -372,7 +372,7 @@ The preview build repeats the release build's `fastly-canonical` and `build` job
 
 - [ ] **Step 1: Update `release-verification.md`.** Line numbers are as of `534d2f2d`.
   - **Line 62:** the tag rule names a release tag `vX.Y.Z` or a candidate tag `vX.Y.Z-rc.N` that passes the tag check, instead of "a strict SemVer `v` tag".
-  - **Lines 70-71 and 528-531:** a rehearsal pushes the commit to the sandbox repository's `main`, not "a branch", and uses a fresh candidate tag, such as `v0.1.0-rc.N` with `N` one higher each attempt, never `v0.0.0-rehearsal.N`. Its outputs go in the PR that turns publication on, not in a "release PR".
+  - **Lines 70-71 and 528-531:** a rehearsal pushes the commit to the sandbox repository's `main`, not "a branch", and uses a fresh candidate tag, such as `v0.1.0-rc.N` with `N` one higher each attempt, never `v0.0.0-rehearsal.N`. Its outputs go in the PR that turns publication on, not in a "release PR". The sandbox's copy of `release-finish.yml` dispatches `finish` too, so the rehearser either creates a `release` environment with an App there first or expects that job to fail when it mints the token.
   - **Lines 438-441 and 555-558:** the sentences that leave rc-branch tags to a maintainer's decision, and that rehearse an rc-branch commit, go. Tags go only on commits on `main`.
   - **Line 561:** "a branch, normally `main`" becomes `main`, because the tag check refuses a commit that isn't on it.
   - **The ruleset bullet (lines 542-547) and its check (lines 594-595):** they name two rulesets:
@@ -393,7 +393,7 @@ The preview build repeats the release build's `fastly-canonical` and `build` job
   - for recovery, `[Unreleased]` changed after the tag, and removing a wrong tag, link to EdgeZero's `release-actions.md` at `vA.B.C`.
 - [ ] **Step 4: Add an `[Unreleased]` entry** for the finish workflow and the preview build.
 - [ ] **Step 5: Run the gates.**
-      Run, from the repository root: `bash scripts/release/test-publish.sh && (cd docs && npm run format && npm run build)`
+      Run, from the repository root: `bash scripts/release/test-release-workflow.sh && (cd docs && npm run format && npm run build)`. `test-release-workflow.sh` is the test that parses `release-verification.md`.
       Expected: exit 0.
 - [ ] **Step 6: Commit.**
       `git add docs CHANGELOG.md && git commit -m "Document releases through the finish workflow"`
