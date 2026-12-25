@@ -9,6 +9,8 @@ pub mod ja4;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod logging;
 #[cfg(any(test, feature = "test-utils"))]
+pub mod named_route_inputs;
+#[cfg(any(test, feature = "test-utils"))]
 pub mod publisher_input_cap;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod record_ec;
