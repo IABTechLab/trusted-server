@@ -22,7 +22,7 @@ run_block() {
     step && /^        run: \|$/ { run = 1; next }
     run && /^          / { print substr($0, 11); next }
     run { exit }
-  ' "$workflow"
+  ' "${2:-$workflow}"
 }
 
 job_section() {
@@ -97,6 +97,7 @@ done
 grep -Fxq '          bash publisher/scripts/release/publish.sh' <<< "$release"
 grep -Fxq '          bash publisher/scripts/release/packages.sh' <<< "$packages"
 grep -Eq 'ORAS_SHA256: [a-f0-9]{64}$' <<< "$packages"
+[[ $(grep -c '| sha256sum --check$' <<< "$packages") == 2 ]]
 grep -Fq -- '--file Dockerfile' <<< "$image"
 grep -Fq -- "--build-arg \"TRUSTED_SERVER__GIT_VERSION=\$SOURCE_COMMIT\"" <<< "$image"
 [[ $(grep -c 'uses: actions/attest@' <<< "$sign") == 2 ]]
@@ -304,6 +305,49 @@ if check_tag_gate "$branch_guard" '' '' > "$root/tag.log"; then
   fail 'Accepted a tag whose commit has no branch'
 fi
 grep -Fq 'to a branch before tagging it' "$root/tag.log"
+
+# Run the real image step against a mock registry that prints buildx's text.
+push_image=$(run_block 'Build, push and record the image digest' "$caller")
+[[ -n "$push_image" ]] || fail 'Missing image build step'
+cat > "$root/bin/docker" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+image=ghcr.io/example/trusted-server-axum:v1.2.3
+digest=sha256:$(printf '%064d' 1)
+case "$*" in
+  'login ghcr.io --username example-actor --password-stdin') cat > /dev/null ;;
+  "buildx imagetools inspect $image")
+    case "$MODE" in
+      existing) echo "Name: $image" ;;
+      denied) echo 'ERROR: failed to authorize: 403 Forbidden' >&2; exit 1 ;;
+      *) echo "ERROR: $image: not found" >&2; exit 1 ;;
+    esac ;;
+  "buildx build "*" --tag $image "*' --push .')
+    touch "$RUNNER_TEMP/pushed"
+    printf '{"containerimage.digest":"%s"}\n' "$digest" > "$RUNNER_TEMP/image.json" ;;
+  "buildx imagetools inspect $image --format {{json .Manifest.Digest}}")
+    [[ "$MODE" != moved ]] || digest=sha256:$(printf '%064d' 2)
+    printf '"%s"\n' "$digest" ;;
+  *) echo "Unexpected docker call: $*" >&2; exit 97 ;;
+esac
+MOCK
+chmod +x "$root/bin/docker"
+check_image() {
+  mkdir "$root/image-$1"
+  : > "$root/image-$1/output"
+  env -i PATH="$root/bin:$PATH" MODE="$1" RUNNER_TEMP="$root/image-$1" GITHUB_OUTPUT="$root/image-$1/output" \
+    GH_TOKEN=fixture GITHUB_ACTOR=example-actor GITHUB_REPOSITORY=Example/project GITHUB_REPOSITORY_OWNER=Example \
+    RELEASE_TAG=v1.2.3 SOURCE_COMMIT="$source_commit" bash -c "$push_image" > "$root/image.log" 2>&1
+}
+check_image absent || fail "Refused a first image publish: $(cat "$root/image.log")"
+printf 'name=ghcr.io/example/trusted-server-axum\ndigest=sha256:%064d\n' 1 > "$root/image-output"
+cmp "$root/image-output" "$root/image-absent/output"
+for mode in existing denied moved; do
+  if check_image "$mode"; then fail "Published an image with a bad registry state: $mode"; fi
+  [[ ! -s "$root/image-$mode/output" ]] || fail "Exposed an image digest for attestation: $mode"
+done
+[[ ! -e "$root/image-existing/pushed" && ! -e "$root/image-denied/pushed" && -e "$root/image-moved/pushed" ]] ||
+  fail 'The image step must check the tag before it pushes'
 
 # Keep the operator verification snippet a usable Bash program.
 awk '

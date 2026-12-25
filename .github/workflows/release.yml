@@ -210,3 +210,6 @@ jobs:
           subject-name: ${{ steps.image.outputs.name }}
           subject-digest: ${{ steps.image.outputs.digest }}
           push-to-registry: true
+          # A storage record needs artifact-metadata: write, which this job does
+          # not hold; without this the action warns on every release.
+          create-storage-record: false
