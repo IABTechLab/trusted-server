@@ -628,7 +628,7 @@ fn unsupported_ec_storage_serves_the_failure_router_and_uncompiled_providers_fai
         json!({"provider":"records","store":"undeclared-identity"}),
     )));
     server.spawn(false, false);
-    server.assert_serves_failure_router("configured EC record store is not prepared");
+    server.assert_serves_failure_router("ec.storage.store must be `trusted_server_kv`");
 
     for binding in [
         (!cfg!(feature="aws-dynamodb-ec")).then(|| json!({"provider":"aws-dynamodb-records","region":"us-east-1","table":"example-identity","namespace":"fixture"})),

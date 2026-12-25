@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
@@ -29,13 +30,13 @@ fn project() -> TempDir {
     directory
 }
 
-fn push(project: &TempDir, args: &[&str], overrides: &[(&str, &str)]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_ts"))
+fn run_push(project: &TempDir, adapter: &str, args: &[&str], overrides: &[(&str, &str)]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ts"))
         .args([
             "config",
             "push",
             "--adapter",
-            "axum",
+            adapter,
             "--local",
             "--no-diff",
         ])
@@ -59,7 +60,11 @@ fn push(project: &TempDir, args: &[&str], overrides: &[(&str, &str)]) -> Output 
         )
         .envs(overrides.iter().copied())
         .output()
-        .expect("should run a local config push");
+        .expect("should run a local config push")
+}
+
+fn push(project: &TempDir, args: &[&str], overrides: &[(&str, &str)]) -> Output {
+    let output = run_push(project, "axum", args, overrides);
     assert!(
         output.status.success(),
         "local push should succeed: {}",
@@ -159,12 +164,16 @@ fn smoke_setup_replaces_the_template_with_the_selected_listener() {
     }
 }
 
-fn stored_entries(project: &TempDir) -> BTreeMap<String, String> {
-    // Axum's local file is keyed by logical ID even with a physical-name override.
-    let path = project.path().join(format!(
+// Axum's local file is keyed by logical ID even with a physical-name override.
+fn stored_config_path(project: &TempDir) -> PathBuf {
+    project.path().join(format!(
         ".edgezero/local-config-{DEFAULT_CONFIG_STORE_ID}.json"
-    ));
-    let raw = fs::read_to_string(path).expect("should write the manifest-default local store");
+    ))
+}
+
+fn stored_entries(project: &TempDir) -> BTreeMap<String, String> {
+    let raw = fs::read_to_string(stored_config_path(project))
+        .expect("should write the manifest-default local store");
     serde_json::from_str(&raw).expect("should parse the stored config entries")
 }
 
@@ -253,4 +262,59 @@ fn config_push_writes_the_runtime_key_override_without_the_key_flag() {
         !entries.contains_key(CONFIG_BLOB_KEY),
         "the logical id should not also be written"
     );
+}
+
+// EdgeZero selects adapters case-insensitively, so both spellings must reach
+// the checks that Axum startup applies.
+#[test]
+fn config_push_applies_the_axum_startup_rules_for_either_adapter_spelling() {
+    for adapter in ["axum", "Axum"] {
+        for (storage, accepted) in [
+            (
+                "provider = \"records\"\nstore = \"trusted_server_kv\"",
+                true,
+            ),
+            ("store = \"trusted_server_kv\"", true),
+            (
+                "provider = \"records\"\nstore = \"undeclared-identity\"",
+                false,
+            ),
+            (
+                "provider = \"fastly\"\nstore = \"trusted_server_kv\"",
+                false,
+            ),
+        ] {
+            let project = project();
+            let path = project.path().join("trusted-server.toml");
+            let template = fs::read_to_string(&path).expect("should read the app config");
+            let configured = template.replace(
+                "[ec.storage]\nstore = \"trusted_server_kv\"",
+                &format!("[ec.storage]\n{storage}"),
+            );
+            assert!(
+                configured.contains(storage),
+                "should select the storage under test"
+            );
+            fs::write(&path, configured).expect("should write the app config");
+
+            let output = run_push(&project, adapter, &["--yes"], &[]);
+
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.success(),
+                accepted,
+                "{adapter}: should decide `{storage}` as Axum startup does: {stderr}"
+            );
+            if !accepted {
+                assert!(
+                    stderr.contains("ec.storage"),
+                    "{adapter}: should tell the operator what to fix: {stderr}"
+                );
+                assert!(
+                    !stored_config_path(&project).exists(),
+                    "{adapter}: should not write a rejected config"
+                );
+            }
+        }
+    }
 }
