@@ -334,26 +334,33 @@ COMMIT=0123456789abcdef0123456789abcdef01234567
 TARGET=x86_64-unknown-linux-gnu
 OWNER=$(printf '%s' "${REPO%%/*}" | tr '[:upper:]' '[:lower:]')
 asset="ts-$TARGET"
+# The per-asset loop in "Download and verify" reads these two.
+ASSETS=("$asset")
+WORKFLOW="$REPO/.github/workflows/release-build.yml"
 oras pull "ghcr.io/$OWNER/trusted-server-cli:$TAG-$TARGET" --output pulled
 cd pulled
 gh attestation verify "$asset" --repo "$REPO" --bundle "$asset.provenance.sigstore.json" \
   --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" --signer-digest "$COMMIT" \
   --deny-self-hosted-runners --predicate-type https://slsa.dev/provenance/v1 \
-  --signer-workflow "$REPO/.github/workflows/release-build.yml"
+  --signer-workflow "$WORKFLOW"
 gh release verify-asset "$TAG" "$asset" --repo "$REPO"
 ```
 
 The final command confirms the pulled bytes are the published release asset. To
-check the SBOM too, run the per-asset loop from
-[Download and verify](#download-and-verify) in the `pulled` directory. `oras
-pull` needs no login for a public package.
+check the SBOM too, run the `for asset in "${ASSETS[@]}"` loop from
+[Download and verify](#download-and-verify) in the same shell, still in the
+`pulled` directory. With `ASSETS` unset the loop checks nothing and still
+succeeds, so keep the assignment above. `oras pull` needs no login for a public
+package.
 
 The Fastly package carries `trusted-server-fastly.tar.gz`, the archive that
 [Deploy the verified Fastly package](#deploy-the-verified-fastly-package)
 deploys. The wasm's provenance and SBOM bundles cover it. Pull
-`trusted-server-fastly:$TAG` the same way, then complete that section's checks
-on the pulled files, including `gh release verify-asset` for the archive, before
-deployment.
+`trusted-server-fastly:$TAG` into its own directory and set
+`ASSETS=(trusted-server-fastly.wasm)`. Before deployment, run the same loop and
+the rebuild-check and package commands that follow it. The packages do not carry
+`SHA256SUMS`, so skip the two commands that use it: `gh release verify-asset`
+already checks each pulled file against the release.
 
 The Axum image is an ordinary build of the tagged source, and Axum itself is
 still development status. The image is outside the reproducible release cohort:
@@ -372,7 +379,7 @@ gh attestation verify "oci://$image@$digest" --repo "$REPO" \
 echo "Run $image@$digest"
 ```
 
-The published image uses the workspace-root Dockerfile and listens on container port `8787`. See [Native container](./native-container.md) for the `/config` and `/data` mounts and the writable paths needed with a read-only root filesystem.
+The published image uses the workspace-root Dockerfile and listens on container port `8787`. It has the default features only, so it uses EdgeZero's local providers; the [optional AWS providers](./native-container.md#optional-aws-providers) need an image you build yourself with `NATIVE_FEATURES`. See [Native container](./native-container.md) for the `/config` and `/data` mounts and the writable paths needed with a read-only root filesystem.
 
 ## Deploy the verified Fastly package
 
@@ -642,7 +649,9 @@ commands below only inspect settings; this workflow applies none of them.
   are pushed, and any tag with other content stops the job. If `axum-image`
   fails after its push (for example in attestation), delete that package
   version under **Packages** before re-running, because the job refuses an
-  existing tag.
+  existing tag. Both jobs need the `release` job to succeed. If that job fails
+  after it has published the release, both stay skipped and that release gets no
+  packages.
 - Push the commit to a branch, normally `main`, before pushing its lightweight
   tag. The build `checks` job refuses a tagged commit that is on no branch,
   before anything is built or signed: in fork rehearsals, draft creation

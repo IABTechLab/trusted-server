@@ -125,7 +125,10 @@ The Axum image listens on port `8787` on all container interfaces. For example,
 publish host port `8080` with `--publish 8080:8787`. Follow the
 [native container guide](./native-container) for the prepared configuration,
 runtime secrets and writable data directory. The same runtime setup applies to
-the image from GitHub Packages.
+the [image from GitHub Packages](./release-verification#download-from-github-packages),
+which has the default features only. To use an
+[optional AWS provider](./native-container#optional-aws-providers), build your own
+image with `NATIVE_FEATURES`.
 
 ## Logging
 
