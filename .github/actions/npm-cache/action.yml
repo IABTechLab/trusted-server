@@ -21,7 +21,7 @@ runs:
     # the other lockfile's cache, and main would save the growing union.
     - name: Restore npm cache
       id: restore
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v5
       with:
         path: ~/.npm
         key: npm-${{ runner.os }}-${{ hashFiles(inputs.lockfile) }}

@@ -64,14 +64,14 @@ jobs:
           fi
 
       - name: Checkout tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ github.workflow_sha }}
           path: tools
           persist-credentials: false
 
       - name: Checkout merge commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ inputs.sha || github.sha }}
           path: source
@@ -88,9 +88,10 @@ jobs:
         run: echo "node-version=$(grep '^nodejs ' tools/.tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
+          package-manager-cache: false
 
       - name: Install Copilot CLI
         run: npm install -g @github/copilot@1.0.90
@@ -103,7 +104,7 @@ jobs:
         run: ../tools/scripts/docs-proposal/propose.sh "$MERGE_SHA" .docs-proposal "$BASE_SHA"
 
       - name: Upload proposal
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: docs-proposal
           path: source/.docs-proposal/
@@ -120,14 +121,14 @@ jobs:
       contents: read
     steps:
       - name: Checkout tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ github.workflow_sha }}
           path: tools
           persist-credentials: false
 
       - name: Checkout merge commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ needs.propose.outputs.merge_sha }}
           path: source
@@ -139,12 +140,13 @@ jobs:
         run: echo "node-version=$(grep '^nodejs ' tools/.tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
+          package-manager-cache: false
 
       - name: Download proposal
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: docs-proposal
           path: source/.docs-proposal
@@ -166,14 +168,14 @@ jobs:
       pull-requests: write
     steps:
       - name: Checkout tools
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ github.workflow_sha }}
           path: tools
           persist-credentials: false
 
       - name: Checkout merge commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ needs.propose.outputs.merge_sha }}
           path: source
@@ -184,12 +186,13 @@ jobs:
         run: echo "node-version=$(grep '^nodejs ' tools/.tool-versions | awk '{print $2}')" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
+          package-manager-cache: false
 
       - name: Download proposal
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: docs-proposal
           path: source/.docs-proposal

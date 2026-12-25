@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Read pinned Node version
@@ -44,7 +44,7 @@ jobs:
           version=$(awk '$1 == "nodejs" { print $2 }' .tool-versions)
           test -n "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node.outputs.version }}
       - name: Build local-provider image
@@ -59,7 +59,7 @@ jobs:
       DYNAMODB_LOCAL_IMAGE: amazon/dynamodb-local@sha256:ff89bd48ff32cd8d9be5fee8873b65b8854dc408f1afe881be6eb00247bc0dab
       DYNAMODB_CONTAINER: ts-records-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Read pinned Node version
@@ -68,7 +68,7 @@ jobs:
           version=$(awk '$1 == "nodejs" { print $2 }' .tool-versions)
           test -n "$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node.outputs.version }}
       - name: Build prepared-record image locally
@@ -98,7 +98,7 @@ jobs:
             --output "$RUNNER_TEMP/record-image-proof.json"
       - name: Retain record proof
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: record-image-proof
           path: ${{ runner.temp }}/record-image-proof.json

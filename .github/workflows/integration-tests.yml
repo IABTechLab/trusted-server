@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up shared integration build environment
         uses: ./.github/actions/setup-integration-test-env
@@ -62,7 +62,7 @@ jobs:
             test-wordpress:latest test-nextjs:latest
 
       - name: Upload integration test artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: integration-test-artifacts
           path: ${{ env.ARTIFACTS_DIR }}
@@ -74,7 +74,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up integration test runtime
         id: shared-setup
@@ -87,7 +87,7 @@ jobs:
           build-test-images: 'false'
 
       - name: Download integration test artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: integration-test-artifacts
           path: ${{ env.ARTIFACTS_DIR }}
@@ -133,7 +133,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up integration test runtime
         id: shared-setup
@@ -145,7 +145,7 @@ jobs:
           build-test-images: 'false'
 
       - name: Download integration test artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: integration-test-artifacts
           path: ${{ env.ARTIFACTS_DIR }}
@@ -173,7 +173,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up trace test runtime
         id: shared-setup
@@ -186,7 +186,7 @@ jobs:
           build-test-images: 'false'
 
       - name: Download integration test artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: integration-test-artifacts
           path: ${{ env.ARTIFACTS_DIR }}
@@ -199,7 +199,7 @@ jobs:
           docker load --input "$DOCKER_ARTIFACT_PATH"
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.shared-setup.outputs.node-version }}
 
@@ -246,7 +246,7 @@ jobs:
           INTEGRATION_ORIGIN_PORT: ${{ env.ORIGIN_PORT }}
 
       - name: Upload trace browser evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         if: always()
         with:
           name: trace-runtime-browser-evidence
@@ -267,7 +267,7 @@ jobs:
     env:
       VICEROY_CONFIG_GENERATOR_PATH: ${{ github.workspace }}/target/debug/generate-viceroy-config
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up browser test runtime
         id: shared-setup
@@ -279,7 +279,7 @@ jobs:
           build-test-images: 'false'
 
       - name: Download integration test artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: integration-test-artifacts
           path: ${{ env.ARTIFACTS_DIR }}
@@ -288,7 +288,7 @@ jobs:
         run: docker load --input "$DOCKER_ARTIFACT_PATH"
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.shared-setup.outputs.node-version }}
 
@@ -326,7 +326,7 @@ jobs:
         run: node initial-render/run.cjs --out "$RUNNER_TEMP/initial-render-evidence"
 
       - name: Upload initial render evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         if: always()
         with:
           name: initial-render-evidence
@@ -347,7 +347,7 @@ jobs:
         run: npx playwright test
 
       - name: Upload Playwright report (Next.js)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         if: always()
         with:
           name: playwright-report-nextjs
@@ -368,7 +368,7 @@ jobs:
         run: npx playwright test
 
       - name: Upload Playwright report (WordPress)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         if: always()
         with:
           name: playwright-report-wordpress
@@ -376,7 +376,7 @@ jobs:
           retention-days: 7
 
       - name: Upload Playwright traces and screenshots
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         if: failure()
         with:
           name: playwright-traces
