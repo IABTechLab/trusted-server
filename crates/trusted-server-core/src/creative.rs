@@ -59,9 +59,9 @@
 //! - `rewrite_srcset(&Settings, &str) -> String`: Rewrites `srcset`/`imagesrcset`
 //!   values, proxying absolute candidates and preserving descriptors (`1x`,
 //!   `1.5x`, `100w`).
-//! - `split_srcset_candidates(&str) -> Vec<&str>`: Robust splitting that supports
-//!   commas with or without spaces and avoids splitting the mediatype/data comma
-//!   in a leading `data:` URL.
+//! - `split_srcset_candidates(&str) -> Vec<(&str, &str)>`: Splits a decoded value
+//!   into URL and descriptor pairs as the HTML srcset parser does, so commas
+//!   inside a URL stay in it.
 //! - `rewrite_css_body(&Settings, &str) -> Result<String, CssRewriteError>`:
 //!   Rewrites url(...) occurrences inside CSS bodies.
 //!
@@ -72,6 +72,8 @@
 //! [`AuctionConfig::rewrite_clicks`]: crate::auction_config_types::AuctionConfig::rewrite_clicks
 //! [`AuctionConfig::rewrites_auction_clicks`]: crate::auction_config_types::AuctionConfig::rewrites_auction_clicks
 //! [`AuctionConfig::rewrites_proxied_clicks`]: crate::auction_config_types::AuctionConfig::rewrites_proxied_clicks
+
+use std::borrow::Cow;
 
 use crate::http_util::compute_encrypted_sha256_token;
 use crate::settings::Settings;
@@ -87,14 +89,15 @@ const MAX_REWRITABLE_BODY_SIZE: usize = 10 * 1024 * 1024; // 10 MB
 
 /// Normalizes a creative URL to an absolute HTTP(S) [`url::Url`].
 ///
-/// Trims surrounding whitespace, resolves a protocol-relative `//cdn.example.com/...`
+/// Trims surrounding spaces and C0 controls as browsers do (not U+00A0, which is
+/// part of the URL), resolves a protocol-relative `//cdn.example.com/...`
 /// against `https:`, and accepts only `http://` and `https://` input (ASCII
 /// case-insensitive). Returns `None` for empty, relative, non-network-scheme or
 /// unparseable input. Applies no host policy; see
 /// [`crate::settings::Rewrite::should_proxy_asset`] and
 /// [`crate::settings::Rewrite::should_wrap_click`].
 pub(super) fn normalize_creative_url(url: &str) -> Option<url::Url> {
-    let trimmed = url.trim();
+    let trimmed = url.trim_matches(|c: char| c <= ' ');
     let is_http = trimmed
         .get(..7)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
@@ -601,6 +604,265 @@ fn takes_bare_string_urls(name: &str) -> bool {
     name.eq_ignore_ascii_case("image-set") || name.eq_ignore_ascii_case("-webkit-image-set")
 }
 
+/// Reads an attribute's value as the browser will use it.
+///
+/// `lol_html` returns attribute values with HTML entities still encoded, so
+/// `?a=1&amp;b=2` would otherwise be parsed and signed with a parameter named
+/// `amp;b`. Every URL check and rewrite must run on the decoded value.
+fn decoded_attribute<H: lol_html::HandlerTypes>(
+    el: &lol_html::html_content::Element<'_, '_, H>,
+    name: &str,
+) -> Option<String> {
+    el.get_attribute(name)
+        .map(|value| decode_attribute_value(&value).into_owned())
+}
+
+/// Named references a browser decodes in an attribute without a trailing `;`.
+///
+/// Source: the semicolon-less names in the WHATWG `entities.json` list.
+const LEGACY_NAMED_REFERENCES: [&str; 106] = [
+    "AElig", "AMP", "Aacute", "Acirc", "Agrave", "Aring", "Atilde", "Auml", "COPY", "Ccedil",
+    "ETH", "Eacute", "Ecirc", "Egrave", "Euml", "GT", "Iacute", "Icirc", "Igrave", "Iuml", "LT",
+    "Ntilde", "Oacute", "Ocirc", "Ograve", "Oslash", "Otilde", "Ouml", "QUOT", "REG", "THORN",
+    "Uacute", "Ucirc", "Ugrave", "Uuml", "Yacute", "aacute", "acirc", "acute", "aelig", "agrave",
+    "amp", "aring", "atilde", "auml", "brvbar", "ccedil", "cedil", "cent", "copy", "curren", "deg",
+    "divide", "eacute", "ecirc", "egrave", "eth", "euml", "frac12", "frac14", "frac34", "gt",
+    "iacute", "icirc", "iexcl", "igrave", "iquest", "iuml", "laquo", "lt", "macr", "micro",
+    "middot", "nbsp", "not", "ntilde", "oacute", "ocirc", "ograve", "ordf", "ordm", "oslash",
+    "otilde", "ouml", "para", "plusmn", "pound", "quot", "raquo", "reg", "sect", "shy", "sup1",
+    "sup2", "sup3", "szlig", "thorn", "times", "uacute", "ucirc", "ugrave", "uml", "uuml",
+    "yacute", "yen", "yuml",
+];
+
+/// Named references that expand to two code points, grouped by the second one.
+///
+/// [`html_escape::NAMED_ENTITIES`] stores only the first code point of these.
+/// Source: the 93 two-code-point names in the WHATWG `entities.json` list.
+const SECOND_CODE_POINTS: [(char, &[&str]); 8] = [
+    ('\u{6a}', &["fjlig"]),
+    ('\u{331}', &["race"]),
+    ('\u{333}', &["acE"]),
+    (
+        '\u{338}',
+        &[
+            "NotEqualTilde",
+            "NotGreaterFullEqual",
+            "NotGreaterGreater",
+            "NotGreaterSlantEqual",
+            "NotHumpDownHump",
+            "NotHumpEqual",
+            "NotLeftTriangleBar",
+            "NotLessLess",
+            "NotLessSlantEqual",
+            "NotNestedGreaterGreater",
+            "NotNestedLessLess",
+            "NotPrecedesEqual",
+            "NotRightTriangleBar",
+            "NotSquareSubset",
+            "NotSquareSuperset",
+            "NotSucceedsEqual",
+            "NotSucceedsTilde",
+            "nGg",
+            "nGtv",
+            "nLl",
+            "nLtv",
+            "napE",
+            "napid",
+            "nbump",
+            "nbumpe",
+            "ncongdot",
+            "nedot",
+            "nesim",
+            "ngE",
+            "ngeqq",
+            "ngeqslant",
+            "nges",
+            "nlE",
+            "nleqq",
+            "nleqslant",
+            "nles",
+            "notinE",
+            "notindot",
+            "npart",
+            "npre",
+            "npreceq",
+            "nrarrc",
+            "nrarrw",
+            "nsce",
+            "nsubE",
+            "nsubseteqq",
+            "nsucceq",
+            "nsupE",
+            "nsupseteqq",
+        ],
+    ),
+    ('\u{200a}', &["ThickSpace"]),
+    (
+        '\u{20d2}',
+        &[
+            "NotSubset",
+            "NotSuperset",
+            "nGt",
+            "nLt",
+            "nang",
+            "nsubset",
+            "nsupset",
+            "nvap",
+            "nvge",
+            "nvgt",
+            "nvle",
+            "nvlt",
+            "nvltrie",
+            "nvrtrie",
+            "nvsim",
+            "vnsub",
+            "vnsup",
+        ],
+    ),
+    ('\u{20e5}', &["bne", "bnequiv", "nparsl"]),
+    (
+        '\u{fe00}',
+        &[
+            "caps",
+            "cups",
+            "gesl",
+            "gvertneqq",
+            "gvnE",
+            "lates",
+            "lesg",
+            "lvertneqq",
+            "lvnE",
+            "smtes",
+            "sqcaps",
+            "sqcups",
+            "varsubsetneq",
+            "varsubsetneqq",
+            "varsupsetneq",
+            "varsupsetneqq",
+            "vsubnE",
+            "vsubne",
+            "vsupnE",
+            "vsupne",
+        ],
+    ),
+];
+
+/// Looks up a named reference by its name without the `;`.
+fn named_reference(name: &str) -> Option<Cow<'static, str>> {
+    let index = html_escape::NAMED_ENTITIES
+        .binary_search_by(|(candidate, _)| candidate.cmp(&name.as_bytes()))
+        .ok()?;
+    let first = html_escape::NAMED_ENTITIES[index].1;
+    let second = SECOND_CODE_POINTS
+        .iter()
+        .find(|(_, names)| names.contains(&name));
+    Some(match second {
+        Some((second, _)) => Cow::Owned(format!("{first}{second}")),
+        None => Cow::Borrowed(first),
+    })
+}
+
+/// Maps a numeric character reference's value to the character a browser uses.
+fn numeric_reference(value: u32) -> char {
+    // The HTML spec maps C1 controls to their windows-1252 characters.
+    const C1: [u32; 32] = [
+        0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
+        0x2039, 0x0152, 0x8D, 0x017D, 0x8F, 0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013,
+        0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+    ];
+    let value = match value {
+        0x80..=0x9F => C1[(value - 0x80) as usize],
+        _ => value,
+    };
+    // Zero, surrogates and out-of-range values all become U+FFFD.
+    match value {
+        0 => char::REPLACEMENT_CHARACTER,
+        _ => char::from_u32(value).unwrap_or(char::REPLACEMENT_CHARACTER),
+    }
+}
+
+/// Decodes character references in an attribute value the way a browser does.
+///
+/// Follows the HTML tokenizer's attribute rules: numeric references need no
+/// `;`, and a semicolon-less legacy name is decoded unless `=` or an ASCII
+/// alphanumeric follows it. `html_escape` requires the `;` everywhere, so a
+/// value such as `p&#105xel.gif` would otherwise keep a `#` that URL parsing
+/// reads as a fragment.
+fn decode_attribute_value(value: &str) -> Cow<'_, str> {
+    if !value.contains('&') {
+        return Cow::Borrowed(value);
+    }
+    let bytes = value.as_bytes();
+    let mut decoded = String::with_capacity(value.len());
+    let mut copied = 0;
+    let mut index = 0;
+    while let Some(offset) = value[index..].find('&') {
+        let start = index + offset;
+        index = start + 1;
+        let (characters, end): (Cow<'static, str>, usize) = if bytes.get(index) == Some(&b'#') {
+            let hex = matches!(bytes.get(index + 1), Some(b'x' | b'X'));
+            let digits_start = index + 1 + usize::from(hex);
+            let digits_end = bytes[digits_start..]
+                .iter()
+                .position(|byte| {
+                    if hex {
+                        !byte.is_ascii_hexdigit()
+                    } else {
+                        !byte.is_ascii_digit()
+                    }
+                })
+                .map_or(bytes.len(), |position| digits_start + position);
+            if digits_end == digits_start {
+                continue;
+            }
+            let radix = if hex { 16 } else { 10 };
+            let number = bytes[digits_start..digits_end]
+                .iter()
+                .fold(0_u32, |number, byte| {
+                    let digit = char::from(*byte).to_digit(radix).unwrap_or_default();
+                    number.saturating_mul(radix).saturating_add(digit)
+                });
+            let end = digits_end + usize::from(bytes.get(digits_end) == Some(&b';'));
+            (Cow::Owned(numeric_reference(number).to_string()), end)
+        } else {
+            let name_end = bytes[index..]
+                .iter()
+                .position(|byte| !byte.is_ascii_alphanumeric())
+                .map_or(bytes.len(), |position| index + position);
+            let name = &value[index..name_end];
+            if name.is_empty() {
+                continue;
+            }
+            match bytes.get(name_end) {
+                Some(b';') => match named_reference(name) {
+                    Some(characters) => (characters, name_end + 1),
+                    None => continue,
+                },
+                Some(b'=') => continue,
+                _ if LEGACY_NAMED_REFERENCES.contains(&name) => match named_reference(name) {
+                    Some(characters) => (characters, name_end),
+                    None => continue,
+                },
+                _ => continue,
+            }
+        };
+        decoded.push_str(&value[copied..start]);
+        decoded.push_str(&characters);
+        copied = end;
+        index = end;
+    }
+    decoded.push_str(&value[copied..]);
+    Cow::Owned(decoded)
+}
+
+/// Encodes a decoded attribute value for writing back into markup.
+///
+/// `lol_html` escapes only `"` in values it writes, so `&` must be escaped here
+/// to keep query separators from being read as entity starts.
+fn encode_attribute(value: &str) -> String {
+    html_escape::encode_double_quoted_attribute(value).into_owned()
+}
+
 /// Prefixes a controlled root-relative Trusted Server endpoint with its browser-facing origin.
 #[inline]
 pub(crate) fn first_party_url(public_origin: &str, path: &str) -> String {
@@ -711,73 +973,48 @@ pub(super) fn proxy_if_abs(settings: &Settings, val: &str, base_origin: &str) ->
     asset_target(settings, val).map(|url| build_proxy_url(settings, url.as_str(), base_origin))
 }
 
-/// Split a srcset/imagesrcset attribute into candidate strings.
-/// - Splits on commas that separate candidates; whitespace after the comma is optional
-/// - Avoids splitting on the mediatype/data comma of a leading `data:` URL
-///   (e.g., `data:image/png;base64,AAAA 1x, ...`).
-///   Note: commas are treated as part of the `data:` URL until whitespace appears in the
-///   candidate, so a payload containing several commas stays in one candidate. A `data:`
-///   payload with whitespace before a comma is split there.
-pub(super) fn split_srcset_candidates(s: &str) -> Vec<&str> {
-    let bytes = s.as_bytes();
-    let mut items = Vec::new();
-    let mut start = 0_usize;
-    let mut i = 0_usize;
-    // Whether the candidate beginning at `start` uses the `data:` scheme, and whether
-    // any whitespace has followed its first non-whitespace byte. Both are properties of
-    // the candidate rather than of each comma, so they are tracked as the scan advances
-    // instead of being re-derived from the whole prefix at every comma.
-    let mut candidate_is_data_scheme = starts_with_data_scheme(&s[start..]);
-    let mut seen_non_whitespace = false;
-    let mut seen_whitespace_after_content = false;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if byte.is_ascii_whitespace() {
-            if seen_non_whitespace {
-                seen_whitespace_after_content = true;
-            }
-            i += 1;
+/// Split a decoded `srcset`/`imagesrcset` value into `(url, descriptors)` pairs.
+///
+/// Follows the HTML standard's srcset parser, so each URL is the one a browser
+/// requests:
+/// - A URL runs to the next ASCII whitespace. Commas inside it belong to it
+///   (e.g. `/a,b.png` or `data:image/png;base64,AAAA`), and so does other
+///   whitespace such as U+00A0.
+/// - Commas at the end of a URL are not part of it. They end the candidate.
+/// - Otherwise the next comma outside parentheses ends the candidate.
+pub(super) fn split_srcset_candidates(s: &str) -> Vec<(&str, &str)> {
+    let mut candidates = Vec::new();
+    let mut rest = s;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c == ',' || c.is_ascii_whitespace());
+        if rest.is_empty() {
+            return candidates;
+        }
+        let url_end = rest
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        let (token, after_url) = rest.split_at(url_end);
+        let url = token.trim_end_matches(',');
+        if url.len() < token.len() {
+            candidates.push((url, ""));
+            rest = after_url;
             continue;
         }
-        if byte == b',' {
-            // A comma inside a `data:` URL that carries no whitespace yet is the
-            // mediatype/data separator, not a candidate separator.
-            if candidate_is_data_scheme && !seen_whitespace_after_content {
-                seen_non_whitespace = true;
-                i += 1;
-                continue;
-            }
-
-            // This is a candidate separator. Push item and advance start past comma and any spaces.
-            let piece = &s[start..i];
-            items.push(piece);
-            i += 1; // skip comma
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            start = i;
-            candidate_is_data_scheme = starts_with_data_scheme(&s[start..]);
-            seen_non_whitespace = false;
-            seen_whitespace_after_content = false;
-            continue;
-        }
-        seen_non_whitespace = true;
-        i += 1;
+        let mut in_parentheses = false;
+        let descriptors_end = after_url
+            .find(|c: char| {
+                match c {
+                    '(' => in_parentheses = true,
+                    ')' => in_parentheses = false,
+                    _ => {}
+                }
+                c == ',' && !in_parentheses
+            })
+            .unwrap_or(after_url.len());
+        let (descriptors, after_descriptors) = after_url.split_at(descriptors_end);
+        candidates.push((url, descriptors));
+        rest = after_descriptors;
     }
-    if start < bytes.len() {
-        items.push(&s[start..]);
-    }
-    items
-}
-
-/// Returns `true` when `candidate` begins with the `data:` scheme, ignoring leading
-/// whitespace and ASCII case.
-fn starts_with_data_scheme(candidate: &str) -> bool {
-    candidate
-        .trim_start()
-        .as_bytes()
-        .get(..5)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"data:"))
 }
 
 /// Helper: rewrite a `srcset`/`imagesrcset` attribute value.
@@ -786,14 +1023,11 @@ fn starts_with_data_scheme(candidate: &str) -> bool {
 /// - Leaves relative candidates unchanged
 pub(super) fn rewrite_srcset(settings: &Settings, srcset: &str, base_origin: &str) -> String {
     let mut out_items: Vec<String> = Vec::new();
-    for item in split_srcset_candidates(srcset) {
-        let it = item.trim();
-        if it.is_empty() {
-            continue;
-        }
-        let mut parts = it.split_whitespace();
-        let url = parts.next().unwrap_or("");
-        let descriptor = parts.collect::<Vec<_>>().join(" ");
+    for (url, descriptors) in split_srcset_candidates(srcset) {
+        let descriptor = descriptors
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         let rewritten = if let Some(target) = asset_target(settings, url) {
             build_proxy_url(settings, target.as_str(), base_origin)
         } else {
@@ -962,7 +1196,7 @@ pub fn sanitize_creative_html(markup: &str) -> String {
                         "poster",
                         "xlink:href",
                     ] {
-                        if let Some(val) = el.get_attribute(attr_name) {
+                        if let Some(val) = decoded_attribute(el, attr_name) {
                             let lower = val.trim().to_ascii_lowercase();
                             // Strip executable URI schemes. data:image/svg+xml is blocked
                             // even though it starts with "data:image/" because SVG can
@@ -986,7 +1220,7 @@ pub fn sanitize_creative_html(markup: &str) -> String {
                     // imagesrcset appears on <link> and <source> elements; <link> is already
                     // removed above, but <source> is not, so both attributes are checked here.
                     for attr_name in ["srcset", "imagesrcset"] {
-                        if let Some(val) = el.get_attribute(attr_name) {
+                        if let Some(val) = decoded_attribute(el, attr_name) {
                             let is_dangerous = val.split(',').any(|entry| {
                                 let url = entry
                                     .trim()
@@ -1013,7 +1247,7 @@ pub fn sanitize_creative_html(markup: &str) -> String {
                     // expression() is IE6-8 only, and downstream rendering still happens
                     // inside a sandboxed iframe. This check is defense-in-depth for
                     // obvious patterns.
-                    if let Some(style) = el.get_attribute("style") {
+                    if let Some(style) = decoded_attribute(el, "style") {
                         let lower = style.to_ascii_lowercase();
                         if lower.contains("expression(")
                             || lower.contains("javascript:")
@@ -1366,23 +1600,24 @@ fn rewrite_creative_html_impl(
         element_content_handlers.extend([
             // Image src + data-src
             element!("img", |el| {
-                if let Some(src) = el.get_attribute("src")
+                if let Some(src) = decoded_attribute(el, "src")
                     && let Some(p) = proxy_if_abs(settings, &src, base_origin)
                 {
-                    let _ = el.set_attribute("src", &p);
+                    let _ = el.set_attribute("src", &encode_attribute(&p));
                 }
-                if let Some(dsrc) = el.get_attribute("data-src")
+                if let Some(dsrc) = decoded_attribute(el, "data-src")
                     && let Some(p) = proxy_if_abs(settings, &dsrc, base_origin)
                 {
-                    let _ = el.set_attribute("data-src", &p);
+                    let _ = el.set_attribute("data-src", &encode_attribute(&p));
                 }
                 Ok(())
             }),
             // External scripts
             element!("script[src]", |el| {
-                if let Some(p) = proxied_attr_value(settings, el.get_attribute("src"), base_origin)
+                if let Some(p) =
+                    proxied_attr_value(settings, decoded_attribute(el, "src"), base_origin)
                 {
-                    let _ = el.set_attribute("src", &p);
+                    let _ = el.set_attribute("src", &encode_attribute(&p));
                 }
                 Ok(())
             }),
@@ -1391,55 +1626,58 @@ fn rewrite_creative_html_impl(
             // rewriting it here too would proxy the inline path's absolute
             // proxy URLs a second time.
             element!("link[href]", |el| {
-                let rel = el
-                    .get_attribute("rel")
+                let rel = decoded_attribute(el, "rel")
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 if (rel.contains("stylesheet")
                     || rel.contains("preload")
                     || rel.contains("prefetch"))
                     && let Some(p) =
-                        proxied_attr_value(settings, el.get_attribute("href"), base_origin)
+                        proxied_attr_value(settings, decoded_attribute(el, "href"), base_origin)
                 {
-                    let _ = el.set_attribute("href", &p);
+                    let _ = el.set_attribute("href", &encode_attribute(&p));
                 }
                 Ok(())
             }),
             // Media sources
             element!("video[src], audio[src], source[src]", |el| {
-                if let Some(p) = proxied_attr_value(settings, el.get_attribute("src"), base_origin)
+                if let Some(p) =
+                    proxied_attr_value(settings, decoded_attribute(el, "src"), base_origin)
                 {
-                    let _ = el.set_attribute("src", &p);
+                    let _ = el.set_attribute("src", &encode_attribute(&p));
                 }
                 Ok(())
             }),
             // Object/embed
             element!("object[data]", |el| {
-                if let Some(p) = proxied_attr_value(settings, el.get_attribute("data"), base_origin)
+                if let Some(p) =
+                    proxied_attr_value(settings, decoded_attribute(el, "data"), base_origin)
                 {
-                    let _ = el.set_attribute("data", &p);
+                    let _ = el.set_attribute("data", &encode_attribute(&p));
                 }
                 Ok(())
             }),
             element!("embed[src]", |el| {
-                if let Some(p) = proxied_attr_value(settings, el.get_attribute("src"), base_origin)
+                if let Some(p) =
+                    proxied_attr_value(settings, decoded_attribute(el, "src"), base_origin)
                 {
-                    let _ = el.set_attribute("src", &p);
+                    let _ = el.set_attribute("src", &encode_attribute(&p));
                 }
                 Ok(())
             }),
             // Input type=image
             element!("input[src]", |el| {
-                if let Some(t) = el.get_attribute("type") {
+                if let Some(t) = decoded_attribute(el, "type") {
                     if !t.eq_ignore_ascii_case("image") {
                         return Ok(());
                     }
                 } else {
                     return Ok(());
                 }
-                if let Some(p) = proxied_attr_value(settings, el.get_attribute("src"), base_origin)
+                if let Some(p) =
+                    proxied_attr_value(settings, decoded_attribute(el, "src"), base_origin)
                 {
-                    let _ = el.set_attribute("src", &p);
+                    let _ = el.set_attribute("src", &encode_attribute(&p));
                 }
                 Ok(())
             }),
@@ -1449,9 +1687,9 @@ fn rewrite_creative_html_impl(
                 |el| {
                     for attr in ["href", "xlink:href"] {
                         if let Some(p) =
-                            proxied_attr_value(settings, el.get_attribute(attr), base_origin)
+                            proxied_attr_value(settings, decoded_attribute(el, attr), base_origin)
                         {
-                            let _ = el.set_attribute(attr, &p);
+                            let _ = el.set_attribute(attr, &encode_attribute(&p));
                         }
                     }
                     Ok(())
@@ -1459,10 +1697,10 @@ fn rewrite_creative_html_impl(
             ),
             // Inline style url(...)
             element!("[style]", |el| {
-                if let Some(st) = el.get_attribute("style") {
+                if let Some(st) = decoded_attribute(el, "style") {
                     let rewritten = rewrite_style_attribute_urls(settings, &st, base_origin);
                     if rewritten != st {
-                        let _ = el.set_attribute("style", &rewritten);
+                        let _ = el.set_attribute("style", &encode_attribute(&rewritten));
                     }
                 }
                 Ok(())
@@ -1478,28 +1716,28 @@ fn rewrite_creative_html_impl(
             }),
             // iframes
             element!("iframe", |el| {
-                if let Some(src) = el.get_attribute("src")
+                if let Some(src) = decoded_attribute(el, "src")
                     && let Some(p) = proxy_if_abs(settings, src.as_str(), base_origin)
                 {
-                    let _ = el.set_attribute("src", &p);
+                    let _ = el.set_attribute("src", &encode_attribute(&p));
                 }
                 Ok(())
             }),
             // srcset + imagesrcset
             element!("[srcset]", |el| {
-                if let Some(srcset) = el.get_attribute("srcset") {
+                if let Some(srcset) = decoded_attribute(el, "srcset") {
                     let rewritten = rewrite_srcset(settings, &srcset, base_origin);
                     if rewritten != srcset {
-                        let _ = el.set_attribute("srcset", &rewritten);
+                        let _ = el.set_attribute("srcset", &encode_attribute(&rewritten));
                     }
                 }
                 Ok(())
             }),
             element!("[imagesrcset]", |el| {
-                if let Some(srcset) = el.get_attribute("imagesrcset") {
+                if let Some(srcset) = decoded_attribute(el, "imagesrcset") {
                     let rewritten = rewrite_srcset(settings, &srcset, base_origin);
                     if rewritten != srcset {
-                        let _ = el.set_attribute("imagesrcset", &rewritten);
+                        let _ = el.set_attribute("imagesrcset", &encode_attribute(&rewritten));
                     }
                 }
                 Ok(())
@@ -1510,12 +1748,12 @@ fn rewrite_creative_html_impl(
         element_content_handlers.push(
             // Click-through links
             element!("a[href], area[href]", |el| {
-                if let Some(href) = el.get_attribute("href")
+                if let Some(href) = decoded_attribute(el, "href")
                     && let Some(target) = click_target(settings, &href)
                 {
                     let click = build_click_url(settings, target.as_str(), base_origin);
-                    let _ = el.set_attribute("href", &click);
-                    let _ = el.set_attribute("data-tsclick", &click);
+                    let _ = el.set_attribute("href", &encode_attribute(&click));
+                    let _ = el.set_attribute("data-tsclick", &encode_attribute(&click));
                 }
                 Ok(())
             }),
@@ -1692,9 +1930,9 @@ impl StreamProcessor for CreativeCssProcessor<'_> {
 mod tests {
     use super::{
         CreativeCssProcessor, StreamProcessor as _, build_click_url, build_proxy_url,
-        normalize_creative_url, process_auction_creative, proxy_if_abs, rewrite_creative_html,
-        rewrite_css_body, rewrite_inline_creative_html, rewrite_proxied_html, rewrite_srcset,
-        rewrite_style_urls, sanitize_creative_html,
+        decode_attribute_value, encode_attribute, normalize_creative_url, process_auction_creative,
+        proxy_if_abs, rewrite_creative_html, rewrite_css_body, rewrite_inline_creative_html,
+        rewrite_proxied_html, rewrite_srcset, rewrite_style_urls, sanitize_creative_html,
     };
 
     use crate::settings::Settings;
@@ -1801,7 +2039,11 @@ mod tests {
         ] {
             let out = rewrite_creative_html(&settings, html);
             assert!(
-                out.contains(&build_proxy_url(&settings, destination, &origin)),
+                out.contains(&encode_attribute(&build_proxy_url(
+                    &settings,
+                    destination,
+                    &origin
+                ))),
                 "{case}: should proxy the image: {out}"
             );
         }
@@ -1890,14 +2132,22 @@ mod tests {
         ] {
             let out = rewrite_inline_creative_html(&settings, origin, html);
             if expect_asset {
-                let expected = build_proxy_url(&settings, "https://cdn.example/pixel.png", origin);
+                let expected = encode_attribute(&build_proxy_url(
+                    &settings,
+                    "https://cdn.example/pixel.png",
+                    origin,
+                ));
                 assert!(
                     out.contains(&format!("src=\"{expected}\"")),
                     "{case}: should emit an exact absolute proxy URL: {out}"
                 );
             }
             if expect_click {
-                let expected = build_click_url(&settings, "https://ads.example/click", origin);
+                let expected = encode_attribute(&build_click_url(
+                    &settings,
+                    "https://ads.example/click",
+                    origin,
+                ));
                 assert!(
                     out.contains(&format!("href=\"{expected}\"")),
                     "{case}: should emit an exact absolute click URL: {out}"
@@ -2045,8 +2295,8 @@ mod tests {
 
     // Keep the policy matrix's byte-for-byte baseline, changing only the general
     // auction output to absolute endpoints. The inline origin and signatures stay unchanged.
-    const MATRIX_DEFAULT_AUCTION_OUTPUT: &str = r#"<html><head><style>.b{background:url("/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fbg.png&tstoken=xi0bmg4Ik6UU7KsG5z_quFeN5BGt_G8bt4oxgD3HiH8")}</style></head><body><script src="/static/tsjs=tsjs-unified.min.js" id="trustedserver-js"></script><img src="/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad.png&tstoken=FU5VJC5ElXC43PfbzzR-TBVu0h4TFKH82LkDw5NP4to" srcset="/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad-2x.png&tstoken=2WEq5obXUSJyIHjXhx_MatPqzMJtU1_tb_ZMZTKU1m8 2x"><div style="background:url(&quot;/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Finline.png&tstoken=eV8lwVA2y6dcTtIC8RopnFTYnb1R9VZ9fqxbMaolCBY&quot;)"></div><a href="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY" data-tsclick="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY">Ad</a><map><area href="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE" data-tsclick="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE"></map><a href="https://excluded.example.com/page">Excluded</a><a href="mailto:ads@example.com">Mail</a></body></html>"#;
-    const MATRIX_DEFAULT_INLINE_OUTPUT: &str = r#"<html><head><style>.b{background:url("https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fbg.png&tstoken=xi0bmg4Ik6UU7KsG5z_quFeN5BGt_G8bt4oxgD3HiH8")}</style></head><body><img src="https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad.png&tstoken=FU5VJC5ElXC43PfbzzR-TBVu0h4TFKH82LkDw5NP4to" srcset="https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad-2x.png&tstoken=2WEq5obXUSJyIHjXhx_MatPqzMJtU1_tb_ZMZTKU1m8 2x"><div style="background:url(&quot;https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Finline.png&tstoken=eV8lwVA2y6dcTtIC8RopnFTYnb1R9VZ9fqxbMaolCBY&quot;)"></div><a href="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY" data-tsclick="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY">Ad</a><map><area href="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE" data-tsclick="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE"></map><a href="https://excluded.example.com/page">Excluded</a><a href="mailto:ads@example.com">Mail</a></body></html>"#;
+    const MATRIX_DEFAULT_AUCTION_OUTPUT: &str = r#"<html><head><style>.b{background:url("/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fbg.png&tstoken=xi0bmg4Ik6UU7KsG5z_quFeN5BGt_G8bt4oxgD3HiH8")}</style></head><body><script src="/static/tsjs=tsjs-unified.min.js" id="trustedserver-js"></script><img src="/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad.png&amp;tstoken=FU5VJC5ElXC43PfbzzR-TBVu0h4TFKH82LkDw5NP4to" srcset="/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad-2x.png&amp;tstoken=2WEq5obXUSJyIHjXhx_MatPqzMJtU1_tb_ZMZTKU1m8 2x"><div style="background:url(&quot;/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Finline.png&amp;tstoken=eV8lwVA2y6dcTtIC8RopnFTYnb1R9VZ9fqxbMaolCBY&quot;)"></div><a href="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&amp;tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY" data-tsclick="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&amp;tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY">Ad</a><map><area href="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&amp;tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE" data-tsclick="/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&amp;tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE"></map><a href="https://excluded.example.com/page">Excluded</a><a href="mailto:ads@example.com">Mail</a></body></html>"#;
+    const MATRIX_DEFAULT_INLINE_OUTPUT: &str = r#"<html><head><style>.b{background:url("https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fbg.png&tstoken=xi0bmg4Ik6UU7KsG5z_quFeN5BGt_G8bt4oxgD3HiH8")}</style></head><body><img src="https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad.png&amp;tstoken=FU5VJC5ElXC43PfbzzR-TBVu0h4TFKH82LkDw5NP4to" srcset="https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fad-2x.png&amp;tstoken=2WEq5obXUSJyIHjXhx_MatPqzMJtU1_tb_ZMZTKU1m8 2x"><div style="background:url(&quot;https://www.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Finline.png&amp;tstoken=eV8lwVA2y6dcTtIC8RopnFTYnb1R9VZ9fqxbMaolCBY&quot;)"></div><a href="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&amp;tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY" data-tsclick="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Fpage&amp;tstoken=DxWOVjz0AiVAcRSPJO7I69TLT0fc8RaA7E7R0H7SmCY">Ad</a><map><area href="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&amp;tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE" data-tsclick="https://www.example.com/first-party/click?tsurl=https%3A%2F%2Flanding.example.com%2Farea&amp;tstoken=n0VAVAbY32ikTeYoKdkeb-GvNxbiepF_ul97VakLqUE"></map><a href="https://excluded.example.com/page">Excluded</a><a href="mailto:ads@example.com">Mail</a></body></html>"#;
 
     #[test]
     fn base_target_is_kept_when_the_base_url_is_dropped() {
@@ -3118,6 +3368,290 @@ mod tests {
         );
     }
 
+    fn decoded_attribute_values(output: &str, attribute: &str) -> Vec<String> {
+        output
+            .split(&format!(" {attribute}=\""))
+            .skip(1)
+            .map(|rest| {
+                let raw = rest.split('"').next().expect("should close attribute");
+                decode_attribute_value(raw).into_owned()
+            })
+            .collect()
+    }
+
+    fn assert_signs_decoded_target(settings: &Settings, signed: &str, path: &str) {
+        let parsed = url::Url::parse(signed).expect("should emit absolute URL");
+        assert_eq!(parsed.path(), path, "should use the selected endpoint");
+        let pairs = parsed.query_pairs().into_owned().collect::<Vec<_>>();
+        let expected = [
+            ("tsurl".to_owned(), "https://ad.example/p".to_owned()),
+            ("x".to_owned(), "1".to_owned()),
+            ("y".to_owned(), "2".to_owned()),
+            (
+                "tstoken".to_owned(),
+                crate::http_util::compute_encrypted_sha256_token(
+                    settings,
+                    "https://ad.example/p?x=1&y=2",
+                ),
+            ),
+        ];
+        assert_eq!(
+            pairs, expected,
+            "should sign and forward the entity-decoded query `x=1&y=2`"
+        );
+    }
+
+    #[test]
+    fn entity_encoded_asset_url_is_decoded_before_signing() {
+        let settings = crate::test_support::tests::create_test_settings();
+
+        let out =
+            rewrite_creative_html(&settings, r#"<img src="https://ad.example/p?x=1&amp;y=2">"#);
+
+        assert!(
+            !out.contains("amp%3B"),
+            "should not sign an encoded entity as part of a parameter name: {out}"
+        );
+        assert!(
+            out.contains("&amp;tstoken="),
+            "should escape query separators written into the attribute: {out}"
+        );
+        let img = out
+            .split("<img")
+            .nth(1)
+            .expect("should keep the img element");
+        let srcs = decoded_attribute_values(img, "src");
+        let [src] = srcs.as_slice() else {
+            panic!("should emit one img src: {out}");
+        };
+        assert_signs_decoded_target(&settings, src, "/first-party/proxy");
+    }
+
+    #[test]
+    fn entity_encoded_click_url_is_decoded_before_signing() {
+        let mut settings = crate::test_support::tests::create_test_settings();
+        settings.auction.rewrite_clicks = Some(true);
+
+        let out = rewrite_creative_html(
+            &settings,
+            r#"<a href="https://ad.example/p?x=1&amp;y=2">ad</a>"#,
+        );
+
+        assert!(
+            !out.contains("amp%3B"),
+            "should not sign an encoded entity as part of a parameter name: {out}"
+        );
+        for attribute in ["href", "data-tsclick"] {
+            let values = decoded_attribute_values(&out, attribute);
+            let [value] = values.as_slice() else {
+                panic!("should emit one {attribute}: {out}");
+            };
+            assert_signs_decoded_target(&settings, value, "/first-party/click");
+        }
+    }
+
+    #[test]
+    fn entity_encoded_srcset_and_style_urls_are_decoded_before_signing() {
+        let settings = crate::test_support::tests::create_test_settings();
+
+        let out = rewrite_creative_html(
+            &settings,
+            r#"<img srcset="https://ad.example/p?x=1&amp;y=2 2x"><div style="background:url(https://ad.example/p?x=1&amp;y=2)"></div>"#,
+        );
+
+        assert!(
+            !out.contains("amp%3B"),
+            "should decode entities in srcset and style attributes: {out}"
+        );
+        assert_eq!(
+            out.matches("&amp;tstoken=").count(),
+            2,
+            "should escape separators in both rewritten attributes: {out}"
+        );
+    }
+
+    #[test]
+    fn attribute_decoder_follows_browser_attribute_rules() {
+        for (raw, expected) in [
+            ("p&#105xel.gif", "pixel.gif"),
+            ("p&#x69xel.gif", "pixel.gif"),
+            ("style&#115;heet", "stylesheet"),
+            ("?x=1&amp;y=2", "?x=1&y=2"),
+            ("?x=1&amp y", "?x=1& y"),
+            ("?x=1&amp=2", "?x=1&amp=2"),
+            ("?x=1&ampy=2", "?x=1&ampy=2"),
+            ("?x=1&copy", "?x=1\u{a9}"),
+            ("&colon;", ":"),
+            ("&colon", "&colon"),
+            ("&unknown;", "&unknown;"),
+            ("/&fjlig;", "/fj"),
+            ("&nvlt;&bne;", "<\u{20d2}=\u{20e5}"),
+            (
+                "&acE;&race;&ThickSpace;&caps;&nGg;",
+                "\u{223e}\u{333}\u{223d}\u{331}\u{205f}\u{200a}\u{2229}\u{fe00}\u{22d9}\u{338}",
+            ),
+            ("&fjlig", "&fjlig"),
+            ("&#;&#x;&", "&#;&#x;&"),
+            (
+                "&#0;&#x110000;&#xD800;&#x80;",
+                "\u{fffd}\u{fffd}\u{fffd}\u{20ac}",
+            ),
+        ] {
+            assert_eq!(
+                decode_attribute_value(raw),
+                expected,
+                "should decode `{raw}` as a browser does"
+            );
+        }
+    }
+
+    #[test]
+    fn two_code_point_table_covers_known_references() {
+        let names = super::SECOND_CODE_POINTS
+            .iter()
+            .flat_map(|(_, names)| names.iter())
+            .collect::<std::collections::BTreeSet<_>>();
+
+        assert_eq!(names.len(), 93, "should list every two-code-point name");
+        for name in names {
+            let value = decode_attribute_value(&format!("&{name};")).into_owned();
+            assert_eq!(
+                value.chars().count(),
+                2,
+                "should decode `&{name};` to two code points"
+            );
+        }
+    }
+
+    #[test]
+    fn entity_encoded_srcset_candidates_keep_the_browser_url() {
+        // The expected targets are written out, not derived from the decoder.
+        for (encoded, expected_target) in [
+            ("a&comma;b.png", "https%3A%2F%2Fad.example%2Fa%2Cb.png"),
+            (
+                "a&nbsp;b.png",
+                "https%3A%2F%2Fad.example%2Fa%25C2%25A0b.png",
+            ),
+            ("a&fjlig;b.png", "https%3A%2F%2Fad.example%2Fafjb.png"),
+        ] {
+            for attribute in ["srcset", "imagesrcset"] {
+                let out = rewrite_srcset_attr(
+                    attribute,
+                    &format!("https://ad.example/{encoded} 2x, /local.png 1x"),
+                );
+                let value = out
+                    .split(&format!(" {attribute}=\""))
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').next())
+                    .expect("should keep the attribute");
+                let (url, rest) = value.split_once(' ').expect("should keep a descriptor");
+                assert_eq!(
+                    rest, "2x, /local.png 1x",
+                    "should keep the descriptor and next candidate for {attribute} `{encoded}`"
+                );
+                assert!(
+                    url.contains(&format!(
+                        "/first-party/proxy?tsurl={expected_target}&amp;tstoken="
+                    )),
+                    "should sign the whole URL for {attribute} `{encoded}`: {url}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_break_space_at_a_url_edge_is_part_of_the_url() {
+        let trailing = rewrite_srcset_attr("srcset", "https://ad.example/a.png&nbsp; 2x");
+        assert!(
+            trailing.contains("tsurl=https%3A%2F%2Fad.example%2Fa.png%25C2%25A0&amp;tstoken="),
+            "should sign the trailing no-break space: {trailing}"
+        );
+
+        let leading = rewrite_srcset_attr("srcset", "&nbsp;https://ad.example/a.png 2x");
+        assert!(
+            !leading.contains("/first-party/proxy"),
+            "should leave a URL that browsers treat as relative: {leading}"
+        );
+    }
+
+    #[test]
+    fn semicolonless_numeric_reference_keeps_the_asset_path() {
+        let settings = crate::test_support::tests::create_test_settings();
+
+        let out =
+            rewrite_creative_html(&settings, r#"<img src="https://ad.example/p&#105xel.gif">"#);
+
+        let img = out
+            .split("<img")
+            .nth(1)
+            .expect("should keep the img element");
+        let srcs = decoded_attribute_values(img, "src");
+        let [src] = srcs.as_slice() else {
+            panic!("should emit one img src: {out}");
+        };
+        let parsed = url::Url::parse(src).expect("should emit absolute URL");
+        let pairs = parsed.query_pairs().into_owned().collect::<Vec<_>>();
+        let expected = [
+            (
+                "tsurl".to_owned(),
+                "https://ad.example/pixel.gif".to_owned(),
+            ),
+            (
+                "tstoken".to_owned(),
+                crate::http_util::compute_encrypted_sha256_token(
+                    &settings,
+                    "https://ad.example/pixel.gif",
+                ),
+            ),
+        ];
+        assert_eq!(pairs, expected, "should sign the path the browser decodes");
+    }
+
+    #[test]
+    fn entity_encoded_stylesheet_rel_is_proxied() {
+        let settings = crate::test_support::tests::create_test_settings();
+
+        let out = rewrite_creative_html(
+            &settings,
+            r#"<link rel="style&#115;heet" href="https://ad.example/a.css">"#,
+        );
+
+        let hrefs = decoded_attribute_values(&out, "href");
+        let [href] = hrefs.as_slice() else {
+            panic!("should emit one link href: {out}");
+        };
+        let parsed = url::Url::parse(href).expect("should emit absolute URL");
+        assert_eq!(
+            parsed.path(),
+            "/first-party/proxy",
+            "should proxy the stylesheet"
+        );
+        let pairs = parsed.query_pairs().into_owned().collect::<Vec<_>>();
+        let expected = [
+            ("tsurl".to_owned(), "https://ad.example/a.css".to_owned()),
+            (
+                "tstoken".to_owned(),
+                crate::http_util::compute_encrypted_sha256_token(
+                    &settings,
+                    "https://ad.example/a.css",
+                ),
+            ),
+        ];
+        assert_eq!(pairs, expected, "should sign the stylesheet URL");
+    }
+
+    #[test]
+    fn sanitizer_checks_entity_decoded_attribute_values() {
+        let out = sanitize_creative_html(
+            r#"<a href="javascript&colon;alert(1)">x</a><img src="&#106;avascript:alert(1)">"#,
+        );
+
+        assert!(
+            !out.to_ascii_lowercase().contains("alert"),
+            "should strip schemes hidden behind HTML entities: {out}"
+        );
+    }
+
     #[test]
     fn rewrites_style_block_url_variants() {
         let settings = crate::test_support::tests::create_test_settings();
@@ -3177,48 +3711,75 @@ mod tests {
 
     #[test]
     fn splits_srcset_only_at_candidate_boundaries() {
-        let long_candidate = format!("data:image/png;base64,{} 1x", ",".repeat(100_000));
-        let long_input = format!("{long_candidate}, https://cdn.example/b.png 2x");
-        let cases: [(_, &str, &[&str]); 4] = [
+        let long_url = format!("data:image/png;base64,{}A", ",".repeat(100_000));
+        let long_input = format!("{long_url} 1x, https://cdn.example/b.png 2x");
+        type Case<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+        let cases: [Case<'_>; 9] = [
             (
                 "single data comma",
                 "data:image/png;base64,AAAA 1x,//cdn.example/b.png 2x",
-                &["data:image/png;base64,AAAA 1x", "//cdn.example/b.png 2x"],
+                &[
+                    ("data:image/png;base64,AAAA", "1x"),
+                    ("//cdn.example/b.png", "2x"),
+                ],
             ),
             (
                 "no spaces after separators",
                 "https://cdn.example/a.png 1x,//cdn.example/b.png 2x,/local/c.png 1x",
                 &[
-                    "https://cdn.example/a.png 1x",
-                    "//cdn.example/b.png 2x",
-                    "/local/c.png 1x",
+                    ("https://cdn.example/a.png", "1x"),
+                    ("//cdn.example/b.png", "2x"),
+                    ("/local/c.png", "1x"),
                 ],
             ),
             (
                 "internal data commas",
                 "data:text/plain;charset=utf-8,a,b,c 1x, /local/b.png 2x",
-                &["data:text/plain;charset=utf-8,a,b,c 1x", "/local/b.png 2x"],
+                &[
+                    ("data:text/plain;charset=utf-8,a,b,c", "1x"),
+                    ("/local/b.png", "2x"),
+                ],
             ),
             (
                 "long comma run",
                 &long_input,
-                &[&long_candidate, "https://cdn.example/b.png 2x"],
+                &[(&long_url, "1x"), ("https://cdn.example/b.png", "2x")],
+            ),
+            (
+                "comma inside a URL",
+                "/a,b.png 2x, /c.png",
+                &[("/a,b.png", "2x"), ("/c.png", "")],
+            ),
+            (
+                "comma without whitespace does not end a URL",
+                "/a.png,/b.png 2x",
+                &[("/a.png,/b.png", "2x")],
+            ),
+            (
+                "trailing and leading commas",
+                " ,, /a.png,, /b.png 2x,",
+                &[("/a.png", ""), ("/b.png", "2x")],
+            ),
+            (
+                "non-ASCII whitespace inside a URL",
+                "/a\u{a0}b.png 2x",
+                &[("/a\u{a0}b.png", "2x")],
+            ),
+            (
+                "comma inside descriptor parentheses",
+                "/a.png x(1, 2) 1x, /b.png 2x",
+                &[("/a.png", "x(1, 2) 1x"), ("/b.png", "2x")],
             ),
         ];
         for (case, input, expected) in cases {
-            let actual = super::split_srcset_candidates(input);
-            assert_eq!(
-                actual.len(),
-                expected.len(),
-                "{case}: should split at candidate boundaries"
+            let actual = super::split_srcset_candidates(input)
+                .into_iter()
+                .map(|(url, descriptors)| (url, descriptors.trim_ascii()))
+                .collect::<Vec<_>>();
+            assert!(
+                actual == expected,
+                "{case}: should split as the HTML srcset parser does"
             );
-            for (index, (got, expected)) in actual.iter().zip(expected).enumerate() {
-                assert_eq!(
-                    got.trim(),
-                    *expected,
-                    "{case}: should retain all of candidate {index}"
-                );
-            }
         }
     }
 
@@ -4065,7 +4626,8 @@ mod tests {
                         .split('"')
                         .next()
                         .expect("should close attribute");
-                    let parsed = url::Url::parse(value).expect("should emit absolute URL");
+                    let decoded = html_escape::decode_html_entities(value);
+                    let parsed = url::Url::parse(&decoded).expect("should emit absolute URL");
                     assert_eq!(
                         parsed.origin().ascii_serialization(),
                         expected_origin,
