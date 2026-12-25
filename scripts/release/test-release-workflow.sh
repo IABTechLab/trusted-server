@@ -22,18 +22,44 @@ run_block() {
     step && /^        run: \|$/ { run = 1; next }
     run && /^          / { print substr($0, 11); next }
     run { exit }
-  ' "$workflow"
+  ' "${2:-$workflow}"
+}
+
+job_section() {
+  awk -v name="$2" '
+    $0 == "  " name ":" { job = 1; next }
+    job && /^  [[:alnum:]_-]+:$/ { exit }
+    job
+  ' "$1"
+}
+
+job_permissions() {
+  awk '
+    /^    permissions:$/ { permissions = 1; next }
+    permissions && /^      [a-z-]+: / { print substr($0, 7); next }
+    permissions { exit }
+  ' | sort
+}
+
+checkout_paths() {
+  awk '
+    /^          sparse-checkout: \|$/ { paths = 1; next }
+    paths && /^            / { print substr($0, 13); next }
+    paths { exit }
+  '
 }
 
 validate=$(run_block 'Validate signing inputs and retain their digests')
 retain=$(run_block "Retain only this run's real bundles and signed-input digests")
 [[ -n "$validate" && -n "$retain" ]] || fail 'Missing inline signer'
-sign=$(sed -n '/^  sign:$/,$p' "$workflow")
-release=$(sed -n '/^  release:$/,$p' "$caller")
+sign=$(job_section "$workflow" sign)
+release=$(job_section "$caller" release)
+packages=$(job_section "$caller" packages)
+image=$(job_section "$caller" axum-image)
 if grep -Eq '(checkout@|setup-node@|cargo |npm |contents: write)' <<< "$sign"; then
   fail 'The signing job must use fixed code and signing permissions only'
 fi
-if grep -Eq '(setup-node@|node |cargo |npm |phase1-build)' <<< "$release"; then
+if grep -Eq '(setup-node@|node |cargo |npm |phase1-build)' <<< "$release"$'\n'"$packages"; then
   fail 'Publication must run without build tools'
 fi
 grep -Fxq '    needs: [checks, build, fastly-comparison]' <<< "$sign"
@@ -41,6 +67,39 @@ grep -Fxq '    needs: build' <<< "$release"
 for job in "$sign" "$release"; do
   grep -Fq "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.RELEASE_PUBLICATION_ENABLED == 'true'" <<< "$job"
 done
+for job in "$packages" "$image"; do
+  grep -Fxq '    needs: release' <<< "$job"
+  grep -Fq "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.PACKAGE_PUBLICATION_ENABLED == 'true'" <<< "$job"
+done
+for job in "$release" "$packages" "$image"; do
+  [[ $(grep -c 'uses: actions/checkout@' <<< "$job") == 1 ]]
+  grep -Fxq '          persist-credentials: false' <<< "$job"
+done
+# The package jobs can push packages and the image job can sign attestations,
+# so every action they run must be pinned to a full commit, not a movable tag.
+for job in "$packages" "$image"; do
+  uses=$(grep -E '^ +(- )?uses: ' <<< "$job")
+  [[ -n "$uses" ]] || fail 'Package jobs must use actions'
+  if grep -Evq '^ +(- )?uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$uses"; then
+    fail 'Package jobs must pin every action to a full commit SHA with its version'
+  fi
+done
+for job in "$release" "$packages"; do
+  grep -Fxq '          sparse-checkout-cone-mode: false' <<< "$job"
+  grep -Eq 'GH_SHA256: [a-f0-9]{64}$' <<< "$job"
+  grep -Fq 'sha256sum --check' <<< "$job"
+done
+[[ $(job_permissions <<< "$release") == 'contents: write' ]]
+[[ $(job_permissions <<< "$packages") == $'contents: read\npackages: write' ]]
+[[ $(job_permissions <<< "$image") == $'attestations: write\ncontents: read\nid-token: write\npackages: write' ]]
+[[ $(checkout_paths <<< "$release") == $'scripts/release/publish.sh\nscripts/release/release-tag.sh\nscripts/release/release-notes.md' ]]
+[[ $(checkout_paths <<< "$packages") == $'scripts/release/packages.sh\nscripts/release/release-tag.sh' ]]
+grep -Fxq '          bash publisher/scripts/release/publish.sh' <<< "$release"
+grep -Fxq '          bash publisher/scripts/release/packages.sh' <<< "$packages"
+grep -Eq 'ORAS_SHA256: [a-f0-9]{64}$' <<< "$packages"
+[[ $(grep -c '| sha256sum --check$' <<< "$packages") == 2 ]]
+grep -Fq -- '--file Dockerfile' <<< "$image"
+grep -Fq -- "--build-arg \"TRUSTED_SERVER__GIT_VERSION=\$SOURCE_COMMIT\"" <<< "$image"
 [[ $(grep -c 'uses: actions/attest@' <<< "$sign") == 2 ]]
 grep -Fq 'actions: read' "$workflow"
 
@@ -246,6 +305,49 @@ if check_tag_gate "$branch_guard" '' '' > "$root/tag.log"; then
   fail 'Accepted a tag whose commit has no branch'
 fi
 grep -Fq 'to a branch before tagging it' "$root/tag.log"
+
+# Run the real image step against a mock registry that prints buildx's text.
+push_image=$(run_block 'Build, push and record the image digest' "$caller")
+[[ -n "$push_image" ]] || fail 'Missing image build step'
+cat > "$root/bin/docker" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+image=ghcr.io/example/trusted-server-axum:v1.2.3
+digest=sha256:$(printf '%064d' 1)
+case "$*" in
+  'login ghcr.io --username example-actor --password-stdin') cat > /dev/null ;;
+  "buildx imagetools inspect $image")
+    case "$MODE" in
+      existing) echo "Name: $image" ;;
+      denied) echo 'ERROR: failed to authorize: 403 Forbidden' >&2; exit 1 ;;
+      *) echo "ERROR: $image: not found" >&2; exit 1 ;;
+    esac ;;
+  "buildx build "*" --tag $image "*' --push .')
+    touch "$RUNNER_TEMP/pushed"
+    printf '{"containerimage.digest":"%s"}\n' "$digest" > "$RUNNER_TEMP/image.json" ;;
+  "buildx imagetools inspect $image --format {{json .Manifest.Digest}}")
+    [[ "$MODE" != moved ]] || digest=sha256:$(printf '%064d' 2)
+    printf '"%s"\n' "$digest" ;;
+  *) echo "Unexpected docker call: $*" >&2; exit 97 ;;
+esac
+MOCK
+chmod +x "$root/bin/docker"
+check_image() {
+  mkdir "$root/image-$1"
+  : > "$root/image-$1/output"
+  env -i PATH="$root/bin:$PATH" MODE="$1" RUNNER_TEMP="$root/image-$1" GITHUB_OUTPUT="$root/image-$1/output" \
+    GH_TOKEN=fixture GITHUB_ACTOR=example-actor GITHUB_REPOSITORY=Example/project GITHUB_REPOSITORY_OWNER=Example \
+    RELEASE_TAG=v1.2.3 SOURCE_COMMIT="$source_commit" bash -c "$push_image" > "$root/image.log" 2>&1
+}
+check_image absent || fail "Refused a first image publish: $(cat "$root/image.log")"
+printf 'name=ghcr.io/example/trusted-server-axum\ndigest=sha256:%064d\n' 1 > "$root/image-output"
+cmp "$root/image-output" "$root/image-absent/output"
+for mode in existing denied moved; do
+  if check_image "$mode"; then fail "Published an image with a bad registry state: $mode"; fi
+  [[ ! -s "$root/image-$mode/output" ]] || fail "Exposed an image digest for attestation: $mode"
+done
+[[ ! -e "$root/image-existing/pushed" && ! -e "$root/image-denied/pushed" && -e "$root/image-moved/pushed" ]] ||
+  fail 'The image step must check the tag before it pushes'
 
 # Keep the operator verification snippet a usable Bash program.
 awk '
