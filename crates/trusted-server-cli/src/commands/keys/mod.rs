@@ -1,11 +1,18 @@
-//! `ts keys` — request-signing key rotation through a deployed service's admin routes.
+//! `ts keys` — request-signing key rotation and inspection for a deployed service.
 //!
-//! These wrap `POST /_ts/admin/keys/rotate` and `POST /_ts/admin/keys/deactivate`. The
-//! transport rules (service URL checks, admin username, password from
-//! `TRUSTED_SERVER_ADMIN_PASSWORD`, 401 guidance) come from the admin client shared with
-//! `ts cache purge`.
+//! `rotate` and `deactivate` wrap `POST /_ts/admin/keys/rotate` and
+//! `POST /_ts/admin/keys/deactivate`. Their transport rules (service URL checks, admin
+//! username, password from `TRUSTED_SERVER_ADMIN_PASSWORD`, 401 guidance) come from the
+//! admin client shared with `ts cache purge`.
+//!
+//! `list` and `verify` call routes that need no credentials, so they neither ask for nor
+//! send the admin password.
+
+pub mod list;
+pub mod verify;
 
 use std::io::{BufRead, IsTerminal as _, Write};
+use std::time::Duration;
 
 use clap::Subcommand;
 use serde::Deserialize;
@@ -13,9 +20,19 @@ use serde::Deserialize;
 use crate::ad_templates::output::escape_terminal_text;
 use crate::admin_client::{AdminClient, AdminRequest, AdminResponse, UNAUTHORIZED_HINT};
 use crate::error::{CliResult, cli_error};
+use crate::run::RunOutcome;
 
 const ROTATE_PATH: &str = "/_ts/admin/keys/rotate";
 const DEACTIVATE_PATH: &str = "/_ts/admin/keys/deactivate";
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Most decoded response bytes `list` or `verify` may read.
+///
+/// A discovery document or verification answer is a few KiB; the cap keeps a hostile or
+/// misconfigured service from exhausting memory, including through a gzip body that
+/// expands far beyond its wire size.
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Subcommands under `ts keys`.
 #[derive(Debug, Subcommand)]
@@ -24,6 +41,10 @@ pub enum KeysCommand {
     Rotate(RotateArgs),
     /// Deactivate a request-signing key, optionally deleting it from storage.
     Deactivate(DeactivateArgs),
+    /// List the active signing keys a service publishes in its discovery document.
+    List(ListArgs),
+    /// Ask a service whether a signature over a payload verifies under a key.
+    Verify(VerifyArgs),
 }
 
 /// Arguments shared by every `ts keys` subcommand.
@@ -70,6 +91,41 @@ pub struct DeactivateArgs {
     pub yes: bool,
 }
 
+/// Arguments for `ts keys list`.
+#[derive(Debug, clap::Args)]
+pub struct ListArgs {
+    /// HTTPS base URL of the service; HTTP is permitted only for loopback development.
+    #[arg(long)]
+    pub service: String,
+
+    /// Print the discovery document exactly as the service returned it.
+    ///
+    /// Meant for piping into another program: the bytes are not escaped, so control
+    /// characters the service sends reach the terminal unchanged.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `ts keys verify`.
+#[derive(Debug, clap::Args)]
+pub struct VerifyArgs {
+    /// HTTPS base URL of the service; HTTP is permitted only for loopback development.
+    #[arg(long)]
+    pub service: String,
+
+    /// Key identifier the signature was made with.
+    #[arg(long, allow_hyphen_values = true)]
+    pub kid: String,
+
+    /// Canonical payload that was signed.
+    #[arg(long, allow_hyphen_values = true)]
+    pub payload: String,
+
+    /// Base64-encoded signature to check.
+    #[arg(long, allow_hyphen_values = true)]
+    pub signature: String,
+}
+
 /// Source of operator confirmation for destructive operations.
 pub trait Confirm {
     /// Whether a person is present to answer a prompt.
@@ -109,19 +165,27 @@ impl Confirm for TerminalConfirm {
 
 /// Run a `ts keys` subcommand.
 ///
+/// `ts keys verify` returns [`RunOutcome::AssertionFailed`] when the signature does not
+/// verify, so the process exits non-zero and a script can rely on the exit code.
+///
 /// # Errors
 ///
-/// Returns an error when the admin password is absent from the environment, the service
-/// URL is unsafe, a `--delete` is not confirmed, the service cannot be reached, or the
-/// service refuses the operation.
+/// Returns an error when the admin password is absent from the environment (`rotate` and
+/// `deactivate`), the service URL is unsafe, a `--delete` is not confirmed, the service
+/// cannot be reached, or the service refuses the operation or answers with an unexpected
+/// body.
 pub fn run(
     command: KeysCommand,
     confirm: &mut impl Confirm,
     out: &mut impl Write,
-) -> CliResult<()> {
+) -> CliResult<RunOutcome> {
     match command {
-        KeysCommand::Rotate(args) => run_rotate(&args, out),
-        KeysCommand::Deactivate(args) => run_deactivate(&args, confirm, out),
+        KeysCommand::Rotate(args) => run_rotate(&args, out).map(|()| RunOutcome::Success),
+        KeysCommand::Deactivate(args) => {
+            run_deactivate(&args, confirm, out).map(|()| RunOutcome::Success)
+        }
+        KeysCommand::List(args) => list::run_list(&args, out).map(|()| RunOutcome::Success),
+        KeysCommand::Verify(args) => verify::run_verify(&args, out),
     }
 }
 
@@ -232,6 +296,85 @@ fn run_deactivate(
         escape_terminal_text(&remaining),
     )
     .map_err(|error| format!("failed to write the deactivation result: {error}"))
+}
+
+/// An unauthenticated request to send to the service.
+enum KeysRequest<'body> {
+    Get,
+    PostJson(&'body str),
+}
+
+/// Send one request without credentials and return the status and body text.
+///
+/// Redirects are not followed: a service that redirects these routes is misconfigured,
+/// and following one would quietly report on a different host than the operator named.
+fn send(endpoint: &str, request: &KeysRequest<'_>) -> CliResult<(reqwest::StatusCode, String)> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed to start the HTTP runtime: {error}"))?;
+
+    // Without this the first HTTPS request panics with "No provider set".
+    crate::tls::install_crypto_provider();
+
+    runtime.block_on(async {
+        let client = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| format!("failed to build the HTTP client: {error}"))?;
+        let builder = match request {
+            KeysRequest::Get => client.get(endpoint),
+            KeysRequest::PostJson(body) => client
+                .post(endpoint)
+                .header("content-type", "application/json")
+                .body((*body).to_owned()),
+        };
+        let response = builder
+            .header("accept", "application/json")
+            .send()
+            .await
+            .map_err(|error| format!("could not reach {endpoint}: {error}"))?;
+        let status = response.status();
+        let body = read_bounded(response, endpoint, status).await?;
+        // Successful bodies must be valid UTF-8 so `--json` prints them byte for byte
+        // and parsing never sees replacement characters. Error bodies are
+        // service-controlled and reach stderr, so decode them leniently and escape them.
+        let text = if status.is_success() {
+            String::from_utf8(body).map_err(|error| {
+                format!("the response from {endpoint} is not valid UTF-8: {error}")
+            })?
+        } else {
+            escape_terminal_text(String::from_utf8_lossy(&body).trim()).into_owned()
+        };
+        Ok((status, text))
+    })
+}
+
+/// Read the decoded response body, failing once it passes [`MAX_RESPONSE_BYTES`].
+///
+/// Counts decoded chunks rather than trusting `content-length`, so neither a chunked nor
+/// a compressed body can bypass the limit. Nothing partial is returned on failure.
+async fn read_bounded(
+    mut response: reqwest::Response,
+    endpoint: &str,
+    status: reqwest::StatusCode,
+) -> CliResult<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| format!("could not read the response from {endpoint}: {error}"))?
+    {
+        if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err(format!(
+                "the response from {endpoint} (status {status}) exceeded the \
+                 {MAX_RESPONSE_BYTES}-byte limit"
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn join_kids(kids: &[String]) -> String {

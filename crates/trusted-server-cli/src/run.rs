@@ -60,7 +60,7 @@ enum Command {
     Ec(crate::commands::ec::EcCommand),
     /// Probe a deployed version until it reports healthy.
     Healthcheck(HealthcheckArgs),
-    /// Request-signing key rotation through a deployed service's admin routes.
+    /// Rotate, deactivate, list and verify a deployed service's request-signing keys.
     #[command(subcommand)]
     Keys(crate::commands::keys::KeysCommand),
     /// Trusted Server Prebid commands.
@@ -291,7 +291,6 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
                 &mut crate::commands::keys::TerminalConfirm,
                 &mut out,
             )
-            .map(|()| RunOutcome::Success)
         }
         Command::Origin(command) => {
             let stdout = std::io::stdout();
@@ -373,6 +372,34 @@ mod tests {
                 .to_string()
                 .contains("Deployment descriptor; paths inside it are relative to this file")
         );
+    }
+
+    #[test]
+    fn keys_verify_accepts_values_that_start_with_a_hyphen() {
+        // Trusted Server signs with unpadded base64url, whose alphabet includes `-`, so
+        // about one signature in 64 starts with one.
+        let args = parse(&[
+            "ts",
+            "keys",
+            "verify",
+            "--service",
+            "https://edge.example.com",
+            "--kid",
+            "-legacy",
+            "--payload",
+            "-example-payload",
+            "--signature",
+            "-LRTQNDx",
+        ]);
+        let Command::Keys(crate::commands::keys::KeysCommand::Verify(verify)) = args.command else {
+            panic!("expected keys verify command");
+        };
+        assert_eq!(
+            verify.payload, "-example-payload",
+            "should keep the payload"
+        );
+        assert_eq!(verify.signature, "-LRTQNDx", "should keep the signature");
+        assert_eq!(verify.kid, "-legacy", "should keep a legacy key ID");
     }
 
     #[test]
