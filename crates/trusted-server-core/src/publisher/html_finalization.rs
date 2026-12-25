@@ -104,6 +104,7 @@ impl HtmlEofDriver {
                 origin_host: &params.origin_host,
                 request_host: &params.request_host,
                 request_scheme: &params.request_scheme,
+                request_path_and_query: &params.request_path_and_query,
                 settings,
                 integration_registry: registry,
                 ad_slots_script: params.ad_slots_script.clone(),

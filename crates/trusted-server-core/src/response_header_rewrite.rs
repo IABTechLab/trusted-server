@@ -20,11 +20,16 @@
 //!   permitted. Host changes cannot authorize nonce-less inline inserts; that
 //!   is out of scope here.
 //!
+//! The HTML rewriter applies the same rules to the page-body counterparts,
+//! `<meta http-equiv="refresh">` and `<meta http-equiv="Content-Security-Policy">`
+//! (and `-Report-Only`), through [`rewrite_origin_urls_in_meta`].
+//!
 //! Each response's own header values are rewritten, so per-page policies are
 //! preserved. Operator `[response_headers]` overrides are applied later and
 //! still take precedence.
 
 use edgezero_core::http::{HeaderMap, HeaderName, HeaderValue, header};
+use html_escape::decode_html_entities;
 use url::Url;
 
 /// Headers whose value is a Content Security Policy.
@@ -115,8 +120,18 @@ impl OriginHeaderRewrite<'_> {
     /// host is not within is rejected by the browser, so the redirect repeats
     /// until the browser stops it.
     fn rewrite_navigation_url(&self, url: &str) -> Option<String> {
+        self.rewrite_navigation_target(url, url)
+    }
+
+    /// Rewrite `url` as [`Self::rewrite_navigation_url`] does, running the
+    /// loop guard on `guard_url`, the URL the browser will follow.
+    ///
+    /// They differ for a meta tag's `content`, whose text may hold HTML
+    /// entities: the raw text is rewritten in place, and the decoded URL is
+    /// compared with the current request.
+    fn rewrite_navigation_target(&self, url: &str, guard_url: &str) -> Option<String> {
         let rewritten = self.rewrite_url(url)?;
-        if self.is_scheme_change_to_current_request(url) {
+        if self.is_scheme_change_to_current_request(guard_url) {
             log::warn!(
                 "Keeping origin scheme-change redirect to the current request URL; the \
                  browser leaves the serving host. Check that `publisher.origin_url` uses \
@@ -256,12 +271,37 @@ pub(crate) fn rewrite_origin_urls_in_headers(
         rewrite.rewrite_url(value.trim())
     });
     rewrite_header_values(headers, &header::REFRESH, |value| {
-        rewrite_refresh(value, rewrite)
+        rewrite_refresh(value, rewrite, RefreshSource::Header)
     });
     rewrite_header_values(headers, &header::LINK, |value| rewrite_link(value, rewrite));
     for name in CSP_HEADERS {
         rewrite_header_values(headers, name, |value| rewrite_csp(value, rewrite));
     }
+}
+
+/// Rewrite the `content` of a `<meta http-equiv>` tag that mirrors a response
+/// header, with the same rules as that header.
+///
+/// Covers `refresh`, `Content-Security-Policy`, and
+/// `Content-Security-Policy-Report-Only`, matched case-insensitively. Returns
+/// [`None`] for any other `http-equiv` value or when nothing changes.
+pub(crate) fn rewrite_origin_urls_in_meta(
+    http_equiv: &str,
+    content: &str,
+    rewrite: &OriginHeaderRewrite<'_>,
+) -> Option<String> {
+    if !rewrite.is_active() {
+        return None;
+    }
+    let http_equiv = http_equiv.trim();
+    if http_equiv.eq_ignore_ascii_case(header::REFRESH.as_str()) {
+        return rewrite_refresh(content, rewrite, RefreshSource::MetaAttribute);
+    }
+    CSP_HEADERS
+        .iter()
+        .any(|name| http_equiv.eq_ignore_ascii_case(name.as_str()))
+        .then(|| rewrite_csp(content, rewrite))
+        .flatten()
 }
 
 fn rewrite_header_values(
@@ -300,11 +340,24 @@ fn rewrite_header_values(
     }
 }
 
+/// Where a `Refresh` value came from, which decides how its URL is read.
+#[derive(Clone, Copy)]
+enum RefreshSource {
+    /// A response header, whose text is the URL itself.
+    Header,
+    /// A meta tag's raw `content` attribute, whose text may hold HTML entities.
+    MetaAttribute,
+}
+
 /// Rewrite the URL in a `Refresh` value such as `0; url=https://origin/next`.
 ///
 /// Accepts the forms browsers parse: whitespace or a `;` or `,` separator, an optional
 /// case-insensitive `url=` prefix, and an optionally quoted URL.
-fn rewrite_refresh(value: &str, rewrite: &OriginHeaderRewrite<'_>) -> Option<String> {
+fn rewrite_refresh(
+    value: &str,
+    rewrite: &OriginHeaderRewrite<'_>,
+    source: RefreshSource,
+) -> Option<String> {
     let bytes = value.as_bytes();
     let skip_whitespace = |mut index: usize| {
         while index < bytes.len() && bytes[index].is_ascii_whitespace() {
@@ -347,11 +400,17 @@ fn rewrite_refresh(value: &str, rewrite: &OriginHeaderRewrite<'_>) -> Option<Str
                 .map_or(value.len(), |offset| start + offset);
             (start, end)
         }
-        Some(_) => (index, value.trim_end().len()),
+        Some(_) => (index, index + value[index..].trim_end().len()),
         None => return None,
     };
 
-    let rewritten = rewrite.rewrite_navigation_url(&value[start..end])?;
+    let target = &value[start..end];
+    let rewritten = match source {
+        RefreshSource::Header => rewrite.rewrite_navigation_url(target)?,
+        RefreshSource::MetaAttribute => {
+            rewrite.rewrite_navigation_target(target, &decode_html_entities(target))?
+        }
+    };
     Some(format!("{}{rewritten}{}", &value[..start], &value[end..]))
 }
 
@@ -597,6 +656,42 @@ mod tests {
     }
 
     #[test]
+    fn meta_tags_follow_their_header_rules() {
+        assert_eq!(
+            rewrite_origin_urls_in_meta(
+                " REFRESH ",
+                "0; url=https://origin.example.com/next",
+                &REWRITE
+            ),
+            Some("0; url=https://www.example.com/next".to_string()),
+            "should rewrite a refresh meta target"
+        );
+        assert_eq!(
+            rewrite_origin_urls_in_meta(
+                "refresh",
+                "0; url=https://origin.example.com/current?page=1",
+                &REWRITE
+            ),
+            None,
+            "should keep a scheme-change refresh to the current request"
+        );
+        assert_eq!(
+            rewrite_origin_urls_in_meta(
+                "Content-Security-Policy-Report-Only",
+                "img-src https://origin.example.com",
+                &REWRITE
+            ),
+            Some("img-src https://origin.example.com https://www.example.com".to_string()),
+            "should add a serving-host source to a meta policy"
+        );
+        assert_eq!(
+            rewrite_origin_urls_in_meta("location", "https://origin.example.com/", &REWRITE),
+            None,
+            "should ignore http-equiv values that are not refresh or CSP"
+        );
+    }
+
+    #[test]
     fn location_rewrites_only_the_exact_origin_authority() {
         let loopback = OriginHeaderRewrite {
             origin_host: "127.0.0.1:8301",
@@ -782,7 +877,7 @@ mod tests {
                 "{case}: should compare empty path as slash"
             );
             assert_eq!(
-                rewrite_refresh(&format!("0; url={target}"), &rewrite),
+                rewrite_refresh(&format!("0; url={target}"), &rewrite, RefreshSource::Header),
                 None,
                 "{case}: should preserve same-target refresh"
             );
@@ -838,7 +933,11 @@ mod tests {
             "should rewrite a GET redirect to a different URL"
         );
         assert_eq!(
-            rewrite_refresh("60; url=http://origin.example.com/current?page=1", &rewrite),
+            rewrite_refresh(
+                "60; url=http://origin.example.com/current?page=1",
+                &rewrite,
+                RefreshSource::Header
+            ),
             Some("60; url=https://www.example.com/current?page=1".to_string()),
             "should keep a periodic GET reload on the serving host"
         );
@@ -962,6 +1061,17 @@ mod tests {
                 rewritten(&header::LINK, input),
                 expected,
                 "{case}: should rewrite each value and preserve ordering"
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_leaves_unicode_whitespace_target_unchanged() {
+        for value in ["0 \u{3000}", "0; url= \u{3000}", "0;\u{a0}"] {
+            assert_eq!(
+                rewrite_refresh(value, &REWRITE, RefreshSource::Header),
+                None,
+                "should leave `{value}` alone without panicking"
             );
         }
     }
