@@ -52,13 +52,13 @@ authority, scheme, and client-address headers in the innermost middleware.
 | normal  | `/_ts/api/v1/ec`                       | `CONNECT`, `TRACE`                                         | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/_ts/api/v1/identify`                 | `GET`                                                      | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
 | normal  | `/_ts/api/v1/identify`                 | `OPTIONS`                                                  | literal        | `always`                                     | real                  | real                  | real                  | real                  |
-| normal  | `/_ts/clear-tester`                    | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | —                     | —                     | —                     |
+| normal  | `/_ts/clear-tester`                    | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/consent`                         | `POST`                                                     | literal        | `always`                                     | real                  | real                  | unsupported (`503`)   | unsupported (`503`)   |
 | normal  | `/_ts/consent`                         | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`         | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/_ts/debug/ja4`                       | `GET`                                                      | conditional    | `settings.debug.ja4_endpoint_enabled`        | real                  | —                     | —                     | —                     |
 | normal  | `/_ts/page-bids`                       | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/page-bids`                       | `OPTIONS`                                                  | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
-| normal  | `/_ts/set-tester`                      | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | —                     | —                     | —                     |
+| normal  | `/_ts/set-tester`                      | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | real                  | real                  | real                  |
 | normal  | `/admin/keys/deactivate`               | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/admin/keys/rotate`                   | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/auction`                             | `POST`                                                     | literal        | `settings.auction.enabled`                   | real                  | real                  | real                  | real                  |
@@ -135,6 +135,11 @@ after the request arrived.
 
 Sets a first-party tester marker cookie for QA or troubleshooting workflows.
 
+The responses below apply when request protection allows the request through.
+A DataDome challenge can answer first, even when the route is disabled.
+Identity cleanup can still expire cookies such as `__Host-ts-eids-mirror`
+independently of the tester flag.
+
 **Contract:** Auth: none. Request body: not applicable. Rate limit: none.
 Endpoint-specific CORS: none.
 
@@ -161,7 +166,7 @@ from `[tester_cookie].max_age_seconds` and defaults to 30 days (2592000).
 **Response when disabled:**
 
 - **Status:** `404 Not Found`
-- **Set-Cookie:** none
+- **Set-Cookie:** No change to `ts-tester`.
 
 **Example:**
 
@@ -193,7 +198,10 @@ The cookie domain comes from `[publisher].cookie_domain`.
 **Response when disabled:**
 
 - **Status:** `404 Not Found`
-- **Set-Cookie:** none
+- **Set-Cookie:** No change to `ts-tester`.
+
+As with `/_ts/set-tester`, request protection can answer first, and identity
+cleanup can still expire other cookies.
 
 **Example:**
 

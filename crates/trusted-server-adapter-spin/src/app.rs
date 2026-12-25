@@ -49,6 +49,7 @@ use trusted_server_core::request_signing::{
 use trusted_server_core::settings::Settings;
 #[cfg(all(feature = "spin", target_arch = "wasm32"))]
 use trusted_server_core::settings_data::{default_config_key, default_secret_store_name};
+use trusted_server_core::tester_cookie::TesterRoute;
 use trusted_server_core::trace::{TraceMetadata, TracePreDispatchHook};
 
 use crate::middleware::{
@@ -213,10 +214,12 @@ const LEGACY_ADMIN_DENY_METHODS: &[Method] = &[
     Method::DELETE,
 ];
 
-fn named_fallback_paths() -> [(&'static str, &'static [Method]); 19] {
+fn named_fallback_paths() -> [(&'static str, &'static [Method]); 21] {
     [
         ("/.well-known/trusted-server.json", &[Method::GET]),
         ("/verify-signature", &[Method::POST]),
+        ("/_ts/set-tester", &[Method::GET]),
+        ("/_ts/clear-tester", &[Method::GET]),
         ("/_ts/admin/keys/rotate", &[Method::POST]),
         ("/_ts/admin/keys/deactivate", &[Method::POST]),
         ("/_ts/admin/ec", &[Method::GET]),
@@ -598,6 +601,23 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             }
         };
 
+        let tester_handler = |route: TesterRoute| {
+            let state = Arc::clone(&state);
+            move |ctx: RequestContext| {
+                let state = Arc::clone(&state);
+                async move {
+                    let services = state.services_for_request(&ctx)?;
+                    let req = ctx.into_request()?;
+                    Ok::<Response, EdgeError>(
+                        route
+                            .dispatch(&state.identity, &state.registry, &services, req)
+                            .await
+                            .unwrap_or_else(|error| http_error(&error)),
+                    )
+                }
+            }
+        };
+
         let admin_not_supported_handler = |_ctx: RequestContext| async {
             Ok::<Response, EdgeError>(admin_key_management_not_supported())
         };
@@ -907,6 +927,8 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         builder = builder
             .get("/.well-known/trusted-server.json", discovery_handler)
             .post("/verify-signature", verify_handler)
+            .get("/_ts/set-tester", tester_handler(TesterRoute::Set))
+            .get("/_ts/clear-tester", tester_handler(TesterRoute::Clear))
             // Canonical admin key routes. These match `Settings::ADMIN_ENDPOINTS`
             // and the production basic-auth handler regex (`^/_ts/admin`), so they
             // are auth-gated under a production-shaped config.

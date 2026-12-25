@@ -43,6 +43,7 @@ use trusted_server_core::request_signing::{
     handle_trusted_server_discovery, handle_verify_signature,
 };
 use trusted_server_core::settings::Settings;
+use trusted_server_core::tester_cookie::TesterRoute;
 use trusted_server_core::trace::{TraceMetadata, TracePreDispatchHook};
 
 use crate::middleware::{AuthMiddleware, FinalizeResponseMiddleware, SanitizeRequestMiddleware};
@@ -640,6 +641,22 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
                     handle_verify_signature(&s.settings, &services, req).await
                 }),
             )
+            .get(
+                "/_ts/set-tester",
+                make_handler(Arc::clone(&state), |s, services, req| async move {
+                    TesterRoute::Set
+                        .dispatch(&s.identity, &s.registry, &services, req)
+                        .await
+                }),
+            )
+            .get(
+                "/_ts/clear-tester",
+                make_handler(Arc::clone(&state), |s, services, req| async move {
+                    TesterRoute::Clear
+                        .dispatch(&s.identity, &s.registry, &services, req)
+                        .await
+                }),
+            )
             // Canonical admin key routes. These match `Settings::ADMIN_ENDPOINTS`
             // and the production basic-auth handler regex (`^/_ts/admin`), so they
             // are auth-gated under a production-shaped config.
@@ -786,6 +803,10 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         }
 
         for method in publisher_fallback_methods() {
+            if method != Method::GET {
+                router = router.route("/_ts/set-tester", method.clone(), fallback.clone());
+                router = router.route("/_ts/clear-tester", method.clone(), fallback.clone());
+            }
             router = router.route("/", method.clone(), fallback.clone());
             router = router.route("/{*rest}", method, fallback.clone());
         }

@@ -43,6 +43,7 @@ use trusted_server_core::request_signing::{
 use trusted_server_core::settings::Settings;
 
 use trusted_server_core::platform::{ClientInfo, HttpClient, RuntimeServices};
+use trusted_server_core::tester_cookie::{handle_clear_tester, handle_set_tester};
 use trusted_server_core::trace::{TraceMetadata, TracePreDispatchHook};
 
 use crate::middleware::{AuthMiddleware, FinalizeResponseMiddleware, SanitizeRequestMiddleware};
@@ -199,6 +200,8 @@ enum EcRoute {
     FirstPartyProxyRebuild,
     TrustedServerDiscovery,
     VerifySignature,
+    SetTester,
+    ClearTester,
     Tsjs,
 }
 
@@ -328,6 +331,8 @@ async fn dispatch_ec_route(
             handle_trusted_server_discovery(&state.settings, services, req)
         }
         EcRoute::VerifySignature => handle_verify_signature(&state.settings, services, req).await,
+        EcRoute::SetTester => handle_set_tester(&state.settings),
+        EcRoute::ClearTester => handle_clear_tester(&state.settings),
         EcRoute::Tsjs => {
             handle_tsjs_dynamic(&req, &state.registry, EdgeCacheHeader::SMaxageFallback)
         }
@@ -492,8 +497,7 @@ fn fallback_handler(
 
 #[derive(Clone, Copy)]
 enum NamedRouteHandler {
-    TrustedServerDiscovery,
-    VerifySignature,
+    Ec(EcRoute),
     AdminNotSupported,
     CachePurgeNotSupported,
     /// Legacy `/admin/keys/*` aliases — denied locally with 404 so they never
@@ -501,13 +505,6 @@ enum NamedRouteHandler {
     LegacyAdminDenied,
     Identify,
     BatchSync,
-    Auction,
-    PageBids,
-    ConsentUpdate,
-    FirstPartyProxy,
-    FirstPartyClick,
-    FirstPartySign,
-    FirstPartyProxyRebuild,
 }
 
 struct NamedRoute {
@@ -526,7 +523,7 @@ const LEGACY_ADMIN_DENY_METHODS: &[Method] = &[
     Method::DELETE,
 ];
 
-fn named_routes() -> [NamedRoute; 17] {
+fn named_routes() -> [NamedRoute; 19] {
     [
         NamedRoute {
             path: trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH,
@@ -544,17 +541,27 @@ fn named_routes() -> [NamedRoute; 17] {
                 Method::TRACE,
                 Method::CONNECT,
             ],
-            handler: NamedRouteHandler::ConsentUpdate,
+            handler: NamedRouteHandler::Ec(EcRoute::ConsentUpdate),
         },
         NamedRoute {
             path: "/.well-known/trusted-server.json",
             primary_methods: &[Method::GET],
-            handler: NamedRouteHandler::TrustedServerDiscovery,
+            handler: NamedRouteHandler::Ec(EcRoute::TrustedServerDiscovery),
         },
         NamedRoute {
             path: "/verify-signature",
             primary_methods: &[Method::POST],
-            handler: NamedRouteHandler::VerifySignature,
+            handler: NamedRouteHandler::Ec(EcRoute::VerifySignature),
+        },
+        NamedRoute {
+            path: "/_ts/set-tester",
+            primary_methods: &[Method::GET],
+            handler: NamedRouteHandler::Ec(EcRoute::SetTester),
+        },
+        NamedRoute {
+            path: "/_ts/clear-tester",
+            primary_methods: &[Method::GET],
+            handler: NamedRouteHandler::Ec(EcRoute::ClearTester),
         },
         // Canonical admin key routes. These match `Settings::ADMIN_ENDPOINTS`
         // and the production basic-auth handler regex (`^/_ts/admin`), so they
@@ -610,14 +617,14 @@ fn named_routes() -> [NamedRoute; 17] {
         NamedRoute {
             path: "/auction",
             primary_methods: &[Method::POST],
-            handler: NamedRouteHandler::Auction,
+            handler: NamedRouteHandler::Ec(EcRoute::Auction),
         },
         // GET runs the SPA re-auction; OPTIONS is denied in-handler as a CORS
         // preflight guard for this side-effecting endpoint.
         NamedRoute {
             path: PAGE_BIDS_PATH,
             primary_methods: &[Method::GET, Method::OPTIONS],
-            handler: NamedRouteHandler::PageBids,
+            handler: NamedRouteHandler::Ec(EcRoute::PageBids),
         },
         // Deprecated double-underscore alias, kept so tsjs bundles served before
         // the `/_ts/page-bids` rename keep getting ads on SPA navigations until
@@ -625,22 +632,22 @@ fn named_routes() -> [NamedRoute; 17] {
         NamedRoute {
             path: PAGE_BIDS_LEGACY_PATH,
             primary_methods: &[Method::GET, Method::OPTIONS],
-            handler: NamedRouteHandler::PageBids,
+            handler: NamedRouteHandler::Ec(EcRoute::PageBids),
         },
         NamedRoute {
             path: "/first-party/proxy",
             primary_methods: &[Method::GET],
-            handler: NamedRouteHandler::FirstPartyProxy,
+            handler: NamedRouteHandler::Ec(EcRoute::FirstPartyProxy),
         },
         NamedRoute {
             path: "/first-party/click",
             primary_methods: &[Method::GET],
-            handler: NamedRouteHandler::FirstPartyClick,
+            handler: NamedRouteHandler::Ec(EcRoute::FirstPartyClick),
         },
         NamedRoute {
             path: "/first-party/sign",
             primary_methods: &[Method::GET, Method::POST],
-            handler: NamedRouteHandler::FirstPartySign,
+            handler: NamedRouteHandler::Ec(EcRoute::FirstPartySign),
         },
         NamedRoute {
             path: "/first-party/proxy-rebuild",
@@ -649,7 +656,7 @@ fn named_routes() -> [NamedRoute; 17] {
             // so its JSON POST is blocked by CORS and the guard navigates here
             // for a 302 instead.
             primary_methods: &[Method::GET, Method::POST],
-            handler: NamedRouteHandler::FirstPartyProxyRebuild,
+            handler: NamedRouteHandler::Ec(EcRoute::FirstPartyProxyRebuild),
         },
     ]
 }
@@ -665,12 +672,15 @@ fn named_route_handler(
             ctx,
             move |state, services, req| async move {
                 match handler {
-                    NamedRouteHandler::TrustedServerDiscovery => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::TrustedServerDiscovery)
-                            .await
+                    // Deny preflight for the side-effecting GET so its
+                    // X-TSJS-Page-Bids gate stays trustworthy.
+                    NamedRouteHandler::Ec(EcRoute::PageBids) if req.method() == Method::OPTIONS => {
+                        Ok(page_bids_preflight_denied())
                     }
-                    NamedRouteHandler::VerifySignature => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::VerifySignature).await
+                    // Keep one await site: duplicating the large dispatch future
+                    // per route can exhaust the worker stack in debug builds.
+                    NamedRouteHandler::Ec(route) => {
+                        dispatch_ec_route(&state, &services, req, route).await
                     }
                     NamedRouteHandler::CachePurgeNotSupported => {
                         // The Axum adapter has no template cache to purge. 501 rather
@@ -705,40 +715,8 @@ fn named_route_handler(
                         Ok(resp)
                     }
                     NamedRouteHandler::LegacyAdminDenied => Ok(legacy_admin_alias_denied()),
-                    NamedRouteHandler::ConsentUpdate => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::ConsentUpdate).await
-                    }
                     NamedRouteHandler::BatchSync => Ok(state.identity.batch_sync(req).await),
                     NamedRouteHandler::Identify => state.identity.identify(&services, &req).await,
-                    NamedRouteHandler::Auction => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::Auction).await
-                    }
-                    NamedRouteHandler::PageBids => {
-                        // SPA re-auction endpoint. `OPTIONS` is a CORS preflight
-                        // for this side-effecting GET and is always denied so the
-                        // GET handler's `X-TSJS-Page-Bids` gate stays trustworthy.
-                        if req.method() == Method::OPTIONS {
-                            Ok(page_bids_preflight_denied())
-                        } else {
-                            dispatch_ec_route(&state, &services, req, EcRoute::PageBids).await
-                        }
-                    }
-                    // The shared identity read supplies the consented EC
-                    // that proxy disclosure policy may forward, and these
-                    // routes finalize identity, as on Fastly.
-                    NamedRouteHandler::FirstPartyProxy => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartyProxy).await
-                    }
-                    NamedRouteHandler::FirstPartyClick => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartyClick).await
-                    }
-                    NamedRouteHandler::FirstPartySign => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartySign).await
-                    }
-                    NamedRouteHandler::FirstPartyProxyRebuild => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartyProxyRebuild)
-                            .await
-                    }
                 }
             },
         ))
