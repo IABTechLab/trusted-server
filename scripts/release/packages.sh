@@ -127,8 +127,9 @@ check_manifest() {
     ' "$work/manifest" > /dev/null
 }
 
-# Check every reference before pushing any artifact. Only the registry's
-# exact, reference-specific not-found diagnostic allows a new push.
+# Check every reference before pushing any artifact. Only a registry error that
+# ends by naming this exact reference as not found allows a new push. ORAS puts
+# its own context, such as "failed to fetch the content of", before that ending.
 : > "$work/pending"
 for asset in "${assets[@]}"; do
   prepare_manifest "$asset"
@@ -137,7 +138,7 @@ for asset in "${assets[@]}"; do
     printf 'Package already published with the expected files: %s\n' "$reference"
   else
     case "$(cat "$work/fetch-error")" in
-      "$reference: not found" | "Error: $reference: not found" | "Error response from registry: $reference: not found")
+      'Error response from registry: '*": $reference: not found")
         printf '%s\n' "$asset" >> "$work/pending" ;;
       *) fail "Cannot check whether $reference exists: $(cat "$work/fetch-error")" ;;
     esac

@@ -118,10 +118,16 @@ case "${0##*/}:$1" in
           printf '%s\n' 'Error: 503 Service Unavailable' >&2
           exit 5
         fi ;;
+      other-not-found)
+        printf 'Error response from registry: failed to fetch the content of "%s": %s-other: not found\n' \
+          "$reference" "$reference" >&2
+        exit 1 ;;
     esac
+    # The exact text the pinned ORAS 1.3.4 prints when GHCR has no such tag.
     if [[ ! -f "$CASE_ROOT/registry/${reference##*:}" ]]; then
-      printf 'Error response from registry: %s: not found\n' "$reference" >&2
-      exit 4
+      printf 'Error response from registry: failed to fetch the content of "%s": %s: not found\n' \
+        "$reference" "$reference" >&2
+      exit 1
     fi
     if [[ "$MODE" == corrupt-readback && "$reference" == *trusted-server-fastly* ]]; then
       jq '.layers[0].digest = "sha256:wrong"' "$CASE_ROOT/registry/${reference##*:}"
@@ -305,9 +311,10 @@ diff -u "$scratch/expected-calls" "$CASE_ROOT/calls"
 # Put a mismatching manifest at the second tag. The first tag is absent, so a
 # zero-write result proves the publisher checks existing tags before any push.
 second_tag=$(sed -n '2s/.*://p' "$scratch/references")
-for mode in wrong-digest wrong-media reordered subject wrong-config wrong-source wrong-title; do
+for mode in wrong-type wrong-digest wrong-media reordered subject wrong-config wrong-source wrong-title; do
   fixture "$mode"
   case $mode in
+    wrong-type) mutation='.artifactType = "application/vnd.example.other.v1"' ;;
     wrong-digest) mutation='.layers[0].digest = "sha256:wrong"' ;;
     wrong-media) mutation='.layers[0].mediaType = "application/gzip"' ;;
     reordered) mutation='.layers |= reverse' ;;
@@ -322,7 +329,7 @@ for mode in wrong-digest wrong-media reordered subject wrong-config wrong-source
   no_pushes
 done
 
-for mode in missing-credentials unavailable; do
+for mode in missing-credentials unavailable other-not-found; do
   fixture "$mode"
   expect_failure
   grep -q '^fetch ' "$CASE_ROOT/calls" || fail 'Expected a registry existence check.'
@@ -341,6 +348,7 @@ node=$(awk '$1 == "nodejs" {print $2}' "$repo_root/.tool-versions")
 rust=$(sed -n 's/^channel = "\([^"]*\)"$/\1/p' "$repo_root/rust-toolchain.toml")
 node_pattern=${node//./\\.}
 rust_pattern=${rust//./\\.}
+sed -n 1p "$dockerfile" | grep -Eq '^# syntax=docker/dockerfile:1@sha256:[0-9a-f]{64}$'
 grep -Eq "^FROM node:$node_pattern-bookworm-slim@sha256:[0-9a-f]{64} AS node$" "$dockerfile"
 grep -Eq "^FROM rust:$rust_pattern-bookworm@sha256:[0-9a-f]{64} AS builder$" "$dockerfile"
 grep -Eq '^FROM debian:bookworm-slim@sha256:[0-9a-f]{64} AS runtime$' "$dockerfile"
