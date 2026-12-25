@@ -131,6 +131,29 @@ pub fn partner_registry(ec: &Ec) -> Result<PartnerRegistry, Report<TrustedServer
     Ok(registry)
 }
 
+/// Warnings for the partners that set no `tcf_vendor_id`
+/// ([`PartnerRegistry::partners_without_tcf_vendor`]), in config order.
+///
+/// Returns no warnings when the registry cannot be built; config validation
+/// reports that failure itself.
+#[must_use]
+pub fn partner_tcf_vendor_warnings(ec: &Ec) -> Vec<String> {
+    let Ok(registry) = partner_registry(&with_placeholder_partner_tokens(ec)) else {
+        return Vec::new();
+    };
+    registry
+        .partners_without_tcf_vendor()
+        .map(|partner| {
+            format!(
+                "ec.partners `{}` ({}) sets no tcf_vendor_id, so a reader's TCF \
+                 vendor refusal does not withhold it; set it when the partner has a \
+                 TCF vendor ID",
+                partner.name, partner.source_domain
+            )
+        })
+        .collect()
+}
+
 /// Builds the provider for a configured `kind`.
 ///
 /// # Errors
@@ -162,7 +185,8 @@ pub fn build(
 /// Pull sync runs after the response has been sent, so a slow partner never
 /// delays the page and a new EC whose row does not exist yet is never pulled.
 /// Its hourly rate limit is the partner's `pull_sync_rate_limit`, which
-/// partner validation keeps nonzero.
+/// partner validation keeps nonzero. The partner's `tcf_vendor_id`, when set,
+/// gates every lookup as a provider's does.
 pub fn pull_sync_providers(ec: &Ec) -> impl Iterator<Item = IdentityProviderConfig> + '_ {
     ec.partners
         .iter()
@@ -177,6 +201,7 @@ pub fn pull_sync_providers(ec: &Ec) -> impl Iterator<Item = IdentityProviderConf
                 vec![partner.source_domain.clone()],
             );
             config.secrets.token = partner.ts_pull_token.clone();
+            config.tcf_vendor_id = partner.tcf_vendor_id;
             config.collect = CollectTiming::AfterResponse;
             config.rate_limit_per_hour = NonZeroU32::new(partner.pull_sync_rate_limit);
             Some(config)
@@ -396,9 +421,14 @@ mod tests {
     use std::num::NonZeroU32;
 
     use std::num::NonZeroU16;
+    use trusted_server_core::consent::ConsentContext;
+    use trusted_server_core::ec::eid_types::{
+        AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue, UnixSeconds,
+    };
+    use trusted_server_core::ec::kv_types::{KvEid, KvEntry, KvPartnerId, KvUid};
     use trusted_server_core::ec::provider::validate_enabled_configs;
     use trusted_server_core::ec::provider_defaults::{KindDefaults, defaults_for};
-    use trusted_server_core::settings::IdentityProviderConfig;
+    use trusted_server_core::settings::{EcPartner, IdentityProviderConfig};
 
     const SETTINGS_BASE: &str = r#"
         [[handlers]]
@@ -1014,6 +1044,168 @@ mod tests {
         assert!(
             !after_response.is_empty(),
             "should run pull sync after the response"
+        );
+    }
+
+    /// Whether `registry` serves a UID that `owner` stored for `source`.
+    fn serves_owned_uid(registry: &PartnerRegistry, owner: &str, source: &SourceDomain) -> bool {
+        let now = UnixSeconds::new(1_000);
+        let uid = KvUid::new(
+            UidValue::try_from("pulled-uid").expect("should build uid"),
+            AgentType::try_from(1).expect("should build atype"),
+            None,
+            Some(ProviderId::new(owner)),
+            Expiry::At(UnixSeconds::new(2_000)),
+        );
+        let record = KvPartnerId::from_eids(vec![KvEid::new(EidFields::default(), vec![uid])], now)
+            .expect("should keep the live UID");
+        let consent = ConsentContext::default();
+        let mut entry = KvEntry::new(&consent, None, now.get(), "www.example.com");
+        entry.ids.insert(source.as_str().to_owned(), record);
+        entry.live_eids(registry, &consent, now).next().is_some()
+    }
+
+    #[test]
+    fn partner_registry_configures_the_owner_each_pull_sync_provider_records() {
+        // Arrange: pull sync records its provider ID, which keeps the
+        // partner's mixed-case spelling, as the owner of every UID it stores
+        // under the normalized source. Loading the settings validates them.
+        let settings = settings_with(
+            r#"
+            [[ec.partners]]
+            name = "Pull partner"
+            source_domain = "Partner.Example.COM"
+            bidstream_enabled = true
+            pull_sync_enabled = true
+            pull_sync_url = "https://sync.example.com/pull"
+            pull_sync_allowed_domains = ["sync.example.com"]
+            ts_pull_token = "example-pull-token-32-bytes-minimum"
+            "#,
+        );
+        let registry = partner_registry(&settings.ec).expect("should build partners");
+
+        // Act
+        let providers = pull_sync_providers(&settings.ec).collect::<Vec<_>>();
+        let coordinator = build_after_response_coordinator(
+            &settings,
+            Arc::new(partner_registry(&settings.ec).expect("should build partners")),
+        )
+        .expect("should build the pull-sync provider");
+
+        // Assert
+        assert!(
+            coordinator.is_some_and(|coordinator| !coordinator.is_empty()),
+            "should run the mixed-case partner's pull sync after the response"
+        );
+        assert_eq!(providers.len(), 1, "should build one pull-sync provider");
+        for provider in &providers {
+            let [source] = provider.sources.as_slice() else {
+                panic!("should claim exactly one source");
+            };
+            let source = SourceDomain::try_from(source.as_str()).expect("should parse source");
+            assert!(
+                serves_owned_uid(&registry, &provider.id, &source),
+                "should configure `{}` as an owner of `{source}`",
+                provider.id
+            );
+        }
+        // Pin the stored spelling, so a shared change to how both sides build
+        // the owner ID cannot strand owners that rows already hold.
+        assert_eq!(
+            providers[0].id, "pull-sync:Partner.Example.COM",
+            "should keep the configured spelling in the generated owner ID"
+        );
+        let normalized =
+            SourceDomain::try_from("partner.example.com").expect("should parse source");
+        assert!(
+            serves_owned_uid(&registry, "pull-sync:Partner.Example.COM", &normalized),
+            "should serve a stored mixed-case owner under the normalized source"
+        );
+        let other = SourceDomain::try_from("partner.example.com").expect("should parse source");
+        assert!(
+            !serves_owned_uid(
+                &registry,
+                &pull_sync_provider_id("other.example.com"),
+                &other
+            ),
+            "should withhold a UID whose owner the registry does not configure"
+        );
+    }
+
+    fn pull_partner(extra: &str) -> EcPartner {
+        toml::from_str(&format!(
+            r#"
+            name = "Pull partner"
+            source_domain = "partner.example.com"
+            pull_sync_enabled = true
+            pull_sync_url = "https://sync.example.com/pull"
+            pull_sync_allowed_domains = ["sync.example.com"]
+            ts_pull_token = "example-pull-token-32-bytes-minimum"
+            {extra}
+            "#
+        ))
+        .expect("should parse partner")
+    }
+
+    #[test]
+    fn pull_sync_provider_carries_the_partner_vendor() {
+        let mut settings = create_test_settings();
+        settings.ec.partners = vec![pull_partner("tcf_vendor_id = 755")];
+        let mut unset = create_test_settings();
+        unset.ec.partners = vec![pull_partner("")];
+
+        let provider = pull_sync_providers(&settings.ec)
+            .next()
+            .expect("should build the pull-sync provider");
+        let without = pull_sync_providers(&unset.ec)
+            .next()
+            .expect("should build the pull-sync provider");
+
+        assert_eq!(
+            provider.tcf_vendor_id.map(NonZeroU16::get),
+            Some(755),
+            "should gate pull sync on the partner's vendor"
+        );
+        assert!(
+            without.tcf_vendor_id.is_none(),
+            "should leave pull sync ungated without a partner vendor"
+        );
+    }
+
+    #[test]
+    fn pull_partner_with_a_vendor_validates_and_builds() {
+        let mut settings = create_test_settings();
+        settings.ec.partners = vec![pull_partner("tcf_vendor_id = 755")];
+
+        validate_providers(&settings).expect("should accept a pull partner with a vendor");
+        let partners = Arc::new(partner_registry(&settings.ec).expect("should build partners"));
+        let after_response = build_after_response_coordinator(&settings, partners)
+            .expect("should build the pull-sync provider")
+            .expect("should build an after-response coordinator");
+
+        assert!(
+            !after_response.is_empty(),
+            "should run the vendor-gated pull partner after the response"
+        );
+    }
+
+    #[test]
+    fn partner_tcf_vendor_warnings_name_partners_without_a_vendor() {
+        let mut settings = create_test_settings();
+        settings.ec.partners = vec![
+            pull_partner(""),
+            toml::from_str(
+                "name = \"Vendor partner\"\nsource_domain = \"vendor.example.com\"\ntcf_vendor_id = 7",
+            )
+            .expect("should parse partner"),
+        ];
+
+        let warnings = partner_tcf_vendor_warnings(&settings.ec);
+
+        assert_eq!(warnings.len(), 1, "should warn once: {warnings:?}");
+        assert!(
+            warnings[0].contains("Pull partner") && warnings[0].contains("partner.example.com"),
+            "should name the partner without a vendor: {warnings:?}"
         );
     }
 

@@ -394,6 +394,10 @@ the CMP stub value, which behaves like an absent `__gpp_sid`. The browser
 client must match this cap.
 Malformed snapshots return `400`, oversized bodies `413`, and missing or
 cross-site `Origin` returns `403` before record or provider work.
+A `POST` with a `Cookie` field that is not valid UTF-8 also returns `400`,
+after the `Origin` check. Cookie values in UTF-8, such as `city=Zürich`, are
+accepted. `GET` does not validate a snapshot and still drops malformed
+`Cookie` fields during diagnostics preparation.
 
 The shared request/response fixture is
 `crates/trusted-server-js/lib/test/fixtures/ec-route-contract.json`; Axum and
@@ -445,7 +449,8 @@ missing. Disclosure requires both EC consent and EID-persistence consent
 provider, disclosure also requires that provider's TCF vendor consent and no
 opt-out from that provider, whether this request's cookies carry it or the EC
 record remembers it; otherwise identify answers `403`, as Trusted Server makes
-no lookup to that provider either. A source its
+no lookup to that provider either. When the partner sets `tcf_vendor_id`,
+disclosure also requires that vendor's consent wherever TCF applies. A source its
 provider excludes where GDPR applies still answers `200` for a GDPR visitor,
 without `uid` and `eid`. Consent and record denials return `{"consent":"denied"}`
 without `ec`. A KV read failure returns `503` with `{"error":"kv_unavailable"}`
@@ -526,7 +531,20 @@ request on this path is proxied to the publisher origin.
   never replaces a group's final UID.
 - A successful or unchanged update accepts every valid mapping in its group.
   Missing and withdrawn EC entries reject every valid mapping in their group as
-  `ineligible`.
+  `ineligible`. So does an entry whose stored consent withholds TCF vendor
+  consent from the partner's `tcf_vendor_id` or from a provider vendor that
+  gates its source. The request carries no reader consent, so the TCF or GPP
+  string stored with the entry decides, with the applicable GPP sections
+  (`__gpp_sid`) stored alongside a GPP string deciding, as on a request,
+  whether its EU TCF section applies. It is stored when the entry is created
+  and replaced by the reader's current strings whenever a later page load
+  writes the entry, never cleared by a request without consent cookies. While
+  `[consent].check_expiration` is on (the default), a stored TCF source older
+  than `[consent].max_consent_age_days` is ignored, and an entry whose every
+  stored TCF source is that old counts as refused, as on a request. When the
+  entry stored both a TC string and a GPP string with an EU TCF section, a
+  refusal in either fresh one counts. An entry stored without either
+  string is not gated.
 - If a KV infrastructure failure occurs, every valid mapping in the failing
   group and each unprocessed valid group is rejected as `kv_unavailable`; no
   later group is updated. Already processed groups keep their outcomes, and
@@ -1082,12 +1100,12 @@ Fastly and Axum implement this lookup through the shared record service when ide
 **Response fields:**
 
 - `ec_id`, `store`, and `generation` identify the raw KV lookup.
-- `entry` preserves the stored JSON shape, including unknown and legacy fields. Derived `created_iso` and `consent.updated_iso` fields are added only when absent.
+- `entry` preserves the stored JSON shape, including unknown and legacy fields, except where provider IDs could not be checked: an `ids` member that does not decode as a partner ID is left out, an `ids` that is not an object is removed, and a body that is not a JSON object is shown as `null`. An accepted `ids` member's `uid` and `eids` show as this build decodes them, so fields it does not know inside an EID or a UID are not shown; the member's other fields are kept. Derived `created_iso` and `consent.updated_iso` fields are added only when absent.
 - `metadata` preserves the stored metadata JSON shape.
 - Provider refresh state is private: every `refresh.state` in `entry` is shown as `"[redacted]"`, while `refresh.from` stays visible.
 - `tombstone` reports whether consent has been withdrawn. It is absent when the entry body cannot be parsed as JSON or deserialized as the typed EC schema.
 - `auction.eids` previews the partner EIDs the stored record can contribute; `auction.skipped` explains filtered IDs.
-- `entry_error`, `metadata_error`, and `raw_body` keep malformed or schema-incompatible records inspectable.
+- `entry_error` and `metadata_error` describe malformed or schema-incompatible records. A body that is not valid JSON is withheld, because its provider IDs cannot be checked. Provider IDs in `entry` and `auction` follow the same owner and lifetime policy as the live read, and refresh state is redacted. A provider UID an older build stored without an expiry shows the `exp` that policy derives, even before the row stores it.
 
 The auction preview validates the stored record and partner configuration, but cannot reproduce live per-request consent checks. It must not be treated as proof that a specific auction request will receive those EIDs.
 
