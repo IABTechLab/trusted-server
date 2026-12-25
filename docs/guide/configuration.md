@@ -341,7 +341,7 @@ Core publisher settings for domain, origin, and proxy configuration.
 | ------------------------------ | ------- | -------- | ------------------------------------------------------------------------------------ |
 | `domain`                       | String  | Yes      | Publisher's apex domain name                                                         |
 | `cookie_domain`                | String  | Yes      | Domain for non-EC cookies (typically with leading dot)                               |
-| `origin_url`                   | String  | Yes      | Full URL of publisher origin server                                                  |
+| `origin_url`                   | String  | Yes      | Absolute `http` or `https` origin of the publisher server, without a path            |
 | `public_origin`                | String  | No       | Browser-facing Trusted Server origin used in rewritten creative URLs                 |
 | `origin_host_header_override`  | String  | No       | Outbound Host header to send while connecting to `origin_url`                        |
 | `origin_client_ip_header`      | String  | No       | Header that carries the resolved client IP to `origin_url`                           |
@@ -430,13 +430,23 @@ silently ignored. The example TOML above includes that leaf.
 - HTML processing rewrites origin URLs to request host
 - Base for relative URL resolution
 
-**Format**: Full URL with protocol
+**Format**: Absolute `http` or `https` origin: scheme, host and optional port
 
 - ✅ `https://origin.publisher.com`
 - ✅ `https://origin.publisher.com:8080`
 - ✅ `http://192.168.1.1:9000`
 - ❌ `origin.publisher.com` (missing protocol)
+- ❌ `ftp://origin.example.com` (not `http` or `https`)
+- ❌ `https://origin.example.com/` (trailing slash)
+- ❌ `https://origin.example.com/blog` (path)
+- ❌ `https://origin.example.com?edition=1` (query)
+- ❌ `https://origin.example.com#top` (fragment)
 - ❌ `https://user:secret@origin.example.com` (userinfo)
+
+**Validation**: Every rejected form above except userinfo fails
+`ts config validate`, `ts config push` and startup, with an error that names
+`publisher.origin_url`. Requests keep their own path, so a path here would
+never reach the origin.
 
 **Port Handling**: Includes port if non-standard (not 80/443).
 
@@ -4207,7 +4217,7 @@ Configuration is validated at startup:
 **Publisher Validation**:
 
 - All fields non-empty
-- `origin_url` is valid URL
+- `origin_url` is an absolute `http` or `https` origin without a path, query or fragment
 
 **EC Validation**:
 

@@ -4671,17 +4671,8 @@ pub async fn handle_publisher_request(
     let sharedid_opted_out = sharedid_opted_out(&req);
     let geo = ec_context.geo_info().cloned();
 
-    let parsed_origin = url::Url::parse(&settings.publisher.origin_url).change_context(
-        TrustedServerError::Proxy {
-            message: format!("Invalid origin_url: {}", settings.publisher.origin_url),
-        },
-    )?;
-    let origin_scheme = parsed_origin.scheme().to_string();
-    if parsed_origin.host_str().is_none() {
-        return Err(Report::new(TrustedServerError::Proxy {
-            message: "Missing host in origin_url".to_string(),
-        }));
-    }
+    let parsed_origin = settings.publisher.parsed_origin_url()?;
+    let origin_scheme = parsed_origin.scheme();
     let origin_host = settings.publisher.origin_host();
     // Only an override that names another authority changes what the origin
     // receives. An equivalent one would change nothing but Fastly's backend
@@ -4690,7 +4681,7 @@ pub async fn handle_publisher_request(
         .publisher
         .origin_host_header_override
         .as_deref()
-        .filter(|authority| host_override_differs(authority, &parsed_origin));
+        .filter(|authority| host_override_differs(authority, parsed_origin));
     // The authority the origin receives as `Host`, so an equivalent override reads
     // as no host change to the header rewrite and the template identity.
     let origin_host_header =
@@ -5482,7 +5473,7 @@ pub async fn handle_publisher_request(
             origin_host_header: &origin_host_header,
             request_host,
             request_scheme,
-            origin_scheme: &origin_scheme,
+            origin_scheme,
             request_path_and_query: &request_path_and_query,
             request_is_get_or_head: is_get_or_head,
         },
@@ -13302,6 +13293,7 @@ mod tests {
             let mut settings = settings_with_mode("esi");
             settings.publisher.domain = "publisher.example.com".to_owned();
             settings.publisher.origin_url = "http://origin.example.com".to_owned();
+            settings.publisher.prepare_runtime();
             settings.publisher.origin_host_header_override = Some("backend.example.com".to_owned());
             settings.trusted_forwarder = Some(crate::settings::TrustedForwarderConfig {
                 auth_header: crate::forwarder::FORWARDER_AUTH_HEADER.to_owned(),
@@ -15003,6 +14995,7 @@ mod tests {
         async fn nextjs_stored_templates_are_identical_across_request_shapes() {
             let mut settings = settings_with_mode("esi");
             settings.publisher.origin_url = "https://origin.example.com".to_owned();
+            settings.publisher.prepare_runtime();
             settings
                 .integrations
                 .insert_config(
@@ -15521,7 +15514,7 @@ mod tests {
 
             for _ in 0..16 {
                 let settings = Arc::new(
-                    serde_json::from_value(source.clone()).expect("should parse cache settings"),
+                    Settings::from_json_value(source.clone()).expect("should load cache settings"),
                 );
                 queue_shareable_html(&stub);
                 let _ = run(&settings, &services, navigation_request()).await;
@@ -16944,6 +16937,7 @@ mod tests {
                             Settings::from_toml(&config).expect("should configure actual bidder");
                         settings.publisher.domain = "publisher.example.com".to_owned();
                         settings.publisher.origin_url = "https://origin.example.com".to_owned();
+                        settings.publisher.prepare_runtime();
                         settings.proxy.allowed_domains =
                             vec!["*.example.com".to_owned(), "*.example".to_owned()];
                         settings
@@ -19767,6 +19761,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     ) -> String {
         let mut settings = create_test_settings();
         settings.publisher.origin_url = origin_url.to_string();
+        settings.publisher.prepare_runtime();
         let stub = PublisherUpstream::new();
         stub.queue_origin(303, Vec::new(), vec![(header::LOCATION.as_str(), location)]);
         let services = stub.services();
@@ -19865,6 +19860,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     async fn equivalent_host_override_redirect_with_cookie_stays_on_serving_host() {
         let mut settings = create_test_settings();
         settings.publisher.origin_url = "https://example.com".to_owned();
+        settings.publisher.prepare_runtime();
         settings.publisher.origin_host_header_override = Some("example.com:443".to_owned());
         let stub = PublisherUpstream::for_origin("example.com");
         stub.queue_origin(
@@ -22781,6 +22777,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             ] {
                 let mut settings = create_test_settings();
                 settings.publisher.origin_url = "https://origin.example.com".to_owned();
+                settings.publisher.prepare_runtime();
                 let registry = IntegrationRegistry::new(&settings)
                     .expect("should create integration registry");
                 let stub = PublisherUpstream::for_origin("origin.example.com");
@@ -31031,6 +31028,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             ] {
                 let mut settings = create_test_settings();
                 settings.publisher.origin_url = "https://example.com".to_owned();
+                settings.publisher.prepare_runtime();
                 settings.publisher.origin_host_header_override = Some(override_host.to_owned());
                 let fixture = OriginFixture::new(settings);
                 fixture.reply(
@@ -31234,10 +31232,42 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
 
         #[tokio::test]
+        async fn publisher_forward_uses_the_origin_url_parsed_at_load() {
+            let mut settings = create_test_settings();
+            settings.publisher.origin_url = "https://origin.example.com:443".to_owned();
+            settings.publisher.prepare_runtime();
+            // Only the stored URL can name the origin now.
+            settings.publisher.origin_url = "not a URL".to_owned();
+            let fixture = OriginFixture::new(settings);
+            fixture.origin.respond_to(
+                Method::GET,
+                "https://origin.example.com/page?edition=1",
+                ScriptedReply::status(StatusCode::OK).header("content-type", "image/png"),
+            );
+
+            fixture
+                .buffered(request(Method::GET, "/page?edition=1"), CAP)
+                .await
+                .expect("should fetch the origin parsed at load");
+
+            let forwarded = only_request(&fixture.origin);
+            assert_eq!(
+                forwarded.uri.to_string(),
+                "https://origin.example.com/page?edition=1",
+                "should join the request path without the URL's own root path"
+            );
+            assert_eq!(
+                forwarded.host_authority, "origin.example.com",
+                "should omit the default port from Host"
+            );
+        }
+
+        #[tokio::test]
         async fn origin_url_with_userinfo_answers_400() {
             let mut settings = create_test_settings();
             settings.publisher.origin_url =
                 "https://example-user:example-pass@origin.example.com".to_owned();
+            settings.publisher.prepare_runtime();
             let fixture = OriginFixture::new(settings);
 
             let error = fixture

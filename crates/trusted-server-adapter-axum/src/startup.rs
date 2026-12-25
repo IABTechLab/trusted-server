@@ -343,11 +343,7 @@ mod tests {
 
     #[test]
     fn signing_is_rejected_with_an_actionable_startup_error() {
-        let settings = Settings {
-            publisher: trusted_server_core::settings::Publisher {
-                origin_url: "https://origin.publisher.example.com".to_owned(),
-                ..Default::default()
-            },
+        let mut settings = Settings {
             request_signing: Some(trusted_server_core::settings::RequestSigning {
                 enabled: true,
                 config_store_id: "fixture-config".to_owned(),
@@ -355,6 +351,7 @@ mod tests {
             }),
             ..Settings::default()
         };
+        settings.publisher.origin_url = "https://origin.publisher.example.com".to_owned();
         let error = validate_snapshot_consumers(&settings)
             .expect_err("should reject signing before readiness");
         assert!(

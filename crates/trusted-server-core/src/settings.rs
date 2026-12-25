@@ -59,7 +59,15 @@ pub struct Publisher {
     /// (see [`ec_cookie_domain`](Self::ec_cookie_domain)).
     #[validate(custom(function = validate_cookie_domain))]
     pub cookie_domain: String,
-    #[validate(custom(function = validate_no_trailing_slash))]
+    /// Absolute `http` or `https` origin that serves publisher content.
+    ///
+    /// Only a scheme, host and port are accepted. A username or password also
+    /// loads, so that a live config keeps loading, but `ts config push` rejects
+    /// it and every publisher request to it answers 400.
+    ///
+    /// Requests use the URL parsed by [`Self::prepare_runtime`], so call that
+    /// again after changing this field on loaded settings.
+    #[validate(custom(function = validate_publisher_origin_url))]
     pub origin_url: String,
     /// Browser-facing Trusted Server origin for first-party creative URLs.
     ///
@@ -148,6 +156,10 @@ pub struct Publisher {
         message = "must be between 1 and 60000 milliseconds"
     ))]
     pub html_finalization_timeout_ms: u32,
+    /// [`Self::origin_url`] as parsed by [`Self::prepare_runtime`].
+    #[serde(skip)]
+    #[validate(skip)]
+    parsed_origin_url: Option<Url>,
 }
 
 fn default_html_finalization_timeout_ms() -> u32 {
@@ -180,11 +192,35 @@ impl Default for Publisher {
             max_buffered_body_bytes: default_max_buffered_body_bytes(),
             html_finalization_timeout_ms: default_html_finalization_timeout_ms(),
             allow_async_html_finish: false,
+            parsed_origin_url: None,
         }
     }
 }
 
 impl Publisher {
+    /// Parses [`Self::origin_url`] once, so that requests need not.
+    ///
+    /// An invalid URL leaves nothing stored. Settings validation reports it, and
+    /// every load runs that validation.
+    pub fn prepare_runtime(&mut self) {
+        self.parsed_origin_url = parse_origin_url(&self.origin_url).ok();
+    }
+
+    /// Returns [`Self::origin_url`] as parsed at load.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TrustedServerError::Proxy`] when these settings were not prepared
+    /// with [`Self::prepare_runtime`] or the URL is invalid. Loaded settings are
+    /// always prepared and valid.
+    pub(crate) fn parsed_origin_url(&self) -> Result<&Url, Report<TrustedServerError>> {
+        self.parsed_origin_url.as_ref().ok_or_else(|| {
+            Report::new(TrustedServerError::Proxy {
+                message: "publisher.origin_url is invalid or was not prepared at load".to_owned(),
+            })
+        })
+    }
+
     pub(crate) fn normalize(&mut self) -> Result<(), Report<TrustedServerError>> {
         if let Some(origin) = &mut self.public_origin {
             let parsed = parse_public_origin(origin).map_err(|error| {
@@ -303,33 +339,20 @@ impl Publisher {
     ///
     /// ```
     /// # use trusted_server_core::settings::Publisher;
-    /// # use trusted_server_core::redacted::Redacted;
-    /// let publisher = Publisher {
-    ///     domain: "example.com".to_string(),
-    ///     cookie_domain: ".example.com".to_string(),
-    ///     origin_url: "https://origin.example.com:8080".to_string(),
-    ///     public_origin: None,
-    ///     origin_host_header_override: None,
-    ///     origin_client_ip_header: None,
-    ///     proxy_secret: Redacted::new("proxy-secret".to_string()),
-    ///     max_buffered_body_bytes: 16 * 1024 * 1024,
-    ///     html_finalization_timeout_ms: 5000,
-    ///     allow_async_html_finish: false,
-    /// };
+    /// let mut publisher = Publisher::default();
+    /// publisher.origin_url = "https://origin.example.com:8080".to_string();
     /// assert_eq!(publisher.origin_host(), "origin.example.com:8080");
     /// ```
     #[allow(dead_code)]
     #[must_use]
     pub fn origin_host(&self) -> String {
-        Url::parse(&self.origin_url)
-            .ok()
-            .and_then(|url| {
-                url.host_str().map(|host| match url.port() {
-                    Some(port) => format!("{}:{}", host, port),
-                    None => host.to_string(),
-                })
-            })
-            .unwrap_or_else(|| self.origin_url.clone())
+        let host = match &self.parsed_origin_url {
+            Some(url) => host_and_port(url),
+            None => Url::parse(&self.origin_url)
+                .ok()
+                .and_then(|url| host_and_port(&url)),
+        };
+        host.unwrap_or_else(|| self.origin_url.clone())
     }
 
     /// Returns the effective browser-facing origin for generated first-party URLs.
@@ -339,6 +362,14 @@ impl Publisher {
             .clone()
             .unwrap_or_else(|| format!("https://{}", self.domain))
     }
+}
+
+/// The host of `url`, followed by its port unless that is the scheme's default.
+fn host_and_port(url: &Url) -> Option<String> {
+    url.host_str().map(|host| match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    })
 }
 
 #[derive(Default, Clone, Deserialize, Serialize)]
@@ -4388,6 +4419,7 @@ impl Settings {
     /// opportunity slot is invalid, or if
     /// [`AuctionDebugCommentOptions::metadata_keys`] names an unsupported key.
     pub fn prepare_runtime(&mut self) -> Result<(), Report<TrustedServerError>> {
+        self.publisher.prepare_runtime();
         self.ec.validate_storage()?;
         self.image_optimizer.prepare_runtime()?;
         self.cache.prepare_runtime()?;
@@ -5109,9 +5141,34 @@ fn validate_asset_route_prefix(value: &str) -> Result<(), ValidationError> {
 }
 
 fn validate_proxy_origin_url(value: &str) -> Result<(), ValidationError> {
+    let parsed = parse_origin_url(value)?;
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let mut err = ValidationError::new("origin_url_has_userinfo");
+        err.add_param("value".into(), &value);
+        err.message = Some("origin_url must not include username or password".into());
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+/// Accepts an origin with a username or password, unlike
+/// [`validate_proxy_origin_url`]: the push check rejects one, and the runtime
+/// only warns so that a live config keeps loading.
+fn validate_publisher_origin_url(value: &str) -> Result<(), ValidationError> {
+    parse_origin_url(value).map(|_| ())
+}
+
+/// Parses an absolute `http` or `https` URL that has no trailing slash, path,
+/// query or fragment. The caller decides whether userinfo is allowed.
+fn parse_origin_url(value: &str) -> Result<Url, ValidationError> {
     validate_no_trailing_slash(value)?;
 
     let parsed = Url::parse(value).map_err(|parse_error| {
+        if parse_error == url::ParseError::EmptyHost {
+            return missing_origin_host(value);
+        }
         let mut err = ValidationError::new("invalid_origin_url");
         err.add_param("value".into(), &value);
         err.add_param("message".into(), &parse_error.to_string());
@@ -5127,17 +5184,7 @@ fn validate_proxy_origin_url(value: &str) -> Result<(), ValidationError> {
     }
 
     if parsed.host_str().is_none() {
-        let mut err = ValidationError::new("missing_origin_host");
-        err.add_param("value".into(), &value);
-        err.message = Some("origin_url must include a host".into());
-        return Err(err);
-    }
-
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        let mut err = ValidationError::new("origin_url_has_userinfo");
-        err.add_param("value".into(), &value);
-        err.message = Some("origin_url must not include username or password".into());
-        return Err(err);
+        return Err(missing_origin_host(value));
     }
 
     if parsed.fragment().is_some() {
@@ -5162,7 +5209,14 @@ fn validate_proxy_origin_url(value: &str) -> Result<(), ValidationError> {
         return Err(err);
     }
 
-    Ok(())
+    Ok(parsed)
+}
+
+fn missing_origin_host(value: &str) -> ValidationError {
+    let mut err = ValidationError::new("missing_origin_host");
+    err.add_param("value".into(), &value);
+    err.message = Some("origin_url must include a host".into());
+    err
 }
 
 fn validate_path(value: &str) -> Result<(), ValidationError> {
@@ -7976,6 +8030,96 @@ destinations = ["second", "first"]
         );
     }
 
+    fn load_with_origin_url(origin_url: &str) -> Result<Settings, Report<TrustedServerError>> {
+        Settings::from_toml(&crate_test_settings_str().replace(
+            r#"origin_url = "https://origin.test-publisher.com""#, // allow-domain: origin.test-publisher.com
+            &format!("origin_url = {origin_url:?}"),
+        ))
+    }
+
+    #[test]
+    fn load_rejects_an_origin_url_that_is_not_an_http_origin() {
+        for (origin_url, code) in [
+            ("origin.example.com", "invalid_origin_url"),
+            ("https://:8443", "missing_origin_host"), // allow-domain: :8443
+            ("ftp://origin.example.com", "invalid_origin_url_scheme"),
+            // Without a scheme, the host reads as one.
+            ("localhost:9090", "invalid_origin_url_scheme"),
+            ("https://origin.example.com/blog", "origin_url_has_path"),
+            (
+                "https://origin.example.com?edition=1",
+                "origin_url_has_query",
+            ),
+            ("https://origin.example.com#top", "origin_url_has_fragment"),
+            ("https://origin.example.com/", "trailing_slash"),
+            (
+                "https://example-user:example-pass@origin.example.com/blog",
+                "origin_url_has_path",
+            ),
+        ] {
+            let error = load_with_origin_url(origin_url)
+                .expect_err("should reject an origin URL that is not an HTTP origin");
+
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("publisher.origin_url: {code}")),
+                "should name the field and the reason for {origin_url}: {error}"
+            );
+            assert!(
+                !format!("{error:?}").contains("example-pass"),
+                "should never echo credentials: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_stores_the_parsed_origin_url_without_changing_the_origin() {
+        for (origin_url, host) in [
+            ("http://origin.example.com", "origin.example.com"),
+            ("https://origin.example.com", "origin.example.com"),
+            ("https://origin.example.com:443", "origin.example.com"),
+            ("https://origin.example.com:8443", "origin.example.com:8443"),
+            ("http://127.0.0.1:9000", "127.0.0.1:9000"),
+            ("http://[::1]:9000", "[::1]:9000"),
+            // A live config with userinfo keeps loading; `ts config push` rejects it.
+            (
+                "https://example-user:example-pass@origin.example.com",
+                "origin.example.com",
+            ),
+        ] {
+            let settings = load_with_origin_url(origin_url).expect("should load an HTTP origin");
+            let publisher = &settings.publisher;
+
+            assert_eq!(
+                publisher
+                    .parsed_origin_url()
+                    .expect("should store the parsed origin URL"),
+                &Url::parse(origin_url).expect("should parse the fixture"),
+                "should store {origin_url} as parsed"
+            );
+            assert_eq!(
+                publisher.origin_url, origin_url,
+                "should keep the configured spelling"
+            );
+            assert_eq!(
+                publisher.origin_host(),
+                host,
+                "should derive the origin host of {origin_url}"
+            );
+
+            let serialized = serde_json::to_value(&settings).expect("should serialize settings");
+            assert_eq!(
+                serialized["publisher"]["origin_url"], origin_url,
+                "should serialize the configured spelling"
+            );
+            assert!(
+                serialized["publisher"].get("parsed_origin_url").is_none(),
+                "should keep the parsed URL out of the config blob"
+            );
+        }
+    }
+
     #[test]
     fn publisher_public_origin_validates_and_falls_back_to_domain() {
         let fallback = Settings::from_toml(&crate_test_settings_str())
@@ -9204,6 +9348,7 @@ source_domain = "partner.example.com"
             max_buffered_body_bytes: 16 * 1024 * 1024,
             html_finalization_timeout_ms: default_html_finalization_timeout_ms(),
             allow_async_html_finish: false,
+            parsed_origin_url: None,
         };
         assert_eq!(publisher.origin_host(), "origin.example.com:8080");
 
@@ -9219,6 +9364,7 @@ source_domain = "partner.example.com"
             max_buffered_body_bytes: 16 * 1024 * 1024,
             html_finalization_timeout_ms: default_html_finalization_timeout_ms(),
             allow_async_html_finish: false,
+            parsed_origin_url: None,
         };
         assert_eq!(publisher.origin_host(), "origin.example.com");
 
@@ -9234,6 +9380,7 @@ source_domain = "partner.example.com"
             max_buffered_body_bytes: 16 * 1024 * 1024,
             html_finalization_timeout_ms: default_html_finalization_timeout_ms(),
             allow_async_html_finish: false,
+            parsed_origin_url: None,
         };
         assert_eq!(publisher.origin_host(), "localhost:9090");
 
@@ -9249,6 +9396,7 @@ source_domain = "partner.example.com"
             max_buffered_body_bytes: 16 * 1024 * 1024,
             html_finalization_timeout_ms: default_html_finalization_timeout_ms(),
             allow_async_html_finish: false,
+            parsed_origin_url: None,
         };
         assert_eq!(publisher.origin_host(), "localhost:9090");
 
@@ -9264,6 +9412,7 @@ source_domain = "partner.example.com"
             max_buffered_body_bytes: 16 * 1024 * 1024,
             html_finalization_timeout_ms: default_html_finalization_timeout_ms(),
             allow_async_html_finish: false,
+            parsed_origin_url: None,
         };
         assert_eq!(publisher.origin_host(), "192.168.1.1:8080");
 
@@ -9279,6 +9428,7 @@ source_domain = "partner.example.com"
             max_buffered_body_bytes: 16 * 1024 * 1024,
             html_finalization_timeout_ms: default_html_finalization_timeout_ms(),
             allow_async_html_finish: false,
+            parsed_origin_url: None,
         };
         assert_eq!(publisher.origin_host(), "[::1]:8080");
     }
