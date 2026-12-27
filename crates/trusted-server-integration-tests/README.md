@@ -61,7 +61,9 @@ origin outside the slot's hosts list makes no TCP connection to the protected
 bidder while the plain bidder's bid is still returned. A wrapper around the production
 Worker changes the configuration between auctions in one isolate, then
 removes a required secret and the configuration separately to check that
-the Worker discards both previous bindings.
+the Worker discards both previous bindings. It also sends requests with and
+without the configuration at the same time, to check that each one uses its own
+bindings.
 
 If a version manager puts a shim on `PATH`, set `WORKERD` to the absolute path
 of the workerd executable bundled with the pinned Wrangler. The tests read the compatibility settings and

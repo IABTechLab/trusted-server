@@ -466,14 +466,13 @@ fn worker_config(setup: &WorkerSetup<'_>) -> String {
             export default {
                 fetch(request, env, ctx) {
                     const current = { ...env };
+                    const query = new URL(request.url).search;
                     if (request.method === 'POST') {
                         if (++auctions === 2) current.TRUSTED_SERVER_CONFIG = env.GREEN_CONFIG;
-                    } else if (auctions === 2) {
-                        if (new URL(request.url).search === '?missing-secret') {
-                            delete current.integration_ec_passphrase;
-                        } else {
-                            delete current.TRUSTED_SERVER_CONFIG;
-                        }
+                    } else if (query === '?missing-secret') {
+                        delete current.integration_ec_passphrase;
+                    } else if (query === '?missing-config') {
+                        delete current.TRUSTED_SERVER_CONFIG;
                     }
                     return new Worker(ctx, current).fetch(request);
                 }
@@ -894,8 +893,45 @@ fn run_case(slot: &str, control: Control) {
                 "should discard the prior {missing} when its binding disappears"
             );
         }
+        check_concurrent_bindings(&client, &base_url);
     }
     drop(worker);
+}
+
+/// Sends `/ready` requests with and without the config binding to one isolate at the same
+/// time, and checks that each one is answered from its own bindings.
+///
+/// The Worker passes its bindings to the route builder through isolate-wide state. If
+/// `EdgeZero` yielded before building routes, concurrent requests would lose or swap them.
+fn check_concurrent_bindings(client: &reqwest::blocking::Client, base_url: &str) {
+    let statuses: Vec<(u16, u16)> = thread::scope(|scope| {
+        let requests: Vec<_> = (0..32)
+            .map(|index| {
+                let (query, expected) = if index % 2 == 0 {
+                    ("", 200)
+                } else {
+                    ("?missing-config", 503)
+                };
+                scope.spawn(move || {
+                    let response = client
+                        .get(format!("{base_url}/ready{query}"))
+                        .timeout(Duration::from_secs(10))
+                        .send()
+                        .expect("should check readiness concurrently");
+                    (expected, response.status().as_u16())
+                })
+            })
+            .collect();
+        requests
+            .into_iter()
+            .map(|request| request.join().expect("should finish the readiness check"))
+            .collect()
+    });
+    assert!(
+        statuses.iter().all(|(expected, status)| expected == status),
+        "should answer each concurrent request from its own bindings, \
+         got (expected, actual) statuses {statuses:?}"
+    );
 }
 
 #[test]
