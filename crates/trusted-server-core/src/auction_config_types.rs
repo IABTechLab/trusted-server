@@ -114,10 +114,10 @@ pub struct AuctionConfig {
     /// Client identity slot that providers with `mtls = true` present: `blue` (the default)
     /// or `green`.
     ///
-    /// Each slot is its own client identity with its own certificate, hosts and private-key
-    /// entries. Rotate by provisioning the idle slot, waiting for those entries to propagate,
-    /// then switching this field. The default stays omitted from serialized config blobs;
-    /// `green` is serialized and rejected by binaries that predate this field.
+    /// Each slot is its own client identity with its own certificate, hosts and private key.
+    /// Rotate by provisioning the idle slot, waiting until that change is live, then switching
+    /// this field. The default stays omitted from serialized config blobs; `green` is
+    /// serialized and rejected by binaries that predate this field.
     #[serde(default, skip_serializing_if = "MtlsSlot::is_default")]
     pub mtls_slot: MtlsSlot,
 }

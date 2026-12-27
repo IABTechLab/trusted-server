@@ -27,11 +27,11 @@ const FASTLY_NON_AUCTION_BACKEND_RESERVE: usize = 40;
 /// Client identity slot that every provider with `mtls = true` presents.
 ///
 /// `edgezero.toml` declares one client identity per slot under
-/// `[capabilities.outbound.client-identities]`, bound to the default config and secret stores.
-/// Each slot has its own certificate, hosts and private-key entries, so an operator rotates by
-/// filling the idle slot and then switching `auction.mtls_slot`. Requests read either slot's
-/// complete material while the switch propagates, so no auction pairs a new key with an old
-/// certificate.
+/// `[capabilities.outbound.client-identities]`. Each slot has its own certificate, hosts and
+/// private key. Fastly reads them from the default config and secret stores, and Cloudflare uses
+/// Wrangler bindings. An operator rotates by filling the idle slot and then switching
+/// `auction.mtls_slot`. Requests read either slot's complete material while the switch
+/// propagates, so no auction pairs a new key with an old certificate.
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MtlsSlot {

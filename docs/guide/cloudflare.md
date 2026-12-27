@@ -25,6 +25,13 @@ the startup report and every warning are logged. EdgeZero's own startup
 warnings, under the `edgezero::boot` target, stay at `warn` whatever the level. Caught Trusted Server initialization errors use that boot
 target too, so they remain visible with ordinary logging Off.
 
+A running instance keeps the log level it started with. Do not change
+`EDGEZERO__LOGGING__LEVEL` in a deployment that changes only bindings, because
+Cloudflare may reuse running instances for it. An instance that receives a
+different level answers `500` on every route, including `/health`, until
+Cloudflare replaces it or the old level returns. Change the level in a
+deployment that also changes the Worker code.
+
 ## Verify the complete local handoff
 
 Install the Wrangler version pinned in `.tool-versions`, then run:

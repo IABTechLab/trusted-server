@@ -12,7 +12,7 @@ Reuse the existing provider `mtls` flag, HTTPS validation and deployment-wide
 request. Blue is the default. Ordinary providers use the ordinary fetch path.
 
 Pin the workspace EdgeZero dependency to the revision of edgezero#571 tested
-with the application (initial candidate `0c61df322`, based on v1.0.0).
+with the application (`d831254720e03843626df6b240cb5f90301f8759`, which includes v1.1.0).
 Implement the Worker's manifest hook using the same baked Trusted Server
 manifest as Fastly. Let the Cloudflare adapter construct the auction plan
 with mTLS providers enabled. Keep its existing EC identity provider checks.

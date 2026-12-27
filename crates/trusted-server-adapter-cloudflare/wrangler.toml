@@ -35,3 +35,13 @@ TRUSTED_SERVER_CONFIG = '{"trusted_server_config":""}'
 # App-config secret values are provisioned as Worker secrets with
 # `wrangler secret put <key-name>`. The pushed blob contains only those key
 # names; never add secret values to this file.
+
+# Auction providers with `mtls = true` need a certificate and its allowed
+# origins for the active `[auction] mtls_slot`. See "Cloudflare Workers" in
+# docs/guide/auction-provider-mtls.md before enabling one. This variable
+# belongs to [vars]:
+# EDGEZERO_MTLS_HOSTS_AUCTION_PROVIDERS_BLUE = "https://pbs.example.com"
+#
+# [[mtls_certificates]]
+# binding = "EDGEZERO_MTLS_CERT_AUCTION_PROVIDERS_BLUE"
+# certificate_id = "<blue certificate ID>"
