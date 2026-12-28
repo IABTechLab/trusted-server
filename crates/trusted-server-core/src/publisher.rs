@@ -2705,9 +2705,15 @@ pub async fn publisher_response_into_streaming_response(
                         return Err(err);
                     }
                 };
+            if !is_html_content_type(&params.content_type) {
+                // Nothing injects bids into a non-HTML body, so it must not
+                // wait for them.
+                abandon_response_auction(&mut params, &services, "non_html_response").await;
+            }
+            // HTML rides the parser-confirmed seam so bids land before `</body>`.
             // The guard is created before the lazy stream so an auction whose
             // response body is dropped unpolled still logs the loss.
-            let dispatched_auction = params.dispatched_auction.take().map(|dispatched| {
+            let hold_auction = params.dispatched_auction.take().map(|dispatched| {
                 let telemetry = AuctionTelemetryCarry {
                     observation: params.auction_observation.take(),
                     auction_request: params.auction_request.take(),
@@ -2722,30 +2728,6 @@ pub async fn publisher_response_into_streaming_response(
                 let mut source = BodyChunkSource::new(body)
                     .map_err(publisher_stream_error)?
                     .with_max_bytes(max_body_bytes);
-
-                // HTML rides the parser-confirmed seam so bids land before `</body>`;
-                // non-HTML has no injection point, so its auction is collected
-                // before any byte streams (matching the buffered finalizer).
-                let mut hold_auction = None;
-                if let Some((mut guard, telemetry)) = dispatched_auction {
-                    if is_html_content_type(&params.content_type) {
-                        hold_auction = Some((guard, telemetry));
-                    } else if let Some(dispatched) = guard.take() {
-                        collect_non_html_auction(
-                            dispatched,
-                            telemetry,
-                            &params,
-                            &orchestrator,
-                            &services,
-                            &settings,
-                        )
-                        .await;
-                        // Collection reached a terminal result; disarm only now
-                        // so a drop while the collect await above was still
-                        // pending is reported.
-                        guard.disarm();
-                    }
-                }
 
                 if let Some((guard, telemetry)) = hold_auction {
                     let mut state = AuctionHoldState::new(
@@ -3099,8 +3081,8 @@ async fn stream_html_eof<W: Write>(
 /// 2. Winning bids are written to `ad_bids_state`.
 /// 3. The generated marker is replaced with the collected bid script.
 ///
-/// For non-HTML content types the auction is collected before any body bytes
-/// are written (no `</body>` to inject). Opted-in HTML always uses the ordered
+/// For non-HTML content types the auction is abandoned and the body streams at
+/// once (no `</body>` to inject). Opted-in HTML always uses the ordered
 /// EOF driver, including when no auction was dispatched. Other responses without
 /// `params.dispatched_auction` run the no-hold chunk pipeline.
 ///
@@ -3152,6 +3134,11 @@ pub async fn stream_publisher_body_async<W: Write>(
         ))
         .await;
     }
+    if !is_html_content_type(&params.content_type) {
+        // Nothing injects bids into a non-HTML body, so it must not wait for
+        // them.
+        abandon_response_auction(params, services, "non_html_response").await;
+    }
     let Some(dispatched) = params.dispatched_auction.take() else {
         return process_response_streaming_async(
             body,
@@ -3166,30 +3153,6 @@ pub async fn stream_publisher_body_async<W: Write>(
         observation: params.auction_observation.take(),
         auction_request: params.auction_request.take(),
     };
-
-    let is_html = is_html_content_type(&params.content_type);
-
-    if !is_html {
-        // Non-HTML: collect auction first, then stream.  There is no </body>
-        // to hold, so delaying the entire body until collection is acceptable.
-        collect_non_html_auction(
-            dispatched,
-            telemetry,
-            params,
-            orchestrator,
-            services,
-            settings,
-        )
-        .await;
-        return process_response_streaming_async(
-            body,
-            output,
-            params,
-            settings,
-            integration_registry,
-        )
-        .await;
-    }
 
     // HTML: let lol_html mark the structural body end for the auction seam.
     let inline_seam_token = deferred_inline_seam_token(
@@ -4172,62 +4135,6 @@ async fn emit_abandoned_auction(
         )
     })
     .await;
-}
-
-/// Collect a dispatched auction before a non-HTML body streams: there is no
-/// `</body>` to inject into, so bids are written to state up front and the
-/// auction telemetry completes immediately.
-async fn collect_non_html_auction(
-    dispatched: DispatchedAuction,
-    telemetry: AuctionTelemetryCarry,
-    params: &OwnedProcessResponseParams,
-    orchestrator: &AuctionOrchestrator,
-    services: &RuntimeServices,
-    settings: &Settings,
-) {
-    let auction_id = params
-        .ad_bids_state
-        .trace()
-        .map(|trace| trace.token().to_string())
-        .or_else(|| {
-            telemetry
-                .auction_request
-                .as_ref()
-                .and_then(|_| diagnostics_auction_id(settings))
-        });
-    let placeholder = mediator_placeholder_request();
-    // Auction collection nests deadline and trace futures. Keep its future off
-    // the WASI call stack.
-    let result = Box::pin(orchestrator.collect_dispatched_auction(
-        dispatched,
-        services,
-        &make_collect_context(settings, services, &placeholder),
-    ))
-    .await;
-    let delivered_winner_slots = write_bids_to_state(
-        &result.winning_bids,
-        params.price_granularity,
-        &params.ad_bids_state,
-        settings,
-        &request_origin(&params.request_scheme, &params.request_host),
-        settings.debug.inject_adm_for_testing,
-        auction_id.as_deref(),
-    );
-    if let (Some(observation), Some(auction_request)) =
-        (telemetry.observation, telemetry.auction_request.as_ref())
-    {
-        emit_auction_events_best_effort_lazy(services, || {
-            build_auction_events(
-                observation,
-                AuctionTerminalOutcome::Completed {
-                    request: auction_request,
-                    result: &result,
-                    delivered_winner_slots: Some(&delivered_winner_slots),
-                },
-            )
-        })
-        .await;
-    }
 }
 
 // Private orchestration helper for the held body tail and template assembly.
@@ -21119,6 +21026,130 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
         }
 
         #[tokio::test]
+        async fn non_html_navigation_streams_without_waiting_for_a_slow_bidder() {
+            const BODY: &[u8] = b"Example text that is not HTML";
+
+            for content_type in ["text/plain", "text/css", "text/xml", "application/json"] {
+                for streaming in [true, false] {
+                    // Arrange
+                    let case = format!("{content_type}, streaming={streaming}");
+                    let settings = Arc::new(settings_with_dispatching_provider());
+                    let orchestrator = Arc::new(
+                        crate::auction::build_orchestrator(&settings)
+                            .expect("should build the auction orchestrator"),
+                    );
+                    let registry = IntegrationRegistry::empty_for_tests();
+                    let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
+                    let stub = PublisherUpstream::new();
+                    stub.queue_origin(200, BODY, vec![("content-type", content_type)]);
+                    let (slow_reply, slow_bidder) = ScriptedReply::status(StatusCode::OK).held();
+                    stub.client.respond_to(
+                        Method::POST,
+                        "https://unexpected.example/openrtb2/auction",
+                        slow_reply,
+                    );
+                    let services = services_with_telemetry(&stub, Arc::clone(&telemetry_sink));
+                    let (publisher_response, _owner) = run_with_orchestrator(
+                        &settings,
+                        &services,
+                        &orchestrator,
+                        &[article_slot()],
+                        conditional_navigation_request(),
+                    )
+                    .await;
+                    assert!(
+                        slow_bidder.is_awaited(),
+                        "{case}: should still have the bidder request in flight"
+                    );
+
+                    // Act: the test clock moves only when the finalizer waits on
+                    // the held bidder, up to the auction deadline.
+                    let clock = stub.clock.monotonic_clock();
+                    let started = clock.now();
+                    let body = stub.clock.drive(async {
+                        if streaming {
+                            let response = publisher_response_into_streaming_response(
+                                publisher_response,
+                                &Method::GET,
+                                settings,
+                                &registry,
+                                orchestrator,
+                                services,
+                            )
+                            .await
+                            .expect("should build the streaming response");
+                            let mut stream = response
+                                .into_body()
+                                .into_stream()
+                                .expect("should keep a lazy body stream");
+                            futures::StreamExt::next(&mut stream)
+                                .await
+                                .expect("should stream a first chunk")
+                                .expect("should read the first chunk")
+                        } else {
+                            let response = buffer_publisher_response_async(
+                                publisher_response,
+                                &Method::GET,
+                                &settings,
+                                &registry,
+                                &orchestrator,
+                                &services,
+                                TEST_BUFFERED_INPUT_CAP,
+                            )
+                            .await
+                            .expect("should build the buffered response");
+                            bytes::Bytes::copy_from_slice(
+                                response
+                                    .body()
+                                    .as_bytes()
+                                    .expect("should hold a buffered body"),
+                            )
+                        }
+                    });
+
+                    // Assert
+                    assert_eq!(
+                        clock.now().saturating_duration_since(started),
+                        Duration::ZERO,
+                        "{case}: should deliver the first byte without waiting for the bidder"
+                    );
+                    assert!(
+                        !body.is_empty() && BODY.starts_with(&body),
+                        "{case}: should deliver the origin's first bytes, got {body:?}"
+                    );
+                    assert!(
+                        !slow_bidder.is_awaited(),
+                        "{case}: should cancel the bidder request"
+                    );
+                    let batches = telemetry_sink
+                        .batches
+                        .lock()
+                        .expect("should lock telemetry batches");
+                    let summaries: Vec<_> = batches
+                        .iter()
+                        .flat_map(AuctionEventBatch::rows)
+                        .filter(|row| row.event_kind == "summary")
+                        .collect();
+                    assert_eq!(
+                        summaries.len(),
+                        1,
+                        "{case}: should emit exactly one terminal summary"
+                    );
+                    assert_eq!(
+                        summaries[0].terminal_status.as_deref(),
+                        Some("abandoned"),
+                        "{case}: should not report the unused auction as completed"
+                    );
+                    assert_eq!(
+                        summaries[0].terminal_reason.as_deref(),
+                        Some("non_html_response"),
+                        "{case}: should say why the auction was abandoned"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn inactive_ad_stack_304_uses_short_browser_cache_policy() {
             // Arrange
             let settings = settings_with_enabled_auction_and_creative_opportunities();
@@ -23370,7 +23401,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     }
 
     #[tokio::test]
-    async fn stream_publisher_body_async_processes_non_html_stream_after_auction_collect() {
+    async fn stream_publisher_body_async_processes_non_html_stream_after_abandoning_auction() {
         let settings = create_test_settings();
         let registry = IntegrationRegistry::with_plan(
             &settings,
@@ -23426,12 +23457,12 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             &services,
         )
         .await
-        .expect("non-html stream body should process after auction collection");
+        .expect("non-html stream body should process after abandoning the auction");
 
         let css = String::from_utf8(output).expect("should be valid UTF-8");
         assert!(
             css.contains("proxy.example.com"),
-            "should rewrite non-html stream after auction collection. Got: {css}"
+            "should rewrite non-html stream after abandoning the auction. Got: {css}"
         );
         assert!(
             !css.contains("origin.example.com"),
