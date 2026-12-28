@@ -90,6 +90,13 @@ rejected and its `adm` is dropped.
 | `false`              | `true` (default)    | Rewrite eligible resource/CSS URLs in the raw bidder markup to signed first-party endpoints, dropping any bidder `<base>` URL. Links are wrapped unless `rewrite_clicks = false`. Executable markup is preserved.                                                                                                |
 | `true`               | `true`              | Sanitize first, then rewrite. `POST /auction` emits absolute endpoints on the configured public origin and injects creative TSJS exactly once, whether or not the bidder supplied a `<body>`; SSAT/page-bids retains its request-origin override for its foreign-origin renderer and does not inject the bundle. |
 
+With `sanitize_creatives = true`, URL attributes accept relative references,
+HTTP(S), `mailto:`, `tel:`, and `data:` images declared as PNG, JPEG, GIF,
+WebP, or AVIF. Other schemes, including custom app links, lose the attribute.
+The sanitizer decodes HTML character references before checking schemes.
+If any image candidate uses a disallowed scheme, the whole `srcset` or
+`imagesrcset` attribute is removed.
+
 ::: warning Sanitization blanks script-based creatives
 Sanitization removes `script`/`object`/`embed`/`form` and similar elements
 **together with their inner content**, which destroys script-based creatives —

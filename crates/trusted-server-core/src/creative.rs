@@ -867,34 +867,90 @@ pub fn rewrite_css_body(settings: &Settings, css: &str) -> Result<String, CssRew
 /// but this guard protects internal callers too.
 const MAX_CREATIVE_SIZE: usize = 1024 * 1024; // 1 MiB
 
-/// Returns `true` if a lowercased `data:` URI points to a safe, non-executable MIME type.
-///
-/// Only well-known raster image formats are allowed. `data:image/svg+xml` is **excluded**
-/// because SVG documents can contain `<script>` and event-handler attributes.
-fn is_safe_data_uri(lower: &str) -> bool {
-    // Extract the MIME type — everything between "data:" and the first ";" or ","
-    let mime = lower
-        .trim_start_matches("data:")
-        .split([';', ','])
-        .next()
-        .expect("should have at least one split segment");
-    matches!(
-        mime,
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif"
-    )
+/// Check an HTML-decoded value using the URL Standard's preprocessing and
+/// scheme states. Only the scheme matters here: a full absolute URL parse
+/// would reject same-scheme references such as `https:?page=2` without a base.
+fn is_allowed_creative_url(value: &str) -> bool {
+    let value = value.trim_matches(|c| c <= ' ');
+    let Some((scheme, rest)) = value.split_once(':') else {
+        return true;
+    };
+    let mut scheme = scheme.replace(['\t', '\n', '\r'], "");
+    // A colon in a relative path, query or fragment is not a scheme delimiter.
+    if !scheme
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return true;
+    }
+    scheme.make_ascii_lowercase();
+    match scheme.as_str() {
+        "http" | "https" | "mailto" | "tel" => true,
+        "data" => {
+            let Some((metadata, _)) = rest.split_once(',') else {
+                return false;
+            };
+            let mime = metadata.split_once(';').map_or(metadata, |(mime, _)| mime);
+            matches!(
+                mime.replace(['\t', '\n', '\r'], "")
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Decode before finding image candidates. HTML collects the URL up to
+/// ASCII whitespace, so internal commas (including data payloads) belong
+/// to the URL. A trailing comma ends a candidate without descriptors.
+fn is_allowed_srcset(value: &str) -> bool {
+    let decoded = htmlize::unescape_attribute(value);
+    let mut rest = decoded.as_ref();
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        let (url, descriptors) = rest
+            .split_once(|c: char| c.is_ascii_whitespace())
+            .unwrap_or((rest, ""));
+        if !is_allowed_creative_url(url.trim_end_matches(',')) {
+            return false;
+        }
+        rest = descriptors;
+        if !url.ends_with(',') {
+            // Commas inside parenthesized descriptors do not start a new URL.
+            let mut in_parentheses = false;
+            rest = "";
+            for (index, byte) in descriptors.bytes().enumerate() {
+                match byte {
+                    b'(' => in_parentheses = true,
+                    b')' => in_parentheses = false,
+                    b',' if !in_parentheses => {
+                        rest = &descriptors[index + 1..];
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Strip dangerous elements and attributes from ad creative HTML.
 ///
 /// Removes elements that can execute code or exfiltrate data (`script`,
 /// `object`, `embed`, `base`, `meta`, `form`, `link`, `style`, `noscript`) and strips `on*` event-handler
-/// attributes and dangerous URI schemes from all remaining elements:
-/// - `javascript:`, `vbscript:`
-/// - `data:` URIs except the safe raster image subtypes (`image/png`, `image/jpeg`,
-///   `image/gif`, `image/webp`, `image/avif`). `data:image/svg+xml` is blocked because
-///   SVG can contain executable content.
-/// - Inline `style` attributes containing `expression()`, `javascript:`, `vbscript:`,
-///   or `data:text/` / `data:application/` / `data:image/svg` URL patterns.
+/// attributes. URL attributes and image candidates allow relative references,
+/// HTTP(S), mailto, tel and raster data URLs (PNG, JPEG, GIF, WebP, AVIF).
+/// A disallowed candidate removes the entire list.
+///
+/// Also removes inline `style` attributes containing `expression()`, `javascript:`, `vbscript:`,
+/// or `data:text/` / `data:application/` / `data:image/svg` URL patterns.
 ///
 /// This runs as the first pass in the creative pipeline, before URL rewriting, so the
 /// rewriter only ever sees clean markup.
@@ -956,51 +1012,41 @@ pub fn sanitize_creative_html(markup: &str) -> String {
                         "src",
                         // data-src is used by lazy-loading libraries; treat like src.
                         "data-src",
+                        "data-tsclick",
                         "action",
                         "formaction",
                         "background",
                         "poster",
                         "xlink:href",
+                        "cite",
+                        "longdesc",
+                        "manifest",
+                        "usemap",
                     ] {
-                        if let Some(val) = el.get_attribute(attr_name) {
-                            let lower = val.trim().to_ascii_lowercase();
-                            // Strip executable URI schemes. data:image/svg+xml is blocked
-                            // even though it starts with "data:image/" because SVG can
-                            // embed script. Only safe raster formats pass through.
-                            if lower.starts_with("javascript:")
-                                || lower.starts_with("vbscript:")
-                                || (lower.starts_with("data:") && !is_safe_data_uri(&lower))
-                            {
-                                el.remove_attribute(attr_name);
-                            }
+                        // lol_html exposes the source spelling. Decode once for
+                        // classification and leave allowed markup untouched.
+                        if let Some(value) = el.get_attribute(attr_name)
+                            && !is_allowed_creative_url(&htmlize::unescape_attribute(&value))
+                        {
+                            el.remove_attribute(attr_name);
                         }
                     }
 
-                    // srcset and imagesrcset are comma-separated lists of "url [descriptor]"
-                    // entries. Check each URL individually so a dangerous URI anywhere in
-                    // the list is caught, not just one at the start of the attribute string.
-                    // Intentionally fail-closed: if any entry is dangerous, the entire
-                    // attribute is removed rather than filtering individual entries. A mixed
-                    // safe/dangerous srcset is a strong indicator of a malicious creative,
-                    // so dropping the whole attribute is the correct response.
-                    // imagesrcset appears on <link> and <source> elements; <link> is already
-                    // removed above, but <source> is not, so both attributes are checked here.
-                    for attr_name in ["srcset", "imagesrcset"] {
-                        if let Some(val) = el.get_attribute(attr_name) {
-                            let is_dangerous = val.split(',').any(|entry| {
-                                let url = entry
-                                    .trim()
-                                    .split_ascii_whitespace()
-                                    .next()
-                                    .unwrap_or("")
-                                    .to_ascii_lowercase();
-                                url.starts_with("javascript:")
-                                    || url.starts_with("vbscript:")
-                                    || (url.starts_with("data:") && !is_safe_data_uri(&url))
-                            });
-                            if is_dangerous {
-                                el.remove_attribute(attr_name);
-                            }
+                    for name in ["ping", "attributionsrc"] {
+                        if let Some(value) = el.get_attribute(name)
+                            && !htmlize::unescape_attribute(&value)
+                                .split_ascii_whitespace()
+                                .all(is_allowed_creative_url)
+                        {
+                            el.remove_attribute(name);
+                        }
+                    }
+
+                    for name in ["srcset", "imagesrcset", "data-srcset"] {
+                        if let Some(value) = el.get_attribute(name)
+                            && !is_allowed_srcset(&value)
+                        {
+                            el.remove_attribute(name);
                         }
                     }
 
@@ -1124,6 +1170,7 @@ fn process_auction_creative_with_rewriter(
         raw.to_owned()
     };
     let features = CreativeFeatures {
+        sanitized: settings.auction.sanitize_creatives,
         assets: settings.auction.rewrite_creatives,
         clicks: settings.auction.rewrites_auction_clicks(),
     };
@@ -1189,6 +1236,7 @@ pub fn rewrite_proxied_html(settings: &Settings, markup: &str) -> String {
         true,
         MAX_REWRITABLE_BODY_SIZE,
         CreativeFeatures {
+            sanitized: false,
             assets: true,
             clicks: settings.auction.rewrites_proxied_clicks(),
         },
@@ -1277,6 +1325,8 @@ pub fn expand_auction_price_macro(markup: &str, cpm: f64) -> String {
 /// Which rewrite features one creative pass applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CreativeFeatures {
+    /// Keep newly formed image candidates subject to the auction URL policy.
+    sanitized: bool,
     /// Proxy eligible asset URLs through `/first-party/proxy`.
     assets: bool,
     /// Wrap eligible click-through links in `/first-party/click`.
@@ -1286,6 +1336,7 @@ struct CreativeFeatures {
 impl CreativeFeatures {
     /// Both features on: the behavior of the public rewrite wrappers.
     const ALL: Self = Self {
+        sanitized: false,
         assets: true,
         clicks: true,
     };
@@ -1485,21 +1536,18 @@ fn rewrite_creative_html_impl(
                 }
                 Ok(())
             }),
-            // srcset + imagesrcset
-            element!("[srcset]", |el| {
-                if let Some(srcset) = el.get_attribute("srcset") {
-                    let rewritten = rewrite_srcset(settings, &srcset, base_origin);
-                    if rewritten != srcset {
-                        let _ = el.set_attribute("srcset", &rewritten);
-                    }
-                }
-                Ok(())
-            }),
-            element!("[imagesrcset]", |el| {
-                if let Some(srcset) = el.get_attribute("imagesrcset") {
-                    let rewritten = rewrite_srcset(settings, &srcset, base_origin);
-                    if rewritten != srcset {
-                        let _ = el.set_attribute("imagesrcset", &rewritten);
+            element!("[srcset], [imagesrcset]", |el| {
+                for name in ["srcset", "imagesrcset"] {
+                    if let Some(value) = el.get_attribute(name) {
+                        let rewritten = rewrite_srcset(settings, &value, base_origin);
+                        if rewritten != value {
+                            // Rewriting can introduce new candidate boundaries.
+                            if features.sanitized && !is_allowed_srcset(&rewritten) {
+                                el.remove_attribute(name);
+                            } else {
+                                let _ = el.set_attribute(name, &rewritten);
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -4169,6 +4217,117 @@ mod tests {
     }
 
     // ── sanitize_creative_html tests ────────────────────────────────────────
+
+    #[test]
+    fn sanitize_classifies_browser_schemes_in_url_attributes() {
+        for (tag, name, value) in [
+            ("a", "href", " \u{1f}JaVa\tScRi\nPt:item"),
+            ("img", "src", "&#x64;at&#97;&colon;image/svg+xml,item"),
+            ("button", "formaction", "java&#13script&#58;item"),
+            ("input", "formaction", "custom+v1.2-app:item"),
+            ("img", "data-src", "file:item"),
+            ("a", "data-tsclick", "custom:item"),
+            ("a", "ping", "/first&#32;custom:item"),
+            ("img", "attributionsrc", "/first&Tab;custom:item"),
+            ("q", "cite", "custom:item"),
+            ("video", "poster", "blob:item"),
+            ("table", "background", "unknown:item"),
+            ("use", "xlink:href", "java&NewLine;script:item"),
+            ("div", "action", "vb\rscript:item"),
+            ("img", "src", "data:data:image/png,item"),
+        ] {
+            let html = format!(r#"<{tag} {name}="{value}" title="keep">"#);
+            assert_eq!(
+                sanitize_creative_html(&html),
+                format!(r#"<{tag} title="keep">"#),
+                "should remove only the disallowed attribute from {html:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_checks_decoded_image_candidates() {
+        for name in ["srcset", "imagesrcset", "data-srcset"] {
+            for value in [
+                "/first 1x&comma;&#32;&#x1f;custom&colon;item 2x",
+                "data:image/png;base64,AAAA 1x, &#106avascript:item 2x",
+                "https://example.com/a 1x, file:item 2x",
+                "custom:item 1x, /last 2x",
+            ] {
+                let html = format!(r#"<img {name}="{value}" alt="keep">"#);
+                assert_eq!(
+                    sanitize_creative_html(&html),
+                    r#"<img alt="keep">"#,
+                    "should remove the whole mixed list from {html:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_preserves_allowed_urls_verbatim() {
+        for html in [
+            r#"<a href="Ht&#84;Ps&colon;//example.com/a?x=1&amp;y=2">link</a>"#,
+            r#"<a href="TEL:123">call</a>"#,
+            r#"<a href="https:?q=1" ping="/first /second">link</a>"#,
+            r#"<img src="hTtP://example.com/image">"#,
+            r#"<img src="DATA:Image/PNG;base64,AAAA">"#,
+            r#"<a href="custom&amp;colon;item">once</a>"#,
+            r#"<img src="//example.com/item">"#,
+            r#"<img src="./path/custom:item">"#,
+            r#"<img src="?next=custom:item">"#,
+            r##"<a href="#fragment:item">jump</a>"##,
+            r#"<img srcset="data:image/png;base64,AAAA 1x, /b 2x">"#,
+            r#"<img srcset="/path,part:item 1x, /b 2x">"#,
+        ] {
+            assert_eq!(sanitize_creative_html(html), html, "should retain {html}");
+        }
+    }
+
+    #[test]
+    fn sanitize_applies_before_optional_auction_rewriting() {
+        let mut settings = crate::test_support::tests::create_test_settings();
+        let raw = r#"<button formaction="custom&colon;item">keep</button><img src="/local.png">"#;
+        for rewrite in [false, true] {
+            settings.auction.rewrite_creatives = rewrite;
+            for sanitize in [false, true] {
+                settings.auction.sanitize_creatives = sanitize;
+                let out = process_auction_creative(&settings, raw);
+                assert_eq!(
+                    out.contains("formaction="),
+                    !sanitize,
+                    "should honor sanitization with rewrite={rewrite}: {out}"
+                );
+                assert!(
+                    out.contains("keep</button>") && out.contains("/local.png"),
+                    "should retain allowed content: {out}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_rechecks_candidates_created_during_rewriting() {
+        let mut settings = crate::test_support::tests::create_test_settings();
+        // The comma starts inside a single URL. The rewriter adds a space
+        // after it, turning the suffix into a second candidate.
+        let raw = r#"<img srcset="/path,custom:item 1x" alt="keep">"#;
+        for (sanitize, rewrite, keep_list) in [
+            (true, false, true),
+            (false, true, true),
+            (true, true, false),
+        ] {
+            settings.auction.sanitize_creatives = sanitize;
+            settings.auction.rewrite_creatives = rewrite;
+            let out = process_auction_creative(&settings, raw);
+            assert!(out.contains("keep"), "should preserve the image: {out}");
+            assert_eq!(
+                out.contains("srcset="),
+                keep_list,
+                "should check the final list when sanitize={sanitize}, rewrite={rewrite}: {out}"
+            );
+        }
+    }
 
     #[test]
     fn sanitize_retains_safe_markup_and_attributes() {
