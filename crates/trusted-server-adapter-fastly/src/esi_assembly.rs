@@ -168,16 +168,17 @@ mod tests {
     }
 
     #[test]
-    fn a_script_larger_than_the_parser_chunk_survives_exactly() {
+    fn large_script_and_opaque_esi_fragment_survive_assembly_exactly() {
         let script = format!(
             "<script>self.__next_f.push('{}');</script>",
             "x".repeat(120_000)
         );
         let document = template(&script);
+        let fragment = b"<script>/* data */</script><esi:include src=\"/never-dispatch\"/>";
         let dispatches = Arc::new(AtomicUsize::new(0));
         let observed_dispatches = Arc::clone(&dispatches);
 
-        let assembled = assemble_with_observer(&document, FRAGMENT, move || {
+        let assembled = assemble_with_observer(&document, fragment, move || {
             observed_dispatches.fetch_add(1, Ordering::Relaxed);
         })
         .expect("should assemble a document with a large script");
@@ -188,14 +189,18 @@ mod tests {
             .expect("should find seam");
         let mut expected = Vec::new();
         expected.extend_from_slice(&document[..seam_at]);
-        expected.extend_from_slice(FRAGMENT);
+        expected.extend_from_slice(fragment);
         expected.extend_from_slice(&document[seam_at + AD_ASSEMBLY_SEAM.len()..]);
 
         assert_eq!(
             assembled, expected,
             "ESI must alter only the synthetic seam"
         );
-        assert_eq!(dispatches.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            dispatches.load(Ordering::Relaxed),
+            1,
+            "should fetch only the synthetic seam, never the fragment's directive"
+        );
     }
 
     #[test]
@@ -235,20 +240,6 @@ mod tests {
 
             assert!(matches!(error, EsiAssemblyError::PublisherEsiDirective));
         }
-    }
-
-    #[test]
-    fn fragment_esi_is_emitted_verbatim_and_never_reparsed() {
-        let fragment = b"<script>/* data */</script><esi:include src=\"/never-dispatch\"/>";
-
-        let assembled = assemble(&template("article"), fragment).expect("should assemble");
-
-        assert!(
-            assembled
-                .windows(fragment.len())
-                .any(|window| window == fragment),
-            "fragment bytes must remain data"
-        );
     }
 
     #[test]

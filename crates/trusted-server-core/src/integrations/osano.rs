@@ -57,42 +57,34 @@ mod tests {
     use crate::test_support::tests::create_test_settings;
 
     #[test]
-    fn register_returns_none_when_disabled() {
-        let mut settings = create_test_settings();
-        settings
-            .integrations
-            .insert_config("osano", &json!({ "enabled": false }))
-            .expect("should insert osano config");
-
-        let registration = register(&settings).expect("should parse disabled osano config");
-
-        assert!(
-            registration.is_none(),
-            "disabled Osano integration should not register"
-        );
-    }
-
-    #[test]
-    fn register_returns_js_module_registration_when_enabled() {
-        let mut settings = create_test_settings();
-        settings
-            .integrations
-            .insert_config("osano", &json!({ "enabled": true }))
-            .expect("should insert osano config");
-
-        let registration = register(&settings)
-            .expect("should parse enabled osano config")
-            .expect("enabled Osano integration should register");
-
-        assert_eq!(registration.integration_id, "osano");
-        assert!(
-            registration.proxies.is_empty(),
-            "Osano v1 should not register Rust proxy routes"
-        );
-        assert!(
-            registration.head_injectors.is_empty(),
-            "Osano v1 should not inject HTML from Rust"
-        );
+    fn registers_js_only_when_enabled() {
+        for (case, enabled) in [("disabled", false), ("enabled", true)] {
+            let mut settings = create_test_settings();
+            settings
+                .integrations
+                .insert_config("osano", &json!({"enabled": enabled}))
+                .expect("should insert Osano config");
+            let registration = register(&settings).expect("should parse Osano config");
+            assert_eq!(
+                registration.is_some(),
+                enabled,
+                "{case}: should register only when enabled"
+            );
+            if let Some(registration) = registration {
+                assert_eq!(
+                    registration.integration_id, "osano",
+                    "{case}: should register Osano"
+                );
+                assert!(
+                    registration.proxies.is_empty(),
+                    "{case}: should not add Rust proxy routes"
+                );
+                assert!(
+                    registration.head_injectors.is_empty(),
+                    "{case}: should not inject HTML from Rust"
+                );
+            }
+        }
     }
 
     #[test]

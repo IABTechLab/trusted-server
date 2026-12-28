@@ -77,4 +77,4 @@ clippy-codegen = "clippy -p trusted-server-openrtb-codegen --all-targets -- -D w
 
 # When a wasm binary IS built, run it under Viceroy.
 [target.'cfg(all(target_arch = "wasm32"))']
-runner = "viceroy run -C ../../fastly.toml -- "
+runner = "viceroy run -C ../trusted-server-adapter-fastly/fastly.toml -- "
