@@ -94,8 +94,9 @@ With `sanitize_creatives = true`, URL attributes accept relative references,
 HTTP(S), `mailto:`, `tel:`, and `data:` images declared as PNG, JPEG, GIF,
 WebP, or AVIF. Other schemes, including custom app links, lose the attribute.
 The sanitizer decodes HTML character references before checking schemes.
-If any image candidate uses a disallowed scheme, the whole `srcset` or
-`imagesrcset` attribute is removed.
+If any image candidate uses a disallowed scheme, the whole `srcset`,
+`imagesrcset`, or `data-srcset` attribute is removed. SVG `animate` and `set`
+elements can no longer animate `href`; other animations are kept.
 
 ::: warning Sanitization blanks script-based creatives
 Sanitization removes `script`/`object`/`embed`/`form` and similar elements

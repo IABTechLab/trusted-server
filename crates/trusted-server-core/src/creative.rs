@@ -948,6 +948,15 @@ fn srcset_url_ranges(value: &str) -> impl Iterator<Item = std::ops::Range<usize>
     })
 }
 
+/// Returns `true` when an SVG `attributeName` value names `href`, with or
+/// without a namespace prefix such as `xlink:`.
+fn animates_link_target(value: &str) -> bool {
+    let name = htmlize::unescape_attribute(value);
+    name.rsplit(':')
+        .next()
+        .is_some_and(|local| local.trim().eq_ignore_ascii_case("href"))
+}
+
 fn is_allowed_srcset(value: &str) -> bool {
     let decoded = htmlize::unescape_attribute(value);
     srcset_url_ranges(&decoded).all(|range| is_allowed_creative_url(&decoded[range]))
@@ -983,7 +992,8 @@ fn rewrite_sanitized_srcset(settings: &Settings, value: &str, base_origin: &str)
 /// `object`, `embed`, `base`, `meta`, `form`, `link`, `style`, `noscript`) and strips `on*` event-handler
 /// attributes. URL attributes and image candidates allow relative references,
 /// HTTP(S), mailto, tel and raster data URLs (PNG, JPEG, GIF, WebP, AVIF).
-/// A disallowed candidate removes the entire list.
+/// A disallowed candidate removes the entire list. SVG `animate` and `set` elements
+/// lose an `attributeName` of `href`, so they cannot replace a checked URL.
 ///
 /// Also removes inline `style` attributes containing `expression()`, `javascript:`, `vbscript:`,
 /// or `data:text/` / `data:application/` / `data:image/svg` URL patterns.
@@ -1085,6 +1095,18 @@ pub fn sanitize_creative_html(markup: &str) -> String {
                         {
                             el.remove_attribute(name);
                         }
+                    }
+
+                    // SVG animation can give a link a new URL after sanitization.
+                    // Remove the target name instead of checking the values:
+                    // `values` is a semicolon-separated list, and data URLs
+                    // contain semicolons.
+                    if matches!(el.tag_name().as_str(), "animate" | "set")
+                        && el
+                            .get_attribute("attributename")
+                            .is_some_and(|name| animates_link_target(&name))
+                    {
+                        el.remove_attribute("attributename");
                     }
 
                     // Strip inline styles containing CSS expressions, JS URIs, or
@@ -4286,6 +4308,36 @@ mod tests {
                 format!(r#"<{tag} title="keep">"#),
                 "should remove only the disallowed attribute from {html:?}"
             );
+        }
+    }
+
+    #[test]
+    fn sanitize_disables_svg_animation_of_link_targets() {
+        for (tag, name, value) in [
+            ("animate", "href", r#"values="javascript:item""#),
+            ("animate", "xlink:href", r#"to="javascript:item""#),
+            ("animate", " h&#114;ef ", r#"from="custom:item""#),
+            ("set", "href", r#"to="java&#115;cript:item""#),
+            ("SET", "HREF", r#"to="data:image/svg+xml,item""#),
+        ] {
+            let html = format!(
+                r#"<svg><a href="/item"><{tag} attributeName="{name}" {value}/><text>keep</text></a></svg>"#
+            );
+            assert_eq!(
+                sanitize_creative_html(&html),
+                format!(r#"<svg><a href="/item"><{tag} {value} /><text>keep</text></a></svg>"#),
+                "should leave the animation without a target in {html:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_preserves_other_svg_animations() {
+        for html in [
+            r#"<svg><rect><animate attributeName="width" values="0;10" dur="1s"/></rect></svg>"#,
+            r#"<svg><rect><set attributeName="fill" to="red"/></rect></svg>"#,
+        ] {
+            assert_eq!(sanitize_creative_html(html), html, "should retain {html}");
         }
     }
 
