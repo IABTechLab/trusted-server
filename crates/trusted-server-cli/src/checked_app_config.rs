@@ -1,18 +1,18 @@
 //! The app-config types that `ts config push`, `validate` and `diff` check.
 //!
 //! [`TrustedServerAppConfig`] validation lives in core, which cannot build
-//! identity providers because the provider crate depends on core. On Fastly
-//! and Axum, a provider that fails to build prevents application startup, so
-//! [`CheckedAppConfig`] adds [`validate_providers`] to the config checks: a
-//! provider-specific setting error then fails the command before deploy.
+//! identity providers because the provider crate depends on core. On adapters
+//! that run identity providers, a provider that fails to build prevents startup,
+//! so [`CheckedAppConfig`] adds [`validate_providers`] to the config checks:
+//! a provider-specific setting error then fails the command before deploy.
 //!
 //! `push` and `diff` name a target adapter, and [`adapter_support`] decides
 //! what they check beyond that. Only the Fastly adapter presents client
 //! certificates, so for every other adapter [`NoMtlsAppConfig`] also rejects
-//! auction providers that set `mtls`. Cloudflare and Spin run no identity
-//! providers either, so for them [`ProviderlessAppConfig`] also rejects every
-//! enabled provider. `validate` names no adapter and stays adapter-agnostic:
-//! it accepts both.
+//! auction providers that set `mtls`. Spin runs no identity providers either,
+//! so [`ProviderlessAppConfig`] also rejects every enabled provider. App
+//! config `validate` checks provider settings but does not check adapter
+//! capabilities.
 
 use std::borrow::Cow;
 
@@ -92,16 +92,16 @@ pub(crate) enum AdapterSupport {
 /// What the named target adapter runs.
 ///
 /// Fastly runs identity providers and presents auction client certificates.
-/// Axum runs the shared identity coordinators but refuses to start with an
-/// auction provider that sets `mtls`. Cloudflare, Spin and any other adapter
-/// refuse to start with an enabled identity provider or with an `mtls`
-/// auction provider.
+/// Axum and Cloudflare run identity providers but reject auction providers
+/// that set `mtls`. Spin runs neither; unknown adapters default to neither.
 pub(crate) fn adapter_support(adapter: &str) -> AdapterSupport {
     // Match EdgeZero's case-insensitive adapter lookup. A mixed-case Fastly
     // target must not bypass the Fastly publication checks.
     match adapter {
         name if name.eq_ignore_ascii_case("fastly") => AdapterSupport::ProvidersAndMtls,
-        name if name.eq_ignore_ascii_case("axum") => AdapterSupport::ProvidersOnly,
+        name if name.eq_ignore_ascii_case("axum") || name.eq_ignore_ascii_case("cloudflare") => {
+            AdapterSupport::ProvidersOnly
+        }
         _ => AdapterSupport::Neither,
     }
 }
@@ -317,7 +317,8 @@ mod tests {
             ("fastly", AdapterSupport::ProvidersAndMtls),
             ("Fastly", AdapterSupport::ProvidersAndMtls),
             ("axum", AdapterSupport::ProvidersOnly),
-            ("cloudflare", AdapterSupport::Neither),
+            ("cloudflare", AdapterSupport::ProvidersOnly),
+            ("Cloudflare", AdapterSupport::ProvidersOnly),
             ("spin", AdapterSupport::Neither),
         ] {
             assert_eq!(

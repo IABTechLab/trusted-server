@@ -10,35 +10,23 @@ use edgezero_core::http::{
 use edgezero_core::outbound::ResponseDecoding;
 use edgezero_core::router::{RouterBuilder, RouterService};
 use error_stack::Report;
-use trusted_server_core::auction::endpoints::{AuctionIdentity, handle_auction};
 use trusted_server_core::auction::{
     AuctionOrchestrator, build_orchestrator_with_plan, compile_auction_plan,
 };
 use trusted_server_core::cache_policy::EdgeCacheHeader;
 use trusted_server_core::config_payload::{DEFAULT_CONFIG_STORE_ID, DEFAULT_SECRET_STORE_ID};
 use trusted_server_core::ec::admin::deny_admin_diagnostic_fallback;
-use trusted_server_core::ec::app::{EC_PATH, EC_ROUTE_METHODS, IdentityApp, IdentityPlatform};
+use trusted_server_core::ec::app::{
+    BufferedDispatch, EC_PATH, EC_ROUTE_METHODS, EcRoute, IdentityApp, IdentityPlatform,
+};
 use trusted_server_core::ec::kv_backend::EcKvStore;
-use trusted_server_core::ec::page_load::NavigationPermit;
 use trusted_server_core::edge_app::{install_edge_policies, synthesized_response_headers};
 use trusted_server_core::error::{TrustedServerError, http_error};
 use trusted_server_core::health::{ProbePreDispatchHook, StartupState, startup_unavailable_router};
-use trusted_server_core::integrations::{
-    IntegrationRegistry, ProxyDispatchInput, RequestFilterRegistryInput,
-    RequestFilterRegistryOutcome,
-};
-use trusted_server_core::proxy::{
-    handle_first_party_click, handle_first_party_proxy, handle_first_party_proxy_rebuild,
-    handle_first_party_proxy_sign,
-};
+use trusted_server_core::integrations::IntegrationRegistry;
 use trusted_server_core::publisher::{
-    AuctionDispatch, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH, PublisherOriginOptions,
-    buffer_publisher_response_async, handle_page_bids, handle_publisher_request,
-    handle_tsjs_dynamic, page_bids_preflight_denied, publisher_input_cap, publisher_owner_error,
-    reaches_trusted_server_namespace,
-};
-use trusted_server_core::request_signing::{
-    handle_trusted_server_discovery, handle_verify_signature,
+    PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH, PublisherOriginOptions, page_bids_preflight_denied,
+    publisher_input_cap,
 };
 use trusted_server_core::settings::Settings;
 
@@ -181,27 +169,20 @@ where
         .unwrap_or_else(|e| http_error(&e)))
 }
 
-// ---------------------------------------------------------------------------
-// EC context
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy)]
-enum EcRoute {
-    Publisher,
-    Auction,
-    PageBids,
-    ConsentUpdate,
-    /// Routes with no identity work of their own that still take part in the
-    /// identity lifecycle, as on Fastly, so a withdrawal they carry is applied.
-    FirstPartyProxy,
-    FirstPartyClick,
-    FirstPartySign,
-    FirstPartyProxyRebuild,
-    TrustedServerDiscovery,
-    VerifySignature,
-    Tsjs,
+impl AppState {
+    fn buffered(&self) -> BufferedDispatch<'_> {
+        BufferedDispatch {
+            identity: &self.identity,
+            registry: &self.registry,
+            orchestrator: &self.orchestrator,
+            origin: PublisherOriginOptions {
+                edge_header: EdgeCacheHeader::SMaxageFallback,
+                input_cap: Some(publisher_input_cap(&self.settings, u64::MAX)),
+                response_decoding: ResponseDecoding::Original,
+            },
+        }
+    }
 }
-
 // ---------------------------------------------------------------------------
 // Fallback dispatcher (tsjs / integration proxy / publisher)
 // ---------------------------------------------------------------------------
@@ -216,261 +197,12 @@ async fn dispatch_fallback(
     }
 
     trusted_server_core::integrations::gpt_diagnostics::prepare_request(&state.settings, &mut req)?;
-    let path = req.uri().path().to_string();
-    let method = req.method().clone();
-
-    if method == Method::GET && path.starts_with("/static/tsjs=") {
-        return dispatch_ec_route(state, services, req, EcRoute::Tsjs).await;
-    }
-
-    dispatch_ec_route(state, services, req, EcRoute::Publisher).await
-}
-
-/// Serves the EC route after the integration request filters, as every other
-/// identity route runs them.
-async fn ec_route_with_filters(
-    state: &AppState,
-    services: &RuntimeServices,
-    mut req: Request,
-) -> Response {
-    let geo_info = services
-        .geo()
-        .lookup(services.client_info().client_ip)
-        .unwrap_or_else(|error| {
-            log::warn!("EC route geo lookup fails: {error}");
-            None
-        });
-    let effects = match state
-        .registry
-        .filter_request(RequestFilterRegistryInput {
-            settings: &state.settings,
-            services,
-            req: &mut req,
-            geo_info: geo_info.as_ref(),
-        })
-        .await
-    {
-        Ok(RequestFilterRegistryOutcome::Continue(effects)) => effects,
-        Ok(RequestFilterRegistryOutcome::Respond { response, effects }) => {
-            let mut response = *response;
-            effects.apply_to_response(&mut response);
-            return response;
-        }
-        Err(error) => return http_error(&error),
+    let route = if req.method() == Method::GET && req.uri().path().starts_with("/static/tsjs=") {
+        EcRoute::Tsjs
+    } else {
+        EcRoute::Publisher
     };
-    let mut response = state.identity.ec_route(services, req).await;
-    effects.apply_to_response(&mut response);
-    response
-}
-
-async fn dispatch_ec_route(
-    state: &AppState,
-    services: &RuntimeServices,
-    mut req: Request,
-    route: EcRoute,
-) -> Result<Response, Report<TrustedServerError>> {
-    let scheduler = req
-        .extensions()
-        .get::<edgezero_core::after_response::AfterResponseHandle>()
-        .cloned();
-    let mut ec = state.identity.read_request(services, &req)?;
-    state.identity.apply_cookie_opt_outs(&req, &mut ec.context);
-    let method = req.method().clone();
-    let path = req.uri().path().to_owned();
-    let effects = match state
-        .registry
-        .filter_request(RequestFilterRegistryInput {
-            settings: &state.settings,
-            services,
-            req: &mut req,
-            geo_info: ec.context.geo_info(),
-        })
-        .await
-    {
-        Ok(RequestFilterRegistryOutcome::Continue(effects)) => effects,
-        Ok(RequestFilterRegistryOutcome::Respond { response, effects }) => {
-            let mut response = *response;
-            effects.apply_to_response(&mut response);
-            let response = ec.finalize(&state.identity, response).await;
-            return Ok(response);
-        }
-        Err(error) => return Ok(ec.finalize(&state.identity, http_error(&error)).await),
-    };
-    // Borrows of the graph and context remain local to this request. Neither
-    // the non-Send graph nor a response snapshot enters shared App extensions.
-    // A client refused creation keeps the graph so bidders receive only an EC
-    // with a consented row; its writes are gated separately below.
-    let graph = ec.graph.as_ref();
-    let use_store = ec.store_writes_allowed();
-    let auction = AuctionDispatch {
-        integration_registry: &state.registry,
-        orchestrator: &state.orchestrator,
-        slots: state.settings.creative_opportunity_slots(),
-        registry: Some(state.identity.partners()),
-    };
-    let mut page_lookups = None;
-    let mut after_response = None;
-    let result = match route {
-        EcRoute::ConsentUpdate => Ok(state.identity.consent_update(&req)),
-        EcRoute::FirstPartyProxy => {
-            handle_first_party_proxy(&state.settings, services, &ec.context, req).await
-        }
-        EcRoute::FirstPartyClick => {
-            handle_first_party_click(&state.settings, services, &ec.context, req).await
-        }
-        EcRoute::FirstPartySign => {
-            handle_first_party_proxy_sign(&state.settings, services, req).await
-        }
-        EcRoute::FirstPartyProxyRebuild => {
-            handle_first_party_proxy_rebuild(&state.settings, services, req).await
-        }
-        EcRoute::TrustedServerDiscovery => {
-            handle_trusted_server_discovery(&state.settings, services, req)
-        }
-        EcRoute::VerifySignature => handle_verify_signature(&state.settings, services, req).await,
-        EcRoute::Tsjs => {
-            handle_tsjs_dynamic(&req, &state.registry, EdgeCacheHeader::SMaxageFallback)
-        }
-        EcRoute::Auction => {
-            handle_auction(
-                &state.settings,
-                &state.orchestrator,
-                AuctionIdentity {
-                    graph,
-                    registry: Some(state.identity.partners()),
-                    persist_body: ec.creation_allowed,
-                },
-                &mut ec.context,
-                services,
-                req,
-            )
-            .await
-        }
-        EcRoute::PageBids => {
-            handle_page_bids(
-                &state.settings,
-                services,
-                graph,
-                auction,
-                &mut ec.context,
-                req,
-            )
-            .await
-        }
-        EcRoute::Publisher if state.registry.has_route(&method, &path) => state
-            .registry
-            .handle_proxy(ProxyDispatchInput {
-                method: &method,
-                path: &path,
-                settings: &state.settings,
-                services,
-                req,
-            })
-            .await
-            .unwrap_or_else(|| {
-                Err(Report::new(TrustedServerError::BadRequest {
-                    message: format!("Unknown integration route: {path}"),
-                }))
-            }),
-        EcRoute::Publisher => {
-            // An unrouted path in the Trusted Server namespace is answered
-            // locally below and is no page load, so it gets no identity work.
-            if !reaches_trusted_server_namespace(&path) {
-                state
-                    .identity
-                    .prepare_navigation(&mut ec.context, &req, ec.creation_allowed)
-                    .await;
-            }
-            let eligible =
-                ec.context.has_navigation_permit() && ec.creation_allowed && graph.is_some();
-            let page_identity = if eligible {
-                state
-                    .identity
-                    .prepare_identity_lookups(services, &req, &mut ec.context, graph)
-                    .await
-            } else {
-                None
-            };
-            if eligible {
-                after_response = state.identity.prepare_after_response_lookups(
-                    services,
-                    &req,
-                    &ec.context,
-                    graph,
-                    ec.creation_allowed,
-                );
-            }
-            // Keep errors inside this route result so withdrawal still finalizes.
-            let origin = async {
-                let input_cap = publisher_input_cap(&state.settings, u64::MAX);
-                let (publisher_response, owner) = handle_publisher_request(
-                    &state.settings,
-                    services,
-                    graph,
-                    &mut ec.context,
-                    auction,
-                    req,
-                    PublisherOriginOptions {
-                        edge_header: EdgeCacheHeader::SMaxageFallback,
-                        input_cap: Some(input_cap),
-                        response_decoding: ResponseDecoding::Original,
-                    },
-                )
-                .await?;
-                ec.context.set_recovery_eligible(eligible);
-                let response = buffer_publisher_response_async(
-                    publisher_response,
-                    &method,
-                    &state.settings,
-                    &state.registry,
-                    &state.orchestrator,
-                    services,
-                    Some(input_cap),
-                )
-                .await?;
-                owner.attach(response).map_err(publisher_owner_error)
-            };
-            match state
-                .identity
-                .dispatch_with_response(services, page_identity, origin)
-                .await
-            {
-                Ok((response, lookups)) => {
-                    page_lookups = lookups;
-                    Ok(response)
-                }
-                Err(error) => Err(error),
-            }
-        }
-    };
-    let mut response = result.unwrap_or_else(|error| http_error(&error));
-    if let Some(lookups) = page_lookups
-        && !NavigationPermit::is_redirect(response.status())
-    {
-        state
-            .identity
-            .collect_identity_lookups(lookups, &mut ec.context)
-            .await;
-    }
-    effects.apply_to_response(&mut response);
-    state
-        .identity
-        .finalize(
-            &mut ec.context,
-            ec.eids_cookie.as_deref(),
-            &ec.sharedid,
-            use_store,
-            &mut response,
-        )
-        .await;
-    // Registration failures are logged inside; the response is sent either way.
-    let _registered = state.identity.schedule_after_response(
-        ec.context,
-        after_response,
-        scheduler,
-        services.outbound_client().clone(),
-    );
-    Ok(response)
+    state.buffered().dispatch(services, req, route).await
 }
 
 fn fallback_handler(
@@ -492,8 +224,7 @@ fn fallback_handler(
 
 #[derive(Clone, Copy)]
 enum NamedRouteHandler {
-    TrustedServerDiscovery,
-    VerifySignature,
+    Buffered(EcRoute),
     AdminNotSupported,
     CachePurgeNotSupported,
     /// Legacy `/admin/keys/*` aliases — denied locally with 404 so they never
@@ -501,13 +232,6 @@ enum NamedRouteHandler {
     LegacyAdminDenied,
     Identify,
     BatchSync,
-    Auction,
-    PageBids,
-    ConsentUpdate,
-    FirstPartyProxy,
-    FirstPartyClick,
-    FirstPartySign,
-    FirstPartyProxyRebuild,
 }
 
 struct NamedRoute {
@@ -544,17 +268,17 @@ fn named_routes() -> [NamedRoute; 17] {
                 Method::TRACE,
                 Method::CONNECT,
             ],
-            handler: NamedRouteHandler::ConsentUpdate,
+            handler: NamedRouteHandler::Buffered(EcRoute::ConsentUpdate),
         },
         NamedRoute {
             path: "/.well-known/trusted-server.json",
             primary_methods: &[Method::GET],
-            handler: NamedRouteHandler::TrustedServerDiscovery,
+            handler: NamedRouteHandler::Buffered(EcRoute::TrustedServerDiscovery),
         },
         NamedRoute {
             path: "/verify-signature",
             primary_methods: &[Method::POST],
-            handler: NamedRouteHandler::VerifySignature,
+            handler: NamedRouteHandler::Buffered(EcRoute::VerifySignature),
         },
         // Canonical admin key routes. These match `Settings::ADMIN_ENDPOINTS`
         // and the production basic-auth handler regex (`^/_ts/admin`), so they
@@ -610,14 +334,14 @@ fn named_routes() -> [NamedRoute; 17] {
         NamedRoute {
             path: "/auction",
             primary_methods: &[Method::POST],
-            handler: NamedRouteHandler::Auction,
+            handler: NamedRouteHandler::Buffered(EcRoute::Auction),
         },
         // GET runs the SPA re-auction; OPTIONS is denied in-handler as a CORS
         // preflight guard for this side-effecting endpoint.
         NamedRoute {
             path: PAGE_BIDS_PATH,
             primary_methods: &[Method::GET, Method::OPTIONS],
-            handler: NamedRouteHandler::PageBids,
+            handler: NamedRouteHandler::Buffered(EcRoute::PageBids),
         },
         // Deprecated double-underscore alias, kept so tsjs bundles served before
         // the `/_ts/page-bids` rename keep getting ads on SPA navigations until
@@ -625,22 +349,22 @@ fn named_routes() -> [NamedRoute; 17] {
         NamedRoute {
             path: PAGE_BIDS_LEGACY_PATH,
             primary_methods: &[Method::GET, Method::OPTIONS],
-            handler: NamedRouteHandler::PageBids,
+            handler: NamedRouteHandler::Buffered(EcRoute::PageBids),
         },
         NamedRoute {
             path: "/first-party/proxy",
             primary_methods: &[Method::GET],
-            handler: NamedRouteHandler::FirstPartyProxy,
+            handler: NamedRouteHandler::Buffered(EcRoute::FirstPartyProxy),
         },
         NamedRoute {
             path: "/first-party/click",
             primary_methods: &[Method::GET],
-            handler: NamedRouteHandler::FirstPartyClick,
+            handler: NamedRouteHandler::Buffered(EcRoute::FirstPartyClick),
         },
         NamedRoute {
             path: "/first-party/sign",
             primary_methods: &[Method::GET, Method::POST],
-            handler: NamedRouteHandler::FirstPartySign,
+            handler: NamedRouteHandler::Buffered(EcRoute::FirstPartySign),
         },
         NamedRoute {
             path: "/first-party/proxy-rebuild",
@@ -649,7 +373,7 @@ fn named_routes() -> [NamedRoute; 17] {
             // so its JSON POST is blocked by CORS and the guard navigates here
             // for a 302 instead.
             primary_methods: &[Method::GET, Method::POST],
-            handler: NamedRouteHandler::FirstPartyProxyRebuild,
+            handler: NamedRouteHandler::Buffered(EcRoute::FirstPartyProxyRebuild),
         },
     ]
 }
@@ -665,12 +389,15 @@ fn named_route_handler(
             ctx,
             move |state, services, req| async move {
                 match handler {
-                    NamedRouteHandler::TrustedServerDiscovery => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::TrustedServerDiscovery)
-                            .await
+                    // Deny CORS preflight for this side-effecting GET so the
+                    // handler's X-TSJS-Page-Bids gate stays trustworthy.
+                    NamedRouteHandler::Buffered(EcRoute::PageBids)
+                        if req.method() == Method::OPTIONS =>
+                    {
+                        Ok(page_bids_preflight_denied())
                     }
-                    NamedRouteHandler::VerifySignature => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::VerifySignature).await
+                    NamedRouteHandler::Buffered(route) => {
+                        state.buffered().dispatch(&services, req, route).await
                     }
                     NamedRouteHandler::CachePurgeNotSupported => {
                         // The Axum adapter has no template cache to purge. 501 rather
@@ -705,40 +432,8 @@ fn named_route_handler(
                         Ok(resp)
                     }
                     NamedRouteHandler::LegacyAdminDenied => Ok(legacy_admin_alias_denied()),
-                    NamedRouteHandler::ConsentUpdate => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::ConsentUpdate).await
-                    }
                     NamedRouteHandler::BatchSync => Ok(state.identity.batch_sync(req).await),
                     NamedRouteHandler::Identify => state.identity.identify(&services, &req).await,
-                    NamedRouteHandler::Auction => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::Auction).await
-                    }
-                    NamedRouteHandler::PageBids => {
-                        // SPA re-auction endpoint. `OPTIONS` is a CORS preflight
-                        // for this side-effecting GET and is always denied so the
-                        // GET handler's `X-TSJS-Page-Bids` gate stays trustworthy.
-                        if req.method() == Method::OPTIONS {
-                            Ok(page_bids_preflight_denied())
-                        } else {
-                            dispatch_ec_route(&state, &services, req, EcRoute::PageBids).await
-                        }
-                    }
-                    // The shared identity read supplies the consented EC
-                    // that proxy disclosure policy may forward, and these
-                    // routes finalize identity, as on Fastly.
-                    NamedRouteHandler::FirstPartyProxy => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartyProxy).await
-                    }
-                    NamedRouteHandler::FirstPartyClick => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartyClick).await
-                    }
-                    NamedRouteHandler::FirstPartySign => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartySign).await
-                    }
-                    NamedRouteHandler::FirstPartyProxyRebuild => {
-                        dispatch_ec_route(&state, &services, req, EcRoute::FirstPartyProxyRebuild)
-                            .await
-                    }
                 }
             },
         ))
@@ -969,7 +664,7 @@ pub(crate) fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             async move {
                 let services = services?;
                 let request = context.into_request()?;
-                Ok::<_, EdgeError>(ec_route_with_filters(&state, &services, request).await)
+                Ok::<_, EdgeError>(state.buffered().ec_route(&services, request).await)
             }
         });
     }
@@ -1712,7 +1407,7 @@ mod tests {
     };
     use trusted_server_core::test_support::nextjs_auction::{self, NextJsAuctionOrigin};
 
-    /// Short-circuits routing with a 403, as a bot-protection challenge does.
+    /// Exercises both short-circuit paths: a challenge and a filter error.
     struct ChallengeRequestFilter;
 
     #[async_trait::async_trait(?Send)]
@@ -1723,8 +1418,13 @@ mod tests {
 
         async fn filter_request(
             &self,
-            _input: RequestFilterInput<'_>,
+            input: RequestFilterInput<'_>,
         ) -> Result<RequestFilterDecision, Report<TrustedServerError>> {
+            if input.request.method() == Method::GET {
+                return Err(Report::new(TrustedServerError::BadRequest {
+                    message: "filter failed".to_owned(),
+                }));
+            }
             let mut response = Response::new(edgezero_core::body::Body::from("blocked"));
             *response.status_mut() = StatusCode::FORBIDDEN;
             Ok(RequestFilterDecision::Respond {
@@ -1742,34 +1442,48 @@ mod tests {
         let origin = NextJsAuctionOrigin::default();
         let services = nextjs_auction::services(&origin);
         let client = services.outbound_client().clone();
-        let mut state = build_state_with_services(nextjs_auction::settings(), Some(services))
-            .expect("should build app state");
+        let mut settings = nextjs_auction::settings();
+        settings
+            .response_headers
+            .insert("Cache-Control".into(), "public, max-age=900".into());
+        let mut state =
+            build_state_with_services(settings, Some(services)).expect("should build app state");
         Arc::get_mut(&mut state)
             .expect("should uniquely own new app state")
             .registry = Arc::new(IntegrationRegistry::from_request_filters(vec![Arc::new(
             ChallengeRequestFilter,
         )]));
         let router = router_builder(&state).with_state(client).build();
-        let request = axum::http::Request::builder()
-            .method(Method::POST)
-            .uri("https://test-publisher.example.com/_ts/api/v1/ec")
-            .body(edgezero_core::body::Body::empty())
-            .expect("should build EC route request");
-
-        let response = router
-            .oneshot(request)
-            .await
-            .expect("should route EC request");
-
-        assert_eq!(
-            response.status(),
-            StatusCode::FORBIDDEN,
-            "should let a request filter answer the EC route"
-        );
-        assert_eq!(
-            response.headers().get("x-challenge"),
-            Some(&HeaderValue::from_static("1")),
-            "should apply the filter's response-header effect"
-        );
+        for (method, status) in [
+            (Method::POST, StatusCode::FORBIDDEN),
+            (Method::GET, StatusCode::BAD_REQUEST),
+        ] {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri("https://test-publisher.example.com/_ts/api/v1/ec")
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build EC route request");
+            let response = router
+                .oneshot(request)
+                .await
+                .expect("should route EC request");
+            assert_eq!(
+                response.status(),
+                status,
+                "should let the filter answer the EC route"
+            );
+            if status == StatusCode::FORBIDDEN {
+                assert_eq!(
+                    response.headers().get("x-challenge"),
+                    Some(&HeaderValue::from_static("1")),
+                    "should apply the filter's response-header effect"
+                );
+            }
+            assert_eq!(
+                response.headers().get(header::CACHE_CONTROL),
+                Some(&HeaderValue::from_static("no-store, private")),
+                "EC filter responses must stay private even with a public operator policy"
+            );
+        }
     }
 }

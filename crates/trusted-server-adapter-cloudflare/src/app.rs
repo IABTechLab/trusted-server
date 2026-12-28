@@ -1,17 +1,17 @@
 use core::future::Future;
 use core::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use edgezero_core::app::{App, Hooks};
+use edgezero_core::app::{App, Hooks, StoreMetadata, StoresMetadata};
 use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
 use edgezero_core::http::{
     HeaderValue, Method, Request, RequestParts, Response, StatusCode, header,
 };
+use edgezero_core::key_value_store::{KvError, KvHandle};
 use edgezero_core::outbound::ResponseDecoding;
 use edgezero_core::router::{RouterBuilder, RouterService};
 use error_stack::Report;
-use trusted_server_core::auction::endpoints::{AuctionIdentity, handle_auction};
 use trusted_server_core::auction::{
     AuctionOrchestrator, build_orchestrator_with_plan, compile_auction_plan,
 };
@@ -20,27 +20,24 @@ use trusted_server_core::cache_policy::EdgeCacheHeader;
 use trusted_server_core::config_payload::CONFIG_BLOB_KEY;
 #[cfg(target_arch = "wasm32")]
 use trusted_server_core::config_payload::{DEFAULT_SECRET_STORE_ID, settings_from_config_blob};
-use trusted_server_core::ec::EcContext;
 use trusted_server_core::ec::admin::deny_admin_diagnostic_fallback;
-use trusted_server_core::ec::app::{IdentityApp, IdentityPlatform};
+use trusted_server_core::ec::app::{
+    BufferedDispatch, EC_PATH, EC_ROUTE_METHODS, EcRoute, IdentityApp, IdentityPlatform,
+};
+use trusted_server_core::ec::kv_backend::EcKvStore;
+use trusted_server_core::ec::rate_limiter::NoRateLimit;
+use trusted_server_core::ec::record_backend::{EcRecordLayout, LazyRecordEcKvStore};
+use trusted_server_core::ec::storage::{EcRuntime, EcStorageSelection};
 use trusted_server_core::edge_app::{install_edge_policies, synthesized_response_headers};
 use trusted_server_core::error::{TrustedServerError, http_error};
 use trusted_server_core::health::{ProbePreDispatchHook, StartupState, startup_unavailable_router};
-use trusted_server_core::integrations::{IntegrationRegistry, ProxyDispatchInput};
+use trusted_server_core::integrations::IntegrationRegistry;
 #[cfg(target_arch = "wasm32")]
 use trusted_server_core::platform::StoreName;
 use trusted_server_core::platform::{ClientInfo, GeoInfo, HttpClient, RuntimeServices};
-use trusted_server_core::proxy::{
-    handle_first_party_click, handle_first_party_proxy, handle_first_party_proxy_rebuild,
-    handle_first_party_proxy_sign,
-};
 use trusted_server_core::publisher::{
-    AuctionDispatch, PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH, PublisherOriginOptions,
-    buffer_publisher_response_async, handle_page_bids, handle_publisher_request,
-    handle_tsjs_dynamic, page_bids_preflight_denied, publisher_input_cap, publisher_owner_error,
-};
-use trusted_server_core::request_signing::{
-    handle_trusted_server_discovery, handle_verify_signature,
+    PAGE_BIDS_LEGACY_PATH, PAGE_BIDS_PATH, PublisherOriginOptions, page_bids_preflight_denied,
+    publisher_input_cap,
 };
 use trusted_server_core::settings::Settings;
 use trusted_server_core::trace::{TraceMetadata, TracePreDispatchHook};
@@ -52,58 +49,46 @@ use crate::platform::{build_runtime_services, cloudflare_country};
 // AppState
 // ---------------------------------------------------------------------------
 
-#[cfg(target_arch = "wasm32")]
-thread_local! {
-    static CLOUDFLARE_CONFIG_JSON: std::cell::OnceCell<String> = const { std::cell::OnceCell::new() };
-    static CLOUDFLARE_ENV: std::cell::OnceCell<worker::Env> = const { std::cell::OnceCell::new() };
+const EC_STORE: &str = "trusted_server_kv";
+
+/// One fetch owns both the router and the slot filled during dispatch.
+/// Core mounts capture the identity app before `EdgeZero` prepares the registry.
+#[derive(Clone, Default)]
+struct RecordBinding(Arc<OnceLock<KvHandle>>);
+
+impl RecordBinding {
+    fn store(&self) -> LazyRecordEcKvStore {
+        let slot = Arc::clone(&self.0);
+        LazyRecordEcKvStore::new(
+            EC_STORE.to_owned(),
+            Box::new(move |_| slot.get().cloned().ok_or(KvError::Unavailable)),
+        )
+    }
 }
 
-#[cfg(target_arch = "wasm32")]
-pub fn set_cloudflare_config_json(value: String) {
-    CLOUDFLARE_CONFIG_JSON.with(|slot| {
-        let _ = slot.set(value);
-    });
+#[async_trait::async_trait(?Send)]
+impl edgezero_core::middleware::Middleware for RecordBinding {
+    async fn handle(
+        &self,
+        ctx: RequestContext,
+        next: edgezero_core::middleware::Next<'_>,
+    ) -> Result<Response, EdgeError> {
+        let handle = ctx.kv_store(EC_STORE).ok_or(KvError::Unavailable)?;
+        self.0
+            .set(handle)
+            .map_err(|_| EdgeError::validation("Cloudflare EC binding reused across fetches"))?;
+        next.run(ctx).await
+    }
 }
 
-#[cfg(target_arch = "wasm32")]
-pub fn set_cloudflare_env(env: worker::Env) {
-    CLOUDFLARE_ENV.with(|slot| {
-        let _ = slot.set(env);
-    });
-}
-
-/// Application state built once at startup and shared across all requests.
+/// Application state for one Cloudflare fetch.
 pub struct AppState {
     settings: Arc<Settings>,
     orchestrator: Arc<AuctionOrchestrator>,
     registry: Arc<IntegrationRegistry>,
-    /// Identity state built with the app. This adapter has no EC record store.
+    binding: Option<RecordBinding>,
     identity: Arc<IdentityApp>,
     services: Option<RuntimeServices>,
-}
-
-/// Build the application state, loading settings and constructing all per-application components.
-///
-/// # Errors
-///
-/// Returns an error when settings, the auction orchestrator, or the integration
-/// registry fail to initialise.
-fn build_state() -> Result<Arc<AppState>, Report<TrustedServerError>> {
-    let settings = load_startup_settings()?;
-    build_state_with_settings(settings)
-}
-
-#[cfg(target_arch = "wasm32")]
-fn load_startup_settings() -> Result<Settings, Report<TrustedServerError>> {
-    settings_from_cloudflare_config_json()
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn load_startup_settings() -> Result<Settings, Report<TrustedServerError>> {
-    Err(Report::new(TrustedServerError::Configuration {
-        message: "Cloudflare startup settings require a Worker config binding".to_string(),
-    })
-    .attach("use TrustedServerApp::routes_with_settings for host tests"))
 }
 
 /// Older Cloudflare bindings used this JSON property before config stores adopted
@@ -131,9 +116,10 @@ enum CloudflareConfigEnvelopeError {
 impl core::error::Error for CloudflareConfigEnvelopeError {}
 
 #[cfg(target_arch = "wasm32")]
-fn settings_from_cloudflare_config_json() -> Result<Settings, Report<TrustedServerError>> {
-    let raw_config = CLOUDFLARE_CONFIG_JSON.with(|slot| slot.get().cloned());
-    let raw_config = raw_config.ok_or_else(|| {
+fn settings_from_cloudflare_config_json(
+    env: &worker::Env,
+) -> Result<Settings, Report<TrustedServerError>> {
+    let raw_config = env.var("TRUSTED_SERVER_CONFIG").map_err(|_| {
         Report::new(TrustedServerError::Configuration {
             message: "Cloudflare TRUSTED_SERVER_CONFIG is required".to_string(),
         })
@@ -141,25 +127,19 @@ fn settings_from_cloudflare_config_json() -> Result<Settings, Report<TrustedServ
             "set TRUSTED_SERVER_CONFIG to JSON containing the `{CONFIG_BLOB_KEY}` blob envelope"
         ))
     })?;
-    let value: serde_json::Value = serde_json::from_str(&raw_config).map_err(|error| {
-        Report::new(TrustedServerError::Configuration {
-            message: "invalid Cloudflare TRUSTED_SERVER_CONFIG JSON".to_string(),
-        })
-        .attach(format!("failed to parse TRUSTED_SERVER_CONFIG: {error}"))
-    })?;
+    let value: serde_json::Value =
+        serde_json::from_str(&raw_config.to_string()).map_err(|error| {
+            Report::new(TrustedServerError::Configuration {
+                message: "invalid Cloudflare TRUSTED_SERVER_CONFIG JSON".to_string(),
+            })
+            .attach(format!("failed to parse TRUSTED_SERVER_CONFIG: {error}"))
+        })?;
     let envelope = cloudflare_config_envelope(&value).map_err(|error| {
         Report::new(TrustedServerError::Configuration {
             message: error.to_string(),
         })
     })?;
-    let env = CLOUDFLARE_ENV
-        .with(|slot| slot.get().cloned())
-        .ok_or_else(|| {
-            Report::new(TrustedServerError::Configuration {
-                message: "Cloudflare Worker environment is unavailable during startup".to_string(),
-            })
-        })?;
-    let secret_store = crate::platform::CloudflareSecretStoreAdapter { env };
+    let secret_store = crate::platform::CloudflareSecretStoreAdapter { env: env.clone() };
     let default_secret_store = StoreName::from(DEFAULT_SECRET_STORE_ID);
     settings_from_config_blob(envelope, &secret_store, &default_secret_store)
 }
@@ -208,10 +188,22 @@ fn build_state_with_services(
     mut settings: Settings,
     services: Option<RuntimeServices>,
 ) -> Result<Arc<AppState>, Report<TrustedServerError>> {
-    settings
-        .ec
-        .resolve_storage(trusted_server_core::ec::storage::EcRuntime::Cloudflare)?;
-    trusted_server_core::ec::provider::reject_enabled_providers(&settings.ec, "Cloudflare")?;
+    let binding = match settings.ec.resolve_storage(EcRuntime::Cloudflare)? {
+        None => {
+            // Core can renew an unread EC without store I/O. On Cloudflare,
+            // omitting record storage opts out of renewal as well as issuance.
+            settings.ec.sliding_refresh = false;
+            None
+        }
+        Some(EcStorageSelection::Records(EC_STORE)) => Some(RecordBinding::default()),
+        Some(_) => {
+            return Err(Report::new(TrustedServerError::Configuration {
+                message: format!(
+                    "Cloudflare ec.storage.store must name the declared {EC_STORE} record store"
+                ),
+            }));
+        }
+    };
     settings.proxy.prepare_runtime()?;
     settings.warn_unsupported_auction_events("cloudflare");
     let plan = Arc::new(compile_auction_plan(&settings)?);
@@ -220,55 +212,54 @@ fn build_state_with_services(
     let registry = IntegrationRegistry::with_plan(&settings, plan)?;
 
     let settings = Arc::new(settings);
-    let identity = IdentityApp::build(Arc::clone(&settings), IdentityPlatform::default())?;
-    // Follows the identity app. The `/_ts/consent` arm in `router_builder`
-    // still answers without a graph or EC finalization, so wiring a record
-    // store here must also route consent updates through finalization, or
-    // the browser will be told to sync and every POST will return 503.
+    let providers = trusted_server_identity_providers::identity_providers(&settings)?;
+    let identity = IdentityApp::build(
+        Arc::clone(&settings),
+        IdentityPlatform {
+            providers: Some(providers),
+            record_store: binding
+                .as_ref()
+                .map(|binding| Arc::new(binding.store()) as Arc<dyn EcKvStore + Send + Sync>),
+            // As on Axum, the deployment edge owns throttling.
+            rate_limiter: Some(Arc::new(NoRateLimit)),
+        },
+    )?;
     let registry = registry.with_identity_graph_available(identity.identity_graph().is_some());
 
     Ok(Arc::new(AppState {
         settings,
         orchestrator: Arc::new(orchestrator),
         registry: Arc::new(registry),
+        binding,
         identity,
         services,
     }))
 }
 
 impl AppState {
+    fn buffered(&self) -> BufferedDispatch<'_> {
+        BufferedDispatch {
+            identity: &self.identity,
+            registry: &self.registry,
+            orchestrator: &self.orchestrator,
+            origin: PublisherOriginOptions {
+                edge_header: EdgeCacheHeader::CloudflareCdnCacheControl,
+                input_cap: Some(publisher_input_cap(
+                    &self.settings,
+                    PUBLISHER_ORIGIN_INPUT_BYTES,
+                )),
+                // Workers changes Accept-Encoding, so the origin's encoding
+                // need not be one the browser accepted.
+                response_decoding: ResponseDecoding::Decode,
+            },
+        }
+    }
+
     fn services_for_request(&self, ctx: &RequestContext) -> Result<RuntimeServices, EdgeError> {
         self.services
             .clone()
             .map_or_else(|| build_runtime_services(ctx), Ok)
     }
-}
-
-// ---------------------------------------------------------------------------
-// Per-request RuntimeServices
-// ---------------------------------------------------------------------------
-
-/// Builds the geo-aware [`EcContext`] for consent-gated endpoints (`/auction`,
-/// `/_ts/page-bids`, and the publisher fallback).
-///
-/// Mirrors the Fastly entry point: `EcContext::default()` leaves jurisdiction
-/// Unknown, which fails the auction consent gate closed even for consented
-/// users. Geo comes from the Workers `cf` object when deployed. A malformed
-/// consent string is logged and falls back to the default (fail-closed) context
-/// rather than being silently swallowed.
-fn build_ec_context(settings: &Settings, services: &RuntimeServices, req: &Request) -> EcContext {
-    let geo_info = services
-        .geo()
-        .lookup(services.client_info().client_ip)
-        .unwrap_or_else(|e| {
-            log::warn!("geo lookup failed: {e}");
-            None
-        });
-    EcContext::read_from_request_with_geo(settings, req, services, geo_info.as_ref())
-        .unwrap_or_else(|e| {
-            log::warn!("EC context read failed: {e:?}");
-            EcContext::default()
-        })
 }
 
 // ---------------------------------------------------------------------------
@@ -297,6 +288,12 @@ where
         Box::pin(async move {
             let services = s.services_for_request(&ctx)?;
             let mut req = ctx.into_request()?;
+            if req.uri().path() == trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH {
+                req = match IdentityApp::prepare_consent_update(&services, req).await {
+                    Ok(request) => request,
+                    Err(response) => return Ok(*response),
+                };
+            }
             if let Err(error) = trusted_server_core::integrations::gpt_diagnostics::prepare_request(
                 &s.settings,
                 &mut req,
@@ -391,12 +388,29 @@ fn startup_error_router() -> RouterService {
 // TrustedServerApp
 // ---------------------------------------------------------------------------
 
-/// `EdgeZero` [`Hooks`] implementation for the Trusted Server application.
-pub struct TrustedServerApp;
+/// Cloudflare hooks without an EC requirement (also used for startup errors).
+pub type TrustedServerApp = WorkerApp<false>;
 
-impl Hooks for TrustedServerApp {
+/// Record requirements and store metadata must agree before dispatch.
+pub struct WorkerApp<const RECORDS: bool>;
+
+impl<const RECORDS: bool> Hooks for WorkerApp<RECORDS> {
     fn configure(app: &mut App) -> Result<(), EdgeError> {
+        if RECORDS {
+            app.require_record_store(EC_STORE, EcRecordLayout)
+                .map_err(|_| EdgeError::validation("invalid Cloudflare EC record declaration"))?;
+        }
         install_edge_policies(app, synthesized_response_headers())
+    }
+
+    fn stores() -> StoresMetadata {
+        StoresMetadata {
+            kv: RECORDS.then_some(StoreMetadata {
+                default: EC_STORE,
+                ids: &[EC_STORE],
+            }),
+            ..StoresMetadata::default()
+        }
     }
 
     fn name() -> &'static str {
@@ -404,18 +418,54 @@ impl Hooks for TrustedServerApp {
     }
 
     fn routes() -> Result<RouterService, EdgeError> {
-        // A startup failure serves the failure router rather than failing
-        // assembly, so liveness stays up and readiness and every supported
-        // route answer the fixed unavailable response. The report is logged
-        // once here and never reaches a caller.
-        Ok(match build_state() {
-            Ok(state) => router_builder(&state).build(),
-            Err(report) => {
-                log::error!(target: edgezero_core::BOOT_LOG_TARGET, "{report:?}");
-                startup_error_router()
-            }
-        })
+        // The hook has no Worker environment. Only fetch can construct a
+        // configured router; keep direct calls on the unavailable router.
+        Ok(startup_error_router())
     }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn fetch(
+    req: worker::Request,
+    env: worker::Env,
+    ctx: worker::Context,
+) -> worker::Result<worker::Response> {
+    use edgezero_core::env_config::EnvConfig;
+
+    let key = "EDGEZERO__LOGGING__LEVEL";
+    let level = EnvConfig::from_vars(env.var(key).ok().map(|value| (key, value.to_string())));
+    edgezero_adapter_cloudflare::init_logger(edgezero_core::resolve_logging_level(&level))
+        .map_err(|_| worker::Error::RustError("managed logger initialization failed".into()))?;
+    let result = settings_from_cloudflare_config_json(&env).and_then(build_state_with_settings);
+    let router = match result {
+        Ok(state) => {
+            let router = router_builder(&state).build();
+            if state.binding.is_some() {
+                return dispatch::<true>(router, req, env, ctx).await;
+            }
+            router
+        }
+        Err(report) => {
+            log::error!(target: edgezero_core::BOOT_LOG_TARGET, "{report:?}");
+            startup_error_router()
+        }
+    };
+    dispatch::<false>(router, req, env, ctx).await
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn dispatch<const RECORDS: bool>(
+    router: RouterService,
+    req: worker::Request,
+    env: worker::Env,
+    ctx: worker::Context,
+) -> worker::Result<worker::Response> {
+    let app = App::from_router::<WorkerApp<RECORDS>>(
+        router,
+        edgezero_adapter_cloudflare::CLOUDFLARE_PLATFORM,
+    )
+    .map_err(|_| worker::Error::RustError("Cloudflare application configuration failed".into()))?;
+    edgezero_adapter_cloudflare::dispatch_app::<WorkerApp<RECORDS>>(&app, req, env, ctx).await
 }
 
 impl TrustedServerApp {
@@ -495,114 +545,21 @@ impl TrustedServerApp {
 fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
     {
         let state = Arc::clone(state);
-
-        // Shared fallback dispatch: routes to tsjs (GET only), integration proxy, or publisher.
-        async fn dispatch(
-            state: Arc<AppState>,
-            ctx: RequestContext,
-        ) -> Result<Response, EdgeError> {
-            let services = state.services_for_request(&ctx)?;
-            let mut req = ctx.into_request()?;
-            if req.uri().path() == trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH {
-                // Reserve this path without an identity graph; never forward
-                // consent snapshots or acknowledge an unpersisted revocation.
-                return Ok(
-                    match IdentityApp::prepare_consent_update(&services, req).await {
-                        Ok(req) => state.identity.consent_update(&req),
-                        Err(response) => *response,
-                    },
-                );
-            }
+        let fallback = make_handler(Arc::clone(&state), |s, services, req| async move {
             if let Some(response) = deny_admin_diagnostic_fallback(&req) {
                 return Ok(response);
             }
-            if let Err(error) = trusted_server_core::integrations::gpt_diagnostics::prepare_request(
-                &state.settings,
-                &mut req,
-            ) {
-                return Ok(http_error(&error));
-            }
-            let path = req.uri().path().to_owned();
-            let method = req.method().clone();
-            // tsjs assets are served for GET only, matching the Axum/Fastly adapters.
-            let allow_tsjs = method == Method::GET;
-
-            let result = if allow_tsjs && path.starts_with("/static/tsjs=") {
-                handle_tsjs_dynamic(
-                    &req,
-                    &state.registry,
-                    EdgeCacheHeader::CloudflareCdnCacheControl,
-                )
-            } else if state.registry.has_route(&method, &path) {
-                state
-                    .registry
-                    .handle_proxy(ProxyDispatchInput {
-                        method: &method,
-                        path: &path,
-                        settings: &state.settings,
-                        services: &services,
-                        req,
-                    })
-                    .await
-                    .unwrap_or_else(|| {
-                        Err(Report::new(TrustedServerError::BadRequest {
-                            message: format!("Unknown integration route: {path}"),
-                        }))
-                    })
-            } else {
-                let mut ec_context = build_ec_context(&state.settings, &services, &req);
-                let auction = AuctionDispatch {
-                    integration_registry: &state.registry,
-                    orchestrator: &state.orchestrator,
-                    slots: state.settings.creative_opportunity_slots(),
-                    registry: None,
-                };
-                let input_cap = publisher_input_cap(&state.settings, PUBLISHER_ORIGIN_INPUT_BYTES);
-                match handle_publisher_request(
-                    &state.settings,
-                    &services,
-                    None,
-                    &mut ec_context,
-                    auction,
-                    req,
-                    PublisherOriginOptions {
-                        edge_header: EdgeCacheHeader::CloudflareCdnCacheControl,
-                        input_cap: Some(input_cap),
-                        // Workers rewrites the inbound `Accept-Encoding` (to `br, gzip`
-                        // whether the client sent none or `identity`), so the client's
-                        // real preference is unknown here and the origin answers in a
-                        // coding the client may not accept. Decoding the origin body
-                        // serves identity bytes whatever the client sent.
-                        response_decoding: ResponseDecoding::Decode,
-                    },
-                )
-                .await
-                {
-                    Ok((pr, owner)) => buffer_publisher_response_async(
-                        pr,
-                        &method,
-                        &state.settings,
-                        &state.registry,
-                        &state.orchestrator,
-                        &services,
-                        Some(input_cap),
-                    )
-                    .await
-                    .and_then(|response| owner.attach(response).map_err(publisher_owner_error)),
-                    Err(e) => Err(e),
+            let route = match req.uri().path() {
+                trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH => {
+                    EcRoute::ConsentUpdate
                 }
+                path if req.method() == Method::GET && path.starts_with("/static/tsjs=") => {
+                    EcRoute::Tsjs
+                }
+                _ => EcRoute::Publisher,
             };
-
-            Ok(result.unwrap_or_else(|e| http_error(&e)))
-        }
-
-        let fallback = {
-            let s = Arc::clone(&state);
-            move |ctx: RequestContext| {
-                let s = Arc::clone(&s);
-                dispatch(s, ctx)
-            }
-        };
+            s.buffered().dispatch(&services, req, route).await
+        });
 
         let trace_state = Arc::clone(&state);
         let mut router = RouterService::builder()
@@ -620,27 +577,38 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             .middleware(SanitizeRequestMiddleware::new(Arc::clone(&state.settings)))
             .middleware(FinalizeResponseMiddleware::new(Arc::clone(&state.settings)))
             .middleware(AuthMiddleware::new(Arc::clone(&state.settings)));
-        // The core identity app registers `GET` on the admin EC and EIDs
-        // lookups; without a record store, admin EC lookup answers 501.
+        if let Some(binding) = &state.binding {
+            router = router.middleware(binding.clone());
+        }
         router = state.identity.mount(router);
         router = trusted_server_core::ja4_debug::mount(router, &state.settings.debug);
-        let ec_state = Arc::clone(&state);
-        router = state.identity.mount_ec_route(router, move |context| {
-            ec_state.services_for_request(context)
-        });
+        for method in EC_ROUTE_METHODS {
+            let ec_state = Arc::clone(&state);
+            router = router.route(EC_PATH, method, move |ctx: RequestContext| {
+                let state = Arc::clone(&ec_state);
+                async move {
+                    let services = state.services_for_request(&ctx)?;
+                    Ok::<_, EdgeError>(
+                        state
+                            .buffered()
+                            .ec_route(&services, ctx.into_request()?)
+                            .await,
+                    )
+                }
+            });
+        }
+
+        let handler = |route| {
+            make_handler(Arc::clone(&state), move |s, services, req| async move {
+                s.buffered().dispatch(&services, req, route).await
+            })
+        };
         router = router
             .get(
                 "/.well-known/trusted-server.json",
-                make_handler(Arc::clone(&state), |s, services, req| async move {
-                    handle_trusted_server_discovery(&s.settings, &services, req)
-                }),
+                handler(EcRoute::TrustedServerDiscovery),
             )
-            .post(
-                "/verify-signature",
-                make_handler(Arc::clone(&state), |s, services, req| async move {
-                    handle_verify_signature(&s.settings, &services, req).await
-                }),
-            )
+            .post("/verify-signature", handler(EcRoute::VerifySignature))
             // Canonical admin key routes. These match `Settings::ADMIN_ENDPOINTS`
             // and the production basic-auth handler regex (`^/_ts/admin`), so they
             // are auth-gated under a production-shaped config.
@@ -657,65 +625,19 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             .post("/_ts/admin/keys/deactivate", |_ctx: RequestContext| async {
                 Ok::<Response, EdgeError>(admin_key_management_not_supported())
             })
-            .post(
-                "/auction",
-                make_handler(Arc::clone(&state), |s, services, req| async move {
-                    // Build the geo-aware EC context so the auction consent gate
-                    // sees the caller's jurisdiction — `EcContext::default()`
-                    // fails it closed for consented users.
-                    let mut ec_context = build_ec_context(&s.settings, &services, &req);
-                    handle_auction(
-                        &s.settings,
-                        &s.orchestrator,
-                        AuctionIdentity::default(),
-                        &mut ec_context,
-                        &services,
-                        req,
-                    )
-                    .await
-                }),
-            )
-            .get(
-                "/first-party/proxy",
-                make_handler(Arc::clone(&state), |s, services, req| async move {
-                    let ec = build_ec_context(&s.settings, &services, &req);
-                    handle_first_party_proxy(&s.settings, &services, &ec, req).await
-                }),
-            )
-            .get(
-                "/first-party/click",
-                make_handler(Arc::clone(&state), |s, services, req| async move {
-                    let ec_context = build_ec_context(&s.settings, &services, &req);
-                    handle_first_party_click(&s.settings, &services, &ec_context, req).await
-                }),
-            )
-            .get(
-                "/first-party/sign",
-                make_handler(Arc::clone(&state), |s, services, req| async move {
-                    handle_first_party_proxy_sign(&s.settings, &services, req).await
-                }),
-            )
-            .post(
-                "/first-party/sign",
-                make_handler(Arc::clone(&state), |s, services, req| async move {
-                    handle_first_party_proxy_sign(&s.settings, &services, req).await
-                }),
-            )
-            // GET serves the click guard's navigation fallback: the creative
-            // iframe is an opaque origin (sandbox without `allow-same-origin`),
-            // so its JSON POST is blocked by CORS and the guard navigates here
-            // for a 302 instead.
+            .post("/auction", handler(EcRoute::Auction))
+            .get("/first-party/proxy", handler(EcRoute::FirstPartyProxy))
+            .get("/first-party/click", handler(EcRoute::FirstPartyClick))
+            .get("/first-party/sign", handler(EcRoute::FirstPartySign))
+            .post("/first-party/sign", handler(EcRoute::FirstPartySign))
+            // The click guard navigates here when an opaque origin blocks CORS.
             .get(
                 "/first-party/proxy-rebuild",
-                make_handler(Arc::clone(&state), |s, services, req| async move {
-                    handle_first_party_proxy_rebuild(&s.settings, &services, req).await
-                }),
+                handler(EcRoute::FirstPartyProxyRebuild),
             )
             .post(
                 "/first-party/proxy-rebuild",
-                make_handler(Arc::clone(&state), |s, services, req| async move {
-                    handle_first_party_proxy_rebuild(&s.settings, &services, req).await
-                }),
+                handler(EcRoute::FirstPartyProxyRebuild),
             );
 
         // SPA re-auction endpoint, registered on the canonical path and on the
@@ -727,16 +649,7 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
         // `X-TSJS-Page-Bids` gate stays trustworthy — an alias that let the
         // preflight fall through to a permissive origin would reopen exactly
         // the cross-site hole the canonical path closes.
-        let page_bids = make_handler(Arc::clone(&state), |s, services, req| async move {
-            let mut ec_context = build_ec_context(&s.settings, &services, &req);
-            let auction = AuctionDispatch {
-                integration_registry: &s.registry,
-                orchestrator: &s.orchestrator,
-                slots: s.settings.creative_opportunity_slots(),
-                registry: None,
-            };
-            handle_page_bids(&s.settings, &services, None, auction, &mut ec_context, req).await
-        });
+        let page_bids = handler(EcRoute::PageBids);
         let page_bids_preflight =
             make_handler(Arc::clone(&state), |_s, _services, _req| async move {
                 Ok(page_bids_preflight_denied())
@@ -758,12 +671,9 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
             );
         }
 
-        // Partner APIs are answered locally on every method so a partner's
-        // Bearer token and mapping body never reach the publisher origin. This
-        // adapter has no EC record store, so identify and batch sync answer 501
-        // and any other method answers 405.
-        let identify = make_handler(Arc::clone(&state), |s, _services, req| async move {
-            s.identity.unavailable_identify(&req)
+        // Bearer tokens and mapping bodies must never reach the origin.
+        let identify = make_handler(Arc::clone(&state), |s, services, req| async move {
+            s.identity.identify(&services, &req).await
         });
         let batch_sync = make_handler(Arc::clone(&state), |s, _services, req| async move {
             Ok(s.identity.batch_sync(req).await)
@@ -827,18 +737,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_ec_storage_is_rejected_before_route_or_provider_work() {
-        for storage in [
-            serde_json::json!({"provider":"fastly","store":"exact-fixture-binding"}),
-            serde_json::json!({"provider":"records","store":"trusted_server_kv"}),
+    fn invalid_ec_storage_fails_before_route_or_provider_work() {
+        for (provider, expected) in [
+            ("fastly", "ec.storage.provider is unsupported"),
+            ("records", "must name the declared trusted_server_kv"),
         ] {
             let mut settings = Settings::default();
-            settings.ec.storage =
-                Some(serde_json::from_value(storage).expect("should parse pure provider settings"));
+            settings.ec.storage = Some(
+                serde_json::from_value(serde_json::json!({
+                    "provider": provider, "store": "undeclared"
+                }))
+                .expect("should parse pure provider settings"),
+            );
             let error = build_state_with_settings(settings)
                 .err()
-                .expect("should reject unsupported EC provider before route work");
-            assert!(format!("{error:?}").contains("ec.storage.provider is unsupported"));
+                .expect("should reject unsupported EC storage before route work");
+            assert!(
+                format!("{error:?}").contains(expected),
+                "should report {expected}"
+            );
         }
         let mut settings = Settings::default();
         settings.ec.ec_store = Some("legacy-unsupported-binding".to_owned());
@@ -846,6 +763,140 @@ mod tests {
             build_state_with_settings(settings).is_err(),
             "should reject unsupported legacy selection before route or provider work"
         );
+    }
+
+    #[test]
+    fn only_the_storage_enabled_worker_requires_the_ec_layout() {
+        use edgezero_adapter_cloudflare::CLOUDFLARE_PLATFORM;
+        use edgezero_core::record_store::RecordLayout;
+
+        let plain =
+            App::from_router::<TrustedServerApp>(startup_error_router(), CLOUDFLARE_PLATFORM)
+                .expect("should build without EC storage");
+        assert!(
+            plain.record_store_requirements().is_empty(),
+            "should not require records for startup failures"
+        );
+        assert!(
+            TrustedServerApp::stores().kv.is_none(),
+            "should not require an application binding"
+        );
+        let mut settings = aps_profile_settings();
+        settings.ec.storage = Some(
+            serde_json::from_value(serde_json::json!({
+                "provider": "records", "store": EC_STORE
+            }))
+            .expect("should parse the selected EC store"),
+        );
+        let state = build_state_with_settings(settings).expect("should support explicit records");
+        assert!(
+            state.binding.is_some() && state.identity.identity_graph().is_some(),
+            "should attach a graph to the selected binding"
+        );
+        let app = App::from_router::<WorkerApp<true>>(
+            router_builder(&state).build(),
+            CLOUDFLARE_PLATFORM,
+        )
+        .expect("should declare EC storage before dispatch");
+        let metadata = WorkerApp::<true>::stores()
+            .kv
+            .expect("should declare the record store");
+        assert_eq!(
+            metadata.ids,
+            &[EC_STORE],
+            "should use the manifest EC store"
+        );
+        assert_eq!(
+            app.record_store_requirements().get(metadata.default),
+            Some(&RecordLayout::new(EcRecordLayout).expect("should have a valid layout")),
+            "should require EC placement on the declared store"
+        );
+    }
+
+    #[test]
+    fn selected_handle_must_match_the_declared_layout() {
+        use edgezero_core::record_store::{RecordKeyLayout, RecordLayout};
+        use edgezero_core::store_registry::KvRegistry;
+        use trusted_server_core::test_support::identity_conformance::RecordingStore;
+
+        struct DifferentVersion;
+        impl RecordKeyLayout for DifferentVersion {
+            fn id(&self) -> &str {
+                EcRecordLayout.id()
+            }
+            fn version(&self) -> u32 {
+                EcRecordLayout.version() + 1
+            }
+            fn partition_prefix<'key>(&self, key: &'key str) -> Result<&'key str, KvError> {
+                EcRecordLayout.partition_prefix(key)
+            }
+            fn validate(&self) -> Result<(), KvError> {
+                EcRecordLayout.validate()
+            }
+            fn validate_partition(&self, prefix: &str) -> Result<(), KvError> {
+                EcRecordLayout.validate_partition(prefix)
+            }
+        }
+
+        let app = App::from_router::<WorkerApp<true>>(
+            startup_error_router(),
+            edgezero_adapter_cloudflare::CLOUDFLARE_PLATFORM,
+        )
+        .expect("should assemble EC requirements");
+        let handle = RecordingStore::new(false).record_handle(
+            RecordLayout::new(DifferentVersion).expect("should validate fixture layout"),
+        );
+        let registry = KvRegistry::single_id(EC_STORE.to_owned(), handle.clone());
+        assert!(
+            registry
+                .validate_record_requirements(app.record_store_requirements())
+                .is_err(),
+            "Worker assembly must reject an incompatible handle before routing"
+        );
+        let binding = RecordBinding::default();
+        assert!(
+            binding.0.set(handle).is_ok(),
+            "should supply the mismatched handle"
+        );
+        assert!(
+            binding.store().store().is_err(),
+            "the lazy opener must not consume a different layout"
+        );
+    }
+
+    #[tokio::test]
+    async fn request_binding_never_falls_back_to_a_different_default_or_ordinary_kv() {
+        use edgezero_core::key_value_store::NoopKvStore;
+        use edgezero_core::store_registry::KvRegistry;
+
+        for id in ["other", EC_STORE] {
+            let binding = RecordBinding::default();
+            let store = binding.store();
+            let router = RouterService::builder()
+                .middleware(binding)
+                .get("/", move |_ctx: RequestContext| async {
+                    Ok::<_, EdgeError>(Response::new(edgezero_core::Body::empty()))
+                })
+                .build();
+            let mut request = Request::new(edgezero_core::Body::empty());
+            request.extensions_mut().insert(KvRegistry::single_id(
+                id.to_owned(),
+                KvHandle::new(Arc::new(NoopKvStore)),
+            ));
+            let response = router
+                .oneshot(request)
+                .await
+                .expect("should dispatch binding probe");
+            assert_eq!(
+                response.status().is_success(),
+                id == EC_STORE,
+                "only the selected ID should reach the route"
+            );
+            assert!(
+                store.store().is_err(),
+                "ordinary KV must not be usable as a record store"
+            );
+        }
     }
 
     #[test]
@@ -859,11 +910,7 @@ mod tests {
                     "Cloudflare adapter cannot present client certificates",
                 ][..],
             ),
-            (
-                "identity provider",
-                false,
-                &["example-provider", "Cloudflare"],
-            ),
+            ("identity provider", false, &["example-kind"]),
         ] {
             let mut settings = aps_profile_settings();
             if use_mtls {
@@ -1489,7 +1536,13 @@ mod country_only_us_tests {
             let ctx = RequestContext::new(req, PathParams::default());
             let services = build_runtime_services(&ctx).expect("should build runtime services");
             let req = ctx.into_request().expect("should recover the request");
-            let mut ec = build_ec_context(&settings, &services, &req);
+            let identity =
+                IdentityApp::build(Arc::new(settings.clone()), IdentityPlatform::default())
+                    .expect("should construct identity without storage");
+            let mut ec = identity
+                .read_request(&services, &req)
+                .expect("should read request")
+                .context;
             assert_eq!(
                 ec.consent().jurisdiction,
                 Jurisdiction::UsState("US".to_owned()),

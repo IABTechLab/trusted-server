@@ -532,10 +532,9 @@ async fn authenticated_admin_routes_return_501() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn authenticated_admin_ec_routes_return_501() {
-    // The EC identity graph is Fastly KV backed, so Cloudflare answers the
-    // admin EC lookup routes locally with 501 instead of letting them fall
-    // through to the publisher fallback.
+async fn authenticated_admin_ec_routes_return_501_without_record_store() {
+    // Storage is opt-in. With no EC record store selected, these routes must
+    // still answer locally rather than forwarding credentials to the origin.
     let sample_ec_id = format!("{}.abc123", "a".repeat(64));
     for path in [
         "/_ts/admin/ec".to_owned(),
@@ -552,7 +551,7 @@ async fn authenticated_admin_ec_routes_return_501() {
         assert_eq!(
             resp.status().as_u16(),
             501,
-            "{path} should report that Cloudflare EC lookup is unsupported"
+            "{path} should report that EC lookup requires a configured record store"
         );
         assert_eq!(
             resp.headers()
@@ -1266,7 +1265,7 @@ async fn partner_routes_answer_locally_without_record_store() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sliding_ec_configuration_preserves_unsupported_platform_responses() {
+async fn sliding_ec_configuration_preserves_no_store_responses() {
     let mut baseline = Vec::new();
     for configuration in [None, Some(false), Some(true)] {
         let mut configured =
@@ -1324,6 +1323,8 @@ async fn sliding_ec_configuration_preserves_unsupported_platform_responses() {
                 .header(header::HOST, "test-publisher.example.com")
                 .header("sec-fetch-dest", "document")
                 .header("sec-fetch-mode", "navigate")
+                // Unknown geo would suppress renewal even with a store.
+                .header("cf-ipcountry", "US")
                 .header(header::USER_AGENT, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36")
                 .header(header::ACCEPT, "text/html")
                 .header(
@@ -1342,7 +1343,7 @@ async fn sliding_ec_configuration_preserves_unsupported_platform_responses() {
             );
             assert!(
                 !response.headers().contains_key(header::SET_COOKIE),
-                "should not issue identity cookies on this platform for {path}"
+                "should not issue identity cookies without a record store for {path}"
             );
             let head = (response.status(), response.headers().clone());
             let body = response
@@ -1366,11 +1367,9 @@ async fn sliding_ec_configuration_preserves_unsupported_platform_responses() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ec_route_creates_no_record_whatever_the_bot_management_ja4() {
-    // EdgeZero captures `cf.botManagement.ja4` as a runtime TLS JA4, but
-    // Cloudflare binds no EC record store yet, so the EC route answers 501
-    // before reading identity: neither a contradicting nor a matching JA4
-    // reaches the ID-7 rule, and no EC cookie is issued.
+async fn ec_route_without_record_store_returns_501_regardless_of_ja4() {
+    // Neither a contradictory nor a matching `cf.botManagement.ja4` changes
+    // the EC route's answer when the operator has not selected a record store.
     for ja4 in [CHROMIUM_JA4, PYTHON_JA4] {
         let mut req = request_builder()
             .method(Method::POST)

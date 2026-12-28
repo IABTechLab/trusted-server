@@ -1,5 +1,7 @@
 //! Portable record-store fixtures for adapter identity conformance.
 
+pub mod buffered;
+
 use std::num::NonZeroU8;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -70,6 +72,15 @@ impl RecordingStore {
             events: Mutex::new(Vec::new()),
             fail_writes: AtomicBool::new(fail_writes),
         }))
+    }
+
+    /// Expose the same authoritative rows through a request's `EdgeZero` KV registry.
+    #[must_use]
+    pub fn record_handle(
+        &self,
+        layout: edgezero_core::record_store::RecordLayout,
+    ) -> edgezero_core::key_value_store::KvHandle {
+        crate::ec::kv_backend::test_support::record_handle(Arc::new(self.clone()), layout)
     }
 
     /// Changes write failure without replacing the authoritative fixture rows.

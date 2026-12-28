@@ -128,11 +128,11 @@ pull_sync_concurrency = 3
 
 # EC record store. Without a provider this is the Fastly shorthand: Fastly
 # opens the KV store this resource link names, while Axum, Cloudflare and Spin
-# log a warning and run without EC storage. On Axum, set provider = "records"
-# to persist ECs through the native record binding; Cloudflare and Spin reject
-# an explicit provider. An ordinary logical KV declaration does not select EC
-# storage. Legacy ec.ec_store remains supported on Fastly, but cannot be
-# combined with this section.
+# log a warning and run without EC storage. Set provider = "records" to use a
+# prepared record binding on Axum or the SQLite Durable Object binding on
+# Cloudflare. Spin rejects an explicit provider. An ordinary logical KV
+# declaration does not select EC storage. Legacy ec.ec_store remains supported
+# on Fastly, but cannot be combined with this section.
 [ec.storage]
 store = "trusted_server_kv"
 
@@ -166,8 +166,9 @@ store = "trusted_server_kv"
 # batch_rate_limit = 60      # max batch-sync requests/min (default 60)
 # pull_sync_enabled = false  # default false
 
-# Optional server-side identity providers (Fastly and Axum), looked up on publisher
-# navigations before the origin fetch. Their budgets are set in [ec] above.
+# Optional server-side identity providers (Fastly, Axum and Cloudflare), run on
+# eligible publisher navigations with EC storage. Their budgets are set in [ec]
+# above. Cloudflare does not enforce built-in provider or partner rate limits.
 #
 # Each kind ships with defaults for its endpoint, allowed_domains, sources,
 # tcf_vendor_id and [[ec.partners]] entry (see the defaults table in

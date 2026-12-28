@@ -9,6 +9,9 @@ router, and implements Cloudflare-specific secret access. The current
 runtime does not open the KV config value written by `ts config push`; startup
 instead consumes the nested `TRUSTED_SERVER_CONFIG` variable bridge. It also
 has no request-time config store, and generic runtime KV is unavailable.
+Selecting `provider = "records"` and `store = "trusted_server_kv"` in
+`[ec.storage]` connects the shared identity app to EdgeZero's SQLite Durable
+Objects. Without that selection the Worker runs without an identity graph.
 Multi-provider auctions fan out as one EdgeZero request batch. Workers rewrites
 the inbound `Accept-Encoding`, so the publisher origin request decodes the
 origin body and serves identity bytes.
@@ -22,7 +25,8 @@ cargo build-cloudflare
 cargo test-cloudflare
 ```
 
-Run `./scripts/smoke-cloudflare.sh` for the isolated Wrangler handoff check.
+Run `./scripts/smoke-cloudflare.sh` for local Wrangler checks of the config
+handoff, identity persistence, after-response writes and withdrawal.
 The [Cloudflare deployment guide](../../docs/guide/cloudflare.md) documents the
 required double encoding, secret bindings, failure cases, and cleanup. Keep
 portable request behavior in

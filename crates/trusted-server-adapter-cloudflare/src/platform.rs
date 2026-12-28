@@ -101,8 +101,8 @@ impl PlatformSecretStore for CloudflareSecretStoreAdapter {
 
 /// Construct [`RuntimeServices`] for an incoming Cloudflare Workers request.
 ///
-/// The Worker declares no stores to `EdgeZero`, so no request carries a store
-/// registry. Request-time config is unsupported: every config read fails, so
+/// The identity app binds its declared record store separately from the
+/// generic platform stores. Request-time config is unsupported, so
 /// request signing cannot read its metadata, discovery answers 500 and
 /// `/verify-signature` answers `verified: false`. Startup config comes from the
 /// `TRUSTED_SERVER_CONFIG` variable instead. Generic runtime KV is unavailable:

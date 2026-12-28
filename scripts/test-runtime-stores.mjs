@@ -279,7 +279,24 @@ async function runVariant(originPort, failure = 'none') {
     )
     await writeFile(
       path.join(work, 'index.js'),
-      'import module from "./fixture_bg.wasm";\nimport {initSync,fetch} from "./fixture.js";\ninitSync({module});\nexport default {fetch};\n'
+      `import module from "./fixture_bg.wasm";
+import {initSync, fetch as serve} from "./fixture.js";
+initSync({module});
+export default {
+  async fetch(req, env, ctx) {
+    if (new URL(req.url).pathname !== "/__runtime-env") return serve(req, env, ctx);
+    // Invoke the same Wasm instance with overlapping, distinct bindings.
+    // The surrounding runtime probes have already served a valid configuration.
+    const ready = (bindings) => serve(new Request(new URL("/ready", req.url)), bindings, ctx);
+    const responses = await Promise.all([
+      ready({...env, TRUSTED_SERVER_CONFIG: "{}"}),
+      ready({...env, ec_passphrase: undefined}),
+      ready(env),
+    ]);
+    return Response.json(responses.map(response => response.status));
+  },
+};
+`
     )
     await copyFile(
       path.join(root, '.tool-versions'),
@@ -409,6 +426,14 @@ async function runVariant(originPort, failure = 'none') {
     for (const operation of ['get', 'put', 'delete'])
       assert.equal(await probe(operation), 'unavailable')
     assert.equal(await request(port, '/ready'), 'ready')
+    if (adapter === 'cloudflare') {
+      assert.deepEqual(
+        JSON.parse(await request(port, '/__runtime-env')),
+        [503, 503, 200],
+        'Overlapping fetches must use their own config and secrets'
+      )
+      assert.equal(await request(port, '/ready'), 'ready')
+    }
     assert.equal(
       originRequests,
       before,

@@ -916,7 +916,7 @@ TRUSTED_SERVER__TESTER_COOKIE__ENABLED=true
 
 ## EC Configuration
 
-Settings for generating privacy-preserving Edge Cookie identifiers. The shared record service holds identity graph state, minimal consent metadata, source-domain keyed partner UIDs, and withdrawal tombstones. `ec.storage` names a declared logical store; EdgeZero bindings select its provider. The legacy `ec_store` spelling is Fastly-only. Live consent is interpreted from request cookies, headers, geolocation, and policy defaults, not separate KV persistence. See [Native EC persistence](./native-ec-persistence) for provider bindings and startup requirements.
+Settings for generating privacy-preserving Edge Cookie identifiers. The shared record service holds identity graph state, minimal consent metadata, source-domain keyed partner UIDs, and withdrawal tombstones. `ec.storage` names a declared logical store; EdgeZero bindings select its provider. The legacy `ec_store` spelling is Fastly-only. Live consent is interpreted from request cookies, headers, geolocation, and policy defaults, not separate KV persistence. See [Native EC persistence](./native-ec-persistence) or [Cloudflare identity persistence](./cloudflare#opt-into-identity-persistence) for provider bindings and startup requirements.
 
 ### Migrating from `consent_store`
 
@@ -936,7 +936,7 @@ be at least 32 bytes. Keep it stable to preserve EC identifier continuity.
 | `sliding_refresh`                   | Boolean        | No       | Same-value renewal on every eligible visit; default false                             |
 | `send_to_bidders`                   | Boolean        | No       | Send an eligible EC to bidders as OpenRTB `user.id` (default `false`)                 |
 | `ec_store`                          | String or null | No       | Legacy Fastly-only logical record-store reference; cannot be combined with `storage`  |
-| `storage`                           | Table          | No       | Explicit `provider = "records"` and declared logical `store` for Fastly/Axum identity |
+| `storage`                           | Table          | No       | Explicit `provider = "records"` and logical `store` on Fastly, Axum, or Cloudflare    |
 | `pull_sync_concurrency`             | Integer        | No       | Maximum pull-sync lookups dispatched per navigation (0 = no limit)                    |
 | `cluster_trust_threshold`           | Integer        | No       | Cluster size threshold for identity trust decisions                                   |
 | `cluster_recheck_secs`              | Integer        | No       | Legacy compatibility setting; cluster rechecks no longer use timestamps               |
@@ -973,9 +973,11 @@ creation under either rule:
   engine over another engine's TLS stack still blocks.
 - `all` exempts every contradiction, which turns the JA4 rule off.
 
-An unknown value fails config loading. The rule runs on Fastly and on Axum
-with a trusted JA4 proxy header. Cloudflare creates no ECs yet, so both keys
-have no effect there.
+An unknown value fails config loading. Fastly provides a TLS fingerprint;
+Axum can receive one from a trusted proxy header. Trusted Server does not
+opt into Cloudflare's direct-ingress JA4 capture. On Cloudflare with records
+configured, `lenient` permits EC creation without JA4 when the other
+gates pass, while `strict` prevents it.
 
 With `forward_eids_cookie_to_origin` unset or `false`, Trusted Server still reads
 `ts-eids` but strips it from the publisher-origin request, so a large EID cookie
@@ -1094,7 +1096,8 @@ a cookie outlive its record: until a navigation replaces that orphaned EC,
 identify answers `403` and bidders receive no stored EIDs for it.
 
 `ec.sliding_refresh = true` renews the same held EC with its full configured
-lifetime on each eligible, consented Fastly/Axum publisher document. The configured
+lifetime on each eligible, consented publisher document on Fastly, Axum, and
+Cloudflare when identity storage is configured. The configured
 browser gate, including trusted JA4 and strict-mode checks, and the existing
 method/status/304 and asset/API eligibility rules are retained. Renewal adds no
 record reads or writes; unread/unavailable state permits it, while known missing,
@@ -1111,13 +1114,13 @@ cookie-free raw template may still be cached independently. EC renewal does not
 extend backing-record retention. SharedID, its consent companion and the EID
 mirror keep their independent lifetimes and unchanged-value suppression.
 
-Cloudflare and Spin do not issue EC cookies today; neither switch value enables
-issuance or renewal there. Shared egress hardening applies to all four adapters
-with renewal on or off: cookie-bearing responses require whole-response cache
-privacy, unrelated configured cookies preserve existing cookies, and operator
-cache headers cannot weaken origin field-qualified `private` policies. These
-shared corrections can change responses independently of the renewal setting.
-Enabling renewal on Cloudflare or Spin is follow-up work. With no new setting,
+Spin does not issue or renew EC cookies, and neither does Cloudflare when no
+identity store is configured.
+Shared egress hardening applies to all four adapters with renewal on or off:
+cookie-bearing responses require whole-response cache privacy, unrelated
+configured cookies preserve existing cookies, and operator cache headers cannot
+weaken origin field-qualified `private` policies. These shared corrections can
+change responses independently of the renewal setting. With no new setting,
 renewal stays disabled and cookie lifetime attributes preserve the live #1661
 baseline, including its trusted JA4 contradiction checks. Shared cookie-privacy
 and response-cookie preservation fixes also protect responses when renewal is
@@ -1138,7 +1141,7 @@ republish the config while the newer binary is still running.
 
 An override replaces only a key the TOML already sets; it cannot add one. The
 starter `[ec.storage]` table has no `provider`, so set `provider = "records"` in
-the TOML for Axum rather than through
+the TOML for Axum or Cloudflare rather than through
 `TRUSTED_SERVER__EC__STORAGE__PROVIDER`.
 
 ### Identity providers
@@ -1230,16 +1233,15 @@ after the deploy. `rate_limit_per_hour` and `pull_sync_rate_limit` count per EC
 hash, and only Fastly enforces them, so they do not bound the total. Tell the
 affected partners before deploying.
 
-Identity providers run through the shared application on Fastly and Axum.
-`ts config validate`, `push` and `diff` build every enabled provider and reject
-one whose `kind` or `settings` is invalid. `ts config validate` is
-adapter-agnostic. `ts config push` and `ts config diff` reject enabled providers
-for Cloudflare and Spin, whose adapters refuse to start with one configured.
-On Fastly and Axum, invalid enabled provider configuration, such as a `kind`
-this build does not include or `settings` its kind rejects, prevents
-application startup; providers are not silently disabled for individual
-requests. On Fastly, lookups verify the provider's TLS
-certificate, whatever `proxy.certificate_check` says.
+Identity providers run through the shared application on Fastly, Axum, and
+Cloudflare when EC storage is configured. `ts config validate`, `push` and
+`diff` build every enabled provider and reject one whose `kind` or `settings`
+is invalid. `ts config validate` is adapter-agnostic. `ts config push` and
+`ts config diff` reject enabled providers for Spin, whose adapter refuses to
+start with one configured. On supported adapters, invalid enabled provider
+configuration prevents application startup; providers are not silently disabled
+for individual requests. On Fastly, lookups verify the provider's TLS certificate,
+whatever `proxy.certificate_check` says.
 
 A provider owns its `sources`: its results replace whatever the row holds for
 them, and batch sync rejects them. Generic browser EID ingestion from
@@ -1427,8 +1429,9 @@ lookup is sent to a provider behind it. Page-phase lookups run beside the
 origin fetch, so they are sent before Trusted Server learns that the origin is
 unreachable. An HTML `5xx` page that the origin sends is an HTML error
 document, so after-response lookups still run behind it. Results reach the row in a conditional follow-up
-write. Providers run on Fastly and Axum; Axum registers this work with EdgeZero's
-bounded, shutdown-drained after-response API.
+write. Axum registers this work with EdgeZero's bounded, shutdown-drained
+after-response API; on Cloudflare, EdgeZero schedules it with the Worker's
+`waitUntil`.
 
 ::: warning Rate limit granularity
 `rate_limit_per_hour` is counted per EC hash, which is derived from the client
@@ -1437,11 +1440,11 @@ Fastly it is enforced as a per-minute budget rounded up to at least one lookup
 per minute, so any value below 60 behaves like 60 per hour. Values of 60 and
 above are enforced as `ceil(value / 60)` per minute.
 
-Only Fastly enforces Trusted Server's built-in limits. On Axum,
+Only Fastly enforces Trusted Server's built-in limits. On Axum and Cloudflare,
 `rate_limit_per_hour`, `pull_sync_rate_limit` and
 `ec.partners[].batch_rate_limit` are accepted but not enforced: identity
-providers, pull sync and batch sync run with no built-in limit, and batch sync
-never answers `429`. Apply limits at the deployment edge.
+providers, pull sync and batch sync run with no built-in rate limit. Apply
+limits at the deployment edge.
 :::
 
 **Validation**: configuration validation fails when an enabled provider's

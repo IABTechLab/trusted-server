@@ -26,6 +26,16 @@ binding = "TRUSTED_SERVER_KV"
 # `wrangler dev --local` (Miniflare default) tolerates this placeholder.
 id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
 
+# Application records use EdgeZero's SQLite Durable Object, not Workers KV.
+# Trusted Server only requires this binding when [ec.storage] selects records.
+[[durable_objects.bindings]]
+name = "EDGEZERO_RECORD_SHARDS"
+class_name = "EdgeZeroRecordShard"
+
+[[migrations]]
+tag = "edgezero-records-v1"
+new_sqlite_classes = ["EdgeZeroRecordShard"]
+
 [vars]
 # TRUSTED_SERVER_CONFIG is required at startup. Replace this intentionally
 # invalid placeholder with JSON containing the manifest-default app-config blob
