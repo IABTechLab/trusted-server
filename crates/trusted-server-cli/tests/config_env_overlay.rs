@@ -357,6 +357,8 @@ medium = "width=100"
                 "TRUSTED_SERVER__PUBLISHER__ORIGIN_HOST_HEADER_OVERRIDE",
                 "new.example.com",
             ),
+            // EdgeZero currently ignores unknown keys silently. Expect a diagnostic
+            // here once the overlay reports misspelled overrides.
             (
                 "TRUSTED_SERVER__PUBLISHER__ORIGIN_HOST_HEADER_OVERIDE",
                 "typo.example.com",

@@ -2032,15 +2032,16 @@ password = "api_handler_password"
 ::: warning Handler password rotation
 The CLI ignores indexed environment overrides for `[[handlers]]` without a
 warning. A successful push can leave the original password key in place.
-Keep the array of tables in TOML. A numbered table such as `[handlers.0]`
-fails secret validation during `ts config push`.
+Keep `[[handlers]]` as an array of tables. Rewriting it as numbered tables
+such as `[handlers.0]` to enable indexed overrides causes `ts config push`
+to fail secret validation.
 
 Environment overrides apply when publishing configuration. Serving adapters
 use snapshots of the published configuration and secrets. To rotate a password,
 update its value in `trusted_server_secrets` and restart or redeploy the serving
 instances. If the key name changes, provision the new key, edit `password` in
 the corresponding `[[handlers]]` entry, then run `ts config validate` and
-`ts config push` before restarting or redeploying.
+`ts config push --adapter <name>` before restarting or redeploying.
 :::
 
 ### Path Patterns
