@@ -240,6 +240,11 @@ store = "trusted_server_kv"
 # body = "{}"
 # [ec.hashed_email.headers]
 # x-session = { cookie = "session" }
+# Query parameters take the same two forms and are appended to the
+# endpoint. Set `hash = "sha256"` when the endpoint returns the plain email:
+# Trusted Server trims, lowercases and hashes it.
+# [ec.hashed_email.query]
+# session = { cookie = "session" }
 #
 # ID5 (kind "id5"): anonymous lookup, no secrets. The first source receives
 # the legacy `universal_uid`. `partner_id` has no default and is required.
@@ -479,7 +484,9 @@ store = "trusted_server_kv"
 # auth_header = "x-ts-client-ip-auth"
 # shared_secret = "trusted_client_ip_shared_secret"
 
-# Opt-in browser-facing origin forwarding for a trusted development proxy.
+# Opt-in browser-facing origin forwarding for a trusted fronting service or
+# development proxy. A fronting Fastly service needs it so same-origin consent
+# updates match the page; see docs/guide/fastly.md (CDN-fronted public origin).
 # Forwarded host/proto need a matching secret and stay publisher-domain bounded.
 # shared_secret is a key in trusted_server_secrets, not the credential itself.
 # Configure the forwarder to send the actual secret in auth_header.
@@ -825,6 +832,18 @@ auction_timeout_ms = 500
 #   "/news/x"    -> /123456789/example/news
 #   "/reviews/y" -> /123456789/example/reviews
 
+# Fastly auction event destinations (off by default). Provision these exact
+# endpoint names on the target Compute service version before selecting them.
+# Omit destinations or use [] to disable this path. Direct Tinybird is separate.
+# [events.destinations.warehouse.fastly]
+# endpoint = "ts_auction_events"
+#
+# [events.destinations.archive.fastly]
+# endpoint = "ts_auction_archive"
+#
+# [telemetry.auction]
+# destinations = ["warehouse", "archive"]
+
 # Direct Tinybird auction telemetry (off by default). When enabled, `api_host`
 # is required and must be a bare host (no scheme or path).
 # [tinybird]
@@ -867,8 +886,10 @@ auction_timeout_ms = 500
 # Every integration is off by default. Most are fully commented out; uncomment a
 # block and set `enabled = true` to activate it. GPT, Didomi, DataDome, and Google
 # Tag Manager are kept as active `enabled = false` stubs — leave those sections
-# present. The `ts audit` CLI can enable GPT, DataDome, and Google Tag Manager;
-# Didomi requires manual review of its trusted geo and loader-caching setup.
+# present. The `ts audit` CLI can enable GPT, DataDome, and Google Tag Manager,
+# and fills the Prebid bundle's `user_id` modules from the page's live Prebid
+# configuration; Didomi requires manual review of its trusted geo and
+# loader-caching setup.
 # Integrations whose `enabled` defaults to true (prebid, permutive, lockr, ...)
 # still stay OFF while their section is commented out. Required fields are noted
 # per block.
@@ -889,6 +910,9 @@ mode = "auction"
 # Publisher coppa=true is not supported by these server hash formats.
 consent_hash_format = "legacy"
 timeout_ms = 1000
+# Testing-only opt-in. Omitted means false; keep it omitted in production so
+# older binaries can still load this config on rollback.
+# relay_soft_vendor_exception = true
 debug = false
 client_side_bidders = []          # bidders running via native Prebid.js adapters
 # Keep selected GAM inventory out of Trusted Server's Prebid refresh auctions.

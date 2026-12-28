@@ -12,6 +12,9 @@ bundle is missing or empty; the `dist` directory is written only by a manual
 explicitly through `TSJS_PREBUILT_DIR`. The external Prebid.js artifact is
 built separately and is not the deferred Trusted Server Prebid shim.
 
+Attested release builds run npm and embed fresh private output.
+`TSJS_PREBUILT_DIR` is available for development builds.
+
 Run the JavaScript checks from `crates/trusted-server-js/lib`:
 
 ```bash

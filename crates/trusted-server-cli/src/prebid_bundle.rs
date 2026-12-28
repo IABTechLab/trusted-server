@@ -204,9 +204,19 @@ struct PrebidBundleManifestModules {
     user_id: Vec<String>,
 }
 
+/// The checked-in Prebid User ID registry, compiled into the CLI.
+///
+/// `ts audit` reads it from any working directory, so it must not depend on a
+/// repository checkout the way `ts prebid client` does.
+const EMBEDDED_USER_ID_REGISTRY: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../trusted-server-js/lib/src/integrations/prebid/user_id_modules.json"
+));
+
+/// Maps Prebid `userSync.userIds` entry names to bundle module stems.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PrebidUserIdModuleRegistry {
+pub(crate) struct PrebidUserIdModuleRegistry {
     modules: Vec<PrebidUserIdModuleRegistryEntry>,
 }
 
@@ -215,6 +225,58 @@ struct PrebidUserIdModuleRegistry {
 struct PrebidUserIdModuleRegistryEntry {
     module_name: String,
     config_names: Vec<String>,
+}
+
+/// How one Prebid `userSync.userIds` entry name resolves in the registry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum UserIdNameResolution {
+    /// Exactly one module registers the name.
+    Module(String),
+    /// No module registers the name.
+    Unknown,
+    /// Several modules register the name; sorted and deduplicated.
+    Ambiguous(Vec<String>),
+}
+
+impl PrebidUserIdModuleRegistry {
+    /// Parses the registry compiled into the CLI.
+    ///
+    /// # Errors
+    ///
+    /// Returns a user-facing error when the embedded registry is not valid JSON
+    /// in the expected shape.
+    pub(crate) fn embedded() -> CliResult<Self> {
+        serde_json::from_str(EMBEDDED_USER_ID_REGISTRY).map_err(|error| {
+            report_error(format!(
+                "failed to parse the built-in Prebid User ID registry: {error}"
+            ))
+        })
+    }
+
+    /// Resolves a `userSync.userIds` entry name to its module stem.
+    ///
+    /// Matching ignores ASCII case, as Prebid.js does when it selects a
+    /// submodule for a configured name.
+    pub(crate) fn resolve(&self, config_name: &str) -> UserIdNameResolution {
+        let mut candidates = self
+            .modules
+            .iter()
+            .filter(|entry| {
+                entry
+                    .config_names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(config_name))
+            })
+            .map(|entry| entry.module_name.clone())
+            .collect::<Vec<_>>();
+        candidates.sort();
+        candidates.dedup();
+        match candidates.len() {
+            0 => UserIdNameResolution::Unknown,
+            1 => UserIdNameResolution::Module(candidates.remove(0)),
+            _ => UserIdNameResolution::Ambiguous(candidates),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -406,36 +468,20 @@ fn resolve_managed_user_id_modules(
 ) -> CliResult<Vec<RequiredPrebidUserIdModule>> {
     let resolved = managed_names
         .iter()
-        .map(|config_name| {
-            let mut candidates = registry
-                .modules
-                .iter()
-                .filter(|entry| {
-                    entry
-                        .config_names
-                        .iter()
-                        .any(|name| name.eq_ignore_ascii_case(config_name))
-                })
-                .map(|entry| entry.module_name.clone())
-                .collect::<Vec<_>>();
-            candidates.sort();
-            candidates.dedup();
-
-            match candidates.as_slice() {
-                [] => cli_error(format!(
-                    "managed User ID name {config_name:?} is not registered in {}",
-                    registry_path.display()
-                )),
-                [module_name] => Ok(RequiredPrebidUserIdModule {
-                    config_name: config_name.clone(),
-                    module_name: module_name.clone(),
-                }),
-                _ => cli_error(format!(
-                    "managed User ID name {config_name:?} is ambiguous in {}; candidate modules: {}",
-                    registry_path.display(),
-                    candidates.join(", ")
-                )),
-            }
+        .map(|config_name| match registry.resolve(config_name) {
+            UserIdNameResolution::Module(module_name) => Ok(RequiredPrebidUserIdModule {
+                config_name: config_name.clone(),
+                module_name,
+            }),
+            UserIdNameResolution::Unknown => cli_error(format!(
+                "managed User ID name {config_name:?} is not registered in {}",
+                registry_path.display()
+            )),
+            UserIdNameResolution::Ambiguous(candidates) => cli_error(format!(
+                "managed User ID name {config_name:?} is ambiguous in {}; candidate modules: {}",
+                registry_path.display(),
+                candidates.join(", ")
+            )),
         })
         .collect::<CliResult<Vec<_>>>()?;
 
