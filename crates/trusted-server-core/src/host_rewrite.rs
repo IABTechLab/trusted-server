@@ -72,172 +72,114 @@ mod tests {
     const ORIGIN_HOST: &str = "origin.example.com";
     const REQUEST_HOST: &str = "proxy.example.com";
 
-    fn rewrite(input: &str) -> Option<String> {
-        rewrite_bare_host_at_boundaries(input, ORIGIN_HOST, REQUEST_HOST)
-    }
-
-    fn assert_rewrite(input: &str, expected: &str) {
-        assert_eq!(
-            rewrite(input),
-            Some(expected.to_string()),
-            "should rewrite bare host at valid boundaries"
-        );
-    }
-
-    fn assert_no_rewrite(input: &str, message: &str) {
-        assert_eq!(rewrite(input), None, "{message}");
-    }
-
     #[test]
-    fn returns_none_when_origin_or_request_host_is_empty() {
-        assert_eq!(
-            rewrite_bare_host_at_boundaries("origin.example.com", "", REQUEST_HOST),
-            None,
-            "should ignore an empty origin host"
-        );
-        assert_eq!(
-            rewrite_bare_host_at_boundaries("origin.example.com", ORIGIN_HOST, ""),
-            None,
-            "should ignore an empty request host"
-        );
-    }
-
-    #[test]
-    fn returns_none_when_input_is_empty() {
-        assert_no_rewrite("", "should ignore empty input");
-    }
-
-    #[test]
-    fn returns_none_when_origin_host_is_absent() {
-        assert_no_rewrite(
-            "https://other.example.com/news",
-            "should return none when origin host is absent",
-        );
-    }
-
-    #[test]
-    fn does_not_rewrite_differently_cased_host() {
-        assert_no_rewrite(
-            "ORIGIN.EXAMPLE.COM/news",
-            "should not rewrite differently-cased host occurrences",
-        );
-    }
-
-    #[test]
-    fn rewrites_exact_bare_host() {
-        assert_rewrite(ORIGIN_HOST, REQUEST_HOST);
-    }
-
-    #[test]
-    fn rewrites_bare_host_with_path_query_and_fragment() {
-        assert_rewrite(
-            "origin.example.com/news?x=1#top",
-            "proxy.example.com/news?x=1#top",
-        );
-    }
-
-    #[test]
-    fn rewrites_bare_host_with_url_separators() {
-        assert_rewrite(
-            "origin.example.com/path origin.example.com?x=1 origin.example.com#frag",
-            "proxy.example.com/path proxy.example.com?x=1 proxy.example.com#frag",
-        );
-    }
-
-    #[test]
-    fn rewrites_bare_host_as_path_segment() {
-        assert_rewrite(
-            "https://cdn.example.com/assets/origin.example.com/image.png",
-            "https://cdn.example.com/assets/proxy.example.com/image.png",
-        );
-    }
-
-    #[test]
-    fn rewrites_multiple_valid_occurrences() {
-        assert_rewrite(
-            "origin.example.com/a and origin.example.com/b",
-            "proxy.example.com/a and proxy.example.com/b",
-        );
-    }
-
-    #[test]
-    fn rewrites_hosts_surrounded_by_punctuation_and_whitespace() {
-        assert_rewrite(
-            r#"{"host":"origin.example.com", "next": (origin.example.com) }"#,
-            r#"{"host":"proxy.example.com", "next": (proxy.example.com) }"#,
-        );
-    }
-
-    #[test]
-    fn does_not_rewrite_subdomains_or_embedded_prefixes() {
-        assert_no_rewrite(
-            "cdn.origin.example.com",
-            "should not rewrite host embedded in a subdomain",
-        );
-        assert_no_rewrite(
-            "notorigin.example.com",
-            "should not rewrite host embedded in a larger host token",
-        );
-        assert_no_rewrite(
-            "foo-origin.example.com",
-            "should not rewrite host preceded by host-character punctuation",
-        );
-    }
-
-    #[test]
-    fn does_not_rewrite_suffix_domains_or_host_char_continuations() {
-        assert_no_rewrite(
-            "origin.example.com.evil",
-            "should not rewrite host followed by a domain suffix",
-        );
-        assert_no_rewrite(
-            "origin.example.com-prod",
-            "should not rewrite host followed by host-character punctuation",
-        );
-        assert_no_rewrite(
-            "origin.example.comextra",
-            "should not rewrite host followed by a larger host token",
-        );
-    }
-
-    #[test]
-    fn rewrites_origin_host_with_port_when_origin_includes_port() {
-        assert_eq!(
-            rewrite_bare_host_at_boundaries(
-                "origin.example.com:8443/path",
-                "origin.example.com:8443",
+    fn unmatched_hosts_return_none() {
+        for (case, input, origin, request) in [
+            ("empty origin host", ORIGIN_HOST, "", REQUEST_HOST),
+            ("empty request host", ORIGIN_HOST, ORIGIN_HOST, ""),
+            ("empty input", "", ORIGIN_HOST, REQUEST_HOST),
+            (
+                "absent origin",
+                "https://other.example.com/news",
+                ORIGIN_HOST,
                 REQUEST_HOST,
             ),
-            Some("proxy.example.com/path".to_string()),
-            "should rewrite host and port when origin host includes the port"
-        );
+            (
+                "different case",
+                "ORIGIN.EXAMPLE.COM/news",
+                ORIGIN_HOST,
+                REQUEST_HOST,
+            ),
+        ] {
+            assert_eq!(
+                rewrite_bare_host_at_boundaries(input, origin, request),
+                None,
+                "{case}: should not rewrite"
+            );
+        }
     }
 
     #[test]
-    fn rewrites_host_with_valid_numeric_port_when_origin_omits_port() {
-        assert_rewrite(
-            "origin.example.com:8443/path origin.example.com:9443?x=1 origin.example.com:443#frag origin.example.com:8080 (origin.example.com:5000)",
-            "proxy.example.com:8443/path proxy.example.com:9443?x=1 proxy.example.com:443#frag proxy.example.com:8080 (proxy.example.com:5000)",
-        );
+    fn rewrites_bare_hosts_at_valid_boundaries() {
+        for (case, input, expected) in [
+            ("bare host", ORIGIN_HOST, REQUEST_HOST),
+            (
+                "path with query and fragment",
+                "origin.example.com/news?x=1#top",
+                "proxy.example.com/news?x=1#top",
+            ),
+            (
+                "each URL separator",
+                "origin.example.com/path origin.example.com?x=1 origin.example.com#frag",
+                "proxy.example.com/path proxy.example.com?x=1 proxy.example.com#frag",
+            ),
+            (
+                "path segment",
+                "https://cdn.example.com/assets/origin.example.com/image.png",
+                "https://cdn.example.com/assets/proxy.example.com/image.png",
+            ),
+            (
+                "multiple occurrences",
+                "origin.example.com/a and origin.example.com/b",
+                "proxy.example.com/a and proxy.example.com/b",
+            ),
+            (
+                "punctuation and whitespace",
+                r#"{"host":"origin.example.com", "next": (origin.example.com) }"#,
+                r#"{"host":"proxy.example.com", "next": (proxy.example.com) }"#,
+            ),
+        ] {
+            assert_eq!(
+                rewrite_bare_host_at_boundaries(input, ORIGIN_HOST, REQUEST_HOST).as_deref(),
+                Some(expected),
+                "{case}: should rewrite bare host"
+            );
+        }
     }
 
     #[test]
-    fn does_not_rewrite_invalid_port_like_suffixes() {
-        assert_no_rewrite(
-            "origin.example.com:not-a-port",
-            "should not treat a non-numeric suffix as a port",
-        );
-        assert_no_rewrite(
-            "origin.example.com:8443evil",
-            "should not treat a port with a trailing word as a boundary",
-        );
-        assert_no_rewrite(
-            "origin.example.com:8443.evil",
-            "should not treat a port with a trailing dot as a boundary",
-        );
-        assert_no_rewrite(
-            "origin.example.com:",
-            "should not treat an empty port as a boundary",
-        );
+    fn rejects_invalid_host_boundaries() {
+        for (case, input) in [
+            ("subdomain", "cdn.origin.example.com"),
+            ("word prefix", "notorigin.example.com"),
+            ("hyphenated prefix", "foo-origin.example.com"),
+            ("domain suffix", "origin.example.com.evil"),
+            ("hyphenated suffix", "origin.example.com-prod"),
+            ("word suffix", "origin.example.comextra"),
+            ("nonnumeric port", "origin.example.com:not-a-port"),
+            ("word after port", "origin.example.com:8443evil"),
+            ("dot after port", "origin.example.com:8443.evil"),
+            ("empty port", "origin.example.com:"),
+        ] {
+            assert_eq!(
+                rewrite_bare_host_at_boundaries(input, ORIGIN_HOST, REQUEST_HOST),
+                None,
+                "{case}: should not rewrite"
+            );
+        }
+    }
+
+    #[test]
+    fn rewrites_hosts_with_numeric_ports() {
+        for (case, origin, input, expected) in [
+            (
+                "origin includes port",
+                "origin.example.com:8443",
+                "origin.example.com:8443/path",
+                "proxy.example.com/path",
+            ),
+            (
+                "origin omits port",
+                ORIGIN_HOST,
+                "origin.example.com:8443/path origin.example.com:9443?x=1 origin.example.com:443#frag origin.example.com:8080 (origin.example.com:5000)",
+                "proxy.example.com:8443/path proxy.example.com:9443?x=1 proxy.example.com:443#frag proxy.example.com:8080 (proxy.example.com:5000)",
+            ),
+        ] {
+            assert_eq!(
+                rewrite_bare_host_at_boundaries(input, origin, REQUEST_HOST).as_deref(),
+                Some(expected),
+                "{case}: should rewrite the authority"
+            );
+        }
     }
 }

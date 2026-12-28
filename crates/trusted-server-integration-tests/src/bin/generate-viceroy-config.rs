@@ -367,23 +367,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parse_args_does_not_require_removed_rollout_switch() {
-        let result = parse_args([
-            "--template".to_string(),
-            "template.toml".to_string(),
-            "--app-config".to_string(),
-            "trusted-server.toml".to_string(),
-            "--output".to_string(),
-            "generated.toml".to_string(),
-        ]);
-
-        assert!(
-            result.is_ok(),
-            "post-cutover config generation should not require --edgezero-enabled"
-        );
-    }
-
     const TRACE_APP_CONFIG: &str = include_str!("../../fixtures/configs/trusted-server.trace.toml");
 
     #[test]
@@ -417,33 +400,33 @@ mod tests {
     }
 
     #[test]
-    fn provider_endpoint_origin_replaces_scheme_and_authority_and_keeps_path_and_query() {
-        let app_config = TRACE_APP_CONFIG.replace(
-            "endpoint = \"https://bidder.example.com/api/trace-bidder\"",
-            "endpoint = \"https://bidder.example.com/api/trace-bidder?route=example\"",
-        );
+    fn provider_endpoint_origin_is_an_optional_authority_override() {
+        for (case, config, origin, expected) in [
+            (
+                "override with path and query",
+                TRACE_APP_CONFIG.replace(
+                    "endpoint = \"https://bidder.example.com/api/trace-bidder\"",
+                    "endpoint = \"https://bidder.example.com/api/trace-bidder?route=example\"",
+                ),
+                Some("http://127.0.0.1:8888"),
+                "http://127.0.0.1:8888/api/trace-bidder?route=example",
+            ),
+            (
+                "no override",
+                TRACE_APP_CONFIG.to_owned(),
+                None,
+                "https://bidder.example.com/api/trace-bidder",
+            ),
+        ] {
+            let envelope = build_app_config_envelope(&config, None, None, origin)
+                .unwrap_or_else(|error| panic!("{case}: should build the envelope: {error}"));
 
-        let envelope =
-            build_app_config_envelope(&app_config, None, None, Some("http://127.0.0.1:8888"))
-                .expect("should rewrite the provider endpoint onto the loopback origin");
-
-        assert_eq!(
-            provider_endpoint(&envelope, "example"),
-            "http://127.0.0.1:8888/api/trace-bidder?route=example",
-            "should replace the scheme and authority and keep the path and query"
-        );
-    }
-
-    #[test]
-    fn provider_endpoints_are_unchanged_without_provider_endpoint_origin() {
-        let envelope = build_app_config_envelope(TRACE_APP_CONFIG, None, None, None)
-            .expect("should build the trace envelope");
-
-        assert_eq!(
-            provider_endpoint(&envelope, "example"),
-            "https://bidder.example.com/api/trace-bidder",
-            "should keep the configured endpoint"
-        );
+            assert_eq!(
+                provider_endpoint(&envelope, "example"),
+                expected,
+                "{case}: should keep the expected endpoint"
+            );
+        }
     }
 
     #[test]
@@ -628,18 +611,11 @@ mod tests {
     }
 
     #[test]
-    fn generated_config_contains_blob_without_removed_rollout_flags() {
+    fn generated_config_is_valid_toml() {
         let envelope =
             build_app_config_envelope(APP_CONFIG, None, None, None).expect("should build envelope");
         let generated = inject_generated_config_stores(TEMPLATE, &envelope)
             .expect("should inject generated stores");
-
-        assert!(
-            generated.contains(&format!(
-                "[local_server.config_stores.{DEFAULT_CONFIG_STORE_ID}]"
-            )),
-            "should include manifest-default app config store"
-        );
         assert!(
             !generated.contains("edgezero_enabled"),
             "should omit the removed edgezero_enabled flag"
@@ -648,20 +624,12 @@ mod tests {
             !generated.contains("edgezero_rollout_pct"),
             "should omit the removed edgezero_rollout_pct flag"
         );
-        assert!(
-            generated.contains("[local_server.config_stores.jwks_store]"),
-            "should preserve following template content"
-        );
-    }
-
-    #[test]
-    fn generated_config_is_valid_toml() {
-        let envelope =
-            build_app_config_envelope(APP_CONFIG, None, None, None).expect("should build envelope");
-        let generated = inject_generated_config_stores(TEMPLATE, &envelope)
-            .expect("should inject generated stores");
         let parsed: toml::Value = toml::from_str(&generated).expect("should parse as TOML");
 
+        assert!(
+            parsed["local_server"]["config_stores"]["jwks_store"].is_table(),
+            "should preserve the JWKS store following the generated config"
+        );
         assert_eq!(
             parsed["local_server"]["config_stores"][DEFAULT_CONFIG_STORE_ID]["contents"]
                 [CONFIG_BLOB_KEY]
@@ -690,23 +658,26 @@ mod tests {
     }
 
     #[test]
-    fn invalid_app_config_fails() {
-        let result = build_app_config_envelope("not valid toml", None, None, None);
-
-        assert!(result.is_err(), "should reject invalid app config");
-    }
-
-    #[test]
-    fn invalid_non_secret_app_config_fails_before_envelope_generation() {
+    fn invalid_app_config_fails_before_envelope_generation() {
         let invalid = APP_CONFIG.replace("domain = \"localhost\"", "domain = \"invalid/domain\"");
-
-        let err = build_app_config_envelope(&invalid, None, None, None)
-            .expect_err("should reject invalid non-secret config before creating an envelope");
-
-        assert!(
-            err.to_string().contains("invalid_publisher_domain"),
-            "error should identify the structural validation failure: {err}"
-        );
+        for (case, config, diagnostic) in [
+            ("invalid TOML", "not valid toml", None),
+            (
+                "invalid publisher domain",
+                invalid.as_str(),
+                Some("invalid_publisher_domain"),
+            ),
+        ] {
+            let Err(error) = build_app_config_envelope(config, None, None, None) else {
+                panic!("{case}: should reject invalid app config");
+            };
+            if let Some(diagnostic) = diagnostic {
+                assert!(
+                    error.to_string().contains(diagnostic),
+                    "{case}: should identify structural validation failure: {error}"
+                );
+            }
+        }
     }
 
     #[test]

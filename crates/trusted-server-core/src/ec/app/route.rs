@@ -134,10 +134,6 @@ impl IdentityApp {
     where
         F: FnOnce(EcContext, Option<AfterResponseLookups>, &mut Response),
     {
-        let request = match self.prepare(request) {
-            Ok(request) => request,
-            Err(error) => return private_error(http_error(&error)),
-        };
         if request.method() != Method::GET && request.method() != Method::POST {
             let mut response = response(StatusCode::METHOD_NOT_ALLOWED);
             response
@@ -148,6 +144,19 @@ impl IdentityApp {
         if self.identity_graph().is_none() {
             return response(StatusCode::NOT_IMPLEMENTED);
         }
+        // Validate the original fields before diagnostics drops non-UTF-8 cookies.
+        let request = if request.method() == Method::POST {
+            match prepare_snapshot(services, request).await {
+                Ok(request) => request,
+                Err(response) => return *response,
+            }
+        } else {
+            request
+        };
+        let request = match self.prepare(request) {
+            Ok(request) => request,
+            Err(error) => return private_error(http_error(&error)),
+        };
         if request.method() == Method::GET {
             let mut response = response(StatusCode::NO_CONTENT);
             let mut observations = request.headers().get_all("x-ts-prebid-tcf").iter();
@@ -198,10 +207,6 @@ impl IdentityApp {
             }
             return response;
         }
-        let request = match prepare_snapshot(services, request).await {
-            Ok(request) => request,
-            Err(response) => return *response,
-        };
         let mut identity = match self.read_request(services, &request) {
             Ok(identity) => identity,
             Err(error) => return private_error(http_error(&error)),
@@ -315,9 +320,8 @@ async fn prepare_snapshot(
     }
     let mut cookies = Vec::new();
     for value in parts.headers.get_all(header::COOKIE) {
-        let value = value
-            .to_str()
-            .map_err(|_| Box::new(response(StatusCode::BAD_REQUEST)))?;
+        let value = crate::cookies::cookie_field_text(value)
+            .ok_or_else(|| Box::new(response(StatusCode::BAD_REQUEST)))?;
         for pair in value.split(';').map(str::trim) {
             let name = pair.split_once('=').map_or(pair, |(name, _)| name.trim());
             let replaced = match name {
@@ -353,7 +357,7 @@ async fn prepare_snapshot(
     if !cookies.is_empty() {
         parts.headers.insert(
             header::COOKIE,
-            header::HeaderValue::from_str(&cookies.join("; "))
+            header::HeaderValue::from_bytes(cookies.join("; ").as_bytes())
                 .map_err(|_| Box::new(response(StatusCode::BAD_REQUEST)))?,
         );
     }
@@ -482,34 +486,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snapshot_rejects_cookie_delimiters_in_posted_strings() {
-        let tcf = "CAAAAAAAAAAAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAA";
-        let body = json!({"tcString": format!("{tcf}.; ts-ec=injected")});
-        assert_eq!(
-            snapshot(body)
-                .await
-                .expect_err("should reject cookie injection")
-                .status(),
-            StatusCode::BAD_REQUEST,
-            "should validate the complete posted string before cookie serialization"
-        );
-    }
-
-    #[tokio::test]
     async fn snapshot_rejects_unknown_fields_and_invalid_sections() {
-        for body in [
-            json!({"tcfString": "CAAAAAAAAAAAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAA"}),
-            json!({"tcString": "invalid"}),
-            json!({"gppString": "DBABLA~A"}),
-            json!({"gppString": "DBABLA~not-a-valid-usnat-section"}),
-            json!({"unknown": true}),
-            json!({"tcString": null}),
-            json!({"gppString": null}),
-            json!({"applicableSections": null}),
-            json!({"applicableSections": [65536]}),
-            json!({"applicableSections": [-2]}),
-            json!({"applicableSections": [1.5]}),
-            json!({"applicableSections": vec![7; 33]}),
+        let tcf = "CAAAAAAAAAAAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAA";
+        for (case, body) in [
+            (
+                "misspelled TCF field",
+                json!({"tcfString": "CAAAAAAAAAAAAAAAAAAAAAAAAJAAAAAAAAAAAAAAAAA"}),
+            ),
+            ("malformed TCF", json!({"tcString": "invalid"})),
+            ("truncated GPP", json!({"gppString": "DBABLA~A"})),
+            (
+                "undecodable US section",
+                json!({"gppString": "DBABLA~not-a-valid-usnat-section"}),
+            ),
+            ("unknown key", json!({"unknown": true})),
+            ("null TCF", json!({"tcString": null})),
+            ("null GPP", json!({"gppString": null})),
+            ("null sections", json!({"applicableSections": null})),
+            ("section too large", json!({"applicableSections": [65536]})),
+            ("invalid sentinel", json!({"applicableSections": [-2]})),
+            ("fractional section", json!({"applicableSections": [1.5]})),
+            ("33 sections", json!({"applicableSections": vec![7; 33]})),
+            (
+                "delimiter in posted TCF string",
+                json!({"tcString": format!("{tcf}.; ts-ec=injected")}),
+            ),
         ] {
             assert_eq!(
                 snapshot(body)
@@ -517,7 +518,7 @@ mod tests {
                     .expect_err("should reject invalid contract")
                     .status(),
                 StatusCode::BAD_REQUEST,
-                "should validate every posted section and reject unknown fields"
+                "{case}: should reject invalid snapshot"
             );
         }
         assert!(

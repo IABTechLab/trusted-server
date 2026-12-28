@@ -33,6 +33,11 @@ pub trait LookupTransport {
     /// Requests started together and not yet gathered.
     type Pending;
 
+    /// Monotonic time used to charge status-call latency against the lookup budget.
+    fn monotonic_now(&self) -> web_time::Instant {
+        web_time::Instant::now()
+    }
+
     /// Starts every request at once, without waiting for a response.
     ///
     /// The cutoff is `budget` from now, and each request carries `budget` as
@@ -439,62 +444,62 @@ mod tests {
     }
 
     #[test]
-    fn gather_reports_timeout_for_requests_past_the_deadline() {
-        let clock = TestClock::new();
-        let client = ScriptedHttpClient::new(&clock);
-        client.respond_to(
-            http::Method::GET,
-            "https://ids.example.com/a",
-            ScriptedReply::status(http::StatusCode::OK).after(Duration::from_millis(50)),
-        );
+    fn gather_classifies_deadline_and_body_limit_failures() {
+        for (case, reply, budget, expected) in [
+            (
+                "past deadline",
+                ScriptedReply::status(http::StatusCode::OK).after(Duration::from_millis(50)),
+                Duration::from_millis(1),
+                TransportError::Timeout,
+            ),
+            (
+                "oversized body",
+                ScriptedReply::status(http::StatusCode::OK).body(vec![
+                    b'x';
+                    MAX_PROVIDER_RESPONSE_BYTES
+                        + 1
+                ]),
+                BUDGET,
+                TransportError::BodyTooLarge,
+            ),
+        ] {
+            let clock = TestClock::new();
+            let client = ScriptedHttpClient::new(&clock);
+            client.respond_to(http::Method::GET, "https://ids.example.com/a", reply);
 
-        let results = gather_one(&client, &clock, Duration::from_millis(1));
+            let results = gather_one(&client, &clock, budget);
 
-        let error = results[0].value.as_ref().expect_err("should time out");
-        assert!(
-            matches!(error.current_context(), TransportError::Timeout),
-            "should report timeout"
-        );
+            assert_eq!(results.len(), 1, "{case}: should have one result");
+            let error = results[0]
+                .value
+                .as_ref()
+                .expect_err("should fail transport");
+            assert!(
+                matches!(
+                    (error.current_context(), expected),
+                    (TransportError::Timeout, TransportError::Timeout)
+                        | (TransportError::BodyTooLarge, TransportError::BodyTooLarge)
+                ),
+                "{case}: should report the typed transport failure, got {error:?}"
+            );
+        }
     }
 
-    #[test]
-    fn gather_rejects_oversized_bodies() {
-        let clock = TestClock::new();
-        let client = ScriptedHttpClient::new(&clock);
-        client.respond_to(
-            http::Method::GET,
-            "https://ids.example.com/a",
-            ScriptedReply::status(http::StatusCode::OK)
-                .body(vec![b'x'; MAX_PROVIDER_RESPONSE_BYTES + 1]),
-        );
-
-        let results = gather_one(&client, &clock, BUDGET);
-
-        let error = results[0]
-            .value
-            .as_ref()
-            .expect_err("should reject the body");
-        assert!(
-            matches!(error.current_context(), TransportError::BodyTooLarge),
-            "should report an oversized body"
-        );
-    }
-
-    #[test]
-    fn gather_with_no_requests_returns_nothing() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn gather_with_no_requests_returns_nothing() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         let transport = OutboundLookupTransport::new(&client.http_client());
 
         let pending = transport.start(Vec::new(), BUDGET);
-        let results = futures::executor::block_on(transport.gather(pending));
+        let results = transport.gather(pending).await;
 
         assert!(results.is_empty(), "should return nothing");
         client.assert_no_requests();
     }
 
-    #[test]
-    fn a_request_that_cannot_be_built_reports_a_send_failure() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_that_cannot_be_built_reports_a_send_failure() {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         let transport = OutboundLookupTransport::new(&client.http_client());
@@ -509,7 +514,7 @@ mod tests {
             }],
             BUDGET,
         );
-        let results = futures::executor::block_on(transport.gather(pending));
+        let results = transport.gather(pending).await;
 
         let error = results[0]
             .value

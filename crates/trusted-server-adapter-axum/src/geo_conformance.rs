@@ -17,6 +17,7 @@ use edgezero_core::geo::{GeoError, GeoInput, GeoProvider, GeoProviderId, GeoReso
 use edgezero_core::http::{HeaderMap, Method, StatusCode};
 use edgezero_core::router::RouterService;
 use reqwest::blocking::Client;
+use reqwest::header::HeaderValue;
 use serde_json::Value;
 use tokio::sync::oneshot;
 use trusted_server_core::edge_app::install_edge_policies;
@@ -303,11 +304,21 @@ impl Adapter for AxumGeoAdapter {
                 },
             );
         }
+        // The matrix includes non-ASCII location octets, which only the bytes
+        // constructor accepts since http 1.6.
         if let Some(country) = request.location.country {
-            outbound = outbound.header("cloudfront-viewer-country", country);
+            outbound = outbound.header(
+                "cloudfront-viewer-country",
+                HeaderValue::from_bytes(country.as_bytes())
+                    .expect("should send the case's country octets"),
+            );
         }
         if let Some(region) = request.location.region {
-            outbound = outbound.header("cloudfront-viewer-country-region", region);
+            outbound = outbound.header(
+                "cloudfront-viewer-country-region",
+                HeaderValue::from_bytes(region.as_bytes())
+                    .expect("should send the case's region octets"),
+            );
         }
         let response = outbound
             .body(request.body())

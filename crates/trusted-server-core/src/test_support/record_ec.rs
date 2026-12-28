@@ -29,13 +29,14 @@ pub async fn assert_record_ec_lifecycle<Store: EcKvStore + Clone + 'static>(stor
     let origin = NextJsAuctionOrigin::default();
     let services = nextjs_auction::services(&origin);
     let graph = KvIdentityGraph::new(store.clone());
+    let consent_config = crate::consent_config::ConsentConfig::default();
     graph
         .create(ec, &KvEntry::minimal("initial.example", "initial-uid", 1))
         .await
         .expect("should create graph root");
     let (first, second) = futures::join!(
-        graph.upsert_partner_id_if_exists(ec, "first.example", "first-uid"),
-        graph.upsert_partner_id_if_exists(ec, "second.example", "second-uid"),
+        graph.upsert_partner_id_if_exists(ec, "first.example", "first-uid", &[], &consent_config),
+        graph.upsert_partner_id_if_exists(ec, "second.example", "second-uid", &[], &consent_config),
     );
     assert_eq!(
         first.expect("should merge first concurrent UID"),
@@ -100,7 +101,7 @@ pub async fn assert_record_ec_lifecycle<Store: EcKvStore + Clone + 'static>(stor
             &finalize_request,
             &mut response
         ),
-        graph.upsert_partner_id_if_exists(ec, "late.example", "late-uid"),
+        graph.upsert_partner_id_if_exists(ec, "late.example", "late-uid", &[], &consent_config),
     );
     assert!(
         matches!(
@@ -124,7 +125,7 @@ pub async fn assert_record_ec_lifecycle<Store: EcKvStore + Clone + 'static>(stor
     );
     assert_eq!(
         graph
-            .upsert_partner_id_if_exists(ec, "late.example", "retry-uid")
+            .upsert_partner_id_if_exists(ec, "late.example", "retry-uid", &[], &consent_config)
             .await
             .expect("should reject post-withdrawal UID"),
         UpsertResult::ConsentWithdrawn,
