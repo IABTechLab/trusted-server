@@ -257,6 +257,20 @@ the workspace root. Two manifests equally near the working directory are an
 error. A managed deploy rejects a manifest outside the release root, so set
 `EDGEZERO_MANIFEST` to the release's own manifest.
 
+**Before the first managed Fastly deploy**, provision the selected physical
+Config Store and push a base document with no platform destinations. For a
+fresh staging store, run the staging push below **before** deploying, with
+the same physical store selector in the deployment environment. The CLI needs
+to read and verify the linked document even when event delivery is off.
+A missing document or denied read blocks publication. Only enable destinations
+after the compatible version with its endpoints is serving.
+
+Serialize pushes, deploys, rollbacks and endpoint changes for the affected
+service and stores across environments. Fastly checks and writes are separate
+operations: a concurrent push can invalidate a rollback check. Before rolling
+back, restore an older-compatible document in the target's store and wait for
+propagation. See [auction telemetry](/guide/telemetry) for the full drill.
+
 Managed deployment also requires a nonempty `FASTLY_API_TOKEN` in the process
 environment; signing in with `ts auth login` or a Fastly CLI profile alone
 does not supply the token used by the adapter's direct API calls. Export the
@@ -280,8 +294,18 @@ repository) for the producer and consumer workflow.
 A staged deploy selects the physical Config Store from the staging environment
 and links it to the staged version under the logical store ID. The staged
 runtime reads the `<logical-store-id>` key from that store. It does not copy
-the production config blob there. Push the staged config before probing the
-staged version:
+the production config blob there. Use the following commands for the base
+config and for subsequent updates. When enabling destinations, set
+`FASTLY_SERVICE_ID` or the service ID in the selected Fastly manifest, and
+verify the staged config before probing. Use the direct CLI for enabled pushes.
+EdgeZero's `config-push-fastly` action clears `FASTLY_SERVICE_ID` and cannot
+override the bundled service ID. If you use that action, run the release's CLI
+directly for enabled pushes, passing the publisher's service ID, token and
+physical store selector in its environment. The environment ID **must match**
+any ID in the selected `fastly.toml`. For a different service, supply
+`--manifest` pointing to a separate publisher `edgezero.toml` with the same
+logical stores and a local adapter manifest whose `service_id` matches or is
+omitted. Do not edit the immutable release. Use that same manifest for diff.
 
 ```bash
 EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__NAME=<staging-config-store> \

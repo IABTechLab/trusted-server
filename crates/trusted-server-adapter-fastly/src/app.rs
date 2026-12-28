@@ -96,9 +96,11 @@ use std::sync::Arc;
 use crate::ec_record_store::open_ec_records;
 use crate::rate_limiter::{FastlyRateLimiter, RATE_COUNTER_NAME};
 use edgezero_adapter_fastly::FASTLY_PLATFORM;
+use edgezero_adapter_fastly::events::event_registry;
 use edgezero_core::app::{App, Hooks, StoreMetadata, StoresMetadata};
 use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
+use edgezero_core::events::EventRegistry;
 use edgezero_core::http::{
     HandlerFuture, HeaderValue, Method, Request, RequestParts, Response, StatusCode, header,
 };
@@ -166,7 +168,7 @@ use crate::platform::{
     FastlyPlatformConfigStore, FastlyPlatformSecretStore, RequestGeo, UnavailableKvStore,
 };
 use crate::sandbox::RetainedApp;
-use crate::tinybird::{QueueingTelemetrySink, TelemetryQueue};
+use crate::telemetry::{QueueingTelemetrySink, TelemetryQueue};
 
 // ---------------------------------------------------------------------------
 // AppState
@@ -205,6 +207,8 @@ impl RuntimeStoreConfig {
 /// shared services live here; request-specific state must remain request-local.
 pub(crate) struct AppState {
     pub(crate) settings: Arc<Settings>,
+    /// Retain bindings only. Each callback opens its own endpoint handles.
+    pub(crate) event_registry: EventRegistry,
     pub(crate) orchestrator: Arc<AuctionOrchestrator>,
     pub(crate) registry: Arc<IntegrationRegistry>,
     pub(crate) default_kv_store: Arc<dyn PlatformKvStore>,
@@ -230,6 +234,12 @@ pub(crate) fn build_state_from_settings(
     mut settings: Settings,
 ) -> Result<Arc<AppState>, Report<TrustedServerError>> {
     settings.proxy.prepare_runtime()?;
+    settings.validate_fastly_events()?;
+    let event_registry = event_registry(&settings.events).map_err(|error| {
+        Report::new(TrustedServerError::Configuration {
+            message: error.to_string(),
+        })
+    })?;
     let plan = Arc::new(compile_auction_plan(&settings)?);
     validate_fastly_backend_bound(&plan)?;
     // Each request's synthesized set leaves these entries out at debug, so
@@ -245,6 +255,7 @@ pub(crate) fn build_state_from_settings(
 
     Ok(Arc::new(AppState {
         settings,
+        event_registry,
         orchestrator: Arc::new(orchestrator),
         registry: Arc::new(registry),
         default_kv_store,
@@ -336,15 +347,15 @@ pub(crate) fn open_identity_record_store(
 /// clock is the context's monotonic clock. Geo answers from the request's
 /// [`RequestGeo`], the lookup the entry point ran once.
 ///
-/// With Tinybird enabled, the auction telemetry sink queues NDJSON on the
-/// request's [`TelemetryQueue`], which the entry point inserts and sends after
-/// delivery. Otherwise the sink is the no-op default.
+/// With Tinybird or a platform destination enabled, the auction sink collects
+/// JSON records on the request's [`TelemetryQueue`]. The entry point drains it
+/// after delivery. Otherwise the sink is the no-op default.
 ///
 /// # Errors
 ///
 /// Returns an internal [`EdgeError`] when the request carries no outbound
 /// client, no [`RequestGeo`], no [`ClientInfo`], or no telemetry queue while
-/// Tinybird is enabled.
+/// auction telemetry is enabled.
 fn build_per_request_services(
     state: &AppState,
     ctx: &RequestContext,
@@ -364,7 +375,8 @@ fn build_per_request_services(
         .ok_or_else(|| EdgeError::internal(std::io::Error::other("request has no client info")))?;
 
     let mut services = RuntimeServices::builder();
-    if state.settings.tinybird.enabled {
+    let platform_enabled = !state.settings.auction_event_destinations().is_empty();
+    if state.settings.tinybird.enabled || platform_enabled {
         let queue = ctx
             .extensions()
             .get::<TelemetryQueue>()
@@ -372,10 +384,12 @@ fn build_per_request_services(
             .ok_or_else(|| {
                 EdgeError::internal(std::io::Error::other("request has no telemetry queue"))
             })?;
-        services = services.auction_telemetry_sink(Arc::new(QueueingTelemetrySink::new(
-            &state.settings.tinybird,
-            queue,
-        )));
+        let sink = if platform_enabled {
+            QueueingTelemetrySink::new(queue)
+        } else {
+            QueueingTelemetrySink::tinybird_only(queue)
+        };
+        services = services.auction_telemetry_sink(Arc::new(sink));
     }
 
     Ok(services
@@ -1376,6 +1390,7 @@ impl TrustedServerApp {
         // lookups. Their other methods reach the catch-all fallback, which
         // denies admin diagnostics locally.
         router = state.identity.mount(router);
+        router = trusted_server_core::ja4_debug::mount(router, &state.settings.debug);
         for method in trusted_server_core::ec::app::EC_ROUTE_METHODS {
             let ec_state = Arc::clone(state);
             router = router.route(
@@ -1556,9 +1571,14 @@ mod tests {
     use base64::Engine as _;
     use bytes::Bytes;
     use edgezero_adapter_fastly::FastlyLogging;
-    use edgezero_core::app::Hooks as _;
+    use edgezero_core::app::{FrameworkErrorDetail, Hooks as _};
     use edgezero_core::body::Body;
+    use edgezero_core::client_info::{
+        Capture, ClientInfo as IngressClientInfo, UnavailableReason, ViewerTlsSource,
+        ViewerTlsValue,
+    };
     use edgezero_core::context::RequestContext;
+    use edgezero_core::geo::GeoOutcome;
     use edgezero_core::http::{
         HeaderValue, Method, Request, Response, StatusCode, header, request_builder,
     };
@@ -1571,6 +1591,9 @@ mod tests {
     use edgezero_core::outbound::ResponseDecoding;
     use edgezero_core::params::PathParams;
     use edgezero_core::router::RouterService;
+    use edgezero_core::{
+        IngressBeginOutcome, IngressFraming, IngressHeadAccounting, IngressHeadParts,
+    };
     use std::net::{IpAddr, Ipv4Addr};
 
     use error_stack::Report;
@@ -1621,8 +1644,25 @@ mod tests {
     };
     use trusted_server_core::test_support::{insert_outbound_client, nextjs_auction};
 
+    use crate::events::tests::select_destinations;
     use crate::platform::RequestGeo;
-    use crate::tinybird::TelemetryQueue;
+    use crate::telemetry::TelemetryQueue;
+
+    #[test]
+    fn named_sign_route_buffers_guarded_streamed_json_under_its_existing_cap() {
+        let settings = trusted_server_core::test_support::named_route_inputs::sign_settings();
+        let state = build_state_from_settings(settings).expect("should build streamed-input state");
+        let router = TrustedServerApp::routes_for_state(&state);
+        futures::executor::block_on(
+            trusted_server_core::test_support::named_route_inputs::assert_sign_inputs_with(
+                &router,
+                |request| {
+                    request.extensions_mut().insert(ClientInfo::default());
+                    request.extensions_mut().insert(RequestGeo::default());
+                },
+            ),
+        );
+    }
 
     #[test]
     fn hooks_store_metadata_matches_edgezero_manifest() {
@@ -1821,6 +1861,87 @@ mod tests {
         .expect("should parse test settings")
     }
 
+    #[test]
+    fn ja4_debug_route() {
+        block_on(trusted_server_core::test_support::ja4::assert_debug_route(
+            |enabled| {
+                let mut settings = test_settings();
+                settings.debug.ja4_endpoint_enabled = enabled;
+                settings.response_headers = [
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("vary".to_owned(), "Accept-Encoding".to_owned()),
+                ]
+                .into();
+                TrustedServerApp::routes_for_state(&app_state_for_settings(settings))
+            },
+        ));
+    }
+
+    #[test]
+    fn ja4_debug_uses_ingress_for_tls_and_fastly_extension_only_for_h2() {
+        let mut settings = test_settings();
+        settings.debug.ja4_endpoint_enabled = true;
+        let app = App::new(TrustedServerApp::routes_for_state(&app_state_for_settings(
+            settings,
+        )));
+        let mut request = empty_request(Method::GET, "/_ts/debug/ja4");
+        insert_browser_signals(&mut request);
+        request
+            .headers_mut()
+            .insert("sec-ch-ua-mobile", HeaderValue::from_static("?0"));
+        request
+            .headers_mut()
+            .insert("sec-ch-ua-platform", HeaderValue::from_static("\"macOS\""));
+        request.extensions_mut().insert(ClientInfo {
+            h2_fingerprint: Some("1:65536;2:0".to_owned()),
+            tls_ja4: Some(PYTHON_JA4.to_owned()),
+            ..ClientInfo::default()
+        });
+        let head = IngressHeadParts::from_request(
+            &request,
+            IngressHeadAccounting::HostManaged,
+            IngressFraming::HostManaged,
+        );
+        let IngressBeginOutcome::Admitted(prepared) = app
+            .begin_ingress(head, app.monotonic_now())
+            .expect("should begin debug request")
+        else {
+            panic!("should admit debug request");
+        };
+        let client = IngressClientInfo::new(
+            Capture::Unavailable(UnavailableReason::NotExposed),
+            Capture::Unavailable(UnavailableReason::NotExposed),
+            ViewerTlsValue::capture_utf8(Ok(Some("TLSv1.3")), ViewerTlsSource::Fastly),
+            ViewerTlsValue::capture_utf8(
+                Ok(Some("TLS_AES_128_GCM_SHA256")),
+                ViewerTlsSource::Fastly,
+            ),
+        );
+
+        let envelope = block_on(app.dispatch_admitted_with_client_info(
+            prepared,
+            request,
+            FrameworkErrorDetail::Default,
+            GeoOutcome::NoSelection,
+            client,
+        ));
+
+        let expected = format!(
+            "ja4:         {CHROMIUM_JA4}\n\
+             h2_fp:       1:65536;2:0\n\
+             cipher:      TLS_AES_128_GCM_SHA256\n\
+             tls_version: TLSv1.3\n\
+             user-agent:  {CHROME_USER_AGENT}\n\
+             ch-mobile:   ?0\n\
+             ch-platform: \"macOS\"\n"
+        );
+        assert_eq!(
+            delivered_response(envelope).body().as_bytes(),
+            Some(expected.as_bytes()),
+            "should preserve Fastly's seven lines using the trusted ingress capture"
+        );
+    }
+
     fn test_router() -> RouterService {
         let state = build_state_from_settings(test_settings()).expect("should build test state");
         TrustedServerApp::routes_for_state(&state)
@@ -2009,15 +2130,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn per_request_services_queue_telemetry_only_when_tinybird_is_enabled() {
-        for (case, enabled) in [("Tinybird disabled", false), ("Tinybird enabled", true)] {
+    async fn per_request_services_collect_once_when_either_delivery_path_is_enabled() {
+        for (tinybird, destinations) in [
+            (false, [].as_slice()),
+            (true, [].as_slice()),
+            (false, ["warehouse"].as_slice()),
+            (true, ["warehouse", "archive"].as_slice()),
+        ] {
+            let enabled = tinybird || !destinations.is_empty();
+            let case = format!("Tinybird={tinybird}, platform={destinations:?}");
             let mut settings = test_settings();
             let mut request = empty_request(Method::GET, "/article");
             let queue = TelemetryQueue::default();
             request.extensions_mut().insert(queue.clone());
-            if enabled {
+            if tinybird {
                 settings.tinybird = crate::tinybird::tests::enabled_config();
             }
+            select_destinations(&mut settings, destinations);
             let state = build_state_from_settings(settings).expect("should build test state");
             let client = ScriptedHttpClient::forbidding();
             let context = context_with_client(request, client.http_client());
@@ -2039,9 +2168,54 @@ mod tests {
             );
             client.assert_no_requests();
             assert_eq!(
-                queue.take().len(),
+                queue.take().auctions.len(),
                 usize::from(enabled),
                 "{case}: should queue only through the enabled sink"
+            );
+
+            let marked = trusted_server_core::test_support::telemetry::launch_failure_batch(
+                "ExampleBrowser",
+                &["provider"; 512],
+            );
+            let ordinary = AuctionEventBatch::new(marked.rows().to_vec());
+            for batch in [ordinary, marked] {
+                sink.emit_auction_events(&services, batch)
+                    .await
+                    .expect("should collect or account for the oversized batch");
+            }
+            let queued = queue.take();
+            let excluded = usize::from(tinybird && destinations.is_empty());
+            assert_eq!(
+                queued.over_limit_auctions, excluded,
+                "{case}: only Tinybird alone can omit the ordinary batch"
+            );
+            assert_eq!(
+                queued.over_limit_rows,
+                excluded * 513,
+                "{case}: count every excluded row"
+            );
+            let markers: Vec<_> = queued
+                .auctions
+                .iter()
+                .map(|auction| {
+                    assert_eq!(
+                        auction.row_count(),
+                        513,
+                        "{case}: do not truncate retained auctions"
+                    );
+                    auction.synchronous_launch_failure
+                })
+                .collect();
+            let expected = if !enabled {
+                vec![]
+            } else if destinations.is_empty() {
+                vec![true]
+            } else {
+                vec![false, true]
+            };
+            assert_eq!(
+                markers, expected,
+                "{case}: keep marked failures eligible for splitting"
             );
         }
     }
@@ -2127,6 +2301,7 @@ mod tests {
             super::build_identity_app(Arc::clone(&settings)).expect("should build identity app");
         let state = Arc::new(super::AppState {
             settings,
+            event_registry: super::EventRegistry::default(),
             orchestrator: Arc::new(orchestrator),
             registry: Arc::new(registry),
             default_kv_store,
