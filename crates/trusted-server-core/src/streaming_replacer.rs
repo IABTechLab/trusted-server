@@ -532,9 +532,9 @@ mod tests {
                 "https://example.com-test.example/x",
             ),
             (
-                "longer top-level domain",
-                "https://example.community/x",
-                "https://example.community/x",
+                "letter after the origin host",
+                "https://example.community.test/x",
+                "https://example.community.test/x",
             ),
         ];
 

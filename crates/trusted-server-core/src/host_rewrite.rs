@@ -118,8 +118,8 @@ mod tests {
             ),
             (
                 "longer hosts",
-                "//origin.example.com.test //origin.example.com-b.test //origin.example.community //origin.example.com2",
-                "//origin.example.com.test //origin.example.com-b.test //origin.example.community //origin.example.com2",
+                "//origin.example.com.test //origin.example.com-b.test //origin.example.community.test //origin.example.com2",
+                "//origin.example.com.test //origin.example.com-b.test //origin.example.community.test //origin.example.com2",
             ),
             (
                 "longer host before a whole host",
