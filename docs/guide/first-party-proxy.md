@@ -832,8 +832,8 @@ Trusted Server:
 
 `/first-party/proxy` serves upstream responses from the publisher's own origin.
 To keep a proxied document from running with that origin's cookies, storage,
-and same-origin requests, every `/first-party/proxy` response carries two
-headers:
+and same-origin requests, every proxied response, upstream errors included,
+carries two headers:
 
 - `Content-Security-Policy: sandbox allow-forms allow-popups allow-popups-to-escape-sandbox allow-scripts allow-top-navigation-by-user-activation`.
   The policy has no `allow-same-origin`, so a proxied HTML, SVG, or other
@@ -843,21 +843,33 @@ headers:
   policy; the browser enforces each policy, so an upstream policy can only
   tighten the result. Images, scripts, stylesheets, and fonts loaded as
   subresources ignore it.
-- `X-Content-Type-Options: nosniff`, replacing any upstream value. A proxied
-  script or stylesheet served with a wrong `Content-Type`, such as JavaScript
-  as `text/plain`, is refused by the browser.
+- `X-Content-Type-Options: nosniff`, replacing any upstream value. The browser
+  refuses a proxied script or stylesheet whose `Content-Type` is wrong or
+  missing, such as JavaScript served as `text/plain`. In a creative frame,
+  Chromium also refuses an image served as `text/plain` or `application/json`,
+  and Firefox one served as `application/json`. This applies to ordinary
+  `/auction` creatives too, so origins must label their resources correctly.
 
 Operator `[response_headers]` and integration request filters cannot remove
 either header. They may still replace an upstream `Content-Security-Policy`.
 Integration proxies, such as Google Tag Manager, and [Asset Routes](/guide/asset-routes)
-serve publisher-approved content and do not get these headers.
+serve publisher-approved content and do not get these headers. Neither do
+Trusted Server's own answers, such as the `403` for a rejected signature or the
+`404` while the endpoint is off, so check for them with a valid signed URL.
 
 A proxied document therefore has the same limits as a sandboxed creative
-frame: CORS-mode subresources it loads from `/first-party/proxy` (such as
-`@font-face` fonts, module scripts, and `fetch`) fail, scripts cannot reach
-`window.top` or `window.parent`, and only a user click can navigate the top
-page. In a nested frame, a `_parent` link to a cross-origin parent that is not
-the top page is blocked.
+frame:
+
+- CORS-mode subresources it loads from `/first-party/proxy`, such as
+  `@font-face` fonts, module scripts, and `fetch`, fail.
+- Scripts cannot reach `window.top` or `window.parent`.
+- Only a user click can navigate the top page. In a nested frame, a `_parent`
+  link to a cross-origin parent that is not the top page is blocked.
+- Requests from an opaque origin are cross-site, so Chromium and Firefox leave
+  `SameSite=Lax` cookies such as `ts-ec` off the resources the document loads
+  and off clicks that stay in its frame. Identity endpoints and those click
+  redirects then get no EC. A click that navigates the top page or opens a new
+  tab still sends the cookie.
 
 ### Content Security
 

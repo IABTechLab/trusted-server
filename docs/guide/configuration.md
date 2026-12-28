@@ -1852,7 +1852,10 @@ entry names `X-Example`.
 
 ::: warning Header Precedence
 Custom headers may be overwritten by application logic. `Content-Type` is
-controlled by the application.
+controlled by the application. A `Content-Security-Policy` or
+`X-Content-Type-Options` entry cannot remove the
+[isolation headers](/guide/first-party-proxy#response-isolation) on
+`/first-party/proxy` responses.
 :::
 
 ### Origin URLs in proxied response headers

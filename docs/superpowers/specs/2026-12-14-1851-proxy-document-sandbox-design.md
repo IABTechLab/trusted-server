@@ -83,8 +83,8 @@ the turned-off `404`, are not proxied documents and are not changed.
      `allow-top-navigation-by-user-activation`, so creative clicks that target
      `_top` after a user click keep working.
 
-The tokens become a Rust constant in `proxy.rs`, for example
-`CREATIVE_DOCUMENT_SANDBOX`. Its doc comment names `render.ts`'s
+The tokens become a Rust constant, `CREATIVE_DOCUMENT_SANDBOX`, in
+`response_privacy.rs`. Its doc comment names `render.ts`'s
 `CREATIVE_SANDBOX_TOKENS` as the matching browser-side list, and `render.ts`
 gets a one-line comment pointing back. The precedent is APS, which already
 serves `sandbox …` with `nosniff` from Rust (`integrations/aps.rs`,
@@ -114,14 +114,14 @@ When the anchor has no `target`, `submitRebuildNavigation` sets
 `<base target>`. The issue requires `_top` clicks to work, so
 this change fixes both:
 
-- **Middle click.** A middle click always calls
-  `window.open(resolved, '_blank', 'noopener,noreferrer')` and ignores the
-  anchor and `<base>` targets. Today's
-  `window.open(resolved, target, 'noopener,noreferrer')` with `target="_top"`
-  navigates the publisher's top page, because the `_top` keyword resolves
-  before `noopener`. This is an existing bug, and honoring `<base target>`
-  would widen it.
-- **Effective target**, for a primary click: the anchor's `target`, else
+- **New-tab click.** A middle click, or a primary click with Ctrl, Cmd or
+  Shift held, always opens `_blank` with `noopener,noreferrer` and ignores the
+  anchor and `<base>` targets, as a native link does. Today's middle click calls
+  `window.open(resolved, target, 'noopener,noreferrer')`, which with
+  `target="_top"` navigates the publisher's top page, because the `_top`
+  keyword resolves before `noopener`. This is an existing bug, and honoring
+  `<base target>` would widen it.
+- **Effective target**, for any other click: the anchor's `target`, else
   `document.querySelector('base[target]')`'s target, else `_self`. Match only
   the reserved keywords `_blank`, `_self`, `_parent` and `_top` ASCII
   case-insensitively. Named targets keep their original case, because browsing
@@ -144,7 +144,8 @@ this change fixes both:
 
 - **Rebuild form.** `submitRebuildNavigation` sets `form.target` from the
   effective target, keeping the case of named targets, so a `<base target>` is
-  honored.
+  honored. A new-tab click also uses the form when the URL is too long; before,
+  a middle click opened the over-long URL, which the platform rejects.
 - **User activation.** The guard defers navigation by a microtask and a
   `setTimeout(0)`, plus the rebuild in the fetch path. Chromium's transient
   activation window (about 5 s) covers that. The browser check proves it.
@@ -154,9 +155,10 @@ Vitest cases in `click.test.ts` cover:
 - `_top`, `_parent`, `<base target="_top">`, and an anchor target
   overriding the base target;
 - mixed-case `_TOP`, and a named target `AdFrame` whose case is kept;
-- a middle click on a `target="_top"` anchor, which opens `_blank`;
+- a middle click and a Ctrl, Cmd or Shift click on a `target="_top"` anchor,
+  which open `_blank`;
 - a `window.open` that returns `null` and does not navigate twice;
-- the long-URL form target.
+- the long-URL form target, including for new-tab clicks.
 
 ## Compatibility
 
@@ -177,15 +179,27 @@ Vitest cases in `click.test.ts` cover:
     proxied frame), `_parent` navigation to the cross-origin non-top parent
     is blocked by the sandbox. Only `_top` is granted, through
     `allow-top-navigation-by-user-activation`.
+  - Requests from the opaque origin are cross-site, so Chromium and Firefox
+    leave `SameSite=Lax` cookies, `ts-ec` included, off the resources the
+    document loads and off clicks that stay in its frame. Identity endpoints
+    and those click redirects then get no EC, as already happens in `srcdoc`
+    creatives. `_top` and new-tab clicks still send the cookie.
 - Under `nosniff`, the browser refuses a proxied script or stylesheet with a
-  wrong `Content-Type`, for example JavaScript served as `text/plain`.
-  Images are unaffected.
+  wrong or missing `Content-Type`, for example JavaScript served as
+  `text/plain`.
+- `nosniff` also affects images in any opaque frame, `srcdoc` creatives
+  included, because their loads are cross-origin and opaque response blocking
+  applies. Chromium refuses an image served as `text/plain` or
+  `application/json`, and Firefox one served as `application/json`. An image
+  with no `Content-Type` still loads.
 - `_top` and `_parent` creative clicks now navigate the intended context
   instead of the creative frame, and a middle click on a `_top` link opens a
-  new tab instead of replacing the publisher page. Both are fixes.
+  new tab instead of replacing the publisher page. Both are fixes. A click
+  with Ctrl, Cmd or Shift held used to navigate the creative frame unless the
+  target was `_blank`; it now opens a new tab.
 
 The CHANGELOG gets a `- **Breaking (creative-visible):** …` entry under
-`## [1.0.0]` / `### Changed`, in the style of the existing entries. In
+`## [Unreleased]` / `### Changed`, in the style of the existing entries. In
 `docs/guide/first-party-proxy.md`:
 
 - add a short "Response isolation" section;
@@ -219,9 +233,9 @@ tests. Assert CSP with `headers().get_all(…)`, not `get`.
   `Content-Security-Policy` and `X-Content-Type-Options` in
   `[response_headers]` cannot remove the sandbox or weaken `nosniff`.
   Without the marker, operator headers behave exactly as before.
-- **Adapter tests:** at least one adapter-level test, on Fastly and Axum,
-  drives `/first-party/proxy` with an operator CSP configured and asserts the
-  final response still carries the sandbox.
+- **Adapter tests:** one route test on each adapter drives
+  `/first-party/proxy` with an operator CSP configured and asserts the final
+  response still carries the sandbox.
 - **Fastly `main.rs` test:** `RequestFilterEffects` `HeaderMutation::set`
   on `content-security-policy` and `x-content-type-options` cannot strip
   isolation through `apply_terminal_response_effects`. Model it on
@@ -264,7 +278,9 @@ Each case below is a separate test:
    vacuously.
 4. **SVG.** A signed `image/svg+xml` document carries both headers, and when
    it is navigated to directly it runs in an opaque origin.
-5. **Headers.** Responses 1–4 carry both headers. Assert with
+5. **New-tab clicks.** A Ctrl click on the embedded `target="_top"` anchor
+   opens the landing page in a new tab and leaves the top page alone.
+6. **Headers.** Responses 1–4 carry both headers. Assert with
    `response.headersArray()`, not `headers()`, which comma-joins values.
 
 Checks:
@@ -379,8 +395,23 @@ A run started before the Pi bridge switch returned after the PR opened. Most
 of its findings duplicate round 2. One was newly accepted:
 
 - [minor] A named target now honors the anchor's `rel="noopener"` or
-  `rel="noreferrer"`, as a native navigation would. `window.open` gets
-  `'noopener,noreferrer'`, and the over-long rebuild form gets
-  `rel="noopener noreferrer"`, so the opened page has no `window.opener`.
-  `_top` and `_parent` are unaffected. Named targets without `rel` keep
+  `rel="noreferrer"`, as a native navigation would, so the opened page has no
+  `window.opener`. `rel="noreferrer"` passes `noopener,noreferrer`;
+  `rel="noopener"` passes only `noopener`, which keeps the referrer. The
+  over-long rebuild form gets the same tokens in its `rel`. `_top` and
+  `_parent` are unaffected. Named targets without `rel` keep
   `window.open(url, name)`, so an existing named frame can still be reused.
+
+### PR review, 2026-12-28
+
+- A click with Ctrl, Cmd or Shift held is a new-tab click. It took the primary
+  path, so on a `_top` link it replaced the publisher page.
+- A new-tab click uses the rebuild form when the URL is too long. The form
+  takes its target as an argument now, so the old middle-click exclusion had
+  no purpose left.
+- Compatibility gains the `SameSite=Lax` cookie loss, missing `Content-Type`,
+  and image blocking under `nosniff`. All were checked in a browser.
+- Cloudflare and Spin have the same operator-header route test as Fastly and
+  Axum.
+- After merging `main`, the CHANGELOG entry moved to `## [Unreleased]`, because
+  1.0.0 had shipped without this change.
