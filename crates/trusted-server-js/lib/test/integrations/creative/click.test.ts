@@ -486,13 +486,21 @@ describe('creative/click.ts', () => {
       );
     });
 
-    it('lets an empty anchor target override <base target>', async () => {
-      addBaseTarget('_top');
-      const anchor = guardedAnchor('');
+    it.each([
+      ['no target', undefined, undefined],
+      ['an empty anchor target over <base target>', '', '_top'],
+      ['anchor _self over <base target>', '_self', '_top'],
+    ])('navigates the frame itself for %s', async (_label, anchorTarget, baseTarget) => {
+      const expected = absolute(FIRST_PARTY_CLICK);
+      const frameLocation = { href: location.href, origin: location.origin };
+      vi.stubGlobal('location', frameLocation);
+      if (baseTarget !== undefined) addBaseTarget(baseTarget);
+      const anchor = guardedAnchor(anchorTarget);
       await importCreativeModule();
 
       await clickAndSettle(anchor);
 
+      expect(frameLocation.href).toBe(expected);
       expect(openMock).not.toHaveBeenCalled();
     });
 

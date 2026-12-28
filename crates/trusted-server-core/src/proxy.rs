@@ -2408,7 +2408,9 @@ mod tests {
     };
     use crate::proxy_policy::ProxyIdentityEndpoint;
     use crate::redacted::Redacted;
-    use crate::response_privacy::CREATIVE_DOCUMENT_SANDBOX;
+    use crate::response_privacy::{
+        CREATIVE_DOCUMENT_SANDBOX, enforce_terminal_response_invariants,
+    };
     use crate::settings::{
         AssetImageOptimizerConfig, AssetOriginAuth, ImageOptimizerAspectRatioConfig,
         ImageOptimizerCropOffsetsConfig, ImageOptimizerProfileSet, ImageOptimizerSettings,
@@ -4832,7 +4834,7 @@ mod tests {
                 .body("<p>integration</p>"),
         );
 
-        let response = proxy_request(
+        let mut response = proxy_request(
             &settings,
             build_http_request(Method::GET, "https://publisher.example.com/gtm.js"),
             ProxyRequestConfig::new(target),
@@ -4840,6 +4842,8 @@ mod tests {
         )
         .await
         .expect("should proxy the integration resource");
+        // Every adapter runs this last, and it isolates any marked response.
+        enforce_terminal_response_invariants(&mut response);
 
         assert!(
             !response
