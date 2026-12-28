@@ -59,7 +59,7 @@ Proxies third-party assets with automatic HTML/CSS rewriting.
 
 For publisher-owned asset paths that should route directly to a configured origin without `tstoken`, use [Asset Routes](/guide/asset-routes). Asset routes support path-prefix matching, private S3 origins, and Fastly Image Optimizer profile tables.
 
-Service worker script requests receive a private, non-cacheable 403 before any proxy fetch. Either `Service-Worker: script` or `Sec-Fetch-Dest: serviceworker` triggers the refusal. The proxy removes `Service-Worker-Allowed` even when an operator sets it. Ordinary scripts still load.
+When the proxy is enabled and any required authentication succeeds, service worker script requests receive a private, non-cacheable 403 before any proxy fetch. Either `Service-Worker: script` or `Sec-Fetch-Dest: serviceworker` triggers the refusal. The proxy removes `Service-Worker-Allowed` even when an operator sets it. Ordinary scripts still load.
 
 On rollout, purge older cached proxy and asset responses. Forward both request headers and honor `Vary` so caches keep ordinary scripts separate from worker requests. The server cannot identify a worker fetch if an intermediary removes both signals. These protections do not unregister existing workers.
 
