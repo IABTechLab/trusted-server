@@ -307,13 +307,13 @@ a source checkout and provider tools; see [CLI](./cli.md).
 
 The release workflow builds `ts-aarch64-apple-darwin` and
 `ts-x86_64-apple-darwin` under `/private/tmp/ts-release`, because the macOS
-linker records the paths of every linked object, including the Rust standard
-library, in the binary's `LC_UUID`. Rebuilding at the same paths produces the
-same bytes, so you can compare your build with the signed release asset.
+linker uses object paths, including the Rust standard library path, when
+deriving the binary's `LC_UUID`. Recreate those paths to compare your build
+with the signed release asset.
 
-Use the Xcode version that the release job's **Choose the build root** step
-printed, and a Mac of the same architecture. For the Intel binary on Apple
-silicon, run the commands under `arch -x86_64 /bin/bash` with an x86-64 Node.
+Match the Xcode, linker and SDK versions printed by **Choose the build root**
+in the release job. Use a Mac of the same architecture. For the Intel binary on
+Apple silicon, run the commands under `arch -x86_64 /bin/bash` with an x86-64 Node.
 The pinned Node from `.tool-versions` must be first on `PATH`.
 `/private/tmp/ts-release` must not exist yet. Use the same `COMMIT` and `TARGET`
 as for verification.
@@ -323,8 +323,8 @@ set -euo pipefail
 COMMIT=0123456789abcdef0123456789abcdef01234567
 TARGET=aarch64-apple-darwin
 ROOT=/private/tmp/ts-release
-[[ ! -e "$ROOT" ]] || exit 1
-mkdir -p "$ROOT/cargo-home" "$ROOT/rustup" "$ROOT/temp"
+mkdir -m 700 "$ROOT"
+mkdir "$ROOT/cargo-home" "$ROOT/rustup" "$ROOT/temp"
 git clone --quiet https://github.com/IABTechLab/trusted-server.git "$ROOT/source"
 git -C "$ROOT/source" checkout --quiet --detach "$COMMIT"
 cd "$ROOT/source"
@@ -345,8 +345,9 @@ shasum -a 256 "release-assets/ts-$TARGET"
 
 Compare the printed hash with the verified release asset's entry in
 `SHA256SUMS`. A match shows that the published binary is the output of that
-source with these tools. A different Xcode version changes the bytes. Delete
-`/private/tmp/ts-release` before rebuilding another target.
+source with these tools. If the hashes differ, check the tool versions and
+treat reproduction as unconfirmed. Before rebuilding another target, leave the checkout and
+remove only the `/private/tmp/ts-release` directory you created.
 
 ## Download from GitHub Packages
 

@@ -271,18 +271,15 @@ jobs:
           set -euo pipefail
           if [[ "$BUILD_TARGET" == *-apple-darwin ]]; then
             root=/private/tmp/ts-release
-            if [[ -e "$root" ]]; then
-              echo "::error::Refusing existing $root"
-              exit 1
-            fi
-            mkdir -p "$root/cargo-home" "$root/rustup" "$root/temp"
+            mkdir -m 700 "$root"
+            mkdir "$root/cargo-home" "$root/rustup" "$root/temp"
             RUSTUP_HOME="$root/rustup" rustup toolchain install "$RUST_VERSION" \
               --profile minimal --target "$BUILD_TARGET"
             git clone --quiet --no-checkout "$GITHUB_WORKSPACE" "$root/source"
             git -C "$root/source" checkout --quiet --detach "$SOURCE_COMMIT"
             # A verifier needs the same Xcode, linker and SDK.
             xcodebuild -version
-            ld -v 2>&1 | head -1
+            ld -v 2>&1 | sed -n '1p'
             echo "SDK $(xcrun --show-sdk-version)"
             {
               echo "dir=$root/source"

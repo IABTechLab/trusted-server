@@ -108,23 +108,34 @@ grep -Fq 'actions: read' "$workflow"
 # text literally, so their $ must not expand.
 # shellcheck disable=SC2016
 check_macos_build_root() {
-  local build_root build_job path
+  local build_root build_job build line
   build_root=$(run_block 'Choose the build root')
-  grep -Fxq 'if [[ "$BUILD_TARGET" == *-apple-darwin ]]; then' <<< "$build_root" ||
-    fail 'macOS targets must choose the fixed build root'
-  grep -Fxq '  root=/private/tmp/ts-release' <<< "$build_root" ||
-    fail 'macOS builds must use /private/tmp/ts-release'
-  for path in source cargo-home rustup temp; do
-    grep -Fq "\"\$root/$path\"" <<< "$build_root" ||
-      fail "macOS builds must use /private/tmp/ts-release/$path"
+  for line in \
+    'if [[ "$BUILD_TARGET" == *-apple-darwin ]]; then' \
+    '  root=/private/tmp/ts-release' \
+    '  mkdir -m 700 "$root"' \
+    '    echo "dir=$root/source"' \
+    '    echo "cargo-home=$root/cargo-home"' \
+    '    echo "rustup-home=$root/rustup"' \
+    '    echo "temp=$root/temp"'; do
+    grep -Fxq "$line" <<< "$build_root" || fail "Missing macOS root setting: $line"
   done
-  build_job=$(sed -n '/^  build:$/,/^  [a-z-]*:$/p' "$workflow")
-  grep -Fxq '        working-directory: ${{ steps.root.outputs.dir }}' <<< "$build_job" ||
-    fail 'The build must run in the chosen root'
-  grep -Fxq '          path: ${{ steps.root.outputs.dir }}/release-assets/*' <<< "$build_job" ||
-    fail 'The upload must read the assets from the chosen root'
-  grep -Fq 'RUSTUP_HOME="$BUILD_RUSTUP_HOME"' <<< "$build_job" ||
-    fail 'The build must use the chosen toolchain home'
+  grep -Fq 'RUSTUP_HOME="$root/rustup" rustup toolchain install' <<< "$build_root" ||
+    fail 'Install Rust in the fixed toolchain home'
+
+  build_job=$(job_section "$workflow" build)
+  for line in \
+    '        working-directory: ${{ steps.root.outputs.dir }}' \
+    '          BUILD_CARGO_HOME: ${{ steps.root.outputs.cargo-home }}' \
+    '          BUILD_RUSTUP_HOME: ${{ steps.root.outputs.rustup-home }}' \
+    '          BUILD_TEMP: ${{ steps.root.outputs.temp }}' \
+    '          path: ${{ steps.root.outputs.dir }}/release-assets/*'; do
+    grep -Fxq "$line" <<< "$build_job" || fail "Missing build path binding: $line"
+  done
+  build=$(run_block 'Build and generate the build inventory in a clean environment')
+  for line in 'CARGO_HOME="$BUILD_CARGO_HOME"' 'RUSTUP_HOME="$BUILD_RUSTUP_HOME"' 'RUNNER_TEMP="$BUILD_TEMP"'; do
+    grep -Fq "$line" <<< "$build" || fail "Missing clean build setting: $line"
+  done
 }
 check_macos_build_root
 
@@ -384,6 +395,16 @@ awk '
 ' docs/guide/release-verification.md > "$root/verification.sh"
 test -s "$root/verification.sh"
 bash -n "$root/verification.sh"
+
+awk '
+  /^## Rebuild the macOS CLI$/ { section = 1; next }
+  section && /^## / { exit }
+  section && /^```bash$/ { script = 1; next }
+  script && /^```$/ { exit }
+  script { print }
+' docs/guide/release-verification.md > "$root/rebuild.sh"
+test -s "$root/rebuild.sh"
+bash -n "$root/rebuild.sh"
 
 # The package validator runs only in release builds, after merge. Compare its
 # Fastly CLI pins with .tool-versions and with the archive that pull request CI

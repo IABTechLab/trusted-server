@@ -35,7 +35,7 @@ The publisher receives a single canonical JSON document with sorted keys and one
 
 The four binary names, SPDX 2.3 predicates/companions, reusable signer identity and existing binary verification commands remain stable. Publication adds the package and companion: 19 files, with `SHA256SUMS` covering the other 18. The companion has version 1, profile `ordinary-release-fastly-byte-equality-v1` and `release_qualification:false`. Consumers must check the profile. Later controlled evidence may use the same permanent filename only under its separately approved compatibility contract.
 
-Fastly alone gains an equality gate. The CLI binaries retain their native build/smoke requirements; native reproduction remains later measured coverage. The ordinary release matrix builds each native asset once. Cloudflare and Spin are outside the published cohort and gain no release gate. No runtime configuration, consent decision or request-data collection changes. Build observations use an explicit metadata allowlist, never the inherited environment or operator secrets. The public companion includes hosted checkout/target roots and Cargo homes, UID, start time, umask/job count and locale/timezone as build metadata.
+Fastly alone gains an equality gate. The CLI binaries retain their native build/smoke requirements; the macOS amendment below adds a manual rebuild procedure. The ordinary release matrix builds each native asset once. Cloudflare and Spin are outside the published cohort and gain no release gate. No runtime configuration, consent decision or request-data collection changes. Build observations use an explicit metadata allowlist, never the inherited environment or operator secrets. The public companion includes hosted checkout/target roots and Cargo homes, UID, start time, umask/job count and locale/timezone as build metadata.
 
 Build-only configuration remains separate from runtime config. Ordinary releases build fresh private JS bundles and refuse prebuilt and skip-build overrides. Checked preparation and composition belong to the later phase that enables them.
 
@@ -61,6 +61,16 @@ Phase 3 #1463 must restore its required deferred producer helpers in its own sco
 
 Regression coverage must reject a package-only mismatch despite equal wasm, changed observed package bytes, omitted package inputs/subjects and post-signing corruption. Metadata variation must preserve complete package bytes. The pinned Fastly CLI must accept the new writer's output; hosted CI and exact-input signed publication rehearsal remain separate verification obligations. Earlier `.39` evidence applies only to its original head and wasm-only release contract.
 
+## Proposed amendment for #1923 — rebuild the macOS CLI
+
+A verifier can rebuild either macOS CLI binary from the reviewed commit and compare its SHA-256 with the authenticated release checksum. Match the build architecture, pinned Rust and Node versions, Xcode, linker and SDK. Record the Apple tool versions in the build log. A mismatch leaves reproduction unconfirmed. The comparison covers the executable alone. Fastly retains the only automated equality gate. The release asset set, signing, Linux build paths, adapters, configuration and consent behavior stay unchanged.
+
+Both macOS jobs and the verifier must create a fresh private `/private/tmp/ts-release` directory in one exclusive operation and stop if it exists. Use `source` for the checkout at the exact commit, `cargo-home` for Cargo, `rustup` for the compiler and standard library, and `temp` for the release script's working files and target directory. Source remapping alone cannot normalize all linker inputs. Build the release producer separately. Upload the assets from the selected checkout. Only remove a directory created by the current verifier.
+
+Published CLI binaries for all targets must locate the Prebid project from the working directory or its ancestors. Outside a checkout, `ts prebid client` must fail before running npm. The build machine's checkout is unsuitable as a runtime source of scripts. Keep that fallback for development builds, including local optimized builds. Use the existing compile-time `TRUSTED_SERVER__RELEASE_BUILD` control so launch-time settings cannot change the decision.
+
+Check the workflow outputs, their use by the clean build and the upload path. Exercise the compiled CLI inside and outside a checkout in both build modes. Before claiming reproduction for a revision, rebuild both macOS targets and compare them with that revision's verified release assets. Earlier rehearsals cover only their recorded inputs.
+
 ## Verification and readiness
 
 Pure tests cover strict documents, source/tool/JS/environment joins, archive validation, atomic output and failure cleanup. Hosted process tests cover subprocess deadlines, output caps, descendant cleanup and negative comparator behavior, and contract tests require the real sign and publication jobs to skip after a failed comparison; local process tests are not substituted for hosted evidence. Release CI (every push to `main` and every `v*` tag) builds all four binaries and the additional Fastly reproduction; pull requests run the release script and producer tests and pack the production Fastly Wasm. The pinned Fastly packaging route runs read-only in CI without deployment or local configuration changes.
@@ -72,3 +82,8 @@ The user approved completing Gate 1’s structured failure diagnostics before th
 The existing parent issue #1235 tracks this phase; no separate tracking issue is needed.
 
 The [Phase 2 design review log](https://github.com/IABTechLab/trusted-server/pull/1449) is in the pull request description.
+
+## Review log
+
+- macOS amendment, round 1 (Codex). Confirmed the build paths and release flag on both native and container builds. Added the Prebid lookup cases to the PR verification plan and called out the change to published binaries.
+- macOS amendment, round 2 (Codex). Confirmed exclusive directory creation, development-only fallback and the distinction between manual reproduction and Fastly's automated gate. No blocking findings.

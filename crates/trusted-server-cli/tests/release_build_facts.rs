@@ -149,3 +149,48 @@ fn help_and_config_init_work_outside_the_checkout() {
         "should use tracked fictional scaffold"
     );
 }
+
+#[test]
+fn prebid_client_uses_the_build_checkout_only_in_development() {
+    let directory = tempfile::tempdir().expect("should create outside-checkout fixture");
+    let config = directory.path().join("trusted-server.toml");
+    fs::write(
+        &config,
+        "[integrations.prebid.bundle.modules]\nbidder = [\"exampleModule\"]\n",
+    )
+    .expect("should write a valid bundle configuration");
+
+    let release = option_env!("TRUSTED_SERVER__RELEASE_BUILD").is_some();
+    let nested = workspace().join("crates");
+    for cwd in [directory.path(), nested.as_path()] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ts"));
+        // Launch-time environment changes must not switch the compiled policy.
+        if release {
+            command.env_remove("TRUSTED_SERVER__RELEASE_BUILD");
+        } else {
+            command.env("TRUSTED_SERVER__RELEASE_BUILD", "1");
+        }
+        // Stop at the first generator prerequisite after project discovery.
+        let output = command
+            .current_dir(cwd)
+            .env("PATH", directory.path())
+            .args(["prebid", "client", "--config"])
+            .arg(&config)
+            .arg("--out")
+            .arg(directory.path().join("output"))
+            .output()
+            .expect("should run the compiled CLI");
+        let expected = if release && cwd == directory.path() {
+            "failed to locate crates/trusted-server-js/lib"
+        } else {
+            "npm is required to build the Prebid bundle"
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "should stop before running npm");
+        assert!(
+            stderr.contains(expected),
+            "should report {expected} from {}: {stderr}",
+            cwd.display()
+        );
+    }
+}

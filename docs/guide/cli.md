@@ -883,7 +883,11 @@ Module values are exact upstream Prebid filename stems without `.js`. The
 default preset, or set it to `[]` to select none. Omitted and empty `analytics`
 lists both select no analytics adapters.
 
-Run the command after installing JS dependencies:
+With a published CLI, run this command from the Trusted Server checkout or
+one of its subdirectories. A development build can also use its original
+checkout when launched elsewhere.
+
+Install the JS dependencies before running the command.
 
 ```bash
 cd crates/trusted-server-js/lib && npm ci
