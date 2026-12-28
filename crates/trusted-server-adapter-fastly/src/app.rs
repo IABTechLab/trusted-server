@@ -1622,7 +1622,7 @@ mod tests {
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::response_privacy::TerminalPrivateResponse;
     use trusted_server_core::settings::{
-        EcPartner, IdentityProviderConfig, Settings, TrustedForwarderConfig,
+        EcPartner, IdentityProviderConfig, ProxyAssetRoute, Settings, TrustedForwarderConfig,
     };
     use trusted_server_core::test_support::identity_conformance::RecordingStore;
     use trusted_server_core::test_support::ja4::{
@@ -6750,6 +6750,47 @@ mod tests {
             response.body().is_stream(),
             "EdgeZero asset dispatch must stream the origin body, not buffer it"
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_fallback_refuses_non_canonical_asset_paths_without_outbound_requests() {
+        let mut settings = test_settings();
+        settings.proxy.asset_routes = vec![ProxyAssetRoute::new(
+            "/.images/",
+            "https://assets.example.com",
+        )];
+        let state = build_state_from_settings(settings).expect("should build state");
+
+        for method in [Method::GET, Method::HEAD] {
+            for path in [
+                "/.images/../private/logo.png",
+                "/.images/%2e%2e/private/logo.png",
+                "/.images/..%2Fprivate/logo.png",
+                r"/.images/..\private\logo.png",
+                "/x/../.images/logo.png",
+            ] {
+                let clock = TestClock::new();
+                let upstream = ScriptedHttpClient::new(&clock);
+                let services = runtime_services_with_upstream(&upstream, &clock);
+
+                let response = super::dispatch_fallback(
+                    &state,
+                    &services,
+                    empty_request(method.clone(), path),
+                )
+                .await;
+
+                assert_eq!(
+                    response.status(),
+                    StatusCode::NOT_FOUND,
+                    "{method} {path}: should answer 404"
+                );
+                assert!(
+                    upstream.requests().is_empty(),
+                    "{method} {path}: should send no outbound request"
+                );
+            }
+        }
     }
 
     #[test]

@@ -21,6 +21,7 @@ use url::Url;
 use validator::{Validate, ValidationError};
 
 use crate::asset_image_optimizer::image_optimizer_region;
+use crate::asset_path::resolve_asset_path;
 use crate::auction_config_types::AuctionConfig;
 use crate::cache_policy::{CachePolicy, CacheVisibility};
 use crate::consent_config::ConsentConfig;
@@ -2946,8 +2947,24 @@ impl Proxy {
     }
 
     /// Resolve the longest matching asset route for the given request path.
+    ///
+    /// A path that matches no prefix as sent is matched again in the form an
+    /// upstream fetch resolves it to, so `/x/../assets/a.png` belongs to the
+    /// `/assets/` route. [`handle_asset_proxy_request`] refuses every such
+    /// non-canonical path before any upstream call.
+    ///
+    /// [`handle_asset_proxy_request`]: crate::proxy::handle_asset_proxy_request
     #[must_use]
     pub fn asset_route_for_path(&self, path: &str) -> Option<&ProxyAssetRoute> {
+        if self.asset_routes.is_empty() {
+            return None;
+        }
+
+        self.longest_asset_route(path)
+            .or_else(|| self.longest_asset_route(&resolve_asset_path(path)))
+    }
+
+    fn longest_asset_route(&self, path: &str) -> Option<&ProxyAssetRoute> {
         let mut best_match: Option<&ProxyAssetRoute> = None;
 
         for route in &self.asset_routes {
@@ -10769,6 +10786,33 @@ source_domain = "partner.example.com"
             route.origin_url, "https://b.example.com",
             "should prefer the most specific prefix"
         );
+    }
+
+    #[test]
+    fn proxy_asset_route_for_path_matches_paths_that_resolve_under_a_prefix() {
+        let proxy = Proxy {
+            asset_routes: vec![ProxyAssetRoute::new(
+                "/.images/",
+                "https://assets.example.com",
+            )],
+            ..Proxy::default()
+        };
+
+        for (path, expected) in [
+            ("/.images/banner.png", true),
+            ("/x/../.images/banner.png", true),
+            ("/x/%2e%2E/.images/banner.png", true),
+            (r"/.images\banner.png", true),
+            ("/.images/../articles/example", true),
+            ("/articles/example", false),
+            ("/articles/../example", false),
+        ] {
+            assert_eq!(
+                proxy.asset_route_for_path(path).is_some(),
+                expected,
+                "{path}: should match when the path as sent or as fetched is under the prefix"
+            );
+        }
     }
 
     #[test]

@@ -44,6 +44,15 @@ https://assets.example.com/assets/logo.png?v=1
 Plain asset routes preserve the incoming query string by default.
 `origin_url` must be only an absolute `http` or `https` origin (scheme, host, and optional port), without userinfo, path, query, or fragment components.
 
+## Canonical paths
+
+The path that picks the route is the path Trusted Server fetches and signs. A `GET` or `HEAD` request on an asset route gets `404`, before any origin request, when its path is not canonical:
+
+- It holds a `.` or `..` segment, also percent-encoded (`%2e%2e`), behind an encoded separator (`..%2F`, `..%5C`) or with a path parameter (`..;`).
+- It holds a `\`, or a character a URL must percent-encode, such as `{` or `"`.
+
+This also covers a path that only resolves to an asset route, such as `/x/../assets/logo.png`. Repeated slashes and other percent escapes, such as `%20` or a `%2F` inside a file name, are sent to the origin unchanged.
+
 ## Path rewrite
 
 Use `path_pattern` and `target_path` when the public path shape differs from the origin object path.
@@ -56,7 +65,7 @@ path_pattern = "^/\\.image/(.*)/[^/]+\\.([^/.]+)$"
 target_path = "/image/upload/$1.$2"
 ```
 
-Both fields must be configured together. The rewritten path must start with `/`.
+Both fields must be configured together. The rewritten path must start with `/`. A rewrite that holds a `.` or `..` segment gets `404`, so the origin path stays under the prefix `target_path` sets.
 
 ## Private S3 origins
 
