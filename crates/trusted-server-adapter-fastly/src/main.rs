@@ -11,21 +11,31 @@ use edgezero_core::app::Hooks as _;
 use edgezero_core::error::EdgeError;
 #[cfg(test)]
 use edgezero_core::http::Request as HttpRequest;
+#[cfg(feature = "reusable-sandbox")]
+use edgezero_core::http::Uri;
 use edgezero_core::http::{Extensions, Response as HttpResponse};
 use edgezero_core::logging::ManagedLoggerError;
 use edgezero_core::time::MonotonicClock;
+#[cfg(any(feature = "reusable-sandbox", test))]
+use error_stack::Report;
 use fastly::http::Method as FastlyMethod;
 use fastly::{Request as FastlyRequest, Response as FastlyResponse};
 
+#[cfg(feature = "reusable-sandbox")]
+use trusted_server_core::auth::enforce_basic_auth;
 use trusted_server_core::cache_policy::{EdgeCacheHeader, cache_control_headers_have_directive};
 #[cfg(test)]
 use trusted_server_core::ec::page_load::NavigationPermit;
+#[cfg(any(feature = "reusable-sandbox", test))]
+use trusted_server_core::error::TrustedServerError;
 use trusted_server_core::forwarder::ForwarderPreparation;
 use trusted_server_core::geo::GeoInfo;
 use trusted_server_core::health::{
     OperationalResponse, Probe, StartupState, classify_probe, probe_response,
     startup_unavailable_response,
 };
+#[cfg(feature = "reusable-sandbox")]
+use trusted_server_core::http_util::endpoint_turned_off_response;
 use trusted_server_core::integrations::RequestFilterEffects;
 use trusted_server_core::platform::ClientInfo;
 use trusted_server_core::proxy::AssetProxyCachePolicy;
@@ -67,7 +77,7 @@ use crate::middleware::{
 use crate::platform::{RequestGeo, client_info_from_request, resolve_client_ip};
 use crate::post_delivery::{FinalizeState, run_post_delivery};
 use crate::sandbox::{
-    LogContext, RetainedApp, Sandbox, SandboxCounters, ServeMode, StartupDiagnostics, instance_id,
+    CallbackState, LogContext, RetainedApp, Sandbox, SandboxCounters, ServeMode, instance_id,
     metrics_enabled,
 };
 use crate::telemetry::TelemetryQueue;
@@ -117,9 +127,9 @@ fn main() {
 
     // Held outside the sandbox: `serve_custom` owns the `Sandbox` and exposes
     // no slot for application state that is not the retained payload.
-    let mut startup = StartupDiagnostics::default();
+    let mut state = CallbackState::default();
     for message in diagnostics {
-        startup.push(message);
+        state.startup.push(message);
     }
 
     match mode {
@@ -133,7 +143,7 @@ fn main() {
             let result = edgezero_adapter_fastly::lifecycle::run_custom::<TrustedServerApp, _, _, _>(
                 FastlyRequest::from_client(),
                 |request, sandbox: &mut Sandbox| {
-                    handle_request(request, sandbox, &mut startup);
+                    handle_request(request, sandbox, &mut state);
                     Ok::<(), ManagedLoggerError>(())
                 },
             );
@@ -141,7 +151,7 @@ fn main() {
                 report_logger_failure(error);
             }
         }
-        ServeMode::Reuse(limits) => serve_loop(limits, startup),
+        ServeMode::Reuse(limits) => serve_loop(limits, state),
     }
 }
 
@@ -150,7 +160,7 @@ fn main() {
 /// Only compiled with the `reusable-sandbox` feature; [`serve_mode`] can never
 /// return [`ServeMode::Reuse`] without it.
 #[cfg(feature = "reusable-sandbox")]
-fn serve_loop(limits: crate::sandbox::SandboxLimits, mut startup: StartupDiagnostics) {
+fn serve_loop(limits: crate::sandbox::SandboxLimits, mut state: CallbackState) {
     // `serve_custom` owns the `Sandbox` and drops it when serving ends, so the
     // retirement line reports snapshots taken while it was still borrowed.
     // `RetirementCounters` reads the attempt count on the way out, so a build
@@ -167,7 +177,7 @@ fn serve_loop(limits: crate::sandbox::SandboxLimits, mut startup: StartupDiagnos
             .with_timeout(limits.timeout),
         |request, sandbox: &mut Sandbox| {
             counters.observe(sandbox, |sandbox| {
-                handle_request(request, sandbox, &mut startup);
+                handle_request(request, sandbox, &mut state);
             });
             // An `Err` would end serving with no response, so the callback
             // reports none, whatever happened to this request's delivery.
@@ -198,7 +208,7 @@ fn report_logger_failure(error: ManagedLoggerError) {
 }
 
 #[cfg(not(feature = "reusable-sandbox"))]
-fn serve_loop(_limits: crate::sandbox::SandboxLimits, _startup: StartupDiagnostics) {
+fn serve_loop(_limits: crate::sandbox::SandboxLimits, _state: CallbackState) {
     unreachable!("serve_mode never selects reuse without the reusable-sandbox feature")
 }
 
@@ -215,7 +225,7 @@ fn serve_loop(_limits: crate::sandbox::SandboxLimits, _startup: StartupDiagnosti
 /// In a reused sandbox the SDK refuses to wait for the next request until the
 /// current one is complete, so a missed answer stalls the loop rather than
 /// merely dropping one response.
-fn handle_request(req: FastlyRequest, sandbox: &mut Sandbox, startup: &mut StartupDiagnostics) {
+fn handle_request(req: FastlyRequest, sandbox: &mut Sandbox, state: &mut CallbackState) {
     // Taken at entry, so the assembly-error response and every deadline share
     // one clock domain with `EdgeZero`'s.
     let clock = MonotonicClock::default();
@@ -235,7 +245,7 @@ fn handle_request(req: FastlyRequest, sandbox: &mut Sandbox, startup: &mut Start
 
     // `EdgeZero` installed its managed logger before this callback, so the
     // messages held since startup can go out now.
-    startup.flush();
+    state.startup.flush();
 
     // Correlation is request-local and never retained. `FASTLY_TRACE_ID` names
     // the sandbox, not the request, so it is not used here. The id rides on the
@@ -248,23 +258,18 @@ fn handle_request(req: FastlyRequest, sandbox: &mut Sandbox, startup: &mut Start
 
     // Short-circuit the sandbox counters probe before app construction. It must
     // not build the application: polling it would otherwise increment the very
-    // build counter it reports.
+    // build counter it reports. It enforces Basic auth itself for that reason.
     #[cfg(feature = "reusable-sandbox")]
     if req.get_method() == FastlyMethod::GET && req.get_path() == sandbox::SANDBOX_METRICS_PATH {
-        match load_settings_from_config_store(&RuntimeStoreConfig::logical()) {
-            Ok(settings) if metrics_enabled(&settings) => {
-                sandbox_metrics_response(sandbox, ordinal).send_to_client();
-            }
-            Ok(_) => {
-                FastlyResponse::from_status(fastly::http::StatusCode::NOT_FOUND).send_to_client();
-            }
-            Err(e) => {
-                log::warn!("sandbox metrics endpoint: failed to load settings: {e:?}");
-                FastlyResponse::from_status(fastly::http::StatusCode::INTERNAL_SERVER_ERROR)
-                    .with_body_text_plain("Internal Server Error")
-                    .send_to_client();
-            }
-        }
+        answer_sandbox_metrics(&req, sandbox, &mut state.polled_settings, ordinal, || {
+            load_settings_from_config_store(&RuntimeStoreConfig::logical())
+        })
+        .unwrap_or_else(|e| {
+            log::warn!("sandbox metrics endpoint: failed to answer: {e:?}");
+            FastlyResponse::from_status(fastly::http::StatusCode::INTERNAL_SERVER_ERROR)
+                .with_body_text_plain("Internal Server Error")
+        })
+        .send_to_client();
         return;
     }
 
@@ -603,6 +608,54 @@ fn initialize_dispatch(
     }
 }
 
+/// Answers a request for the counters snapshot without building the application.
+///
+/// The request never reaches the app's auth middleware, so the matching
+/// `[[handlers]]` rule is enforced here, before the flag is looked at. The
+/// settings come from the retained app, else from `polled_settings`, else from
+/// `load_settings`, whose result `polled_settings` keeps for the next poll.
+///
+/// # Errors
+///
+/// Returns the error of `load_settings`, which is not kept, or of
+/// [`enforce_basic_auth`].
+#[cfg(feature = "reusable-sandbox")]
+fn answer_sandbox_metrics(
+    req: &FastlyRequest,
+    sandbox: &Sandbox,
+    polled_settings: &mut Option<Settings>,
+    ordinal: u64,
+    load_settings: impl FnOnce() -> Result<Settings, Report<TrustedServerError>>,
+) -> Result<FastlyResponse, Report<TrustedServerError>> {
+    let settings: &Settings = if let Some(retained) = sandbox.state() {
+        &retained.state.settings
+    } else if let Some(settings) = polled_settings {
+        settings
+    } else {
+        polled_settings.insert(load_settings()?)
+    };
+
+    let (mut parts, _body) =
+        edgezero_core::http::Request::new(edgezero_core::body::Body::empty()).into_parts();
+    parts.uri = Uri::from_static(sandbox::SANDBOX_METRICS_PATH);
+    // `append` keeps repeated `Authorization` fields, which auth refuses.
+    for (name, value) in req.get_headers() {
+        parts.headers.append(name, value.clone());
+    }
+    if let Some(challenge) = enforce_basic_auth(settings, &mut parts)? {
+        return Ok(native_operational_response(&challenge));
+    }
+
+    if metrics_enabled(settings) {
+        Ok(sandbox_metrics_response(sandbox, ordinal))
+    } else {
+        Ok(native_operational_response(&endpoint_turned_off_response(
+            sandbox::SANDBOX_METRICS_PATH,
+            "debug.sandbox_metrics_enabled",
+        )))
+    }
+}
+
 /// Builds the counters snapshot response.
 ///
 /// A snapshot only. It reports the sandbox that served *this* probe, which is
@@ -840,12 +893,11 @@ mod tests {
     };
     use edgezero_core::pre_dispatch::PreDispatchRequest;
     use edgezero_core::router::{PreDispatchHook, RouterService};
-    use error_stack::Report;
     use fastly::mime;
     use std::net::{IpAddr, Ipv4Addr};
 
     use trusted_server_core::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink as _};
-    use trusted_server_core::error::{TrustedServerError, startup_error};
+    use trusted_server_core::error::startup_error;
     use trusted_server_core::integrations::HeaderMutation;
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::settings::TrustedClientIpConfig;
@@ -2167,6 +2219,285 @@ mod tests {
                 "{label}: should report the fallback value"
             );
         }
+    }
+
+    /// [`test_settings`] with a handler over the debug routes.
+    #[cfg(feature = "reusable-sandbox")]
+    fn protected_metrics_settings(metrics_enabled: bool) -> Settings {
+        let mut settings = test_settings();
+        settings.handlers.push(
+            serde_json::from_value(serde_json::json!({
+                "path": "^/_ts/debug",
+                "username": "example-user",
+                "password": "example-password",
+            }))
+            .expect("should configure debug protection"),
+        );
+        settings.debug.sandbox_metrics_enabled = metrics_enabled;
+        settings
+    }
+
+    /// A counters poll carrying one `Authorization` header per entry of `credentials`.
+    #[cfg(feature = "reusable-sandbox")]
+    fn metrics_poll(credentials: &[&str]) -> FastlyRequest {
+        let mut request = FastlyRequest::get(format!(
+            "https://publisher.example.com{}",
+            sandbox::SANDBOX_METRICS_PATH
+        ));
+        for credential in credentials {
+            request.append_header(
+                "authorization",
+                format!(
+                    "Basic {}",
+                    base64::engine::general_purpose::STANDARD.encode(credential)
+                ),
+            );
+        }
+        request
+    }
+
+    #[cfg(feature = "reusable-sandbox")]
+    #[test]
+    fn sandbox_metrics_challenge_requests_a_handler_rejects() {
+        for metrics_enabled in [true, false] {
+            for (case, credentials) in [
+                ("missing", &[][..]),
+                ("wrong", &["example-user:wrong"][..]),
+                (
+                    "repeated",
+                    &[
+                        "example-user:example-password",
+                        "example-user:example-password",
+                    ][..],
+                ),
+            ] {
+                let response = answer_sandbox_metrics(
+                    &metrics_poll(credentials),
+                    &Sandbox::default(),
+                    &mut None,
+                    1,
+                    || Ok(protected_metrics_settings(metrics_enabled)),
+                )
+                .expect("should answer the poll");
+
+                assert_eq!(
+                    response.get_status(),
+                    StatusCode::UNAUTHORIZED,
+                    "should reject {case} credentials with metrics enabled={metrics_enabled}"
+                );
+                assert_eq!(
+                    response.get_header_str("www-authenticate"),
+                    Some(r#"Basic realm="Trusted Server""#),
+                    "should challenge {case} credentials with metrics enabled={metrics_enabled}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "reusable-sandbox")]
+    #[test]
+    fn sandbox_metrics_answer_authorized_requests_by_the_flag() {
+        let poll = |settings: Settings, credentials: &[&str]| {
+            answer_sandbox_metrics(
+                &metrics_poll(credentials),
+                &Sandbox::default(),
+                &mut None,
+                3,
+                || Ok(settings),
+            )
+            .expect("should answer the poll")
+        };
+        let credentials = ["example-user:example-password"];
+
+        let mut off = poll(protected_metrics_settings(false), &credentials);
+        assert_eq!(
+            off.get_status(),
+            StatusCode::NOT_FOUND,
+            "should answer 404 while turned off"
+        );
+        assert_eq!(
+            off.get_header_str("cache-control"),
+            Some("no-store, private"),
+            "should keep the turned-off answer out of every cache"
+        );
+        assert_eq!(
+            off.take_body_str(),
+            trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY,
+            "should answer the standard turned-off body"
+        );
+
+        // Without a matching handler rule the route stays public.
+        let mut unprotected = test_settings();
+        unprotected.debug.sandbox_metrics_enabled = true;
+        for (case, mut on) in [
+            (
+                "authorized",
+                poll(protected_metrics_settings(true), &credentials),
+            ),
+            ("unprotected", poll(unprotected, &[])),
+        ] {
+            assert_eq!(
+                on.get_status(),
+                StatusCode::OK,
+                "{case}: should answer the counters"
+            );
+            let body: serde_json::Value = on
+                .take_body_json()
+                .expect("should send the counters as JSON");
+            assert_eq!(
+                body["ordinal"], 3,
+                "{case}: should report the poll's ordinal"
+            );
+            assert_eq!(
+                body["builds"], 0,
+                "{case}: should report no build on a cold sandbox"
+            );
+        }
+    }
+
+    #[cfg(feature = "reusable-sandbox")]
+    #[test]
+    fn sandbox_metrics_retry_a_failed_settings_load() {
+        let sandbox = Sandbox::default();
+        let mut polled_settings = None;
+        let request = metrics_poll(&["example-user:example-password"]);
+
+        let error = answer_sandbox_metrics(&request, &sandbox, &mut polled_settings, 1, || {
+            Err(Report::new(TrustedServerError::Configuration {
+                message: "fictional load failure".to_owned(),
+            }))
+        })
+        .expect_err("should report the failed load");
+        assert!(
+            error.to_string().contains("fictional load failure"),
+            "should pass the load error on"
+        );
+        let response = answer_sandbox_metrics(&request, &sandbox, &mut polled_settings, 2, || {
+            Ok(protected_metrics_settings(true))
+        })
+        .expect("should answer once settings load");
+
+        assert_eq!(
+            response.get_status(),
+            StatusCode::OK,
+            "should not keep the failure for the next poll"
+        );
+    }
+
+    #[cfg(feature = "reusable-sandbox")]
+    #[test]
+    fn sandbox_metrics_use_the_retained_settings() {
+        let mut sandbox = Sandbox::default();
+        sandbox
+            .initialize(|| assemble_app(Ok(protected_metrics_settings(true)), &""))
+            .expect("should assemble the app");
+
+        for (credentials, expected) in [
+            (&[][..], StatusCode::UNAUTHORIZED),
+            (&["example-user:example-password"][..], StatusCode::OK),
+        ] {
+            let mut loaded = false;
+            let response =
+                answer_sandbox_metrics(&metrics_poll(credentials), &sandbox, &mut None, 2, || {
+                    loaded = true;
+                    Ok(protected_metrics_settings(true))
+                })
+                .expect("should answer from the retained settings");
+
+            assert!(!loaded, "should not load the retained settings again");
+            assert_eq!(
+                response.get_status(),
+                expected,
+                "should apply the retained handler rules"
+            );
+        }
+    }
+
+    #[cfg(feature = "reusable-sandbox")]
+    #[test]
+    fn polling_sandbox_metrics_leaves_the_build_count_to_normal_traffic() {
+        let settings = protected_metrics_settings(true);
+        let mut sandbox = Sandbox::default();
+        let mut polled_settings = None;
+        let mut loads = 0;
+        let request = metrics_poll(&["example-user:example-password"]);
+        let mut poll = |sandbox: &Sandbox, ordinal| {
+            let mut response =
+                answer_sandbox_metrics(&request, sandbox, &mut polled_settings, ordinal, || {
+                    loads += 1;
+                    Ok(settings.clone())
+                })
+                .expect("should answer the poll");
+            let body: serde_json::Value = response
+                .take_body_json()
+                .expect("should send the counters as JSON");
+            body["builds"].clone()
+        };
+
+        for ordinal in 1..=2 {
+            assert_eq!(
+                poll(&sandbox, ordinal),
+                0,
+                "should not build the app for poll {ordinal}"
+            );
+        }
+
+        for ordinal in 3..=4 {
+            let ApplicationDispatch::Ordinary(assembled) =
+                initialize_dispatch(&mut sandbox, &Method::POST, "/auction", || {
+                    assemble_app(Ok(settings.clone()), &"")
+                })
+            else {
+                panic!("should dispatch normal traffic to the app");
+            };
+            assembled.expect("should assemble or reuse the app");
+            let retained = retained_app(&sandbox).expect("should retain the app");
+            let counters = SandboxCounters::capture(&sandbox, ordinal, "request-example");
+            let inputs = FinalizeInputs {
+                state: &retained.state,
+                geo: None,
+                counters: &counters,
+            };
+            // The turned-off `/auction` answers privately, so it carries counters.
+            let mut builds = None;
+            let delivery =
+                edgezero_adapter_fastly::request::run_request_with_registries_and_hooks_for_test(
+                    &retained.app,
+                    TrustedServerApp::stores(),
+                    FastlyRequest::post("https://publisher.example.com/auction"),
+                    |_req, extensions| {
+                        extensions.insert(ClientInfo::default());
+                        extensions.insert(RequestGeo::default());
+                        extensions.insert(TelemetryQueue::default());
+                    },
+                    |response: &mut HttpResponse| {
+                        let finalized = finalize_response(response, &inputs);
+                        builds = response
+                            .headers()
+                            .get(sandbox::HEADER_SANDBOX_BUILDS)
+                            .cloned();
+                        finalized
+                    },
+                    committed,
+                );
+            handle_delivery(delivery, &counters, |_state| {});
+
+            assert_eq!(
+                builds.expect("should report the build count to normal traffic"),
+                "1",
+                "should count only the build normal traffic caused"
+            );
+        }
+
+        assert_eq!(
+            poll(&sandbox, 5),
+            1,
+            "should report the build normal traffic caused"
+        );
+        assert_eq!(
+            loads, 1,
+            "should load settings once for every poll of this sandbox"
+        );
     }
 
     #[test]

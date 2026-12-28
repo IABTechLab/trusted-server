@@ -487,7 +487,7 @@ the request correlation id.
 **These are attached to each workload request, not read from a separate probe.**
 A counters request identifies the sandbox that served _the probe_, and
 keep-alive does not establish that it is the sandbox that served the preceding
-application request. Polling also burns request-limit budget and reloads
+application request. Polling also burns request-limit budget and may load
 settings even though it skips app construction, so a probe-only design changes
 the thing it measures. The counters therefore ride on the workload responses
 themselves, and the endpoint remains only as an optional point-in-time snapshot.
@@ -530,10 +530,16 @@ restoring a compatible blob before rolling back, which is the same trade the
 existing option table makes.
 
 **The counters endpoint must short-circuit ahead of application construction**,
-alongside the health and JA4 probes, resolving its gate through
-`load_settings_from_config_store` rather than a built app. Otherwise polling it
-would itself trigger the build it is trying to count, perturbing the
+alongside the health and JA4 probes, and never build the app. Otherwise polling
+it would itself trigger the build it is trying to count, perturbing the
 builds-per-sandbox number it reports.
+
+Skipping the app also skips its auth middleware, so the entry point enforces the
+matching `[[handlers]]` Basic auth rule itself, before it looks at the flag. It
+reads the retained app's settings when there is one. Until then the first poll
+loads them through `load_settings_from_config_store` and later polls reuse them.
+Only this endpoint reads that copy: the app is still built from freshly loaded
+settings.
 
 The driver is a subcommand of the existing `ts` operator CLI in
 `crates/trusted-server-cli`, not a second `[[bin]]` target, so it inherits that
@@ -558,6 +564,8 @@ scaffolding.
   not perturb the builds-per-sandbox figure it reports.
 - The counters endpoint returns 404 when `sandbox_metrics_enabled` is false, and
   does not exist at all with the feature off.
+- The counters endpoint returns 401 to a request a matching handler rule
+  rejects, whether `sandbox_metrics_enabled` is true or false.
 - A default config blob still deserializes under a binary built without
   `sandbox_metrics_enabled`, confirming the `deny_unknown_fields` rollback path.
 - A failed build is not retained; the following request retries construction.

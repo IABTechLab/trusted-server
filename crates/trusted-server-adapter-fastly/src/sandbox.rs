@@ -102,6 +102,20 @@ impl StartupDiagnostics {
     }
 }
 
+/// State the entry point carries between callbacks outside the [`Sandbox`].
+#[derive(Default)]
+pub(crate) struct CallbackState {
+    /// Diagnostics held since startup.
+    pub(crate) startup: StartupDiagnostics,
+    /// Settings the counters endpoint loaded before any app was retained.
+    ///
+    /// Kept so that polling a cold sandbox loads them once. Only that endpoint
+    /// reads them: the app is always built from freshly loaded settings, and
+    /// the endpoint uses the app's settings from then on.
+    #[cfg(feature = "reusable-sandbox")]
+    pub(crate) polled_settings: Option<Settings>,
+}
+
 /// Snapshots of the framework's counters, taken around one callback.
 ///
 /// `serve_custom` owns the [`Sandbox`] and drops it when serving ends, so the
