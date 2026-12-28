@@ -74,6 +74,11 @@ async fn ja4_debug_route() {
     trusted_server_core::test_support::ja4::assert_debug_route(|enabled| {
         let mut settings = test_settings();
         settings.debug.ja4_endpoint_enabled = enabled;
+        settings.response_headers = [
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("vary".to_owned(), "Accept-Encoding".to_owned()),
+        ]
+        .into();
         TrustedServerApp::routes_with_settings(settings).expect("should build adapter routes")
     })
     .await;
