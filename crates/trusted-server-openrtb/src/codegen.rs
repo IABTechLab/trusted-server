@@ -251,7 +251,7 @@ pub struct BidRequest {
 ";
 
     #[test]
-    fn replaces_struct_derives_with_serde() {
+    fn converts_prost_struct_to_openrtb_json() {
         let output = postprocess(PROST_STRUCT);
         assert!(
             output.contains("::serde::Serialize, ::serde::Deserialize"),
@@ -265,11 +265,6 @@ pub struct BidRequest {
             output.contains("#[serde(default)]"),
             "should add #[serde(default)]: {output}"
         );
-    }
-
-    #[test]
-    fn strips_prost_field_attrs_and_injects_serde_skip() {
-        let output = postprocess(PROST_STRUCT);
         assert!(
             !output.contains("#[prost("),
             "should strip all #[prost(...)] attrs: {output}"
@@ -282,11 +277,6 @@ pub struct BidRequest {
             output.contains("skip_serializing_if = \"Vec::is_empty\""),
             "should add skip_serializing_if for Vec fields: {output}"
         );
-    }
-
-    #[test]
-    fn injects_ext_field_for_ext_structs() {
-        let output = postprocess(PROST_STRUCT);
         assert!(
             output.contains("pub ext: ::core::option::Option<"),
             "should inject ext field for BidRequest: {output}"

@@ -176,39 +176,19 @@ mod tests {
         for variant in variants {
             assert_ne!(base, variant, "should separate every key field");
         }
-    }
-
-    #[test]
-    fn dns_peer_selection_does_not_fragment_logical_origin() {
-        let first_peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-        let second_peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
-
-        let first = base_key();
-        let second = base_key();
-
-        assert_ne!(first_peer, second_peer, "test peers should differ");
-        assert_eq!(
-            first, second,
-            "selected peer address should not be part of a DNS origin key"
-        );
-    }
-
-    #[test]
-    fn shared_resolve_address_does_not_coalesce_reference_identities() {
-        let pin = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let first = OriginKey::new(
             Transport::Tls,
             ReferenceIdentity::dns("one.example.com"),
             443,
             VerifyMode::Secure,
-            AddressPolicy::Resolve(pin),
+            AddressPolicy::Resolve(pinned),
         );
         let second = OriginKey::new(
             Transport::Tls,
             ReferenceIdentity::dns("two.example.com"),
             443,
             VerifyMode::Secure,
-            AddressPolicy::Resolve(pin),
+            AddressPolicy::Resolve(pinned),
         );
 
         assert_ne!(first, second, "different TLS identities must not coalesce");

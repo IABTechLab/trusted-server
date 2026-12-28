@@ -2,11 +2,20 @@ name: Health and startup contract
 
 on:
   pull_request:
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!*.md"
+      - "docs/guide/integration-guide.md"
   push:
     branches: [main]
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 jobs:
   health-startup:
@@ -32,11 +41,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ steps.versions.outputs.nodejs }}
+      - name: Restore npm cache
+        uses: ./.github/actions/npm-cache
+        with:
+          lockfile: crates/trusted-server-js/lib/package-lock.json
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
         with:
           target: ${{ matrix.adapter == 'cloudflare' && 'wasm32-unknown-unknown' || 'wasm32-wasip1' }}
-          cache-key: health-startup-${{ matrix.adapter }}
+          # One cache per target and profile; axum is native debug, fastly and
+          # spin are wasm32-wasip1 release, cloudflare is wasm32-unknown-unknown
+          # release (its own key, separate from the debug check in test.yml).
+          # Only fastly and cloudflare save; axum and spin restore only.
+          cache-key: ${{ matrix.adapter == 'axum' && 'rust-native' || matrix.adapter == 'cloudflare' && 'rust-release-wasm-unknown' || 'rust-release-wasip1' }}
+          save-cache: ${{ (matrix.adapter == 'fastly' || matrix.adapter == 'cloudflare') && 'true' || 'false' }}
       - name: Install fixture prerequisites
         run: sudo apt-get update && sudo apt-get install --yes curl jq procps shellcheck
       - name: Install JS dependencies
@@ -52,29 +70,62 @@ jobs:
         run: node --test scripts/smoke-axum.test.mjs
       - name: Build current operator CLI
         run: cargo build --locked -p trusted-server-cli --bin ts
+      # Restore on every run; only main saves, so PR runs cannot add a
+      # PR-scoped copy that evicts main's caches. Same key as test.yml and the
+      # integration setup action, so their saved binary is reused.
+      - name: Restore Viceroy binary
+        id: cache-viceroy
+        if: matrix.adapter == 'fastly'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/bin/viceroy
+          key: viceroy-${{ runner.os }}-v${{ steps.versions.outputs.viceroy }}
+      - name: Install Viceroy
+        if: matrix.adapter == 'fastly' && steps.cache-viceroy.outputs.cache-hit != 'true'
+        run: cargo install viceroy --version "${{ steps.versions.outputs.viceroy }}" --locked --force
+      - name: Save Viceroy binary
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.adapter == 'fastly' && steps.cache-viceroy.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/viceroy
+          key: viceroy-${{ runner.os }}-v${{ steps.versions.outputs.viceroy }}
       - name: Install pinned Fastly tools
         if: matrix.adapter == 'fastly'
         shell: bash
         run: |
-          cargo install viceroy --version "${{ steps.versions.outputs.viceroy }}" --locked --force
           mkdir -p "$RUNNER_TEMP/fastly"
           curl --fail --location --silent --show-error "https://github.com/fastly/cli/releases/download/v${{ steps.versions.outputs.fastly }}/fastly_v${{ steps.versions.outputs.fastly }}_linux-amd64.tar.gz" --output "$RUNNER_TEMP/fastly.tar.gz"
-          test "${{ steps.versions.outputs.fastly }}" = 16.0.0
-          echo "b1b89112f1f1291ff275393779ffdacba8724ac64091bda0fa6000ae06308459  $RUNNER_TEMP/fastly.tar.gz" | sha256sum --check
+          test "${{ steps.versions.outputs.fastly }}" = 17.3.0
+          echo "d620cb99c9d8c48cb7573aa91830999a6a9713861dc53653c1a003120ea5c94e  $RUNNER_TEMP/fastly.tar.gz" | sha256sum --check
           tar -xz -C "$RUNNER_TEMP/fastly" -f "$RUNNER_TEMP/fastly.tar.gz"
           echo "$RUNNER_TEMP/fastly" >> "$GITHUB_PATH"
+      - name: Restore worker-build binary
+        id: cache-worker-build
+        if: matrix.adapter == 'cloudflare'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cargo/bin/worker-build
+          key: worker-build-${{ runner.os }}-v${{ steps.versions.outputs.worker }}
+      - name: Install worker-build
+        if: matrix.adapter == 'cloudflare' && steps.cache-worker-build.outputs.cache-hit != 'true'
+        run: cargo install --locked --version "=${{ steps.versions.outputs.worker }}" worker-build
+      - name: Save worker-build binary
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.adapter == 'cloudflare' && steps.cache-worker-build.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cargo/bin/worker-build
+          key: worker-build-${{ runner.os }}-v${{ steps.versions.outputs.worker }}
       - name: Install local Cloudflare tools
         if: matrix.adapter == 'cloudflare'
         shell: bash
         run: |
           bash "$GITHUB_WORKSPACE/scripts/install-wrangler.sh"
-          cargo install --locked --version "=${{ steps.versions.outputs.worker }}" worker-build
           mkdir -p "$RUNNER_TEMP/bindgen"
           # Reuse the locked tool and published digest from the deadline fixture.
-          test "${{ steps.versions.outputs.bindgen }}" = 0.2.126
+          test "${{ steps.versions.outputs.bindgen }}" = 0.2.130
           archive="$RUNNER_TEMP/wasm-bindgen.tar.gz"
           curl --fail --location --silent --show-error "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${{ steps.versions.outputs.bindgen }}/wasm-bindgen-${{ steps.versions.outputs.bindgen }}-x86_64-unknown-linux-musl.tar.gz" --output "$archive"
-          echo "064948d58e2d6c0a745216477a639ba696216d6309aaa902939d1b865b1d869d  $archive" | sha256sum --check
+          echo "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f  $archive" | sha256sum --check
           tar -xz --strip-components=1 -C "$RUNNER_TEMP/bindgen" -f "$archive"
           echo "$RUNNER_TEMP/bindgen" >> "$GITHUB_PATH"
       - name: Install pinned Spin runtime
@@ -82,10 +133,10 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/spin"
-          test "${{ steps.versions.outputs.spin }}" = 4.1.0
+          test "${{ steps.versions.outputs.spin }}" = 4.3.1
           archive="$RUNNER_TEMP/spin.tar.gz"
           curl --fail --location --silent --show-error "https://github.com/spinframework/spin/releases/download/v${{ steps.versions.outputs.spin }}/spin-v${{ steps.versions.outputs.spin }}-linux-amd64.tar.gz" --output "$archive"
-          echo "aeeb892f94cf861f5302546faa0bdaa82cc4be30539621299746a6dc011f3b5a  $archive" | sha256sum --check
+          echo "85b092600424a874d5ec2e603e56c8264e84ae2f4d8848a350c0dfe7dd0b850b  $archive" | sha256sum --check
           tar -xz -C "$RUNNER_TEMP/spin" -f "$archive"
           echo "$RUNNER_TEMP/spin" >> "$GITHUB_PATH"
       - name: Check smoke cleanup and caller contracts

@@ -415,139 +415,83 @@ mod tests {
     }
 
     #[test]
-    fn generic_cdn_header_renders_cdn_only_policy() {
+    fn targeted_cdn_policy_uses_only_the_selected_edge_header() {
         let policy = CachePolicy::public_short_with_stale(
             Duration::from_secs(300),
             Duration::from_secs(60),
             Duration::from_secs(86_400),
         );
-        let mut headers = HeaderMap::new();
-
-        policy.apply_to_headers(&mut headers, EdgeCacheHeader::CdnCacheControl);
-
-        assert_eq!(
-            headers
-                .get(header::CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("public, max-age=300, stale-while-revalidate=60, stale-if-error=86400"),
-            "should keep CDN TTL out of browser cache-control when using targeted CDN header"
-        );
-        assert_eq!(
-            headers
-                .get(HEADER_CDN_CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("max-age=300, stale-while-revalidate=60, stale-if-error=86400"),
-            "should render generic CDN cache policy"
-        );
+        for (label, selected, header_name, alternate) in [
+            (
+                "generic CDN",
+                EdgeCacheHeader::CdnCacheControl,
+                HEADER_CDN_CACHE_CONTROL,
+                HEADER_CLOUDFLARE_CDN_CACHE_CONTROL,
+            ),
+            (
+                "Cloudflare",
+                EdgeCacheHeader::CloudflareCdnCacheControl,
+                HEADER_CLOUDFLARE_CDN_CACHE_CONTROL,
+                HEADER_CDN_CACHE_CONTROL,
+            ),
+        ] {
+            let mut headers = HeaderMap::new();
+            policy.apply_to_headers(&mut headers, selected);
+            assert_eq!(
+                headers
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some("public, max-age=300, stale-while-revalidate=60, stale-if-error=86400"),
+                "{label}: should preserve browser policy"
+            );
+            assert_eq!(
+                headers
+                    .get(header_name)
+                    .and_then(|value| value.to_str().ok()),
+                Some("max-age=300, stale-while-revalidate=60, stale-if-error=86400"),
+                "{label}: should render edge policy in the chosen header"
+            );
+            assert!(
+                !headers.contains_key(alternate),
+                "{label}: should not emit the alternate CDN header"
+            );
+        }
     }
 
     #[test]
-    fn cloudflare_specific_header_renders_cdn_only_policy() {
-        let policy = CachePolicy::public_short_with_stale(
-            Duration::from_secs(300),
-            Duration::from_secs(60),
-            Duration::from_secs(86_400),
-        );
-        let mut headers = HeaderMap::new();
-
-        policy.apply_to_headers(&mut headers, EdgeCacheHeader::CloudflareCdnCacheControl);
-
-        assert_eq!(
-            headers
-                .get(header::CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("public, max-age=300, stale-while-revalidate=60, stale-if-error=86400"),
-            "should keep CDN TTL out of browser cache-control when using targeted CDN header"
-        );
-        assert_eq!(
-            headers
-                .get(HEADER_CLOUDFLARE_CDN_CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("max-age=300, stale-while-revalidate=60, stale-if-error=86400"),
-            "should render Cloudflare-specific CDN cache policy"
-        );
-        assert!(
-            headers.get(HEADER_CDN_CACHE_CONTROL).is_none(),
-            "should not also emit the generic CDN cache header"
-        );
-    }
-
-    #[test]
-    fn private_policy_removes_stale_edge_headers() {
-        let policy = CachePolicy::private_revalidate();
-        let mut headers = HeaderMap::new();
-        headers.insert(
+    fn private_and_no_store_policies_remove_stale_edge_headers() {
+        let edge_headers = [
             HEADER_SURROGATE_CONTROL,
-            HeaderValue::from_static("max-age=60"),
-        );
-        headers.insert(
-            HEADER_CDN_CACHE_CONTROL,
-            HeaderValue::from_static("max-age=60"),
-        );
-        headers.insert(
-            HEADER_CLOUDFLARE_CDN_CACHE_CONTROL,
-            HeaderValue::from_static("max-age=60"),
-        );
-
-        policy.apply_to_headers(&mut headers, EdgeCacheHeader::SurrogateControl);
-
-        assert_eq!(
-            headers
-                .get(header::CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some("private, max-age=0"),
-            "should render private browser policy"
-        );
-        assert!(
-            headers.get(HEADER_SURROGATE_CONTROL).is_none(),
-            "should remove Fastly shared-cache headers for private responses"
-        );
-        assert!(
-            headers.get(HEADER_CDN_CACHE_CONTROL).is_none(),
-            "should remove generic CDN cache headers for private responses"
-        );
-        assert!(
-            headers.get(HEADER_CLOUDFLARE_CDN_CACHE_CONTROL).is_none(),
-            "should remove Cloudflare cache headers for private responses"
-        );
-    }
-
-    #[test]
-    fn no_store_policy_removes_stale_edge_headers() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HEADER_SURROGATE_CONTROL,
-            HeaderValue::from_static("max-age=60"),
-        );
-        headers.insert(
             HEADER_FASTLY_SURROGATE_CONTROL,
-            HeaderValue::from_static("max-age=60"),
-        );
-        headers.insert(
             HEADER_CDN_CACHE_CONTROL,
-            HeaderValue::from_static("max-age=60"),
-        );
-        headers.insert(
             HEADER_CLOUDFLARE_CDN_CACHE_CONTROL,
-            HeaderValue::from_static("max-age=60"),
-        );
-
-        CacheControlPolicy::NoStorePrivate.apply_to_headers(&mut headers, EdgeCacheHeader::None);
-
-        assert_eq!(
-            headers
-                .get(header::CACHE_CONTROL)
-                .and_then(|v| v.to_str().ok()),
-            Some(NO_STORE_PRIVATE_CACHE_CONTROL),
-            "should render no-store cache policy"
-        );
-        assert!(
-            headers.get(HEADER_SURROGATE_CONTROL).is_none()
-                && headers.get(HEADER_FASTLY_SURROGATE_CONTROL).is_none()
-                && headers.get(HEADER_CDN_CACHE_CONTROL).is_none()
-                && headers.get(HEADER_CLOUDFLARE_CDN_CACHE_CONTROL).is_none(),
-            "should remove all shared-cache headers"
-        );
+        ];
+        for (label, no_store, expected) in [
+            ("private revalidate", false, "private, max-age=0"),
+            ("private no-store", true, NO_STORE_PRIVATE_CACHE_CONTROL),
+        ] {
+            let mut headers = HeaderMap::new();
+            for name in &edge_headers {
+                headers.insert(name.clone(), HeaderValue::from_static("max-age=60"));
+            }
+            if no_store {
+                CacheControlPolicy::NoStorePrivate
+                    .apply_to_headers(&mut headers, EdgeCacheHeader::None);
+            } else {
+                CachePolicy::private_revalidate()
+                    .apply_to_headers(&mut headers, EdgeCacheHeader::SurrogateControl);
+            }
+            assert_eq!(
+                headers
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|value| value.to_str().ok()),
+                Some(expected),
+                "{label}: should render browser policy"
+            );
+            for name in &edge_headers {
+                assert!(!headers.contains_key(name), "{label}: should strip {name}");
+            }
+        }
     }
 
     #[test]

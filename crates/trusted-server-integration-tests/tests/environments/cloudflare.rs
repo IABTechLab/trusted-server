@@ -244,37 +244,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inject_cloudflare_config_replaces_single_placeholder() {
+    fn inject_cloudflare_config_requires_exactly_one_placeholder() {
+        let config = r#"{"app_config":"blob"}"#;
         let template = format!("[vars]\n{TRUSTED_SERVER_CONFIG_PLACEHOLDER}\n");
-
-        let generated = inject_cloudflare_config(&template, r#"{"app_config":"blob"}"#)
-            .expect("should inject Cloudflare config");
+        let generated =
+            inject_cloudflare_config(&template, config).expect("should inject Cloudflare config");
 
         assert!(
             generated.contains("TRUSTED_SERVER_CONFIG = '''{\"app_config\":\"blob\"}'''"),
-            "should inject generated config JSON"
+            "single placeholder: should inject generated config JSON"
         );
         assert!(
             !generated.contains(TRUSTED_SERVER_CONFIG_PLACEHOLDER),
-            "should remove placeholder"
-        );
-    }
-
-    #[test]
-    fn inject_cloudflare_config_rejects_missing_placeholder() {
-        let result = inject_cloudflare_config("[vars]\n", r#"{"app_config":"blob"}"#);
-
-        assert!(result.is_err(), "should reject missing placeholder");
-    }
-
-    #[test]
-    fn inject_cloudflare_config_rejects_duplicate_placeholders() {
-        let template = format!(
-            "[vars]\n{TRUSTED_SERVER_CONFIG_PLACEHOLDER}\n{TRUSTED_SERVER_CONFIG_PLACEHOLDER}\n"
+            "single placeholder: should remove placeholder"
         );
 
-        let result = inject_cloudflare_config(&template, r#"{"app_config":"blob"}"#);
-
-        assert!(result.is_err(), "should reject duplicate placeholders");
+        let duplicate = format!("{template}{TRUSTED_SERVER_CONFIG_PLACEHOLDER}\n");
+        for (case, template) in [("missing", "[vars]\n"), ("duplicate", duplicate.as_str())] {
+            assert!(
+                inject_cloudflare_config(template, config).is_err(),
+                "{case} placeholder: should reject the template"
+            );
+        }
     }
 }
