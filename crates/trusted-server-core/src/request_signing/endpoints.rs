@@ -218,7 +218,13 @@ fn signing_store_ids(
 /// Validates the structural constraints every kid must satisfy regardless of
 /// operation: non-empty, length-bounded, and limited to a safe charset so a kid
 /// cannot smuggle a CSV separator or other control characters into storage.
-fn validate_kid_format(kid: &str) -> Result<(), Report<TrustedServerError>> {
+pub(super) fn validate_kid_format(kid: &str) -> Result<(), Report<TrustedServerError>> {
+    if matches!(kid, "active-kids" | "current-kid" | "." | "..") {
+        return Err(Report::new(TrustedServerError::BadRequest {
+            message: "kid is reserved".to_owned(),
+        }));
+    }
+
     if kid.is_empty() || kid.len() > MAX_KID_LENGTH {
         return Err(Report::new(TrustedServerError::BadRequest {
             message: format!("kid must be 1..={MAX_KID_LENGTH} characters"),
@@ -258,7 +264,7 @@ fn validate_kid_format(kid: &str) -> Result<(), Report<TrustedServerError>> {
 ///
 /// Deactivation/deletion deliberately uses the looser [`validate_kid_format`] so
 /// legacy KIDs created under earlier validation rules remain removable.
-fn validate_kid(kid: &str) -> Result<(), Report<TrustedServerError>> {
+pub(super) fn validate_kid(kid: &str) -> Result<(), Report<TrustedServerError>> {
     validate_kid_format(kid)?;
 
     if !kid.starts_with(|c: char| c.is_ascii_lowercase()) {
@@ -317,17 +323,7 @@ pub async fn handle_rotate_key(
     };
 
     let manager = KeyRotationManager::new(config_store_id, secret_store_id);
-    let validation_result = if let Some(kid) = rotate_req.kid.as_deref() {
-        validate_kid(kid)
-    } else {
-        Ok(())
-    };
-    let result = match validation_result {
-        Ok(()) => manager.rotate_key(services, rotate_req.kid).await,
-        Err(error) => Err(error),
-    };
-
-    match result {
+    match manager.rotate_key(services, rotate_req.kid).await {
         Ok(result) => {
             let jwk_value = serde_json::to_value(&result.jwk).map_err(|e| {
                 Report::new(TrustedServerError::Configuration {
@@ -439,14 +435,10 @@ pub async fn handle_deactivate_key(
 
     let manager = KeyRotationManager::new(config_store_id, secret_store_id);
 
-    // Use the looser format validation here so legacy KIDs created under earlier
-    // validation rules (e.g. digit- or uppercase-leading) can still be
-    // deactivated or deleted. The stricter validate_kid only gates new key
-    // creation/rotation.
-    let result = match validate_kid_format(&deactivate_req.kid) {
-        Ok(()) if deactivate_req.delete => manager.delete_key(services, &deactivate_req.kid).await,
-        Ok(()) => manager.deactivate_key(services, &deactivate_req.kid).await,
-        Err(error) => Err(error),
+    let result = if deactivate_req.delete {
+        manager.delete_key(services, &deactivate_req.kid).await
+    } else {
+        manager.deactivate_key(services, &deactivate_req.kid).await
     };
 
     match result {

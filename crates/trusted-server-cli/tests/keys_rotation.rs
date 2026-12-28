@@ -7,7 +7,7 @@ mod support_origin;
 
 use support_origin::{FixtureResponse, FixtureServer};
 use trusted_server_cli::commands::keys::{
-    Confirm, DeactivateArgs, KeysCommand, RotateArgs, ServiceArgs, run,
+    Confirm, DeactivateArgs, KeysCommand, RotateArgs, TargetArgs, run,
 };
 
 /// Serializes the environment across this binary's tests; see `tests/cache_purge.rs`.
@@ -60,23 +60,26 @@ fn with_password<T>(password: Option<&str>, body: impl FnOnce() -> T) -> T {
     result
 }
 
-fn service(server: &FixtureServer) -> ServiceArgs {
-    ServiceArgs {
-        service: server.url(""),
+fn remote(service: String) -> TargetArgs {
+    TargetArgs {
+        keyring: None,
+        publish_with: None,
+        service: Some(service),
         username: "admin".to_owned(),
     }
 }
 
 fn rotate(server: &FixtureServer, kid: Option<&str>) -> KeysCommand {
     KeysCommand::Rotate(RotateArgs {
-        service: service(server),
+        init: false,
+        target: remote(server.url("")),
         kid: kid.map(str::to_owned),
     })
 }
 
 fn deactivate(server: &FixtureServer, delete: bool, yes: bool) -> KeysCommand {
     KeysCommand::Deactivate(DeactivateArgs {
-        service: service(server),
+        target: remote(server.url("")),
         kid: "ts-2024-01-01".to_owned(),
         delete,
         yes,
@@ -360,10 +363,8 @@ fn plaintext_remote_services_are_rejected() {
     let error = with_password(Some("admin-pass"), || {
         run(
             KeysCommand::Rotate(RotateArgs {
-                service: ServiceArgs {
-                    service: "http://edge.example.com".to_owned(),
-                    username: "admin".to_owned(),
-                },
+                init: false,
+                target: remote("http://edge.example.com".to_owned()),
                 kid: None,
             }),
             &mut ScriptedConfirm::new(false, false),
@@ -419,10 +420,7 @@ fn a_delete_settles_local_refusals_before_prompting() {
     let error = with_password(Some("admin-pass"), || {
         run(
             KeysCommand::Deactivate(DeactivateArgs {
-                service: ServiceArgs {
-                    service: "http://edge.example.com".to_owned(),
-                    username: "admin".to_owned(),
-                },
+                target: remote("http://edge.example.com".to_owned()),
                 kid: "ts-2024-01-01".to_owned(),
                 delete: true,
                 yes: false,
@@ -552,10 +550,8 @@ fn a_dropped_reply_warns_that_the_service_may_have_applied_the_request() {
 
     let (outcome, _) = run_with(
         KeysCommand::Rotate(RotateArgs {
-            service: ServiceArgs {
-                service,
-                username: "admin".to_owned(),
-            },
+            init: false,
+            target: remote(service),
             kid: None,
         }),
         &mut ScriptedConfirm::new(false, false),
@@ -580,10 +576,8 @@ fn a_refused_connection_says_the_service_was_not_reached() {
 
     let (outcome, _) = run_with(
         KeysCommand::Rotate(RotateArgs {
-            service: ServiceArgs {
-                service,
-                username: "admin".to_owned(),
-            },
+            init: false,
+            target: remote(service),
             kid: None,
         }),
         &mut ScriptedConfirm::new(false, false),
@@ -620,10 +614,8 @@ fn a_truncated_reply_warns_that_the_service_may_have_applied_the_request() {
 
     let (outcome, _) = run_with(
         KeysCommand::Rotate(RotateArgs {
-            service: ServiceArgs {
-                service,
-                username: "admin".to_owned(),
-            },
+            init: false,
+            target: remote(service),
             kid: None,
         }),
         &mut ScriptedConfirm::new(false, false),

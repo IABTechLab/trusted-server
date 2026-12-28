@@ -331,7 +331,8 @@ impl FastlyManagementApiClient {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
     use edgezero_core::error::EdgeError;
     use edgezero_core::key_value_store::NoopKvStore;
@@ -339,7 +340,9 @@ mod tests {
     use trusted_server_core::platform::{
         ClientInfo, PlatformConfigStore, PlatformSecretStore, RuntimeServices, StoreId,
     };
-    use trusted_server_core::request_signing::{KeyRotationManager, KeyRotationResult};
+    use trusted_server_core::request_signing::{
+        KeyRotationManager, KeyRotationResult, RequestSigner, get_active_jwks, verify_signature,
+    };
     use trusted_server_core::test_support::scripted_client::{
         ExpectedTransport, RecordedRequest, ScriptedHttpClient, ScriptedReply, TestClock,
     };
@@ -407,21 +410,28 @@ mod tests {
     /// Config and secret stores whose writes go through the management client
     /// over a scripted outbound client.
     ///
-    /// Reads fail, as they do for a store with no entries, so a rotation starts
-    /// with no current or active kid.
+    /// Successful writes become visible immediately to subsequent reads.
     struct ScriptedManagementStores {
         management: FastlyManagementApiClient,
         client: HttpClient,
+        config: Mutex<HashMap<String, String>>,
+        secrets: Mutex<HashMap<String, Vec<u8>>>,
+        fail_read: Mutex<Option<&'static str>>,
+        lose_active_reply: Mutex<bool>,
     }
 
     #[async_trait::async_trait(?Send)]
     impl PlatformConfigStore for ScriptedManagementStores {
-        fn get(
-            &self,
-            _store_name: &StoreName,
-            _key: &str,
-        ) -> Result<String, Report<PlatformError>> {
-            Err(Report::new(PlatformError::ConfigStore))
+        fn get(&self, _store_name: &StoreName, key: &str) -> Result<String, Report<PlatformError>> {
+            if *self.fail_read.lock().expect("should lock read fault") == Some(key) {
+                return Err(Report::new(PlatformError::ConfigStore));
+            }
+            self.config
+                .lock()
+                .expect("should lock config")
+                .get(key)
+                .cloned()
+                .ok_or_else(|| Report::new(PlatformError::ConfigEntryMissing))
         }
 
         async fn put(
@@ -432,7 +442,20 @@ mod tests {
         ) -> Result<(), Report<PlatformError>> {
             self.management
                 .update_config_item(&self.client, store_id.as_ref(), key, value)
-                .await
+                .await?;
+            self.config
+                .lock()
+                .expect("should lock config")
+                .insert(key.to_owned(), value.to_owned());
+            if key == "active-kids"
+                && *self
+                    .lose_active_reply
+                    .lock()
+                    .expect("should lock write fault")
+            {
+                return Err(Report::new(PlatformError::ConfigStore));
+            }
+            Ok(())
         }
 
         async fn delete(&self, store_id: &StoreId, key: &str) -> Result<(), Report<PlatformError>> {
@@ -447,9 +470,14 @@ mod tests {
         fn get_bytes(
             &self,
             _store_name: &StoreName,
-            _key: &str,
+            key: &str,
         ) -> Result<Vec<u8>, Report<PlatformError>> {
-            Err(Report::new(PlatformError::SecretStore))
+            self.secrets
+                .lock()
+                .expect("should lock secrets")
+                .get(key)
+                .cloned()
+                .ok_or_else(|| Report::new(PlatformError::SecretStore))
         }
 
         async fn create(
@@ -460,7 +488,12 @@ mod tests {
         ) -> Result<(), Report<PlatformError>> {
             self.management
                 .create_secret(&self.client, store_id.as_ref(), name, value)
-                .await
+                .await?;
+            self.secrets
+                .lock()
+                .expect("should lock secrets")
+                .insert(name.to_owned(), value.as_bytes().to_vec());
+            Ok(())
         }
 
         async fn delete(
@@ -475,20 +508,28 @@ mod tests {
     }
 
     /// Runtime services whose config and secret store writes go to `upstream`.
-    fn rotation_services(upstream: &ScriptedHttpClient, clock: &TestClock) -> RuntimeServices {
+    fn rotation_services(
+        upstream: &ScriptedHttpClient,
+        clock: &TestClock,
+    ) -> (RuntimeServices, Arc<ScriptedManagementStores>) {
         let stores = Arc::new(ScriptedManagementStores {
             management: test_management_client(),
             client: upstream.http_client(),
+            config: Mutex::default(),
+            secrets: Mutex::default(),
+            fail_read: Mutex::default(),
+            lose_active_reply: Mutex::default(),
         });
-        RuntimeServices::builder()
+        let services = RuntimeServices::builder()
             .config_store(Arc::clone(&stores) as Arc<dyn PlatformConfigStore>)
-            .secret_store(stores)
+            .secret_store(stores.clone())
             .kv_store(Arc::new(NoopKvStore))
             .outbound_client(upstream.http_client())
             .clock(clock.monotonic_clock())
             .geo(Arc::new(RequestGeo::default()))
             .client_info(ClientInfo::default())
-            .build()
+            .build();
+        (services, stores)
     }
 
     async fn rotate_example_kid(
@@ -514,6 +555,210 @@ mod tests {
             .collect()
     }
 
+    fn queue_rotation(upstream: &ScriptedHttpClient, kid: &str, current_status: StatusCode) {
+        upstream.respond_to(
+            Method::POST,
+            &secrets_uri(),
+            ScriptedReply::status(StatusCode::OK),
+        );
+        for key in [kid, "active-kids"] {
+            upstream.respond_to(
+                Method::PUT,
+                &item_uri(key),
+                ScriptedReply::status(StatusCode::OK),
+            );
+        }
+        upstream.respond_to(
+            Method::PUT,
+            &item_uri("current-kid"),
+            ScriptedReply::status(current_status),
+        );
+    }
+
+    fn assert_discovery(services: &RuntimeServices, expected: &[&str]) {
+        let jwks = get_active_jwks(services).expect("should read active JWKS");
+        let jwks: serde_json::Value =
+            serde_json::from_str(&jwks).expect("should parse public JWKS");
+        let keys = jwks["keys"].as_array().expect("should publish a key list");
+        assert_eq!(keys.len(), expected.len(), "should expose only active keys");
+        for (key, kid) in keys.iter().zip(expected) {
+            assert_eq!(key["kid"], *kid, "should publish expected kid");
+            assert!(
+                key["x"].is_string() && key.get("d").is_none(),
+                "should publish only public material"
+            );
+        }
+    }
+
+    fn sign(services: &RuntimeServices, kid: &str) -> String {
+        let signer = RequestSigner::from_services(services).expect("should load signing key");
+        assert_eq!(signer.kid, kid, "should select current key");
+        signer.sign(b"request").expect("should sign request")
+    }
+
+    #[tokio::test]
+    async fn rotation_preserves_overlap_and_retirement_even_with_retained_jwk() {
+        let clock = TestClock::new();
+        let upstream = ScriptedHttpClient::new(&clock);
+        let (services, stores) = rotation_services(&upstream, &clock);
+        let manager = KeyRotationManager::new("config-store-id", "secret-store-id");
+        queue_rotation(&upstream, "key-a", StatusCode::OK);
+        manager
+            .rotate_key(&services, Some("key-a".to_owned()))
+            .await
+            .expect("should initialize key A");
+        assert_discovery(&services, &["key-a"]);
+        let a = sign(&services, "key-a");
+        let writes = upstream.requests().len();
+        for key in ["current-kid", "active-kids", "key-b"] {
+            *stores.fail_read.lock().expect("should lock read fault") = Some(key);
+            let _ = manager
+                .rotate_key(&services, Some("key-b".to_owned()))
+                .await
+                .expect_err("should refuse rotation on a read failure");
+            if key != "key-b" {
+                let _ = manager
+                    .delete_key(&services, "key-b")
+                    .await
+                    .expect_err("should refuse deletion on metadata failure");
+            }
+            assert_eq!(
+                upstream.requests().len(),
+                writes,
+                "should refuse writes when {key} is unreadable"
+            );
+        }
+        *stores.fail_read.lock().expect("should lock read fault") = None;
+        assert!(
+            verify_signature(b"request", &a, "key-a", &services).expect("should verify A"),
+            "should preserve A"
+        );
+        queue_rotation(&upstream, "key-b", StatusCode::OK);
+        manager
+            .rotate_key(&services, Some("key-b".to_owned()))
+            .await
+            .expect("should rotate to B");
+        assert_discovery(&services, &["key-a", "key-b"]);
+        assert!(
+            verify_signature(b"request", &a, "key-a", &services).expect("should verify A"),
+            "should accept old signatures during overlap"
+        );
+        let b = sign(&services, "key-b");
+        upstream.respond_to(
+            Method::PUT,
+            &item_uri("active-kids"),
+            ScriptedReply::status(StatusCode::OK),
+        );
+        manager
+            .deactivate_key(&services, "key-a")
+            .await
+            .expect("should retire A");
+        assert_discovery(&services, &["key-b"]);
+        assert!(
+            stores
+                .config
+                .lock()
+                .expect("should lock config")
+                .contains_key("key-a"),
+            "should retain A's JWK"
+        );
+        assert!(
+            !matches!(
+                verify_signature(b"request", &a, "key-a", &services),
+                Ok(true)
+            ),
+            "should refuse retired A"
+        );
+        assert!(
+            verify_signature(b"request", &b, "key-b", &services).expect("should verify B"),
+            "should accept B"
+        );
+        assert!(
+            !verify_signature(b"tampered", &b, "key-b", &services).expect("should check payload"),
+            "should reject tampering"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_initialization_requires_explicit_repair() {
+        let clock = TestClock::new();
+        let upstream = ScriptedHttpClient::new(&clock);
+        let (services, stores) = rotation_services(&upstream, &clock);
+        let manager = KeyRotationManager::new("config-store-id", "secret-store-id");
+        queue_rotation(&upstream, "key-a", StatusCode::INTERNAL_SERVER_ERROR);
+        let _ = manager
+            .rotate_key(&services, Some("key-a".to_owned()))
+            .await
+            .expect_err("should report current write failure");
+        assert_discovery(&services, &["key-a"]);
+        let _ = manager
+            .rotate_key(&services, Some("key-b".to_owned()))
+            .await
+            .expect_err("should refuse partial metadata");
+        assert_eq!(
+            upstream.requests().len(),
+            4,
+            "should stop all writes pending repair"
+        );
+        stores
+            .config
+            .lock()
+            .expect("should lock config")
+            .insert("current-kid".to_owned(), "key-a".to_owned());
+        let a = sign(&services, "key-a");
+        queue_rotation(&upstream, "key-b", StatusCode::OK);
+        manager
+            .rotate_key(&services, Some("key-b".to_owned()))
+            .await
+            .expect("should rotate after repair");
+        assert_discovery(&services, &["key-a", "key-b"]);
+        assert!(
+            verify_signature(b"request", &a, "key-a", &services).expect("should verify A"),
+            "should preserve repaired key"
+        );
+    }
+
+    #[tokio::test]
+    async fn lost_active_list_response_keeps_both_entries_and_old_signer() {
+        let clock = TestClock::new();
+        let upstream = ScriptedHttpClient::new(&clock);
+        let (services, stores) = rotation_services(&upstream, &clock);
+        let manager = KeyRotationManager::new("config-store-id", "secret-store-id");
+        queue_rotation(&upstream, "key-a", StatusCode::OK);
+        manager
+            .rotate_key(&services, Some("key-a".to_owned()))
+            .await
+            .expect("should initialize A");
+        queue_rotation(&upstream, "key-b", StatusCode::OK);
+        *stores
+            .lose_active_reply
+            .lock()
+            .expect("should lock write fault") = true;
+        let _ = manager
+            .rotate_key(&services, Some("key-b".to_owned()))
+            .await
+            .expect_err("should report lost reply");
+        assert_eq!(
+            upstream.requests().len(),
+            7,
+            "should stop before flipping current or rolling back"
+        );
+        assert_discovery(&services, &["key-a", "key-b"]);
+        assert!(
+            stores
+                .secrets
+                .lock()
+                .expect("should lock secrets")
+                .contains_key("key-b"),
+            "should keep B's secret"
+        );
+        let a = sign(&services, "key-a");
+        assert!(
+            verify_signature(b"request", &a, "key-a", &services).expect("should verify A"),
+            "should still sign with A"
+        );
+    }
+
     #[tokio::test]
     async fn rotation_sends_expected_method_headers_and_body() {
         let clock = TestClock::new();
@@ -531,7 +776,7 @@ mod tests {
             );
         }
 
-        let rotation = rotate_example_kid(&rotation_services(&upstream, &clock))
+        let rotation = rotate_example_kid(&rotation_services(&upstream, &clock).0)
             .await
             .expect("should rotate through the management API");
 
@@ -612,10 +857,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rotation_rolls_back_jwk_and_private_key_when_active_kids_write_fails() {
+    async fn rotation_retains_both_entries_when_active_kids_write_fails() {
         let clock = TestClock::new();
         let upstream = ScriptedHttpClient::new(&clock);
-        let secret_uri = format!("{}/example-kid", secrets_uri());
         upstream
             .respond_to(
                 Method::POST,
@@ -631,19 +875,9 @@ mod tests {
                 Method::PUT,
                 &item_uri("active-kids"),
                 ScriptedReply::status(StatusCode::INTERNAL_SERVER_ERROR),
-            )
-            .respond_to(
-                Method::DELETE,
-                &item_uri("example-kid"),
-                ScriptedReply::status(StatusCode::OK),
-            )
-            .respond_to(
-                Method::DELETE,
-                &secret_uri,
-                ScriptedReply::status(StatusCode::OK),
             );
 
-        let error = rotate_example_kid(&rotation_services(&upstream, &clock))
+        let error = rotate_example_kid(&rotation_services(&upstream, &clock).0)
             .await
             .expect_err("should fail when the active-kids write fails");
 
@@ -661,19 +895,9 @@ mod tests {
                 (Method::POST, secrets_uri()),
                 (Method::PUT, item_uri("example-kid")),
                 (Method::PUT, item_uri("active-kids")),
-                (Method::DELETE, item_uri("example-kid")),
-                (Method::DELETE, secret_uri),
             ],
-            "should roll back the JWK, then the private key, and never flip current-kid"
+            "should retain both entries without flipping current-kid"
         );
-        for rollback in &requests[3..] {
-            rollback.assert_transport(management_transport());
-            rollback.assert_headers(&[("fastly-key", API_KEY), ("accept", "application/json")]);
-            assert!(
-                rollback.body.is_empty(),
-                "should send a rollback DELETE with no body"
-            );
-        }
     }
 
     #[tokio::test]

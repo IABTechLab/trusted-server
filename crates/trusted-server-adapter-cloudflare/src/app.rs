@@ -40,7 +40,7 @@ use trusted_server_core::publisher::{
     handle_tsjs_dynamic, page_bids_preflight_denied, publisher_input_cap, publisher_owner_error,
 };
 use trusted_server_core::request_signing::{
-    handle_trusted_server_discovery, handle_verify_signature,
+    SigningSnapshot, handle_trusted_server_discovery, handle_verify_signature,
 };
 use trusted_server_core::settings::Settings;
 use trusted_server_core::trace::{TraceMetadata, TracePreDispatchHook};
@@ -80,7 +80,10 @@ pub struct AppState {
     /// Identity state built with the app. This adapter has no EC record store.
     identity: Arc<IdentityApp>,
     services: Option<RuntimeServices>,
+    signing: Option<Arc<SigningSnapshot>>,
 }
+
+type StartupResult = Result<(Settings, Option<Arc<SigningSnapshot>>), Report<TrustedServerError>>;
 
 /// Build the application state, loading settings and constructing all per-application components.
 ///
@@ -89,17 +92,17 @@ pub struct AppState {
 /// Returns an error when settings, the auction orchestrator, or the integration
 /// registry fail to initialise.
 fn build_state() -> Result<Arc<AppState>, Report<TrustedServerError>> {
-    let settings = load_startup_settings()?;
-    build_state_with_settings(settings)
+    let (settings, signing) = load_startup_settings()?;
+    build_state_with_services(settings, None, signing)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn load_startup_settings() -> Result<Settings, Report<TrustedServerError>> {
+fn load_startup_settings() -> StartupResult {
     settings_from_cloudflare_config_json()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn load_startup_settings() -> Result<Settings, Report<TrustedServerError>> {
+fn load_startup_settings() -> StartupResult {
     Err(Report::new(TrustedServerError::Configuration {
         message: "Cloudflare startup settings require a Worker config binding".to_string(),
     })
@@ -131,7 +134,7 @@ enum CloudflareConfigEnvelopeError {
 impl core::error::Error for CloudflareConfigEnvelopeError {}
 
 #[cfg(target_arch = "wasm32")]
-fn settings_from_cloudflare_config_json() -> Result<Settings, Report<TrustedServerError>> {
+fn settings_from_cloudflare_config_json() -> StartupResult {
     let raw_config = CLOUDFLARE_CONFIG_JSON.with(|slot| slot.get().cloned());
     let raw_config = raw_config.ok_or_else(|| {
         Report::new(TrustedServerError::Configuration {
@@ -161,7 +164,9 @@ fn settings_from_cloudflare_config_json() -> Result<Settings, Report<TrustedServ
         })?;
     let secret_store = crate::platform::CloudflareSecretStoreAdapter { env };
     let default_secret_store = StoreName::from(DEFAULT_SECRET_STORE_ID);
-    settings_from_config_blob(envelope, &secret_store, &default_secret_store)
+    let settings = settings_from_config_blob(envelope, &secret_store, &default_secret_store)?;
+    let signing = SigningSnapshot::load(&settings, &secret_store, &default_secret_store)?;
+    Ok((settings, signing))
 }
 
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -201,12 +206,13 @@ fn cloudflare_config_envelope(
 fn build_state_with_settings(
     settings: Settings,
 ) -> Result<Arc<AppState>, Report<TrustedServerError>> {
-    build_state_with_services(settings, None)
+    build_state_with_services(settings, None, None)
 }
 
 fn build_state_with_services(
     mut settings: Settings,
     services: Option<RuntimeServices>,
+    signing: Option<Arc<SigningSnapshot>>,
 ) -> Result<Arc<AppState>, Report<TrustedServerError>> {
     settings
         .ec
@@ -232,6 +238,7 @@ fn build_state_with_services(
         orchestrator: Arc::new(orchestrator),
         registry: Arc::new(registry),
         identity,
+        signing,
         services,
     }))
 }
@@ -241,6 +248,7 @@ impl AppState {
         self.services
             .clone()
             .map_or_else(|| build_runtime_services(ctx), Ok)
+            .map(|services| services.with_signing_snapshot(self.signing.as_ref()))
     }
 }
 
@@ -321,7 +329,7 @@ const PUBLISHER_ORIGIN_INPUT_BYTES: u64 = 10 * 1024 * 1024;
 fn admin_key_management_not_supported() -> Response {
     let body = edgezero_core::body::Body::from(
         "Admin key management is not supported on Cloudflare Workers.\n\
-         Use the Fastly adapter (via Viceroy or deployed) to rotate or deactivate keys.\n",
+         Use ts keys rotate or deactivate with --keyring, publish the secret and reload.\n",
     );
     let mut response = Response::new(body);
     *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
@@ -486,7 +494,7 @@ impl TrustedServerApp {
         services: RuntimeServices,
     ) -> Result<RouterService, Report<TrustedServerError>> {
         let client = services.outbound_client().clone();
-        let state = build_state_with_services(settings, Some(services))?;
+        let state = build_state_with_services(settings, Some(services), None)?;
         Ok(router_builder(&state).with_state(client).build())
     }
 }

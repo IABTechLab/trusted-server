@@ -96,11 +96,15 @@ empty variable defaults fail closed.
 
 Request-time config comes from the `default` label that startup reads. Spin
 ignores the requested store name, so every request-time config read uses that
-label. That covers request-signing metadata (`current-kid`, `active-kids`, and
-one public JWK per `kid`) and DataDome IP CIDR bypass lists. Keep those keys
-distinct from each other and from `trusted_server_config`. Request-signing
-private keys are encoded component variables, such as
-`v_signing_x5fkeys_v_<encoded kid>` for store `signing_keys`.
+label. Keep DataDome IP CIDR bypass lists distinct from `trusted_server_config`.
+With legacy signing, the same label also holds `current-kid`, `active-kids`
+and public JWKs. Declare the corresponding private keys as component
+variables `v_signing_x5fkeys_v_<encoded kid>` for store `signing_keys`.
+
+With an [operator-managed keyring](./key-rotation#operator-managed-keyring), signing reads the
+single declared secret variable instead. Republish and restart after changes.
+See [Spin migration](./key-rotation#migrate-an-existing-spin-deployment)
+before switching an existing deployment.
 
 Generic runtime KV is unavailable: the component opens no KV label for it, so
 KV operations answer `KvError::Unavailable` and every route is still served.
@@ -108,7 +112,7 @@ KV operations answer `KvError::Unavailable` and every route is still served.
 `edgezero.toml` declares, including `trusted_server_kv`, after which `spin up`
 needs runtime config for each of them.
 
-EC lookup and key rotation remain unavailable. The read-only
+EC lookup and key rotation through admin routes remain unavailable. The read-only
 `/_ts/admin/eids` diagnostic remains available. EC storage is unsupported:
 the starter `[ec.storage]` block names no provider, which is the Fastly
 shorthand, so the component logs a warning and runs without EC storage, and an

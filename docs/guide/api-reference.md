@@ -79,10 +79,9 @@ authority, scheme, and client-address headers in the innermost middleware.
 | startup | `/`                                    | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `POST`, `PUT` | literal        | `startup_error`                              | startup error (`503`) | startup error (`503`) | startup error (`503`) | startup error (`503`) |
 
 `real`, `unsupported`, `guarded`, `publisher fallback`, `unavailable`, and
-`startup error` are distinct observable dispositions. On Cloudflare,
-`/.well-known/trusted-server.json` and `/verify-signature` are routed, but the
-Worker has no request-time config store for signing metadata: discovery
-answers the shared `500` and `/verify-signature` answers `200` with
+`startup error` are distinct observable dispositions. Cloudflare supports discovery and
+verification with an [operator-managed keyring](./key-rotation#operator-managed-keyring).
+Without it, discovery returns `500` and verification returns `200` with
 `verified: false`. An em dash means that the adapter has no local route, so the path reaches the
 publisher fallback. Outside `/_ts/` the fallback can forward it to the
 publisher origin. A `/_ts/` path gets a local `404` instead, as the publisher
@@ -847,6 +846,13 @@ form also returns `404` with `Cache-Control: no-store, private`.
 
 ## Request Signing Endpoints
 
+Fastly uses linked stores. Axum, Cloudflare and Spin support an
+[operator-managed keyring](./key-rotation#operator-managed-keyring) for signing, discovery and
+verification. Spin also supports legacy stores. The admin routes below
+only manage Fastly keys. Reserved IDs include
+`active-kids`, `current-kid`, `.` and `..`.
+Only active IDs verify, even if a retired public JWK remains in storage.
+
 ### GET /.well-known/trusted-server.json
 
 Returns the Trusted Server discovery document, which includes active public keys in JWKS
@@ -989,7 +995,7 @@ If omitted, auto-generates date-based ID (e.g., `ts-2025-01-15-A`).
 ts keys rotate --service https://edge.example.com [--kid custom-key-id]
 ```
 
-`ts keys rotate` reads the password from `TRUSTED_SERVER_ADMIN_PASSWORD` only,
+`ts keys rotate --service` reads the password from `TRUSTED_SERVER_ADMIN_PASSWORD` only,
 so it never reaches shell history or `ps`. Fallback with curl, reading
 credentials from a netrc file (mode `600`) that holds one line,
 `machine edge.example.com login admin password <admin-password>`:

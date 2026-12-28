@@ -70,7 +70,7 @@ impl PlatformConfigStore for FastlyPlatformConfigStore {
                 ))
             })?
             .ok_or_else(|| {
-                Report::new(PlatformError::ConfigStore)
+                Report::new(PlatformError::ConfigEntryMissing)
                     .attach(format!("key '{key}' not found in config store '{name}'"))
             })
     }
@@ -448,6 +448,25 @@ mod tests {
         assert!(
             other.is_none(),
             "should have no data for an IP this request did not resolve"
+        );
+    }
+
+    #[test]
+    fn signing_lookup_distinguishes_absent_entries_from_unavailable_stores() {
+        let config = FastlyPlatformConfigStore::read_only();
+        let absent = config
+            .get(&StoreName::from("jwks_store"), "absent-example-key")
+            .expect_err("should find no matching item in the fixture store");
+        assert!(
+            matches!(absent.current_context(), PlatformError::ConfigEntryMissing),
+            "should confirm absence after a successful lookup"
+        );
+        let unavailable = config
+            .get(&StoreName::from("unconfigured_store"), "current-kid")
+            .expect_err("should fail to open an unconfigured store");
+        assert!(
+            matches!(unavailable.current_context(), PlatformError::ConfigStore),
+            "should keep a store failure distinct from a missing item"
         );
     }
 

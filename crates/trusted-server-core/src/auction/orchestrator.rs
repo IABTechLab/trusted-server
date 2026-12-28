@@ -1528,6 +1528,7 @@ mod tests {
             bidders: BTreeMap::new(),
             mediator: None,
             request_signing: signing.then(|| crate::settings::RequestSigning {
+                keyring: false,
                 enabled: true,
                 config_store_id: "fictional-config-store".to_string(),
                 secret_store_id: "fictional-secret-store".to_string(),

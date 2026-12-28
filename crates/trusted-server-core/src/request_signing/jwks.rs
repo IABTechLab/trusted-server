@@ -39,22 +39,26 @@ impl Keypair {
     /// Produce a public JWK from the verifying key, tagged with the given `kid`.
     #[must_use]
     pub fn get_jwk(&self, kid: String) -> Jwk {
-        let public_key_bytes = self.verifying_key.as_bytes();
+        public_jwk(&self.verifying_key, kid)
+    }
+}
 
-        let okp = Okp {
-            crv: OkpCurves::Ed25519,
-            x: public_key_bytes.to_vec().into(),
-            d: None,
-        };
+fn public_jwk(key: &VerifyingKey, kid: String) -> Jwk {
+    let public_key_bytes = key.as_bytes();
 
-        Jwk {
-            key: Key::Okp(okp),
-            prm: Parameters {
-                kid: Some(kid),
-                alg: Some(Algorithm::Signing(Signing::EdDsa)),
-                ..Default::default()
-            },
-        }
+    let okp = Okp {
+        crv: OkpCurves::Ed25519,
+        x: public_key_bytes.to_vec().into(),
+        d: None,
+    };
+
+    Jwk {
+        key: Key::Okp(okp),
+        prm: Parameters {
+            kid: Some(kid),
+            alg: Some(Algorithm::Signing(Signing::EdDsa)),
+            ..Default::default()
+        },
     }
 }
 
@@ -70,6 +74,14 @@ impl Keypair {
 /// cannot be read. The underlying [`crate::platform::PlatformError`] is
 /// preserved as context in the error chain.
 pub fn get_active_jwks(services: &RuntimeServices) -> Result<String, Report<TrustedServerError>> {
+    if let Some(snapshot) = &services.signing_snapshot {
+        let keys: Vec<_> = snapshot
+            .active
+            .iter()
+            .map(|(kid, key)| public_jwk(key, kid.clone()))
+            .collect();
+        return Ok(serde_json::json!({"keys":keys}).to_string());
+    }
     let active_kids = read_active_kids(services)?;
     let mut jwks = Vec::new();
     for kid in active_kids {
@@ -79,18 +91,31 @@ pub fn get_active_jwks(services: &RuntimeServices) -> Result<String, Report<Trus
             .change_context(TrustedServerError::Configuration {
                 message: format!("failed to get JWK for kid: {kid}"),
             })?;
-        jwks.push(jwk);
+        let mut public: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&jwk)
+            .map_err(|_| {
+                Report::new(TrustedServerError::Configuration {
+                    message: "invalid stored signing JWK".to_owned(),
+                })
+            })?;
+        public.retain(|field, _| {
+            matches!(
+                field.as_str(),
+                "kty" | "crv" | "x" | "kid" | "alg" | "use" | "key_ops"
+            )
+        });
+        jwks.push(public);
     }
 
-    let keys_json = jwks.join(",");
-    Ok(format!(r#"{{"keys":[{keys_json}]}}"#))
+    Ok(serde_json::json!({"keys":jwks}).to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::platform::test_support::HashMapConfigStore;
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use ed25519_dalek::{Signer as _, Verifier as _};
     use error_stack::Report;
+    use std::collections::HashMap;
 
     use crate::platform::{
         PlatformConfigStore, PlatformError, StoreId, StoreName,
@@ -136,6 +161,27 @@ mod tests {
     // ---------------------------------------------------------------------------
     // Tests
     // ---------------------------------------------------------------------------
+
+    #[test]
+    fn legacy_discovery_only_forwards_public_fields() {
+        let key = Keypair::generate().get_jwk("first".to_owned());
+        let public = serde_json::to_value(key).expect("should encode JWK");
+        let mut stored = public.clone();
+        stored["d"] = serde_json::json!("private");
+        stored["seed"] = serde_json::json!("private");
+        let services = build_services_with_config(HashMapConfigStore::new(HashMap::from([
+            ("active-kids".to_owned(), "first".to_owned()),
+            ("first".to_owned(), stored.to_string()),
+        ])));
+        let discovery: serde_json::Value =
+            serde_json::from_str(&get_active_jwks(&services).expect("should discover"))
+                .expect("should parse");
+        assert_eq!(
+            discovery,
+            serde_json::json!({"keys":[public]}),
+            "should remove private and unrelated fields"
+        );
+    }
 
     #[test]
     fn get_active_jwks_fails_with_configuration_error_when_store_unavailable() {

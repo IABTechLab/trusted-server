@@ -213,6 +213,7 @@ fn resolve_leaf(
         }
     };
 
+    crate::config::validate_secret_key_reference(&leaf_path, &key_name)?;
     let resolved = resolve(&key_name, &leaf_path)?;
     object.insert(key.to_owned(), Value::String(resolved));
     Ok(())
@@ -317,6 +318,28 @@ mod tests {
                 ("token-b".to_owned(), b"resolved-b".to_vec()),
                 ("feature-key".to_owned(), b"resolved-feature".to_vec()),
             ]),
+        }
+    }
+
+    #[test]
+    fn rejects_keyring_references_before_secret_lookup() {
+        for key in ["request_signing_keys", "REQUEST_SIGNING_KEYS"] {
+            let mut data = serde_json::json!({"outer":[{"token":key}]});
+            let mut secrets = store();
+            secrets.values.insert(key.to_owned(), b"private".to_vec());
+            assert!(
+                secret_reference_paths::<Fixture>(&data).is_err(),
+                "should reject reserved references during collection"
+            );
+            assert!(
+                resolve_secret_references::<Fixture>(
+                    &mut data,
+                    &secrets,
+                    &StoreName::from("default")
+                )
+                .is_err(),
+                "should reject reserved references during resolution"
+            );
         }
     }
 

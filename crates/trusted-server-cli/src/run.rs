@@ -60,7 +60,7 @@ enum Command {
     Ec(crate::commands::ec::EcCommand),
     /// Probe a deployed version until it reports healthy.
     Healthcheck(HealthcheckArgs),
-    /// Request-signing key rotation through a deployed service's admin routes.
+    /// Rotate request-signing keys via a service or a private keyring file.
     #[command(subcommand)]
     Keys(crate::commands::keys::KeysCommand),
     /// Trusted Server Prebid commands.

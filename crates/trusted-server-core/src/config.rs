@@ -1006,12 +1006,18 @@ fn validate_secret_key_references(settings: &Settings) -> Result<(), Report<Trus
     Ok(())
 }
 
-fn validate_secret_key_reference(
+pub(crate) fn validate_secret_key_reference(
     path: &str,
     key_name: &str,
 ) -> Result<(), Report<TrustedServerError>> {
     if key_name.trim().is_empty() {
         return Err(missing_secret_key_reference(path));
+    }
+    // Axum environment keys are normalized to uppercase.
+    if key_name.eq_ignore_ascii_case(crate::request_signing::KEYRING_SECRET) {
+        return Err(Report::new(TrustedServerError::Configuration {
+            message: format!("reserved signing secret reference at `{path}`"),
+        }));
     }
     Ok(())
 }
@@ -1825,6 +1831,18 @@ gam_network_id = "99999"
 
         serde_json::from_value::<LegacyCreativeOpportunitiesConfig>(creative_opportunities)
             .expect_err("legacy binaries should reject an explicit disabled switch");
+    }
+
+    #[test]
+    fn app_config_rejects_reserved_keyring_reference_before_publication() {
+        let mut settings = valid_settings();
+        settings.publisher.proxy_secret = Redacted::new("REQUEST_SIGNING_KEYS".to_owned());
+        let error = TrustedServerAppConfig::new(settings)
+            .expect_err("should reject reserved signing secret");
+        assert!(
+            error.to_string().contains("publisher.proxy_secret"),
+            "should identify the conflicting field"
+        );
     }
 
     #[test]
@@ -2710,6 +2728,7 @@ password = "production-admin-password-32-bytes"
         ] {
             let mut settings = valid_settings();
             settings.request_signing = Some(crate::settings::RequestSigning {
+                keyring: false,
                 enabled,
                 config_store_id: config_id.to_owned(),
                 secret_store_id: secret_id.to_owned(),

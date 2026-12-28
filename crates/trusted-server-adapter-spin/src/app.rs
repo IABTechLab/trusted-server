@@ -44,7 +44,7 @@ use trusted_server_core::publisher::{
     handle_tsjs_dynamic, page_bids_preflight_denied, publisher_input_cap, publisher_owner_error,
 };
 use trusted_server_core::request_signing::{
-    handle_trusted_server_discovery, handle_verify_signature,
+    SigningSnapshot, handle_trusted_server_discovery, handle_verify_signature,
 };
 use trusted_server_core::settings::Settings;
 #[cfg(all(feature = "spin", target_arch = "wasm32"))]
@@ -72,7 +72,10 @@ pub struct AppState {
     /// Identity state built with the app. This adapter has no EC record store.
     identity: Arc<IdentityApp>,
     services: Option<RuntimeServices>,
+    signing: Option<Arc<SigningSnapshot>>,
 }
+
+type StartupResult = Result<(Settings, Option<Arc<SigningSnapshot>>), Report<TrustedServerError>>;
 
 /// Build the application state, loading settings and constructing all per-application components.
 ///
@@ -81,12 +84,12 @@ pub struct AppState {
 /// Returns an error when settings, the auction orchestrator, or the integration
 /// registry fail to initialise.
 fn build_state() -> Result<Arc<AppState>, Report<TrustedServerError>> {
-    let settings = load_startup_settings()?;
-    build_state_with_settings(settings)
+    let (settings, signing) = load_startup_settings()?;
+    build_state_with_services(settings, None, signing)
 }
 
 #[cfg(all(feature = "spin", target_arch = "wasm32"))]
-fn load_startup_settings() -> Result<Settings, Report<TrustedServerError>> {
+fn load_startup_settings() -> StartupResult {
     let config_store_name = StoreName::from(SPIN_DEFAULT_CONFIG_LABEL);
     let config_key = default_config_key();
     // `for_label` defers open failures to the first read, which the
@@ -103,11 +106,14 @@ fn load_startup_settings() -> Result<Settings, Report<TrustedServerError>> {
             .attach(error.to_string())
         })?;
     let secret_store = SpinSecretStoreAdapter;
-    settings_from_config_blob(&raw_envelope, &secret_store, &default_secret_store_name())
+    let name = default_secret_store_name();
+    let settings = settings_from_config_blob(&raw_envelope, &secret_store, &name)?;
+    let signing = SigningSnapshot::load(&settings, &secret_store, &name)?;
+    Ok((settings, signing))
 }
 
 #[cfg(not(all(feature = "spin", target_arch = "wasm32")))]
-fn load_startup_settings() -> Result<Settings, Report<TrustedServerError>> {
+fn load_startup_settings() -> StartupResult {
     Err(Report::new(TrustedServerError::Configuration {
         message: "Spin startup settings require the production config store".to_string(),
     })
@@ -123,12 +129,13 @@ fn load_startup_settings() -> Result<Settings, Report<TrustedServerError>> {
 fn build_state_with_settings(
     settings: Settings,
 ) -> Result<Arc<AppState>, Report<TrustedServerError>> {
-    build_state_with_services(settings, None)
+    build_state_with_services(settings, None, None)
 }
 
 fn build_state_with_services(
     mut settings: Settings,
     services: Option<RuntimeServices>,
+    signing: Option<Arc<SigningSnapshot>>,
 ) -> Result<Arc<AppState>, Report<TrustedServerError>> {
     trusted_server_core::ec::provider::reject_enabled_providers(&settings.ec, "Spin")?;
     // Spin cannot send a host other than the origin URI authority.
@@ -158,6 +165,7 @@ fn build_state_with_services(
         orchestrator: Arc::new(orchestrator),
         registry: Arc::new(registry),
         identity,
+        signing,
         services,
     }))
 }
@@ -167,6 +175,7 @@ impl AppState {
         self.services
             .clone()
             .map_or_else(|| build_runtime_services(ctx), Ok)
+            .map(|services| services.with_signing_snapshot(self.signing.as_ref()))
     }
 }
 
@@ -421,7 +430,7 @@ fn cache_purge_not_supported() -> Response {
 fn admin_key_management_not_supported() -> Response {
     let body = edgezero_core::body::Body::from(
         "Admin key management is not supported on Fermyon Spin.\n\
-         Use the Fastly adapter (via Viceroy or deployed) to rotate or deactivate keys.\n",
+         Use ts keys rotate or deactivate with --keyring, publish the secret and reload.\n",
     );
     let mut response = Response::new(body);
     *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
@@ -559,7 +568,7 @@ impl TrustedServerApp {
         services: RuntimeServices,
     ) -> Result<RouterService, Report<TrustedServerError>> {
         let client = services.outbound_client().clone();
-        let state = build_state_with_services(settings, Some(services))?;
+        let state = build_state_with_services(settings, Some(services), None)?;
         Ok(router_builder(&state).with_state(client).build())
     }
 }

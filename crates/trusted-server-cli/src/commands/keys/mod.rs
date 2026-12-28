@@ -1,11 +1,9 @@
-//! `ts keys` — request-signing key rotation through a deployed service's admin routes.
-//!
-//! These wrap `POST /_ts/admin/keys/rotate` and `POST /_ts/admin/keys/deactivate`. The
-//! transport rules (service URL checks, admin username, password from
-//! `TRUSTED_SERVER_ADMIN_PASSWORD`, 401 guidance) come from the admin client shared with
-//! `ts cache purge`.
+//! Manage request-signing keys through the admin client or an operator-owned file.
+
+mod keyring;
 
 use std::io::{BufRead, IsTerminal as _, Write};
+use std::path::PathBuf;
 
 use clap::Subcommand;
 use serde::Deserialize;
@@ -28,24 +26,41 @@ pub enum KeysCommand {
 
 /// Arguments shared by every `ts keys` subcommand.
 #[derive(Debug, clap::Args)]
-pub struct ServiceArgs {
+pub struct TargetArgs {
     /// HTTPS base URL of the service; HTTP is permitted only for loopback development.
-    #[arg(long)]
-    pub service: String,
+    #[arg(long, required_unless_present = "keyring", conflicts_with = "keyring")]
+    pub service: Option<String>,
+
+    /// Private signing secret file in an operator-controlled directory.
+    #[arg(long, value_name = "PATH")]
+    pub keyring: Option<PathBuf>,
+
+    /// After saving, send the keyring on stdin to this executable with output suppressed.
+    #[arg(
+        long,
+        requires = "keyring",
+        conflicts_with = "service",
+        value_name = "PROGRAM"
+    )]
+    pub publish_with: Option<PathBuf>,
 
     /// Admin username for the service's `^/_ts/admin` basic auth.
-    #[arg(long, default_value = "admin")]
+    #[arg(long, default_value = "admin", conflicts_with = "keyring")]
     pub username: String,
 }
 
 /// Arguments for `ts keys rotate`.
 #[derive(Debug, clap::Args)]
 pub struct RotateArgs {
-    /// Target service and admin credentials.
+    /// Service or local keyring to update.
     #[command(flatten)]
-    pub service: ServiceArgs,
+    pub target: TargetArgs,
 
-    /// Explicit key identifier for the new key; the service generates one when omitted.
+    /// Create a new keyring for the first deployment. Refuses to overwrite an existing file.
+    #[arg(long, requires = "keyring", conflicts_with = "service")]
+    pub init: bool,
+
+    /// Explicit key identifier for the new key. Generated when omitted.
     #[arg(long)]
     pub kid: Option<String>,
 }
@@ -53,9 +68,9 @@ pub struct RotateArgs {
 /// Arguments for `ts keys deactivate`.
 #[derive(Debug, clap::Args)]
 pub struct DeactivateArgs {
-    /// Target service and admin credentials.
+    /// Service or local keyring to update.
     #[command(flatten)]
-    pub service: ServiceArgs,
+    pub target: TargetArgs,
 
     /// Key identifier to deactivate.
     #[arg(long)]
@@ -113,14 +128,14 @@ impl Confirm for TerminalConfirm {
 ///
 /// Returns an error when the admin password is absent from the environment, the service
 /// URL is unsafe, a `--delete` is not confirmed, the service cannot be reached, or the
-/// service refuses the operation.
+/// service refuses the operation. File operations can fail during validation, saving or publication.
 pub fn run(
     command: KeysCommand,
     confirm: &mut impl Confirm,
     out: &mut impl Write,
 ) -> CliResult<()> {
     match command {
-        KeysCommand::Rotate(args) => run_rotate(&args, out),
+        KeysCommand::Rotate(args) => run_rotate(args, out),
         KeysCommand::Deactivate(args) => run_deactivate(&args, confirm, out),
     }
 }
@@ -165,11 +180,29 @@ struct FailureResponse {
     message: Option<String>,
 }
 
-fn run_rotate(args: &RotateArgs, out: &mut impl Write) -> CliResult<()> {
-    let client = AdminClient::new(&args.service.service, &args.service.username)?;
+fn admin_client(target: &TargetArgs) -> CliResult<AdminClient> {
+    AdminClient::new(
+        target
+            .service
+            .as_deref()
+            .ok_or("provide --service or --keyring")?,
+        &target.username,
+    )
+}
+
+fn run_rotate(args: RotateArgs, out: &mut impl Write) -> CliResult<()> {
+    if let Some(path) = &args.target.keyring {
+        let change = if args.init {
+            keyring::Change::Initialize(args.kid)
+        } else {
+            keyring::Change::Rotate(args.kid)
+        };
+        return keyring::update(path, args.target.publish_with.as_deref(), change, out);
+    }
+    let client = admin_client(&args.target)?;
     let response = client.send(AdminRequest::PostJson {
         path: ROTATE_PATH,
-        body: rotate_body(args),
+        body: rotate_body(&args),
     })?;
     let parsed: RotateResponse = parse_success(&response, "key rotation")?;
     writeln!(
@@ -187,25 +220,16 @@ fn run_deactivate(
     confirm: &mut impl Confirm,
     out: &mut impl Write,
 ) -> CliResult<()> {
-    // Settle every local refusal (unsafe URL, missing password) before asking, so an
-    // operator never confirms a permanent deletion that the CLI then rejects unsent.
-    let client = AdminClient::new(&args.service.service, &args.service.username)?;
-    if args.delete && !args.yes {
-        if !confirm.is_interactive() {
-            return cli_error(
-                "--delete removes the key from storage permanently; stdin or stderr is not a \
-                 terminal, so pass --yes to confirm the delete",
-            );
-        }
-        let question = format!(
-            "Permanently delete signing key `{}`? This cannot be undone.",
-            args.kid
-        );
-        if !confirm.confirm(&question)? {
-            return cli_error("key deletion cancelled; nothing was sent");
-        }
+    if let Some(path) = &args.target.keyring {
+        confirm_delete(args, confirm)?;
+        let change = keyring::Change::Deactivate {
+            kid: &args.kid,
+            delete: args.delete,
+        };
+        return keyring::update(path, args.target.publish_with.as_deref(), change, out);
     }
-
+    let client = admin_client(&args.target)?;
+    confirm_delete(args, confirm)?;
     let response = client.send(AdminRequest::PostJson {
         path: DEACTIVATE_PATH,
         body: deactivate_body(args),
@@ -232,6 +256,26 @@ fn run_deactivate(
         escape_terminal_text(&remaining),
     )
     .map_err(|error| format!("failed to write the deactivation result: {error}"))
+}
+
+fn confirm_delete(args: &DeactivateArgs, confirm: &mut impl Confirm) -> CliResult<()> {
+    if args.delete && !args.yes {
+        if !confirm.is_interactive() {
+            return cli_error(
+                "--delete removes the key from storage permanently; stdin or stderr is not a \
+                 terminal, so pass --yes to confirm the delete",
+            );
+        }
+        let question = format!(
+            "Permanently delete signing key `{}`? This cannot be undone.",
+            escape_terminal_text(&args.kid)
+        );
+        if !confirm.confirm(&question)? {
+            return cli_error("key deletion cancelled; nothing was sent");
+        }
+    }
+
+    Ok(())
 }
 
 fn join_kids(kids: &[String]) -> String {
@@ -294,9 +338,11 @@ where
 mod tests {
     use super::*;
 
-    fn service() -> ServiceArgs {
-        ServiceArgs {
-            service: "https://edge.example.com".to_owned(),
+    fn service() -> TargetArgs {
+        TargetArgs {
+            service: Some("https://edge.example.com".to_owned()),
+            keyring: None,
+            publish_with: None,
             username: "admin".to_owned(),
         }
     }
@@ -304,7 +350,8 @@ mod tests {
     #[test]
     fn rotate_without_a_kid_sends_an_empty_object() {
         let body = rotate_body(&RotateArgs {
-            service: service(),
+            init: false,
+            target: service(),
             kid: None,
         });
         assert_eq!(body, "{}", "should let the service generate the kid");
@@ -313,7 +360,8 @@ mod tests {
     #[test]
     fn rotate_with_a_kid_sends_it_escaped() {
         let body = rotate_body(&RotateArgs {
-            service: service(),
+            init: false,
+            target: service(),
             kid: Some(r#"kid-"a""#.to_owned()),
         });
         let parsed: serde_json::Value = serde_json::from_str(&body).expect("should stay valid");
@@ -328,7 +376,7 @@ mod tests {
     fn deactivate_sends_kid_and_delete_flag() {
         for delete in [false, true] {
             let body = deactivate_body(&DeactivateArgs {
-                service: service(),
+                target: service(),
                 kid: "ts-2024-01-01".to_owned(),
                 delete,
                 yes: true,
@@ -382,5 +430,24 @@ mod tests {
             "--yes",
         ])
         .expect_err("should reject --yes without --delete; it only pre-approves a deletion");
+    }
+
+    #[test]
+    fn requires_exactly_one_target_with_matching_flags() {
+        let service = "https://edge.example.com";
+        for args in [
+            &[][..],
+            &["--service", service, "--keyring", "ring"],
+            &["--service", service, "--publish-with", "program"],
+            &["--service", service, "--init"],
+            &["--keyring", "ring", "--username", "operator"],
+        ] {
+            <KeysCli as clap::Parser>::try_parse_from(
+                ["keys", "rotate"].into_iter().chain(args.iter().copied()),
+            )
+            .expect_err("should reject inconsistent target");
+        }
+        <KeysCli as clap::Parser>::try_parse_from(["keys", "rotate", "--service", service])
+            .expect("should accept service mode");
     }
 }

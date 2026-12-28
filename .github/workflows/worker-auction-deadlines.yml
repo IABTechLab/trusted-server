@@ -139,3 +139,14 @@ jobs:
           else
             node scripts/test-runtime-stores.mjs spin --runtime "$(command -v spin)"
           fi
+      - name: Verify CLI rotation and retirement through the signing routes
+        shell: bash
+        run: |
+          cargo build --locked -p trusted-server-cli --bin ts
+          if [ "${{ matrix.adapter }}" = cloudflare ]; then
+            node scripts/test-runtime-stores.mjs cloudflare --runtime "$(command -v wrangler)" --ts "$PWD/target/debug/ts"
+          else
+            node scripts/test-runtime-stores.mjs spin --runtime "$(command -v spin)" --ts "$PWD/target/debug/ts"
+            cargo build --locked -p trusted-server-adapter-axum
+            node scripts/test-runtime-stores.mjs axum --runtime "$PWD/target/debug/trusted-server-axum" --ts "$PWD/target/debug/ts"
+          fi

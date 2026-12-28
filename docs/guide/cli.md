@@ -8,7 +8,8 @@ configuration, page audits, and EdgeZero-backed lifecycle commands.
 ## Command index
 
 The table summarizes native `--help` output on Linux and macOS. Platform-only
-commands are shown explicitly.
+commands are shown explicitly. For `ts keys`, choose `--service <SERVICE>`
+on Fastly or `--keyring <PATH>` for an [operator-managed keyring](./key-rotation#operator-managed-keyring).
 
 | Command                          | Availability  | Summary                                                                                          | Usage                                                                                                          |
 | -------------------------------- | ------------- | ------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
@@ -50,9 +51,10 @@ commands are shown explicitly.
 | `ts ec eids`                     | Linux + macOS | Preview which configured partners would match `ts-eids` and SharedID cookie values               | `ts ec eids [OPTIONS] --service <SERVICE> <--ts-eids <TS_EIDS>\|--shared-id <SHARED_ID>>`                      |
 | `ts ec show`                     | Linux + macOS | Show the identity-graph record stored for an EC ID and its auction EID preview                   | `ts ec show [OPTIONS] --service <SERVICE> <EC_ID>`                                                             |
 | `ts healthcheck`                 | Linux + macOS | Probe a deployed version until it reports healthy                                                | `ts healthcheck [OPTIONS] --adapter <ADAPTER> --domain <DOMAIN> --service-id <SERVICE_ID> --version <VERSION>` |
-| `ts keys`                        | Linux + macOS | Request-signing key rotation through a deployed service's admin routes                           | `ts keys <COMMAND>`                                                                                            |
-| `ts keys deactivate`             | Linux + macOS | Deactivate a request-signing key, optionally deleting it from storage                            | `ts keys deactivate [OPTIONS] --service <SERVICE> --kid <KID>`                                                 |
-| `ts keys rotate`                 | Linux + macOS | Generate a new request-signing key and make it the current key                                   | `ts keys rotate [OPTIONS] --service <SERVICE>`                                                                 |
+| `ts keys`                        | Linux + macOS | Rotate request-signing keys through Fastly or a local keyring                                    | `ts keys <COMMAND>`                                                                                            |
+| `ts keys <COMMAND>`              |
+| `ts keys deactivate`             | Linux + macOS | Deactivate a request-signing key, optionally deleting it from storage                            | `ts keys deactivate [OPTIONS] --kid <KID>`                                                                     |
+| `ts keys rotate`                 | Linux + macOS | Generate a new request-signing key and make it the current key                                   | `ts keys rotate [OPTIONS]`                                                                                     |
 | `ts prebid`                      | Linux + macOS | Trusted Server Prebid commands                                                                   | `ts prebid <COMMAND>`                                                                                          |
 | `ts prebid client`               | Linux + macOS | Generate a local external Prebid client bundle and update config metadata                        | `ts prebid client [OPTIONS]`                                                                                   |
 | `ts prebid server`               | Linux + macOS | Configure and operate a self-hosted Prebid Server deployment                                     | `ts prebid server [OPTIONS] <COMMAND>`                                                                         |

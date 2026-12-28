@@ -593,6 +593,15 @@ fn compile_signing_enabled(
     let Some(request_signing) = request_signing else {
         return Ok(false);
     };
+    if request_signing.keyring
+        && (!request_signing.enabled
+            || request_signing.config_store_id != crate::request_signing::JWKS_CONFIG_STORE_NAME
+            || request_signing.secret_store_id != crate::request_signing::SIGNING_SECRET_STORE_NAME)
+    {
+        return Err(configuration_error(
+            "request_signing.keyring requires enabled signing with jwks_store and signing_keys",
+        ));
+    }
     if request_signing.enabled
         && (request_signing.config_store_id.trim().is_empty()
             || request_signing.secret_store_id.trim().is_empty())
@@ -1714,9 +1723,35 @@ mod tests {
     }
 
     #[test]
+    fn keyring_requires_enabled_signing_and_logical_store_names() {
+        let mut signing = RequestSigning {
+            keyring: true,
+            enabled: true,
+            config_store_id: "jwks_store".to_owned(),
+            secret_store_id: "signing_keys".to_owned(),
+        };
+        assert!(
+            matches!(compile_signing_enabled(Some(&signing)), Ok(true)),
+            "should enable operator signing"
+        );
+        signing.enabled = false;
+        assert!(
+            compile_signing_enabled(Some(&signing)).is_err(),
+            "should reject disabled keyring"
+        );
+        signing.enabled = true;
+        signing.config_store_id = "other".to_owned();
+        assert!(
+            compile_signing_enabled(Some(&signing)).is_err(),
+            "should reject mismatched store"
+        );
+    }
+
+    #[test]
     fn enabled_signing_requires_nonblank_existing_global_store_ids() {
         let mut raw = config(BTreeMap::from([(id("one"), provider("standard"))]));
         raw.request_signing = Some(RequestSigning {
+            keyring: false,
             enabled: true,
             config_store_id: " ".to_string(),
             secret_store_id: "example-secret-store".to_string(),
@@ -1728,6 +1763,7 @@ mod tests {
 
         let mut raw = config(BTreeMap::from([(id("one"), provider("standard"))]));
         raw.request_signing = Some(RequestSigning {
+            keyring: false,
             enabled: true,
             config_store_id: "example-config-store".to_string(),
             secret_store_id: "\t".to_string(),
@@ -1744,6 +1780,7 @@ mod tests {
         provider.routing = RoutingMode::AllEligible;
         let mut raw = config(BTreeMap::from([(id("one"), provider)]));
         raw.request_signing = Some(RequestSigning {
+            keyring: false,
             enabled: true,
             config_store_id: "example-config-store".to_string(),
             secret_store_id: "example-secret-store".to_string(),

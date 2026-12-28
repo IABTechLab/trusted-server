@@ -9,17 +9,16 @@ Trusted Server provides Ed25519-based request signing capabilities to ensure aut
 - **Ed25519 signatures** - Modern, fast, and secure elliptic curve cryptography
 - **JWKS (JSON Web Key Set)** - Standard format for public key distribution
 - **Fastly storage** - Private keys in Secret Store, public keys in Config Store
-- **Automatic key rotation** - Date-based key identifiers and rotation support
+- **Key rotation** - Date-based key identifiers and overlapping active keys
 
 ## Architecture
 
 ### Key Storage
 
-Other adapters keep the same keys elsewhere. Spin reads the public metadata
-from its `default` key-value label and the private keys from encoded component
-variables. Axum rejects enabled request signing before listening because its
-prepared startup snapshots contain no signing stores. Cloudflare does not
-support request signing. See the [store inventory](./edgezero#store-inventory).
+Axum, Cloudflare and Spin can load an [operator-managed keyring](./key-rotation#operator-managed-keyring)
+from one secret at startup. Spin also supports legacy public metadata
+in its `default` key-value label and private keys in component variables.
+See the [store inventory](./edgezero#store-inventory).
 
 On Fastly, keys are stored in two separate stores:
 
@@ -218,12 +217,14 @@ const publicKey = jwks.keys.find((k) => k.kid === signatureKid)
 
 ## Configuration
 
-Configure request signing in `trusted-server.toml`:
+For Axum, Cloudflare and Spin, follow the [operator-managed keyring](./key-rotation#operator-managed-keyring)
+instructions. On Fastly, set the management store IDs in `trusted-server.toml`.
 
 ```toml
 [request_signing]
-config_store_id = "jwks_store"
-secret_store_id = "signing_keys"
+enabled = true
+config_store_id = "<config-store-id>"
+secret_store_id = "<secret-store-id>"
 ```
 
 ### Fastly Config Store Setup

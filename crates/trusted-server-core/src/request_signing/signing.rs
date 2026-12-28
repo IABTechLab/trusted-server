@@ -20,6 +20,9 @@ use crate::request_signing::{JWKS_STORE_NAME, SIGNING_STORE_NAME};
 pub fn get_current_key_id(
     services: &RuntimeServices,
 ) -> Result<String, Report<TrustedServerError>> {
+    if let Some(snapshot) = &services.signing_snapshot {
+        return Ok(snapshot.current.clone());
+    }
     services
         .config_store()
         .get(&JWKS_STORE_NAME, "current-kid")
@@ -34,7 +37,9 @@ pub fn get_current_key_id(
 /// via [`crate::request_signing::rotation::KeyRotationManager`]. A non-base64
 /// value in the secret store indicates data corruption and is surfaced as an
 /// explicit error rather than silently falling back to a length heuristic.
-fn parse_ed25519_signing_key(key_bytes: &[u8]) -> Result<SigningKey, Report<TrustedServerError>> {
+pub(super) fn parse_ed25519_signing_key(
+    key_bytes: &[u8],
+) -> Result<SigningKey, Report<TrustedServerError>> {
     let bytes = general_purpose::STANDARD.decode(key_bytes).map_err(|_| {
         Report::new(TrustedServerError::Configuration {
             message:
@@ -136,6 +141,12 @@ impl RequestSigner {
     ///
     /// Returns an error if the key ID cannot be retrieved or the key cannot be parsed.
     pub fn from_services(services: &RuntimeServices) -> Result<Self, Report<TrustedServerError>> {
+        if let Some(snapshot) = &services.signing_snapshot {
+            return Ok(Self {
+                key: snapshot.signer.clone(),
+                kid: snapshot.current.clone(),
+            });
+        }
         let key_id =
             get_current_key_id(services).change_context(TrustedServerError::Configuration {
                 message: "failed to get current-kid".into(),
@@ -184,17 +195,25 @@ impl RequestSigner {
     }
 }
 
-/// Verifies a signature using the public key associated with the given key ID.
-///
-/// # Errors
-///
-/// Returns an error if the JWK cannot be retrieved, parsed, or if signature verification fails.
-pub fn verify_signature(
-    payload: &[u8],
-    signature_b64: &str,
-    kid: &str,
+fn active_verifying_key(
     services: &RuntimeServices,
-) -> Result<bool, Report<TrustedServerError>> {
+    kid: &str,
+) -> Result<VerifyingKey, Report<TrustedServerError>> {
+    let inactive = || {
+        Report::new(TrustedServerError::Configuration {
+            message: "signing key is not active".to_owned(),
+        })
+    };
+    if let Some(snapshot) = &services.signing_snapshot {
+        return snapshot.active.get(kid).copied().ok_or_else(inactive);
+    }
+    // Soft retirement retains the public JWK, so lookup alone cannot authorize it.
+    if !super::read_active_kids(services)?
+        .iter()
+        .any(|active| active == kid)
+    {
+        return Err(inactive());
+    }
     let jwk_json = services
         .config_store()
         .get(&JWKS_STORE_NAME, kid)
@@ -228,11 +247,25 @@ pub fn verify_signature(
         })
     })?;
 
-    let verifying_key = VerifyingKey::from_bytes(&verifying_key_bytes).map_err(|e| {
+    VerifyingKey::from_bytes(&verifying_key_bytes).map_err(|e| {
         Report::new(TrustedServerError::Configuration {
             message: format!("Failed to create verifying key: {e}"),
         })
-    })?;
+    })
+}
+
+/// Verifies a signature using the public key associated with the given key ID.
+///
+/// # Errors
+///
+/// Returns an error if the JWK cannot be retrieved, parsed, or if signature verification fails.
+pub fn verify_signature(
+    payload: &[u8],
+    signature_b64: &str,
+    kid: &str,
+    services: &RuntimeServices,
+) -> Result<bool, Report<TrustedServerError>> {
+    let verifying_key = active_verifying_key(services, kid)?;
 
     let signature_bytes = general_purpose::URL_SAFE_NO_PAD
         .decode(signature_b64)
@@ -256,9 +289,37 @@ pub fn verify_signature(
 
 #[cfg(test)]
 mod tests {
-    use crate::platform::test_support::build_request_signing_services;
+    use crate::platform::test_support::{
+        HashMapConfigStore, build_request_signing_services, build_services_with_config,
+    };
+    use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn retained_public_key_requires_active_membership() {
+        let services = build_request_signing_services();
+        let signer = RequestSigner::from_services(&services).expect("should load signer");
+        let signature = signer.sign(b"payload").expect("should sign");
+        let public = services
+            .config_store()
+            .get(&JWKS_STORE_NAME, &signer.kid)
+            .expect("should read JWK");
+        for (active, expected) in [("test-kid,new", true), ("new", false)] {
+            let snapshot = build_services_with_config(HashMapConfigStore::new(HashMap::from([
+                ("active-kids".to_owned(), active.to_owned()),
+                (signer.kid.clone(), public.clone()),
+            ])));
+            assert_eq!(
+                matches!(
+                    verify_signature(b"payload", &signature, &signer.kid, &snapshot),
+                    Ok(true)
+                ),
+                expected,
+                "should honor active set {active}"
+            );
+        }
+    }
 
     #[test]
     fn from_services_loads_kid_from_config_store() {

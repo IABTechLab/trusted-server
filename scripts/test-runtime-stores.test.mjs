@@ -1,7 +1,14 @@
 // This launcher double tests process cleanup only, not runtime/store behavior.
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import {
+  chmod,
+  mkdtemp,
+  readFile,
+  readdir,
+  rm,
+  writeFile,
+} from 'node:fs/promises'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
@@ -115,6 +122,51 @@ process.on('SIGTERM', () => setTimeout(() => process.exit(0), 100));
           if (error.code !== 'ESRCH') throw error
         }
       }
+      await rm(workspace, { recursive: true, force: true })
+    }
+  }
+)
+
+test(
+  'cleanup removes the private workspace even when signalling fails',
+  {
+    skip: process.platform === 'win32',
+  },
+  async () => {
+    const workspace = await mkdtemp(
+      path.join(os.tmpdir(), 'runtime-store-error-')
+    )
+    try {
+      const preload = path.join(workspace, 'deny.cjs')
+      await writeFile(
+        preload,
+        `
+      process.kill = () => {
+        throw Object.assign(new Error('denied signal'), {code: 'EPERM'})
+      }
+    `
+      )
+      await assert.rejects(
+        execute(
+          process.execPath,
+          [
+            '--require',
+            preload,
+            path.join(root, 'scripts/test-runtime-stores.mjs'),
+            'spin',
+            '--runtime',
+            '/usr/bin/false',
+            '--only-bridge',
+          ],
+          {
+            env: { ...process.env, TMPDIR: workspace },
+            timeout: 10000,
+          }
+        ),
+        /denied signal/
+      )
+      assert.deepEqual(await readdir(workspace), ['deny.cjs'])
+    } finally {
       await rm(workspace, { recursive: true, force: true })
     }
   }

@@ -694,7 +694,7 @@ fn named_route_handler(
                         // write.
                         let body = edgezero_core::body::Body::from(
                             "Admin key management is not supported on the Axum adapter.\n\
-                             Use the Fastly adapter (via Viceroy or deployed) to rotate or deactivate keys.\n",
+                             Use ts keys rotate or deactivate with --keyring, publish the secret and reload.\n",
                         );
                         let mut resp = Response::new(body);
                         *resp.status_mut() = StatusCode::NOT_IMPLEMENTED;
