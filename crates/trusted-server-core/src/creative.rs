@@ -94,7 +94,10 @@ const MAX_REWRITABLE_BODY_SIZE: usize = 10 * 1024 * 1024; // 10 MB
 /// [`crate::settings::Rewrite::should_proxy_asset`] and
 /// [`crate::settings::Rewrite::should_wrap_click`].
 pub(super) fn normalize_creative_url(url: &str) -> Option<url::Url> {
-    let trimmed = url.trim();
+    parse_network_url(url.trim())
+}
+
+fn parse_network_url(trimmed: &str) -> Option<url::Url> {
     let is_http = trimmed
         .get(..7)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
@@ -112,7 +115,11 @@ pub(super) fn normalize_creative_url(url: &str) -> Option<url::Url> {
 
 /// Normalizes `raw` and returns it when asset policy allows proxying its host.
 fn asset_target(settings: &Settings, raw: &str) -> Option<url::Url> {
-    normalize_creative_url(raw).filter(|url| {
+    parsed_asset_target(settings, raw.trim())
+}
+
+fn parsed_asset_target(settings: &Settings, value: &str) -> Option<url::Url> {
+    parse_network_url(value).filter(|url| {
         url.host_str()
             .is_some_and(|host| settings.rewrite.should_proxy_asset(host))
     })
@@ -906,20 +913,20 @@ fn is_allowed_creative_url(value: &str) -> bool {
     }
 }
 
-/// Decode before finding image candidates. HTML collects the URL up to
+/// Locate URL spans in an HTML-decoded image list. The URL runs up to
 /// ASCII whitespace, so internal commas (including data payloads) belong
-/// to the URL. A trailing comma ends a candidate without descriptors.
-fn is_allowed_srcset(value: &str) -> bool {
-    let decoded = htmlize::unescape_attribute(value);
-    let mut rest = decoded.as_ref();
-    while !rest.is_empty() {
+/// to it. A trailing comma ends a candidate without descriptors.
+fn srcset_url_ranges(value: &str) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let mut rest = value;
+    std::iter::from_fn(move || {
         rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        if rest.is_empty() {
+            return None;
+        }
+        let start = value.len() - rest.len();
         let (url, descriptors) = rest
             .split_once(|c: char| c.is_ascii_whitespace())
             .unwrap_or((rest, ""));
-        if !is_allowed_creative_url(url.trim_end_matches(',')) {
-            return false;
-        }
         rest = descriptors;
         if !url.ends_with(',') {
             // Commas inside parenthesized descriptors do not start a new URL.
@@ -937,8 +944,37 @@ fn is_allowed_srcset(value: &str) -> bool {
                 }
             }
         }
+        Some(start..start + url.trim_end_matches(',').len())
+    })
+}
+
+fn is_allowed_srcset(value: &str) -> bool {
+    let decoded = htmlize::unescape_attribute(value);
+    srcset_url_ranges(&decoded).all(|range| is_allowed_creative_url(&decoded[range]))
+}
+
+/// Keep the boundaries the sanitizer checked. Splitting the original source
+/// spelling can turn a data payload or part of a path into a new candidate.
+fn rewrite_sanitized_srcset(settings: &Settings, value: &str, base_origin: &str) -> String {
+    let decoded = htmlize::unescape_attribute(value);
+    let mut output = String::new();
+    let mut copied = 0;
+    for range in srcset_url_ranges(&decoded) {
+        // Unicode whitespace is URL content here. Trimming it can turn a
+        // relative path into a network-path reference or change the path.
+        let candidate = decoded[range.clone()].trim_matches(|c| c <= ' ');
+        if let Some(target) = parsed_asset_target(settings, candidate) {
+            let proxy = build_proxy_url(settings, target.as_str(), base_origin);
+            output.push_str(&htmlize::escape_attribute(&decoded[copied..range.start]));
+            output.push_str(&proxy);
+            copied = range.end;
+        }
     }
-    true
+    if copied == 0 {
+        return value.to_owned();
+    }
+    output.push_str(&htmlize::escape_attribute(&decoded[copied..]));
+    output
 }
 
 /// Strip dangerous elements and attributes from ad creative HTML.
@@ -1019,6 +1055,7 @@ pub fn sanitize_creative_html(markup: &str) -> String {
                         "poster",
                         "xlink:href",
                         "cite",
+                        "itemid",
                         "longdesc",
                         "manifest",
                         "usemap",
@@ -1032,7 +1069,7 @@ pub fn sanitize_creative_html(markup: &str) -> String {
                         }
                     }
 
-                    for name in ["ping", "attributionsrc"] {
+                    for name in ["ping", "attributionsrc", "itemtype", "itemprop"] {
                         if let Some(value) = el.get_attribute(name)
                             && !htmlize::unescape_attribute(&value)
                                 .split_ascii_whitespace()
@@ -1539,9 +1576,13 @@ fn rewrite_creative_html_impl(
             element!("[srcset], [imagesrcset]", |el| {
                 for name in ["srcset", "imagesrcset"] {
                     if let Some(value) = el.get_attribute(name) {
-                        let rewritten = rewrite_srcset(settings, &value, base_origin);
+                        let rewritten = if features.sanitized {
+                            rewrite_sanitized_srcset(settings, &value, base_origin)
+                        } else {
+                            rewrite_srcset(settings, &value, base_origin)
+                        };
                         if rewritten != value {
-                            // Rewriting can introduce new candidate boundaries.
+                            // Check the serialized list as the browser will read it.
                             if features.sanitized && !is_allowed_srcset(&rewritten) {
                                 el.remove_attribute(name);
                             } else {
@@ -4230,6 +4271,9 @@ mod tests {
             ("a", "ping", "/first&#32;custom:item"),
             ("img", "attributionsrc", "/first&Tab;custom:item"),
             ("q", "cite", "custom:item"),
+            ("div", "itemid", "custom:item"),
+            ("div", "itemtype", "https://example.com/type custom:item"),
+            ("span", "itemprop", "name custom:item"),
             ("video", "poster", "blob:item"),
             ("table", "background", "unknown:item"),
             ("use", "xlink:href", "java&NewLine;script:item"),
@@ -4272,6 +4316,7 @@ mod tests {
             r#"<a href="https:?q=1" ping="/first /second">link</a>"#,
             r#"<img src="hTtP://example.com/image">"#,
             r#"<img src="DATA:Image/PNG;base64,AAAA">"#,
+            r#"<div itemscope itemid="/item" itemtype="https://example.com/type" itemprop="name"></div>"#,
             r#"<a href="custom&amp;colon;item">once</a>"#,
             r#"<img src="//example.com/item">"#,
             r#"<img src="./path/custom:item">"#,
@@ -4307,24 +4352,43 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_rechecks_candidates_created_during_rewriting() {
+    fn sanitize_preserves_non_ascii_whitespace_in_candidate_urls() {
         let mut settings = crate::test_support::tests::create_test_settings();
-        // The comma starts inside a single URL. The rewriter adds a space
-        // after it, turning the suffix into a second candidate.
-        let raw = r#"<img srcset="/path,custom:item 1x" alt="keep">"#;
-        for (sanitize, rewrite, keep_list) in [
-            (true, false, true),
-            (false, true, true),
-            (true, true, false),
-        ] {
-            settings.auction.sanitize_creatives = sanitize;
-            settings.auction.rewrite_creatives = rewrite;
-            let out = process_auction_creative(&settings, raw);
-            assert!(out.contains("keep"), "should preserve the image: {out}");
-            assert_eq!(
-                out.contains("srcset="),
-                keep_list,
-                "should check the final list when sanitize={sanitize}, rewrite={rewrite}: {out}"
+        settings.auction.sanitize_creatives = true;
+        settings.auction.rewrite_creatives = true;
+        let raw = r#"<img srcset="&nbsp;//example.com/relative.png 1x, https://example.com/large.png&nbsp; 2x">"#;
+        let out = process_auction_creative(&settings, raw);
+        assert!(
+            out.contains("\u{a0}//example.com/relative.png 1x"),
+            "should keep the first candidate relative: {out}"
+        );
+        assert!(
+            out.contains("large.png%25C2%25A0"),
+            "should keep the space in the proxied path: {out}"
+        );
+    }
+
+    #[test]
+    fn sanitize_preserves_candidate_boundaries_during_rewriting() {
+        let mut settings = crate::test_support::tests::create_test_settings();
+        settings.auction.sanitize_creatives = true;
+        settings.auction.rewrite_creatives = true;
+        for name in ["srcset", "imagesrcset"] {
+            let raw = format!(
+                r#"<img {name}="data&#58;image/png;base64,AAAA 1x, /path,custom:item 2x, https://example.com/large.png 3x">"#
+            );
+            let out = process_auction_creative(&settings, &raw);
+            assert!(
+                out.contains(&format!(
+                    r#"{name}="data:image/png;base64,AAAA 1x, /path,custom:item 2x, "#
+                )),
+                "should keep the data and relative candidates intact: {out}"
+            );
+            assert!(
+                out.contains("/first-party/proxy?")
+                    && out.contains("large.png")
+                    && out.contains(" 3x"),
+                "should proxy the final candidate: {out}"
             );
         }
     }
