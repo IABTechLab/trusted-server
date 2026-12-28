@@ -466,11 +466,22 @@ mod tests {
             signed.ends_with(&format!("&tstoken={token}")),
             "should sign `{{label}}\\n{{target}}`: {signed}"
         );
+    }
+
+    #[test]
+    fn rejects_pre_cutover_tokens_on_both_endpoints() {
+        let settings = create_test_settings();
         let unbound = crate::http_util::compute_encrypted_sha256_token(
             &settings,
             "https://cdn.example/a?x=1",
         );
-        assert_ne!(token, unbound, "should not sign the bare target");
+        for endpoint in ENDPOINTS {
+            let legacy = format!(
+                "{}?tsurl=https%3A%2F%2Fcdn.example%2Fa&x=1&tstoken={unbound}",
+                endpoint.path()
+            );
+            assert_forbidden(verify(&settings, endpoint, &legacy), "unbound token");
+        }
     }
 
     #[test]

@@ -84,8 +84,8 @@ validated target and appends `ts-ec` only when **both** of these hold:
 - the disclosure context has an identity, and
 - `settings.proxy.identity_policy().matching_endpoint(&target)` is `Some`.
 
-When both hold, the handler uses the existing `upsert_ec_query_param`, which
-replaces any existing `ts-ec`. Otherwise it leaves the target byte-for-byte
+When both hold, the handler calls `rewrite_ec_query` with `Some(identity)` to
+replace any existing `ts-ec`. Otherwise it leaves the target byte-for-byte
 unchanged, including any `ts-ec` the signed target already carries. This
 keeps the behavior that `click_consent_refusal_preserves_existing_signed_query`
 pins.
@@ -99,9 +99,10 @@ reaches click targets.
 The click handler evaluates `matching_endpoint` without conditions, not only
 when an identity is present, so the log reports the grant even when consent is
 withheld or there is no cookie EC. The redirect log line becomes
-`redirect params_present=… rule=<id|none> disclosure=<reason> ec_id=…`, where:
+`redirect params_present=… rule=… disclosure=<reason> ec_id=…`, where:
 
-- `rule` is the matched grant's id, or `none`.
+- `rule` is the matched grant's ID, or `(none)` when no grant matches. Unlike
+  `none`, `(none)` cannot be a grant ID.
 - `disclosure` is `ProxyDisclosureContext::reason()`.
 - `ec_id` is non-empty only when `ts-ec` was actually appended, and is
   redacted with `log_id`.
@@ -149,8 +150,8 @@ Further compatibility effects:
    exact DNS host (no IP literals or wildcards), and no percent-escaped paths.
    Click targets outside that grammar can no longer receive the EC.
 7. One grant covers both proxy fetches and click redirects. On a click, the
-   EC ends up in the 302 `Location` URL, which is exposed to browser history,
-   `Referer`, and any redirect the landing host performs.
+   EC in the 302 `Location` URL may appear in browser history or in `Referer`
+   depending on referrer policy. The landing host can copy it into a redirect.
 8. `ts config proxy explain <url>` evaluates with `proxy.allowed_domains`.
    For a click-only grant on a host outside `allowed_domains`, it therefore
    reports no rule, even though `/first-party/click` discloses the EC there.
@@ -377,9 +378,10 @@ findings duplicate round 1. These are newly accepted:
   (`Eligible`, `ConsentWithheld`, `NoCanonicalCookie`), the same as the
   proxy's existing `creative proxy … disclosure={:?}` line.
 - The `signed_url.rs` bypass, layout, fragment and expiry tests loop over both
-  endpoints. A separate test pins the signed text as `"click\n{target}"`.
+  endpoints. Separate tests pin the signed text as `"click\n{target}"` and
+  confirm that both endpoints reject tokens issued before the cutover.
 - The click tests share a grant fixture on `https://example.com`: `landing`
-  (`path_exact = "/landing"`) and `events` (`path_prefix = "/events/"`),
+  (`path_exact = "/landing"`) and `none` (`path_prefix = "/events/"`),
   compiled with `prepare_runtime()`. `click_with_consent` now sends a canonical
   cookie EC.
 - The golden tokens were regenerated as follows (old to new):
@@ -400,11 +402,12 @@ findings duplicate round 1. These are newly accepted:
   temporarily, this test failed on Axum, which leaked `etag`. A core test
   asserts the `TerminalPrivateResponse` marker on granted and ungranted
   redirects.
-- Browser: `mintSignedClick` prefers `data-tsclick` over `href` and decodes the
-  HTML entities in the attribute. The browser package ships neither
+- Browser: `mintSignedClick` uses the browser's `DOMParser` to read the
+  anchor, preferring `data-tsclick` over `href`. The browser package ships neither
   `typescript` nor `@types/node`. The spec was type-checked with `tsc` 5.9.3
   from `crates/trusted-server-js/lib/node_modules`, using
   `--typeRoots …/trusted-server-js/lib/node_modules/@types --types node`. The
-  whole browser project type-checks clean that way. It was not run.
+  whole browser project type-checks clean that way. All five creative-sandbox
+  tests passed without retries on both Next.js and WordPress.
 - `global-setup.ts` already failed the docs Prettier config before this change,
   because it uses single quotes. Only its comment changed.

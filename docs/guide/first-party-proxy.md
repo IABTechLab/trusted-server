@@ -493,10 +493,11 @@ retaining forbidden EC is not a compatibility workaround.
 
 ::: warning One grant covers fetches and clicks
 A `[[proxy.identity_endpoints]]` grant applies to creative fetches and click
-redirects alike. On a click, the EC is placed in the 302 `Location` URL, so it
-reaches the browser history, the `Referer` of the landing page's own requests,
-and any redirect the landing host performs. Grant only landing pages that are
-approved to receive the EC that way.
+redirects alike. When a click discloses the EC, the 302 `Location` URL
+contains it. The URL can appear in browser history and, depending on referrer
+policy, in the `Referer` header of subsequent requests. The landing host can
+also copy the EC into another redirect. Grant only landing pages approved to
+receive the EC that way.
 :::
 
 `/first-party/click` and click rebuild retain their navigation and no-store
@@ -898,8 +899,9 @@ reason. They omit EC, cookies, query strings, and complete final URLs. This is a
 creative-route logging boundary, not repository-wide log redaction.
 
 The click redirect log line is
-`redirect params_present=<bool> rule=<grant id|none> disclosure=<reason> ec_id=<redacted>`.
-`rule` names the matched grant even when no EC is disclosed, `disclosure` is
+`redirect params_present=<bool> rule=… disclosure=<reason> ec_id=<redacted>`.
+`rule` names the matched grant even when no EC is disclosed, or is `(none)`
+when no grant matches. `disclosure` is
 `Eligible`, `ConsentWithheld` or `NoCanonicalCookie`, and `ec_id` is set only
 when `ts-ec` was appended. It omits target URLs, Referer, User-Agent and the
 full EC ID.

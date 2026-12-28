@@ -668,8 +668,8 @@ returns `403`.
   percent-escaped path). The injected value replaces any existing `ts-ec`.
   Otherwise the validated target and its existing query are preserved. The
   `x-ts-ec` request header is never forwarded.
-- Logs `redirect params_present=… rule=<grant id|none> disclosure=<reason>
-ec_id=…`, where `rule` is reported even when nothing is disclosed,
+- Logs `redirect params_present=… rule=… disclosure=<reason> ec_id=…`.
+  `rule` reports the matched grant ID or `(none)` even when nothing is disclosed.
   `disclosure` is `Eligible`, `ConsentWithheld` or `NoCanonicalCookie`, and
   `ec_id` is a redacted EC ID only when `ts-ec` was appended; it omits target
   URLs, referer and user agent

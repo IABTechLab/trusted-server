@@ -1547,24 +1547,6 @@ pub async fn handle_asset_proxy_request(
     Ok(response)
 }
 
-/// Upserts the `ts-ec` query parameter on a URL, replacing any existing value.
-fn upsert_ec_query_param(url: &mut url::Url, ec_id: &str) {
-    let mut pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .filter(|(k, _)| k.as_ref() != "ts-ec")
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-
-    pairs.push(("ts-ec".to_string(), ec_id.to_string()));
-
-    url.set_query(None);
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    for (k, v) in &pairs {
-        serializer.append_pair(k, v);
-    }
-    url.set_query(Some(&serializer.finish()));
-}
-
 /// Returns `true` when `host` is permitted by the proxy host policy.
 ///
 /// When `allowed_domains` is empty every host is permitted (open mode).
@@ -1772,20 +1754,19 @@ pub async fn handle_first_party_click(
     let rule = parsed_target
         .as_ref()
         .and_then(|target| settings.proxy.identity_policy().matching_endpoint(target));
-    let mut redirect_target = target_url;
-    let mut disclosed = None;
-    if let (Some(identity), Some(_), Some(mut target)) =
-        (disclosure.identity(), rule, parsed_target)
-    {
-        upsert_ec_query_param(&mut target, identity);
-        redirect_target = target.to_string();
-        disclosed = Some(identity);
-    }
+    let disclosed = rule.and(disclosure.identity());
+    let redirect_target = if let (Some(mut target), Some(identity)) = (parsed_target, disclosed) {
+        rewrite_ec_query(&mut target, Some(identity));
+        target.to_string()
+    } else {
+        // Unlike a proxy fetch, a click preserves the signed query when withholding EC.
+        target_url
+    };
 
     log::info!(
         "redirect params_present={} rule={} disclosure={:?} ec_id={}",
         had_params,
-        rule.map_or("none", |rule| rule.id.as_str()),
+        rule.map_or("(none)", |rule| rule.id.as_str()),
         disclosure.reason(),
         disclosed.map(log_id).unwrap_or_default()
     );
@@ -3720,7 +3701,8 @@ mod tests {
                 path_prefix: None,
             },
             ProxyIdentityEndpoint {
-                id: "events".to_owned(),
+                // "none" is a valid ID and must be distinct from an unmatched click in logs.
+                id: "none".to_owned(),
                 origin: "https://example.com".to_owned(),
                 path_exact: None,
                 path_prefix: Some("/events/".to_owned()),
@@ -3774,15 +3756,15 @@ mod tests {
 
             let location = click_location(
                 &settings,
-                "https://example.com/landing?ts-ec=signed-example-value&foo=1",
+                "https://example.com/landing?ts-ec=old&foo=1&ts%2Dec=other&foo=2",
                 &ec,
                 None,
             )
             .await;
             assert_eq!(
                 location,
-                format!("https://example.com/landing?foo=1&ts-ec={ec_id}"),
-                "should replace an existing ts-ec on a granted target"
+                format!("https://example.com/landing?foo=1&foo=2&ts-ec={ec_id}"),
+                "should replace all existing ts-ec values and preserve other pairs"
             );
         });
     }
@@ -3972,10 +3954,17 @@ mod tests {
                         .to_owned(),
                 ),
                 (
+                    "grant named none",
+                    "https://example.com/events/pixel",
+                    &withheld,
+                    "redirect params_present=false rule=none disclosure=ConsentWithheld ec_id="
+                        .to_owned(),
+                ),
+                (
                     "eligible but ungranted",
                     "https://advertiser.example/landing?x=1",
                     &allowed,
-                    "redirect params_present=true rule=none disclosure=Eligible ec_id=".to_owned(),
+                    "redirect params_present=true rule=(none) disclosure=Eligible ec_id=".to_owned(),
                 ),
                 (
                     "no cookie",

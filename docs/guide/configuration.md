@@ -2171,12 +2171,11 @@ fetch permission, constrains click redirects, enables CORS, or enables identity
 on managed integration assets.
 
 ::: warning One grant covers fetches and clicks
-Each grant applies to both creative fetches and click redirects. A click
-discloses the EC in the 302 `Location` URL, which the browser keeps in its
-history and can pass on through `Referer` and the landing host's own
-redirects. `ts config proxy explain` applies `allowed_domains` and so reports
-no rule for a grant whose host is outside it, even though clicks still use
-that grant.
+Each grant applies to both creative fetches and click redirects. An EC in
+the 302 `Location` URL can appear in browser history, in `Referer` when
+referrer policy permits, or in redirects that copy the query string.
+`ts config proxy explain` applies `allowed_domains` and so reports no rule
+for a grant whose host is outside it, even though clicks still use that grant.
 :::
 
 ```toml

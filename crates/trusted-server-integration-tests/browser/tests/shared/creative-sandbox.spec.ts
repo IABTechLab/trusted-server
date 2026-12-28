@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { createServer, type Server } from "node:http";
 import { runtimeUrl } from "../../helpers/state.js";
 
@@ -59,22 +59,9 @@ test.afterAll(async () => {
     );
 });
 
-/** Decode the entities an HTML serializer writes into an attribute value. */
-function decodeAttribute(value: string): string {
-  return value
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&");
-}
-
 /** Sign `url` through `/first-party/sign` and return the proxy `href`. */
-async function signProxyUrl(
-  request: APIRequestContext,
-  url: string,
-): Promise<string> {
-  const response = await request.post(runtimeUrl("/first-party/sign"), {
+async function signProxyUrl(page: Page, url: string): Promise<string> {
+  const response = await page.request.post(runtimeUrl("/first-party/sign"), {
     data: { url },
   });
   expect(
@@ -84,29 +71,19 @@ async function signProxyUrl(
   return ((await response.json()) as { href: string }).href;
 }
 
-/**
- * Mint a genuinely signed click without knowing the proxy secret: proxy the
- * loopback creative through `/first-party/proxy` and read the click URL the
- * creative HTML processor wrapped its anchor in. Signatures are bound to their
- * endpoint, so this is the only way a test can hold a valid click URL.
- */
-async function mintSignedClick(
-  request: APIRequestContext,
-  origin: string,
-): Promise<string> {
-  const proxyHref = await signProxyUrl(
-    request,
-    `${creativeOrigin}/creative.html`,
-  );
-  const proxied = await request.get(proxyHref);
+/** Get a real signed click from the creative HTML processor, not a proxy token. */
+async function mintSignedClick(page: Page, origin: string): Promise<string> {
+  const proxyHref = await signProxyUrl(page, `${creativeOrigin}/creative.html`);
+  const proxied = await page.request.get(proxyHref);
   expect(proxied.ok(), "proxy should serve the signed creative").toBe(true);
   const html = await proxied.text();
-  const anchor = /<a\b[^>]*>/i.exec(html)?.[0] ?? "";
-  const raw =
-    /\bdata-tsclick="([^"]*)"/.exec(anchor)?.[1] ??
-    /\bhref="([^"]*)"/.exec(anchor)?.[1];
+  const raw = await page.evaluate((markup) => {
+    const doc = new DOMParser().parseFromString(markup, "text/html");
+    const anchor = doc.querySelector("a");
+    return anchor?.dataset.tsclick ?? anchor?.getAttribute("href");
+  }, html);
   expect(raw, "the creative pass should wrap the anchor").toBeTruthy();
-  const click = new URL(decodeAttribute(raw!), origin);
+  const click = new URL(raw!, origin);
   expect(click.origin).toBe(origin);
   expect(click.pathname).toBe("/first-party/click");
   expect(click.searchParams.get("tsurl")).toBe(runtimeUrl("/health"));
@@ -118,7 +95,7 @@ test.describe("Signed first-party URLs", () => {
     const origin = new URL(runtimeUrl("/")).origin;
 
     const signedProxy = new URL(
-      await signProxyUrl(page.request, runtimeUrl("/health")),
+      await signProxyUrl(page, runtimeUrl("/health")),
     );
     expect(signedProxy.pathname).toBe("/first-party/proxy");
     signedProxy.pathname = "/first-party/click";
@@ -130,7 +107,7 @@ test.describe("Signed first-party URLs", () => {
       "a /first-party/sign URL should not redirect as a click",
     ).toBe(403);
 
-    const clickAsProxy = new URL(await mintSignedClick(page.request, origin));
+    const clickAsProxy = new URL(await mintSignedClick(page, origin));
     clickAsProxy.pathname = "/first-party/proxy";
     const clickReplay = await page.request.get(clickAsProxy.href, {
       maxRedirects: 0,
@@ -154,11 +131,7 @@ test.describe("Sandboxed creative iframe", () => {
     }) => {
       const origin = new URL(runtimeUrl("/")).origin;
 
-      // Mint a genuinely signed click through the production click-wrapping
-      // path: proxy a loopback creative and take the click URL the creative
-      // pass wrapped its anchor in. A proxy signature does not validate on the
-      // click endpoint, so the signed proxy URL cannot be reused here.
-      const signedClick = await mintSignedClick(page.request, origin);
+      const signedClick = await mintSignedClick(page, origin);
 
       await page.goto(runtimeUrl("/"), { waitUntil: "domcontentloaded" });
 
