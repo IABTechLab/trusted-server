@@ -6,7 +6,7 @@
 
 ## 1. Protect both handlers
 
-- [x] In `crates/trusted-server-core/src/proxy.rs`, send valid requests through both handlers with a scripted upstream. Compare ordinary script delivery with each worker signal separately, including repeated fields, HEAD and S3. Assert zero calls on refusal, a private 403 and no scope header on success.
+- [x] In `crates/trusted-server-core/src/proxy.rs`, send valid requests through both handlers with a scripted upstream. Compare ordinary script and module import delivery with the worker header, including repeated fields, HEAD and S3. Assert zero calls on refusal, a private 403 and no scope header on success.
 - [x] Run `cargo test -p trusted-server-core --lib service_worker` and confirm the new assertions fail on the base.
 - [x] In `crates/trusted-server-core/src/response_privacy.rs`, check comma-separated byte tokens, build the refusal and mark protected responses. Remove the scope header and append missing Vary fields unless a wildcard already applies. Call these helpers from the two handlers before target work and on output. Repeat the tests.
 

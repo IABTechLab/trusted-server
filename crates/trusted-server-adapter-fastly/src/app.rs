@@ -7020,10 +7020,15 @@ mod tests {
         for path in ["/first-party/proxy", "/assets/script.js", "/publisher.js"] {
             for worker in [true, false] {
                 let mut request = empty_request(Method::GET, path);
+                // A module worker's imports share this destination, so only the
+                // `Service-Worker` header may select the refusal.
+                request
+                    .headers_mut()
+                    .insert("sec-fetch-dest", HeaderValue::from_static("serviceworker"));
                 if worker {
                     request
                         .headers_mut()
-                        .insert("sec-fetch-dest", HeaderValue::from_static("serviceworker"));
+                        .insert("service-worker", HeaderValue::from_static("script"));
                 }
                 let mut response = route(&router, request);
                 assert_eq!(

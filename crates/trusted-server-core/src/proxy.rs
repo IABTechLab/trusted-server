@@ -2652,7 +2652,6 @@ mod tests {
         let signed = creative::build_proxy_url(&settings, target, "https://publisher.example.com");
         for (name, value) in [
             ("service-worker", "script"),
-            ("sec-fetch-dest", "serviceworker"),
             ("service-worker", "other, ScRiPt"),
         ] {
             let (_clock, client, services) = scripted_services();
@@ -2720,11 +2719,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn service_worker_scope_is_removed_from_ordinary_scripts() {
+    async fn service_worker_scope_is_removed_from_ordinary_and_imported_scripts() {
         let settings = create_test_settings();
         let target = "https://cdn.example.com/banner.js";
         let signed = creative::build_proxy_url(&settings, target, "https://publisher.example.com");
-        for asset in [true, false] {
+        // Browsers fetch a module service worker's static imports with the
+        // `serviceworker` destination but without `Service-Worker: script`.
+        for (asset, destination) in [
+            (true, "script"),
+            (false, "script"),
+            (true, "serviceworker"),
+            (false, "serviceworker"),
+        ] {
             let (_clock, client, services) = scripted_services();
             client.respond_to(
                 Method::GET,
@@ -2744,7 +2750,7 @@ mod tests {
             let mut request = build_http_request(Method::GET, uri);
             request
                 .headers_mut()
-                .insert("sec-fetch-dest", HeaderValue::from_static("script"));
+                .insert("sec-fetch-dest", HeaderValue::from_static(destination));
             let response = if asset {
                 let route = ProxyAssetRoute::new("/", "https://cdn.example.com");
                 handle_asset_proxy_request(&settings, &services, request, &route)
@@ -2759,7 +2765,7 @@ mod tests {
             assert_eq!(
                 client.requests().len(),
                 1,
-                "should fetch ordinary script once"
+                "should fetch a {destination} script once"
             );
             assert!(
                 !response.headers().contains_key("service-worker-allowed"),
@@ -2773,12 +2779,8 @@ mod tests {
                 .collect();
             assert_eq!(
                 vary,
-                [
-                    b"Accept-Encoding".as_slice(),
-                    b"Service-Worker",
-                    b"Sec-Fetch-Dest"
-                ],
-                "should preserve origin variation alongside worker fields"
+                [b"Accept-Encoding".as_slice(), b"Service-Worker"],
+                "should preserve origin variation alongside the worker field"
             );
             let body = response
                 .into_body()

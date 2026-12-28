@@ -42,6 +42,10 @@ fn has_token(headers: &HeaderMap, name: &str, token: &[u8]) -> bool {
 
 /// Refuse service worker script loads before proxy dispatch or networked filters.
 ///
+/// Browsers send `Service-Worker: script` only for the script being registered.
+/// `Sec-Fetch-Dest: serviceworker` also marks the static imports of a module
+/// worker served elsewhere, so it does not identify a registration.
+///
 /// # Examples
 ///
 /// ```
@@ -53,9 +57,7 @@ fn has_token(headers: &HeaderMap, name: &str, token: &[u8]) -> bool {
 /// ```
 #[must_use]
 pub fn refuse_service_worker(headers: &HeaderMap) -> Option<Response> {
-    if !has_token(headers, "service-worker", b"script")
-        && !has_token(headers, "sec-fetch-dest", b"serviceworker")
-    {
+    if !has_token(headers, "service-worker", b"script") {
         return None;
     }
     let mut response = Response::new(edgezero_core::body::Body::empty());
@@ -97,13 +99,9 @@ pub fn enforce_proxy_script_policy(response: &mut Response) {
     }
     let headers = response.headers_mut();
     headers.remove("service-worker-allowed");
-    // A cached ordinary script must miss when either worker signal changes.
-    if !has_token(headers, "vary", b"*") {
-        for name in ["Service-Worker", "Sec-Fetch-Dest"] {
-            if !has_token(headers, "vary", name.as_bytes()) {
-                headers.append(header::VARY, HeaderValue::from_static(name));
-            }
-        }
+    // A cached ordinary script must miss for a worker registration.
+    if !has_token(headers, "vary", b"*") && !has_token(headers, "vary", b"service-worker") {
+        headers.append(header::VARY, HeaderValue::from_static("Service-Worker"));
     }
 }
 
@@ -480,7 +478,7 @@ mod tests {
 
     #[test]
     fn service_worker_policy_preserves_repeated_vary_and_wildcard() {
-        for last in ["*", "Service-Worker, Sec-Fetch-Dest"] {
+        for last in ["*", "SERVICE-worker"] {
             let mut response = response_builder()
                 .header(header::VARY, "Accept-Encoding")
                 .header(header::VARY, last)
@@ -506,7 +504,7 @@ mod tests {
     fn service_worker_policy_survives_operator_overrides_only_on_proxy_get() {
         let settings = settings_with_response_headers(&[
             ("Service-Worker-Allowed", "/"),
-            ("Vary", "Accept-Encoding, SERVICE-worker"),
+            ("Vary", "Accept-Encoding"),
         ]);
         for (method, path, protected) in [
             (Method::GET, "/first-party/proxy", true),
@@ -533,13 +531,13 @@ mod tests {
                     .map(HeaderValue::as_bytes)
                     .collect();
                 assert_eq!(
-                    vary[0], b"Accept-Encoding, SERVICE-worker",
+                    vary[0], b"Accept-Encoding",
                     "should keep operator variation"
                 );
                 if protected {
                     assert_eq!(
                         &vary[1..],
-                        &[b"Sec-Fetch-Dest".as_slice()],
+                        &[b"Service-Worker".as_slice()],
                         "should append only missing field"
                     );
                 } else {
