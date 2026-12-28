@@ -871,6 +871,11 @@ frame:
   redirects then get no EC. A click that navigates the top page or opens a new
   tab still sends the cookie.
 
+The proxy normally keeps the origin's cache policy, so a copy that a browser or
+shared cache stored before you upgraded to a release with these headers does not
+have them until it expires. Purge any shared cache in front of Trusted Server
+after upgrading.
+
 ### Content Security
 
 **Automatic Protection**:

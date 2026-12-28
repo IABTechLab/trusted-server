@@ -130,7 +130,8 @@ this change fixes both:
   - `_self` or an empty target uses `location.href`.
   - `_blank` uses `window.open(resolved, '_blank', 'noopener,noreferrer')`.
   - `_top`, `_parent` and named targets use `window.open(resolved, target)`
-    without `noopener`.
+    without `noopener`, except that a named target passes the `noopener` or
+    `noreferrer` its anchor's `rel` asks for.
 
   Round-2 review checked the `window.open` call in headless Chromium: it
   navigates `_top` from a CSP-sandboxed and from a `srcdoc`-sandboxed frame
@@ -197,6 +198,9 @@ Vitest cases in `click.test.ts` cover:
   new tab instead of replacing the publisher page. Both are fixes. A click
   with Ctrl, Cmd or Shift held used to navigate the creative frame unless the
   target was `_blank`; it now opens a new tab.
+- A copy stored before the upgrade, in a browser or a shared cache in front of
+  Trusted Server, has neither header until it expires. Operators should purge
+  shared caches after upgrading.
 
 The CHANGELOG gets a `- **Breaking (creative-visible):** …` entry under
 `## [Unreleased]` / `### Changed`, in the style of the existing entries. In
@@ -236,10 +240,11 @@ tests. Assert CSP with `headers().get_all(…)`, not `get`.
 - **Adapter tests:** one route test on each adapter drives
   `/first-party/proxy` with an operator CSP configured and asserts the final
   response still carries the sandbox.
-- **Fastly `main.rs` test:** `RequestFilterEffects` `HeaderMutation::set`
-  on `content-security-policy` and `x-content-type-options` cannot strip
-  isolation through `apply_terminal_response_effects`. Model it on
-  `late_filter_effects_cannot_make_an_assembled_response_public`.
+- **Fastly late effects:** the Fastly route test, in `app.rs`, then runs
+  `finalize_response` with `RequestFilterEffects` that
+  `HeaderMutation::set` `content-security-policy` and
+  `x-content-type-options`. They cannot strip isolation through
+  `apply_terminal_response_effects`.
 
 Browser check: add a new spec,
 `crates/trusted-server-integration-tests/browser/tests/shared/proxied-document-sandbox.spec.ts`.
@@ -410,7 +415,8 @@ of its findings duplicate round 2. One was newly accepted:
   takes its target as an argument now, so the old middle-click exclusion had
   no purpose left.
 - Compatibility gains the `SameSite=Lax` cookie loss, missing `Content-Type`,
-  and image blocking under `nosniff`. All were checked in a browser.
+  and image blocking under `nosniff`. All were checked in a browser. It also
+  gains the copies cached before the upgrade.
 - Cloudflare and Spin have the same operator-header route test as Fastly and
   Axum.
 - After merging `main`, the CHANGELOG entry moved to `## [Unreleased]`, because
