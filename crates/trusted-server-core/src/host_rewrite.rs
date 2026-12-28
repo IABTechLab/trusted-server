@@ -1,3 +1,37 @@
+/// Whether `byte` continues a host name, so a host that ends right before it is only the start
+/// of a longer one.
+fn is_host_name_char(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')
+}
+
+/// Whether `byte` can be part of a `host:port` authority.
+pub(crate) fn is_host_char(byte: u8) -> bool {
+    is_host_name_char(byte) || byte == b':'
+}
+
+/// Replace every `find`, a pattern that ends with a host such as `https://origin.example.com`,
+/// except where the host continues, as in `https://origin.example.com.test`.
+///
+/// A `:port` after the host is preserved.
+pub(crate) fn replace_at_host_end(text: &str, find: &str, replace_with: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+
+    for (start, matched) in text.match_indices(find) {
+        let end = start + matched.len();
+        if bytes.get(end).copied().is_some_and(is_host_name_char) {
+            continue;
+        }
+        out.push_str(&text[copied..start]);
+        out.push_str(replace_with);
+        copied = end;
+    }
+
+    out.push_str(&text[copied..]);
+    out
+}
+
 /// Rewrite bare host occurrences (e.g. `origin.example.com/news`) only when the match is a full
 /// hostname token, not part of a larger hostname like `cdn.origin.example.com`.
 ///
@@ -13,10 +47,6 @@ pub(crate) fn rewrite_bare_host_at_boundaries(
 ) -> Option<String> {
     if origin_host.is_empty() || request_host.is_empty() || !text.contains(origin_host) {
         return None;
-    }
-
-    fn is_host_char(byte: u8) -> bool {
-        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b':')
     }
 
     fn has_valid_port_boundary(bytes: &[u8], port_start: usize) -> bool {
@@ -71,6 +101,39 @@ mod tests {
 
     const ORIGIN_HOST: &str = "origin.example.com";
     const REQUEST_HOST: &str = "proxy.example.com";
+
+    #[test]
+    fn replaces_url_patterns_only_where_the_host_ends() {
+        for (case, input, expected) in [
+            ("end of text", "//origin.example.com", "//proxy.example.com"),
+            (
+                "path, query and fragment",
+                "//origin.example.com/a //origin.example.com?b //origin.example.com#c",
+                "//proxy.example.com/a //proxy.example.com?b //proxy.example.com#c",
+            ),
+            (
+                "port",
+                "//origin.example.com:8443/a",
+                "//proxy.example.com:8443/a",
+            ),
+            (
+                "longer hosts",
+                "//origin.example.com.test //origin.example.com-b.test //origin.example.community //origin.example.com2",
+                "//origin.example.com.test //origin.example.com-b.test //origin.example.community //origin.example.com2",
+            ),
+            (
+                "longer host before a whole host",
+                "//origin.example.com.test //origin.example.com",
+                "//origin.example.com.test //proxy.example.com",
+            ),
+        ] {
+            assert_eq!(
+                replace_at_host_end(input, "//origin.example.com", "//proxy.example.com"),
+                expected,
+                "{case}: should replace only patterns that end a host"
+            );
+        }
+    }
 
     #[test]
     fn unmatched_hosts_return_none() {
