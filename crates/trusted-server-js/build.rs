@@ -3,13 +3,17 @@
 #![allow(
     clippy::expect_used,
     clippy::panic,
-    reason = "build script failures should stop Cargo with a clear diagnostic"
+    clippy::print_stdout,
+    reason = "Cargo directives require stdout and build script failures must stop the build"
 )]
 
 #[path = "build/bundle_set.rs"]
 mod bundle_set;
+#[allow(dead_code, reason = "only the shared release guard is needed here")]
+#[path = "../trusted-server-core/build_support/git_version.rs"]
+mod git_version;
 #[path = "build/trace_sources.rs"]
-mod trace_sources;
+pub(crate) mod trace_sources;
 
 use std::env;
 use std::fmt::Write as _;
@@ -20,20 +24,23 @@ use std::process::{Command, ExitStatus};
 use build_print::info;
 use sha2::{Digest as _, Sha256};
 
-use crate::bundle_set::{bundle_file_name, check_bundle_set, expected_module_ids, scan_bundle_dir};
-use crate::trace_sources::trace_source_digest;
+use self::bundle_set::{bundle_file_name, check_bundle_set, expected_module_ids, scan_bundle_dir};
+use self::trace_sources::trace_source_digest;
 
 const PREBUILT_DIR_VAR: &str = "TSJS_PREBUILT_DIR";
+const RELEASE_VAR: &str = "TRUSTED_SERVER__RELEASE_BUILD";
+const SOURCE_VAR: &str = "TRUSTED_SERVER__GIT_VERSION";
 const SKIP_BUILD_VAR: &str = "TSJS_SKIP_BUILD";
 const TEST_VAR: &str = "TSJS_TEST";
 
-fn main() {
+pub(crate) fn main() {
     // Cargo scans directories recursively, so these cover every TS source.
     // Every path must exist: a missing entry makes Cargo rerun this script on
     // every build, the opposite of the intent.
     for path in [
         "lib/src",
         "lib/build-all.mjs",
+        "lib/build-module-options.mjs",
         "lib/trace-asset-sources.mjs",
         "lib/build-trace.mjs",
         "lib/trace-build-inputs.json",
@@ -41,6 +48,7 @@ fn main() {
         "lib/trace-assets-manifest.json",
         "lib/trace-assets",
         "lib/build-prebid-external.mjs",
+        "lib/vitest.config.ts",
         "lib/package.json",
         "lib/package-lock.json",
         "lib/tsconfig.json",
@@ -48,8 +56,30 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
-    for var in [PREBUILT_DIR_VAR, SKIP_BUILD_VAR, TEST_VAR] {
+    for var in [
+        PREBUILT_DIR_VAR,
+        SKIP_BUILD_VAR,
+        TEST_VAR,
+        RELEASE_VAR,
+        SOURCE_VAR,
+    ] {
         println!("cargo:rerun-if-env-changed={var}");
+    }
+
+    let source = env::var_os(SOURCE_VAR);
+    let release =
+        git_version::release_source(env::var_os(RELEASE_VAR).as_deref(), source.as_deref())
+            .unwrap_or_else(|error| panic!("tsjs: {error}"));
+    let prebuilt_dir = env::var_os(PREBUILT_DIR_VAR).map(PathBuf::from);
+    if release.is_some() {
+        assert!(
+            prebuilt_dir.is_none(),
+            "tsjs: release builds require fresh bundles; {PREBUILT_DIR_VAR} is forbidden"
+        );
+        assert!(
+            env::var_os(SKIP_BUILD_VAR).is_none(),
+            "tsjs: {SKIP_BUILD_VAR} is forbidden in release builds"
+        );
     }
 
     let crate_dir = PathBuf::from(
@@ -59,11 +89,12 @@ fn main() {
     let ts_dir = crate_dir.join("lib");
     // Private to this build script run: concurrent builds never share it.
     let bundle_dir = out_dir.join("tsjs-dist");
+    let trace_dir = out_dir.join("tsjs-trace-dist");
 
     let expected = expected_module_ids(&ts_dir.join("src"))
         .unwrap_or_else(|err| panic!("tsjs: failed to discover modules: {err}"));
 
-    if let Some(prebuilt_dir) = env::var_os(PREBUILT_DIR_VAR).map(PathBuf::from) {
+    if let Some(prebuilt_dir) = prebuilt_dir {
         assert!(
             prebuilt_dir.is_absolute(),
             "tsjs: {PREBUILT_DIR_VAR} must be an absolute path because Cargo runs build \
@@ -75,10 +106,10 @@ fn main() {
             "tsjs: Using prebuilt bundles from {}",
             prebuilt_dir.display()
         );
-        validate_bundle_dir(&expected, &prebuilt_dir);
-        copy_prebuilt_bundles(&expected, &prebuilt_dir, &bundle_dir);
+        copy_prebuilt(&expected, &prebuilt_dir, &bundle_dir);
     } else {
         build_bundles(&ts_dir, &bundle_dir);
+        move_rebuilt_trace(&bundle_dir, &trace_dir);
     }
 
     validate_bundle_dir(&expected, &bundle_dir);
@@ -91,10 +122,26 @@ fn main() {
     write_module_table(&expected, &bundle_dir, &out_dir);
     embed_trace_assets(
         &ts_dir,
-        &bundle_dir,
+        &trace_dir,
         &out_dir,
         env::var_os(PREBUILT_DIR_VAR).is_none(),
     );
+}
+
+fn copy_prebuilt(expected: &[String], source: &Path, destination: &Path) {
+    let found =
+        bundle_set::scan_legacy_bundle_dir(source).unwrap_or_else(|error| panic!("tsjs: {error}"));
+    check_bundle_set(expected, &found)
+        .unwrap_or_else(|error| panic!("tsjs: invalid prebuilt bundle set: {error}"));
+    if destination.exists() {
+        fs::remove_dir_all(destination).expect("should clear private prebuilt destination");
+    }
+    fs::create_dir_all(destination).expect("should create private prebuilt destination");
+    for id in expected {
+        let filename = bundle_file_name(id);
+        fs::copy(source.join(&filename), destination.join(&filename))
+            .unwrap_or_else(|error| panic!("tsjs: failed to copy {filename}: {error}"));
+    }
 }
 
 fn build_bundles(ts_dir: &Path, bundle_dir: &Path) {
@@ -222,31 +269,22 @@ fn ensure_dependencies_fresh(ts_dir: &Path) {
     assert!(hidden_modified >= lockfile_modified, "{stale_message}");
 }
 
+/// Move the trace viewer `npm run build` writes beside the bundles.
+///
+/// The checked bundle directory must hold only the bundles it embeds.
+fn move_rebuilt_trace(bundle_dir: &Path, destination: &Path) {
+    if destination.exists() {
+        fs::remove_dir_all(destination).expect("should clear private rebuilt trace destination");
+    }
+    fs::create_dir_all(destination).expect("should create private rebuilt trace destination");
+    fs::rename(bundle_dir.join("trace"), destination.join("trace"))
+        .unwrap_or_else(|error| panic!("tsjs: failed to move the rebuilt trace viewer: {error}"));
+}
+
 fn validate_bundle_dir(expected: &[String], dir: &Path) {
     let found = scan_bundle_dir(dir).unwrap_or_else(|err| panic!("tsjs: {err}"));
     if let Err(err) = check_bundle_set(expected, &found) {
         panic!("tsjs: invalid bundle set in {}: {err}", dir.display());
-    }
-}
-
-fn copy_prebuilt_bundles(expected: &[String], prebuilt_dir: &Path, bundle_dir: &Path) {
-    if bundle_dir.exists() {
-        fs::remove_dir_all(bundle_dir)
-            .unwrap_or_else(|err| panic!("tsjs: failed to clean {}: {err}", bundle_dir.display()));
-    }
-    fs::create_dir_all(bundle_dir)
-        .unwrap_or_else(|err| panic!("tsjs: failed to create {}: {err}", bundle_dir.display()));
-    for id in expected {
-        let file_name = bundle_file_name(id);
-        let source = prebuilt_dir.join(&file_name);
-        let target = bundle_dir.join(&file_name);
-        fs::copy(&source, &target).unwrap_or_else(|err| {
-            panic!(
-                "tsjs: failed to copy {} to {}: {err}",
-                source.display(),
-                target.display()
-            )
-        });
     }
 }
 

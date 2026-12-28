@@ -36,7 +36,7 @@ use super::{ClientRequestValues, FinalizeInputs, handle_delivery, with_finalizat
 use crate::app::assemble_app_with_middleware;
 use crate::platform::RequestGeo;
 use crate::sandbox::SandboxCounters;
-use crate::tinybird::TelemetryQueue;
+use crate::telemetry::TelemetryQueue;
 use fastly::Request as FastlyRequest;
 use trusted_server_core::geo::GeoInfo;
 use trusted_server_core::platform::{ClientInfo, GeoCoordinates};
@@ -429,6 +429,7 @@ impl FastlyAdapter {
                         attempt.begin_writing(),
                         "should start releasing the response"
                     );
+                    // Drain the document under the same runtime-free executor as Fastly egress.
                     let body = block_on(response.into_body().into_bytes_bounded(1024 * 1024))
                         .expect("should consume the complete document");
                     assert!(

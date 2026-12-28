@@ -1903,8 +1903,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn handle_proxy_passes_http_request_without_fastly_round_trip() {
+    #[tokio::test]
+    async fn handle_proxy_passes_http_request_without_fastly_round_trip() {
         let settings = create_test_settings();
         let registry = IntegrationRegistry::from_routes(vec![(
             http::Method::GET,
@@ -1917,15 +1917,17 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let response = futures::executor::block_on(registry.handle_proxy(ProxyDispatchInput {
-            method: &http::Method::GET,
-            path: "/integrations/test/echo",
-            settings: &settings,
-            services: &noop_services(),
-            req,
-        }))
-        .expect("should match route")
-        .expect("proxy should succeed");
+        let response = registry
+            .handle_proxy(ProxyDispatchInput {
+                method: &http::Method::GET,
+                path: "/integrations/test/echo",
+                settings: &settings,
+                services: &noop_services(),
+                req,
+            })
+            .await
+            .expect("should match route")
+            .expect("proxy should succeed");
 
         assert_eq!(
             response.status(),
@@ -1939,8 +1941,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn filter_request_applies_request_headers_and_returns_response_headers() {
+    #[tokio::test]
+    async fn filter_request_applies_request_headers_and_returns_response_headers() {
         let registry =
             IntegrationRegistry::from_request_filters(vec![Arc::new(EnrichingRequestFilter)]);
         let settings = crate::test_support::tests::create_test_settings();
@@ -1951,13 +1953,14 @@ mod tests {
             .body(EdgeBody::empty())
             .expect("should build request");
 
-        let outcome =
-            futures::executor::block_on(registry.filter_request(RequestFilterRegistryInput {
+        let outcome = registry
+            .filter_request(RequestFilterRegistryInput {
                 settings: &settings,
                 services: &services,
                 req: &mut req,
                 geo_info: None,
-            }))
+            })
+            .await
             .expect("should run request filter");
 
         assert_eq!(
@@ -1984,163 +1987,134 @@ mod tests {
     }
 
     #[test]
-    fn test_exact_route_matching() {
-        let routes = vec![(
-            Method::GET,
-            "/integrations/test/exact",
-            (Arc::new(MockProxy) as Arc<dyn IntegrationProxy>, "test"),
-        )];
-
-        let registry = IntegrationRegistry::from_routes(routes);
-
-        // Should match exact route
-        assert!(registry.has_route(&Method::GET, "/integrations/test/exact"));
-
-        // Should not match different paths
-        assert!(!registry.has_route(&Method::GET, "/integrations/test/other"));
-        assert!(!registry.has_route(&Method::GET, "/integrations/test/exact/nested"));
-
-        // Should not match different methods
-        assert!(!registry.has_route(&Method::POST, "/integrations/test/exact"));
-    }
-
-    #[test]
-    fn test_wildcard_route_matching() {
-        let routes = vec![(
-            Method::GET,
-            "/integrations/lockr/api/*",
-            (Arc::new(MockProxy) as Arc<dyn IntegrationProxy>, "lockr"),
-        )];
-
-        let registry = IntegrationRegistry::from_routes(routes);
-
-        // Should match paths under the wildcard prefix
-        assert!(registry.has_route(&Method::GET, "/integrations/lockr/api/settings"));
-        assert!(registry.has_route(
-            &Method::GET,
-            "/integrations/lockr/api/publisher/app/v1/identityLockr/settings"
-        ));
-        assert!(registry.has_route(&Method::GET, "/integrations/lockr/api/page-view"));
-        assert!(registry.has_route(&Method::GET, "/integrations/lockr/api/a/b/c/d/e"));
-
-        // Should not match paths that don't start with the prefix
-        assert!(!registry.has_route(&Method::GET, "/integrations/lockr/sdk"));
-        assert!(!registry.has_route(&Method::GET, "/integrations/lockr/other"));
-        assert!(!registry.has_route(&Method::GET, "/integrations/other/api/settings"));
-
-        // Should not match different methods
-        assert!(!registry.has_route(&Method::POST, "/integrations/lockr/api/settings"));
-    }
-
-    #[test]
-    fn test_wildcard_and_exact_routes_coexist() {
-        let routes = vec![
-            (
-                Method::GET,
-                "/integrations/test/api/*",
-                (Arc::new(MockProxy) as Arc<dyn IntegrationProxy>, "test"),
-            ),
-            (
-                Method::GET,
-                "/integrations/test/exact",
-                (Arc::new(MockProxy) as Arc<dyn IntegrationProxy>, "test"),
-            ),
+    fn registry_matches_exact_and_wildcard_routes_by_method_and_namespace() {
+        struct Case {
+            name: &'static str,
+            routes: &'static [(Method, &'static str, &'static str)],
+            lookups: &'static [(Method, &'static str, bool)],
+        }
+        let cases = [
+            Case {
+                name: "coexistence",
+                routes: &[
+                    (Method::GET, "/integrations/test/api/*", "test"),
+                    (Method::GET, "/integrations/test/exact", "test"),
+                ],
+                lookups: &[
+                    (Method::GET, "/integrations/test/exact", true),
+                    (Method::GET, "/integrations/test/api/anything", true),
+                    (Method::GET, "/integrations/test/api/nested/path", true),
+                    (Method::GET, "/integrations/test/other", false),
+                ],
+            },
+            Case {
+                name: "exact only",
+                routes: &[(Method::GET, "/integrations/test/exact", "test")],
+                lookups: &[
+                    (Method::GET, "/integrations/test/exact", true),
+                    (Method::GET, "/integrations/test/other", false),
+                    (Method::GET, "/integrations/test/exact/nested", false),
+                    (Method::POST, "/integrations/test/exact", false),
+                ],
+            },
+            Case {
+                name: "one namespaced wildcard",
+                routes: &[(Method::GET, "/integrations/lockr/api/*", "lockr")],
+                lookups: &[
+                    (Method::GET, "/integrations/lockr/api/settings", true),
+                    (
+                        Method::GET,
+                        "/integrations/lockr/api/publisher/app/v1/identityLockr/settings",
+                        true,
+                    ),
+                    (Method::GET, "/integrations/lockr/api/page-view", true),
+                    (Method::GET, "/integrations/lockr/api/a/b/c/d/e", true),
+                    (Method::GET, "/integrations/lockr/sdk", false),
+                    (Method::GET, "/integrations/lockr/other", false),
+                    (Method::GET, "/integrations/other/api/settings", false),
+                    (Method::POST, "/integrations/lockr/api/settings", false),
+                ],
+            },
+            Case {
+                name: "multiple namespaces and methods",
+                routes: &[
+                    (Method::GET, "/integrations/lockr/api/*", "lockr"),
+                    (Method::POST, "/integrations/lockr/api/*", "lockr"),
+                    (Method::GET, "/integrations/testlight/api/*", "testlight"),
+                ],
+                lookups: &[
+                    (Method::GET, "/integrations/lockr/api/settings", true),
+                    (Method::POST, "/integrations/lockr/api/settings", true),
+                    (Method::GET, "/integrations/testlight/api/auction", true),
+                    (Method::GET, "/integrations/testlight/api/any-path", true),
+                    (Method::GET, "/integrations/lockr/other-endpoint", false),
+                    (Method::GET, "/integrations/other/api/test", false),
+                ],
+            },
+            Case {
+                name: "case variants inside matched suffix",
+                routes: &[(Method::GET, "/integrations/lockr/api/*", "lockr")],
+                lookups: &[
+                    (
+                        Method::GET,
+                        "/integrations/lockr/api/publisher/app/v1/identityLockr/settings",
+                        true,
+                    ),
+                    (
+                        Method::GET,
+                        "/integrations/lockr/api/publisher/app/v1/identitylockr/settings",
+                        true,
+                    ),
+                ],
+            },
+            Case {
+                name: "wildcard prefix boundaries",
+                routes: &[(Method::GET, "/api/*", "test")],
+                lookups: &[
+                    (Method::GET, "/api/v1", true),
+                    (Method::GET, "/api/v1/users", true),
+                    (Method::GET, "/api", false),
+                    (Method::GET, "/apiv1", false),
+                ],
+            },
+            Case {
+                name: "write methods on one path",
+                routes: &[
+                    (Method::PUT, "/integrations/test/users", "test"),
+                    (Method::DELETE, "/integrations/test/users", "test"),
+                    (Method::PATCH, "/integrations/test/users", "test"),
+                ],
+                lookups: &[
+                    (Method::PUT, "/integrations/test/users", true),
+                    (Method::DELETE, "/integrations/test/users", true),
+                    (Method::PATCH, "/integrations/test/users", true),
+                    (Method::GET, "/integrations/test/users", false),
+                    (Method::POST, "/integrations/test/users", false),
+                ],
+            },
         ];
-
-        let registry = IntegrationRegistry::from_routes(routes);
-
-        // Exact route should match
-        assert!(registry.has_route(&Method::GET, "/integrations/test/exact"));
-
-        // Wildcard routes should match
-        assert!(registry.has_route(&Method::GET, "/integrations/test/api/anything"));
-        assert!(registry.has_route(&Method::GET, "/integrations/test/api/nested/path"));
-
-        // Non-matching should fail
-        assert!(!registry.has_route(&Method::GET, "/integrations/test/other"));
-    }
-
-    #[test]
-    fn test_multiple_wildcard_routes() {
-        let routes = vec![
-            (
-                Method::GET,
-                "/integrations/lockr/api/*",
-                (Arc::new(MockProxy) as Arc<dyn IntegrationProxy>, "lockr"),
-            ),
-            (
-                Method::POST,
-                "/integrations/lockr/api/*",
-                (Arc::new(MockProxy) as Arc<dyn IntegrationProxy>, "lockr"),
-            ),
-            (
-                Method::GET,
-                "/integrations/testlight/api/*",
-                (
-                    Arc::new(MockProxy) as Arc<dyn IntegrationProxy>,
-                    "testlight",
-                ),
-            ),
-        ];
-
-        let registry = IntegrationRegistry::from_routes(routes);
-
-        // Lockr GET routes should match
-        assert!(registry.has_route(&Method::GET, "/integrations/lockr/api/settings"));
-
-        // Lockr POST routes should match
-        assert!(registry.has_route(&Method::POST, "/integrations/lockr/api/settings"));
-
-        // Testlight routes should match
-        assert!(registry.has_route(&Method::GET, "/integrations/testlight/api/auction"));
-        assert!(registry.has_route(&Method::GET, "/integrations/testlight/api/any-path"));
-
-        // Cross-integration paths should not match
-        assert!(!registry.has_route(&Method::GET, "/integrations/lockr/other-endpoint"));
-        assert!(!registry.has_route(&Method::GET, "/integrations/other/api/test"));
-    }
-
-    #[test]
-    fn test_wildcard_preserves_casing() {
-        let routes = vec![(
-            Method::GET,
-            "/integrations/lockr/api/*",
-            (Arc::new(MockProxy) as Arc<dyn IntegrationProxy>, "lockr"),
-        )];
-
-        let registry = IntegrationRegistry::from_routes(routes);
-
-        // Should match with camelCase preserved
-        assert!(registry.has_route(
-            &Method::GET,
-            "/integrations/lockr/api/publisher/app/v1/identityLockr/settings"
-        ));
-        assert!(registry.has_route(
-            &Method::GET,
-            "/integrations/lockr/api/publisher/app/v1/identitylockr/settings"
-        ));
-    }
-
-    #[test]
-    fn test_wildcard_edge_cases() {
-        let routes = vec![(
-            Method::GET,
-            "/api/*",
-            (Arc::new(MockProxy) as Arc<dyn IntegrationProxy>, "test"),
-        )];
-
-        let registry = IntegrationRegistry::from_routes(routes);
-
-        // Should match paths under /api/
-        assert!(registry.has_route(&Method::GET, "/api/v1"));
-        assert!(registry.has_route(&Method::GET, "/api/v1/users"));
-
-        // Should not match /api without trailing content
-        // The current implementation requires a / after the prefix
-        assert!(!registry.has_route(&Method::GET, "/api"));
-
-        // Should not match partial prefix matches
-        assert!(!registry.has_route(&Method::GET, "/apiv1"));
+        for case in cases {
+            let routes = case
+                .routes
+                .iter()
+                .map(|(method, path, name)| {
+                    (
+                        method.clone(),
+                        *path,
+                        (Arc::new(MockProxy) as Arc<dyn IntegrationProxy>, *name),
+                    )
+                })
+                .collect();
+            let registry = IntegrationRegistry::from_routes(routes);
+            for (method, path, expected) in case.lookups {
+                assert_eq!(
+                    registry.has_route(method, path),
+                    *expected,
+                    "{}: should match {method} {path} only in its configured namespace",
+                    case.name
+                );
+            }
+        }
     }
 
     #[test]
@@ -2167,38 +2141,6 @@ mod tests {
         let patch_endpoint = proxy.patch("/users");
         assert_eq!(patch_endpoint.method, Method::PATCH);
         assert_eq!(patch_endpoint.path, "/integrations/test/users");
-    }
-
-    #[test]
-    fn test_put_delete_patch_routes() {
-        let routes = vec![
-            (
-                Method::PUT,
-                "/integrations/test/users",
-                (Arc::new(MockProxy) as Arc<dyn IntegrationProxy>, "test"),
-            ),
-            (
-                Method::DELETE,
-                "/integrations/test/users",
-                (Arc::new(MockProxy) as Arc<dyn IntegrationProxy>, "test"),
-            ),
-            (
-                Method::PATCH,
-                "/integrations/test/users",
-                (Arc::new(MockProxy) as Arc<dyn IntegrationProxy>, "test"),
-            ),
-        ];
-
-        let registry = IntegrationRegistry::from_routes(routes);
-
-        // Should match PUT, DELETE, and PATCH routes
-        assert!(registry.has_route(&Method::PUT, "/integrations/test/users"));
-        assert!(registry.has_route(&Method::DELETE, "/integrations/test/users"));
-        assert!(registry.has_route(&Method::PATCH, "/integrations/test/users"));
-
-        // Should not match other methods on same path
-        assert!(!registry.has_route(&Method::GET, "/integrations/test/users"));
-        assert!(!registry.has_route(&Method::POST, "/integrations/test/users"));
     }
 
     // Tests for EC ID header on proxy responses
@@ -2245,413 +2187,222 @@ mod tests {
         }
     }
 
-    #[test]
-    fn handle_proxy_removes_ec_id_header_on_request() {
+    #[tokio::test]
+    async fn handle_proxy_dispatches_without_forwarding_or_minting_ec_headers() {
         let settings = create_test_settings();
-        let routes = vec![(
-            Method::GET,
-            "/integrations/test/ec",
-            (
-                Arc::new(EcTestProxy) as Arc<dyn IntegrationProxy>,
-                "ec_test",
-            ),
-        )];
-        let registry = IntegrationRegistry::from_routes(routes);
-
-        let mut req = Request::builder()
-            .method(Method::GET)
-            .uri("https://test-publisher.com/integrations/test/ec")
-            .body(EdgeBody::empty())
-            .expect("should build request");
-        req.headers_mut().insert(
-            HEADER_X_TS_EC.clone(),
-            HeaderValue::from_static("some-ec-value"),
-        );
         let services = noop_services();
-
-        // Call handle_proxy (uses futures executor in test environment)
-        let result = futures::executor::block_on(registry.handle_proxy(ProxyDispatchInput {
-            method: &Method::GET,
-            path: "/integrations/test/ec",
-            settings: &settings,
-            services: &services,
-            req,
-        }));
-
-        // Should have matched and returned a response
-        assert!(result.is_some(), "should find route and handle request");
-        let response = result.unwrap();
-        assert!(response.is_ok(), "handler should succeed");
-
-        let response = response.unwrap();
-
-        assert!(
-            response.headers().get("x-echo-ts-ec").is_none(),
-            "should not have x-ts-ec header on integration request"
+        let path = "/integrations/test/ec";
+        let registry = IntegrationRegistry::from_routes(
+            [Method::GET, Method::POST]
+                .into_iter()
+                .map(|method| {
+                    (
+                        method,
+                        path,
+                        (
+                            Arc::new(EcTestProxy) as Arc<dyn IntegrationProxy>,
+                            "ec_test",
+                        ),
+                    )
+                })
+                .collect(),
         );
-    }
-
-    #[test]
-    fn handle_proxy_rejects_invalid_ec_request_header() {
-        let settings = create_test_settings();
-        let routes = vec![(
-            Method::GET,
-            "/integrations/test/ec",
+        for (case, method, supplied_header, cookie, body) in [
             (
-                Arc::new(EcTestProxy) as Arc<dyn IntegrationProxy>,
-                "ec_test",
+                "client-provided header",
+                Method::GET,
+                Some("some-ec-value"),
+                false,
+                "",
             ),
-        )];
-        let registry = IntegrationRegistry::from_routes(routes);
-
-        let mut req = Request::builder()
-            .method(Method::GET)
-            .uri("https://test-publisher.com/integrations/test/ec")
-            .body(EdgeBody::empty())
-            .expect("should build request");
-        req.headers_mut().insert(
-            HEADER_X_TS_EC.clone(),
-            HeaderValue::from_static("evil;injected"),
-        );
-
-        let services = crate::platform::test_support::noop_services();
-
-        let result = futures::executor::block_on(registry.handle_proxy(ProxyDispatchInput {
-            method: &Method::GET,
-            path: "/integrations/test/ec",
-            settings: &settings,
-            services: &services,
-            req,
-        }))
-        .expect("should handle proxy request");
-
-        let response = result.expect("handler should succeed");
-
-        assert!(
-            response.headers().get("x-echo-ts-ec").is_none(),
-            "should not reflect the tampered request header to the integration"
-        );
-    }
-
-    #[test]
-    fn handle_proxy_removes_request_ec_header_even_when_consent_denied() {
-        let settings = create_test_settings();
-        let routes = vec![(
-            Method::GET,
-            "/integrations/test/ec",
-            (Arc::new(EcTestProxy) as Arc<dyn IntegrationProxy>, "test"),
-        )];
-
-        let registry = IntegrationRegistry::from_routes(routes);
-
-        let mut req = Request::builder()
-            .method(Method::GET)
-            .uri("https://test.example.com/integrations/test/ec")
-            .body(EdgeBody::empty())
-            .expect("should build request");
-        req.headers_mut().insert(
-            header::COOKIE,
-            HeaderValue::from_str(&format!(
-                "{}={}",
-                COOKIE_TS_EC,
-                crate::test_support::tests::VALID_SYNTHETIC_ID
-            ))
-            .expect("should build Cookie header"),
-        );
-
-        let services = crate::platform::test_support::noop_services();
-
-        let result = futures::executor::block_on(registry.handle_proxy(ProxyDispatchInput {
-            method: &Method::GET,
-            path: "/integrations/test/ec",
-            settings: &settings,
-            services: &services,
-            req,
-        }))
-        .expect("should handle proxy request");
-
-        let response = result.expect("proxy handle should succeed");
-
-        assert!(
-            response.headers().get("x-echo-ts-ec").is_none(),
-            "should not set x-ts-ec on integration request"
-        );
-    }
-
-    #[test]
-    fn handle_proxy_works_with_post_method() {
-        let settings = create_test_settings();
-        let routes = vec![(
-            Method::POST,
-            "/integrations/test/ec",
             (
-                Arc::new(EcTestProxy) as Arc<dyn IntegrationProxy>,
-                "ec_test",
+                "tampered header",
+                Method::GET,
+                Some("evil;injected"),
+                false,
+                "",
             ),
-        )];
-        let registry = IntegrationRegistry::from_routes(routes);
-
-        let mut req = Request::builder()
-            .method(Method::POST)
-            .uri("https://test-publisher.com/integrations/test/ec")
-            .body(EdgeBody::from("test body"))
-            .expect("should build POST request");
-        req.headers_mut().insert(
-            HEADER_X_TS_EC.clone(),
-            HeaderValue::from_static("some-ec-value"),
-        );
-
-        let services = crate::platform::test_support::noop_services();
-
-        let result = futures::executor::block_on(registry.handle_proxy(ProxyDispatchInput {
-            method: &Method::POST,
-            path: "/integrations/test/ec",
-            settings: &settings,
-            services: &services,
-            req,
-        }));
-
-        assert!(result.is_some(), "Should find POST route");
-        let response = result.unwrap();
-        assert!(response.is_ok(), "Handler should succeed");
-
-        let response = response.unwrap();
-        assert!(
-            response.headers().get("x-echo-ts-ec").is_none(),
-            "POST integration request should not include x-ts-ec"
-        );
+            (
+                "EC cookie without disclosure consent",
+                Method::GET,
+                None,
+                true,
+                "",
+            ),
+            (
+                "POST with body and header",
+                Method::POST,
+                Some("some-ec-value"),
+                false,
+                "test body",
+            ),
+        ] {
+            let mut req = Request::builder()
+                .method(method.clone())
+                .uri(format!("https://publisher.example{path}"))
+                .body(EdgeBody::from(body))
+                .expect("should build request");
+            if let Some(value) = supplied_header {
+                req.headers_mut()
+                    .insert(HEADER_X_TS_EC.clone(), HeaderValue::from_static(value));
+            }
+            if cookie {
+                req.headers_mut().insert(
+                    header::COOKIE,
+                    HeaderValue::from_str(&format!(
+                        "{}={}",
+                        COOKIE_TS_EC,
+                        crate::test_support::tests::VALID_SYNTHETIC_ID
+                    ))
+                    .expect("should build Cookie header"),
+                );
+            }
+            let response = registry
+                .handle_proxy(ProxyDispatchInput {
+                    method: &method,
+                    path,
+                    settings: &settings,
+                    services: &services,
+                    req,
+                })
+                .await
+                .unwrap_or_else(|| panic!("{case}: should dispatch route"))
+                .unwrap_or_else(|error| panic!("{case}: should handle request: {error:?}"));
+            assert!(
+                !response.headers().contains_key("x-echo-ts-ec"),
+                "{case}: should not expose EC as a request header"
+            );
+        }
     }
 
     #[test]
-    fn js_module_ids_defer_prebid_and_include_core_js_only_modules() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let mut settings_with_prebid = settings;
-        settings_with_prebid
-            .integrations
-            .insert_config(
-                "prebid",
-                &serde_json::json!({
-                    "enabled": true,
-                    "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
-                    "timeout_ms": 1000,
-                    "debug": false
-                }),
-            )
-            .expect("should insert prebid config");
-
-        let registry = IntegrationRegistry::with_plan(
-            &settings_with_prebid,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings_with_prebid)
-                    .expect("should compile auction plan"),
+    fn js_module_ids_partition_bundles_and_match_enabled_integrations() {
+        let external = "https://assets.example/prebid/trusted-prebid.js";
+        let cases = [
+            (
+                "Prebid with explicit debug and timeout",
+                vec![(
+                    "prebid",
+                    serde_json::json!({"enabled": true, "external_bundle_url": external, "timeout_ms": 1000, "debug": false}),
+                )],
+                Some(true),
+                false,
+                false,
             ),
-        )
-        .expect("should create registry");
-
-        let all = registry.js_module_ids();
-        let immediate = registry.js_module_ids_immediate();
-        let deferred = registry.js_module_ids_deferred();
-
-        assert!(
-            all.contains(&"prebid"),
-            "should include the prebid shim in embedded TSJS module IDs"
-        );
-        assert!(
-            immediate.contains(&"creative"),
-            "should include creative in immediate IDs"
-        );
-        assert!(
-            !immediate.contains(&"sourcepoint"),
-            "should not include Sourcepoint unless explicitly enabled"
-        );
-        assert!(
-            !immediate.contains(&"prebid"),
-            "should not include prebid in immediate IDs"
-        );
-        assert!(
-            deferred.contains(&"prebid"),
-            "should serve the prebid shim as a deferred module"
-        );
-    }
-
-    #[test]
-    fn js_module_ids_skip_enabled_integrations_without_generated_js_module() {
-        let mut settings = crate::test_support::tests::create_test_settings();
-        settings
-            .integrations
-            .insert_config("nextjs", &serde_json::json!({ "enabled": true }))
-            .expect("should insert nextjs config");
-
-        let registry = IntegrationRegistry::with_plan(
-            &settings,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings)
-                    .expect("should compile auction plan"),
+            (
+                "Prebid with external bundle defaults",
+                vec![(
+                    "prebid",
+                    serde_json::json!({"enabled": true, "external_bundle_url": external}),
+                )],
+                Some(true),
+                false,
+                false,
             ),
-        )
-        .expect("should create registry");
-        let all = registry.js_module_ids();
-
-        assert!(
-            !all.contains(&"nextjs"),
-            "should not include enabled integrations without generated JS modules"
-        );
-
-        let metadata = registry.registered_integrations();
-        assert!(
-            metadata
-                .iter()
-                .any(|integration| integration.id == "nextjs"),
-            "should still register enabled Rust-only integrations"
-        );
-    }
-
-    #[test]
-    fn js_module_ids_include_explicitly_enabled_cmp_mirrors() {
-        let mut settings = crate::test_support::tests::create_test_settings();
-        settings
-            .integrations
-            .insert_config("sourcepoint", &serde_json::json!({ "enabled": true }))
-            .expect("should insert sourcepoint config");
-        settings
-            .integrations
-            .insert_config("osano", &serde_json::json!({ "enabled": true }))
-            .expect("should insert osano config");
-
-        let registry = IntegrationRegistry::with_plan(
-            &settings,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings)
-                    .expect("should compile auction plan"),
+            (
+                "disabled Prebid",
+                vec![(
+                    "prebid",
+                    serde_json::json!({"enabled": false, "external_bundle_url": external}),
+                )],
+                Some(false),
+                false,
+                false,
             ),
-        )
-        .expect("should create registry");
-        let immediate = registry.js_module_ids_immediate();
-
-        assert!(
-            immediate.contains(&"sourcepoint"),
-            "should include Sourcepoint when explicitly enabled"
-        );
-        assert!(
-            immediate.contains(&"osano"),
-            "should include Osano when explicitly enabled"
-        );
-
-        let metadata = registry.registered_integrations();
-        assert!(
-            metadata.iter().any(|integration| integration.id == "osano"),
-            "should include JS-only Osano registration in metadata"
-        );
-    }
-
-    #[test]
-    fn js_module_ids_deferred_empty_when_prebid_disabled() {
-        let mut settings = crate::test_support::tests::create_test_settings();
-        settings
-            .integrations
-            .insert_config(
-                "prebid",
-                &serde_json::json!({
-                    "enabled": false,
-                    "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
-                }),
-            )
-            .expect("should update prebid config");
-
-        let registry = IntegrationRegistry::with_plan(
-            &settings,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings)
-                    .expect("should compile auction plan"),
+            (
+                "enabled Rust-only Next.js",
+                vec![("nextjs", serde_json::json!({"enabled": true}))],
+                None,
+                true,
+                false,
             ),
-        )
-        .expect("should create registry");
-
-        let deferred = registry.js_module_ids_deferred();
-        assert!(
-            deferred.is_empty(),
-            "should have no deferred IDs when prebid is disabled"
-        );
-    }
-
-    #[test]
-    fn js_module_ids_defer_prebid_shim_when_external_bundle_is_configured() {
-        let mut settings = crate::test_support::tests::create_test_settings();
-        settings
-            .integrations
-            .insert_config(
-                "prebid",
-                &serde_json::json!({
-                    "enabled": true,
-                    "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js"
-                }),
-            )
-            .expect("should update prebid config");
-
-        let registry = IntegrationRegistry::with_plan(
-            &settings,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings)
-                    .expect("should compile auction plan"),
+            (
+                "enabled CMP mirrors",
+                vec![
+                    ("sourcepoint", serde_json::json!({"enabled": true})),
+                    ("osano", serde_json::json!({"enabled": true})),
+                ],
+                None,
+                false,
+                true,
             ),
-        )
-        .expect("should create registry");
-
-        assert!(
-            registry.js_module_ids().contains(&"prebid"),
-            "external bundle mode should include the prebid shim in embedded TSJS modules"
-        );
-        assert!(
-            !registry.js_module_ids_immediate().contains(&"prebid"),
-            "the prebid shim should not load in the immediate TSJS bundle"
-        );
-        assert!(
-            registry.js_module_ids_deferred().contains(&"prebid"),
-            "the prebid shim should load as a deferred TSJS module"
-        );
-        assert!(
-            registry.has_route(&Method::GET, "/integrations/prebid/bundle.js"),
-            "external bundle mode should register the first-party bundle route"
-        );
-    }
-
-    #[test]
-    fn js_module_ids_split_is_exhaustive() {
-        let settings = crate::test_support::tests::create_test_settings();
-        let mut settings_with_prebid = settings;
-        settings_with_prebid
-            .integrations
-            .insert_config(
-                "prebid",
-                &serde_json::json!({
-                    "enabled": true,
-                    "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
-                    "timeout_ms": 1000,
-                    "debug": false
-                }),
-            )
-            .expect("should insert prebid config");
-
-        let registry = IntegrationRegistry::with_plan(
-            &settings_with_prebid,
-            Arc::new(
-                crate::auction::compile_auction_plan(&settings_with_prebid)
-                    .expect("should compile auction plan"),
-            ),
-        )
-        .expect("should create registry");
-
-        let all = registry.js_module_ids();
-        let mut recombined = registry.js_module_ids_immediate();
-        recombined.extend(registry.js_module_ids_deferred());
-        recombined.sort_unstable();
-
-        let mut all_sorted = all;
-        all_sorted.sort_unstable();
-
-        assert_eq!(
-            recombined, all_sorted,
-            "should reconstruct full module list from immediate + deferred"
-        );
+        ];
+        for (case, configs, prebid, nextjs, mirrors) in cases {
+            let mut settings = create_test_settings();
+            for (integration, config) in configs {
+                settings
+                    .integrations
+                    .insert_config(integration, &config)
+                    .expect("should insert config");
+            }
+            let plan = crate::auction::compile_auction_plan(&settings)
+                .expect("should compile auction plan");
+            let registry = IntegrationRegistry::with_plan(&settings, Arc::new(plan))
+                .expect("should create registry");
+            let mut all = registry.js_module_ids();
+            let immediate = registry.js_module_ids_immediate();
+            let deferred = registry.js_module_ids_deferred();
+            let registered = registry.registered_integrations();
+            assert!(
+                immediate.contains(&"creative"),
+                "{case}: should include creative in immediate modules"
+            );
+            assert!(
+                !immediate.contains(&"prebid"),
+                "{case}: should never put Prebid in immediate modules"
+            );
+            if let Some(enabled) = prebid {
+                assert_eq!(
+                    all.contains(&"prebid"),
+                    enabled,
+                    "{case}: should include Prebid only when enabled"
+                );
+                assert_eq!(
+                    deferred.contains(&"prebid"),
+                    enabled,
+                    "{case}: should defer the Prebid shim when enabled"
+                );
+                if !enabled {
+                    assert!(
+                        deferred.is_empty(),
+                        "{case}: should not defer other modules"
+                    );
+                }
+                assert_eq!(
+                    registry.has_route(&Method::GET, "/integrations/prebid/bundle.js"),
+                    enabled,
+                    "{case}: should register the external bundle route only for enabled Prebid"
+                );
+            }
+            for integration in ["sourcepoint", "osano"] {
+                assert_eq!(
+                    immediate.contains(&integration),
+                    mirrors,
+                    "{case}: should include mirror {integration} only when enabled"
+                );
+            }
+            assert_eq!(
+                registered.iter().any(|entry| entry.id == "osano"),
+                mirrors,
+                "{case}: should record JS-only Osano in registry metadata"
+            );
+            assert_eq!(
+                registered.iter().any(|entry| entry.id == "nextjs"),
+                nextjs,
+                "{case}: should record Rust-only Next.js in registry metadata"
+            );
+            assert!(
+                !all.contains(&"nextjs"),
+                "{case}: should not emit a JS module ID for Rust-only Next.js"
+            );
+            let mut recombined = immediate;
+            recombined.extend(deferred);
+            recombined.sort_unstable();
+            all.sort_unstable();
+            assert_eq!(
+                recombined, all,
+                "{case}: should combine every module exactly once"
+            );
+        }
     }
 }

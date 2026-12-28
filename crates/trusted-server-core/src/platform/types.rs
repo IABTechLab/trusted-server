@@ -121,6 +121,78 @@ impl GeoInfo {
     pub fn has_metro_code(&self) -> bool {
         self.metro_code.is_some_and(|code| code > 0)
     }
+
+    /// Returns the trimmed, uppercase two-letter country code.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeoCodeError::MissingCountry`] for a blank country, and
+    /// [`GeoCodeError::InvalidCountry`] unless it is two ASCII letters other
+    /// than the unknown-country codes `XX` and `ZZ`.
+    pub(crate) fn normalized_country(&self) -> Result<String, GeoCodeError> {
+        let country = self.country.trim_ascii().to_ascii_uppercase();
+        if country.is_empty() {
+            return Err(GeoCodeError::MissingCountry);
+        }
+        if country.len() != 2
+            || !country.bytes().all(|byte| byte.is_ascii_alphabetic())
+            || matches!(country.as_str(), "XX" | "ZZ")
+        {
+            return Err(GeoCodeError::InvalidCountry);
+        }
+        Ok(country)
+    }
+
+    /// Returns the trimmed, uppercase subdivision code within `country`
+    /// (`CA` for both `ca` and `US-CA`).
+    ///
+    /// `country` must come from [`GeoInfo::normalized_country`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GeoCodeError::MissingRegion`] for an absent or blank region,
+    /// and [`GeoCodeError::InvalidRegion`] for another country's prefix or a
+    /// code that is not one to three ASCII letters or digits.
+    pub(crate) fn normalized_region(&self, country: &str) -> Result<String, GeoCodeError> {
+        let region = self
+            .region
+            .as_deref()
+            .map(|region| region.trim_ascii().to_ascii_uppercase())
+            .filter(|region| !region.is_empty())
+            .ok_or(GeoCodeError::MissingRegion)?;
+        let subdivision = match region.split_once('-') {
+            Some((prefix, subdivision)) if prefix == country => subdivision,
+            Some(_) => return Err(GeoCodeError::InvalidRegion),
+            None => region.as_str(),
+        };
+        if !(1..=3).contains(&subdivision.len())
+            || !subdivision.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        {
+            return Err(GeoCodeError::InvalidRegion);
+        }
+        Ok(subdivision.to_string())
+    }
+}
+
+/// Why a [`GeoInfo`] cannot supply a usable country or region code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GeoCodeError {
+    MissingCountry,
+    InvalidCountry,
+    MissingRegion,
+    InvalidRegion,
+}
+
+impl GeoCodeError {
+    /// Stable snake-case reason for logs.
+    pub(crate) const fn reason(self) -> &'static str {
+        match self {
+            Self::MissingCountry => "missing_country",
+            Self::InvalidCountry => "invalid_country",
+            Self::MissingRegion => "missing_region",
+            Self::InvalidRegion => "invalid_region",
+        }
+    }
 }
 
 /// Per-request client metadata extracted once at the adapter entry point.
@@ -539,6 +611,72 @@ impl RuntimeServicesBuilder {
             client_info: self
                 .client_info
                 .expect("should set client_info before building RuntimeServices"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GeoCodeError, GeoInfo};
+
+    #[test]
+    fn normalizes_country_and_region_codes() {
+        for (country, region, expected) in [
+            (" us \n", Some(" ca\t"), Ok(("US", Ok("CA")))),
+            ("us", Some("us-ca"), Ok(("US", Ok("CA")))),
+            ("GB", Some("ENG"), Ok(("GB", Ok("ENG")))),
+            ("FR", Some("75"), Ok(("FR", Ok("75")))),
+            ("US", None, Ok(("US", Err(GeoCodeError::MissingRegion)))),
+            (
+                "US",
+                Some(" "),
+                Ok(("US", Err(GeoCodeError::MissingRegion))),
+            ),
+            (
+                "US",
+                Some("C-A"),
+                Ok(("US", Err(GeoCodeError::InvalidRegion))),
+            ),
+            (
+                "US",
+                Some("US-"),
+                Ok(("US", Err(GeoCodeError::InvalidRegion))),
+            ),
+            (
+                "US",
+                Some("CAL1"),
+                Ok(("US", Err(GeoCodeError::InvalidRegion))),
+            ),
+            (
+                "US",
+                Some("CA!"),
+                Ok(("US", Err(GeoCodeError::InvalidRegion))),
+            ),
+            (
+                "US",
+                Some("GB-LND"),
+                Ok(("US", Err(GeoCodeError::InvalidRegion))),
+            ),
+            ("", Some("CA"), Err(GeoCodeError::MissingCountry)),
+            (" ", None, Err(GeoCodeError::MissingCountry)),
+            ("XX", Some("CA"), Err(GeoCodeError::InvalidCountry)),
+            ("ZZ", Some("CA"), Err(GeoCodeError::InvalidCountry)),
+            ("U1", Some("CA"), Err(GeoCodeError::InvalidCountry)),
+            ("USA", Some("CA"), Err(GeoCodeError::InvalidCountry)),
+            ("ÜS", Some("CA"), Err(GeoCodeError::InvalidCountry)),
+        ] {
+            let geo = GeoInfo::country_region(country, region.map(str::to_string));
+            let actual = geo.normalized_country().map(|country| {
+                let region = geo.normalized_region(&country);
+                (country, region)
+            });
+            let expected =
+                expected.map(|(country, region)| (country.to_string(), region.map(str::to_string)));
+
+            assert_eq!(
+                actual, expected,
+                "should normalize country {country:?} and region {region:?}"
+            );
         }
     }
 }

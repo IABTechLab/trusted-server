@@ -17,7 +17,10 @@ smoke_require_command pgrep
 
 WORKSPACE=$(smoke_make_workspace fastly)
 FASTLY_PROJECT="$WORKSPACE/project"
-FASTLY_MANIFEST="$FASTLY_PROJECT/fastly.toml"
+# EdgeZero `config push --local` needs project-relative adapter paths with the
+# manifest inside its crate, so mirror the repository layout in the project.
+FASTLY_CRATE="$FASTLY_PROJECT/crates/trusted-server-adapter-fastly"
+FASTLY_MANIFEST="$FASTLY_CRATE/fastly.toml"
 EDGEZERO_MANIFEST="$FASTLY_PROJECT/edgezero.toml"
 ORIGIN_PORT=${FASTLY_SMOKE_ORIGIN_PORT:-18989}
 BASE_PORT=${FASTLY_SMOKE_PORT:-18980}
@@ -37,8 +40,9 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-mkdir -p "$FASTLY_PROJECT"
+mkdir -p "$FASTLY_CRATE"
 cp "$REPO_ROOT/edgezero.toml" "$EDGEZERO_MANIFEST"
+smoke_mirror_manifest "$REPO_ROOT" "$FASTLY_PROJECT" crates/trusted-server-adapter-spin/spin.toml
 # The base manifest defines the same secret keys this smoke appends. Drop its
 # entries on copy, or removing an appended block would still leave a resolvable
 # value and the missing-secret cases could not fail.
@@ -59,8 +63,7 @@ awk '
             exit 1
         }
     }
-' "$REPO_ROOT/fastly.toml" >"$FASTLY_MANIFEST"
-ln -s "$REPO_ROOT/crates" "$FASTLY_PROJECT/crates"
+' "$REPO_ROOT/crates/trusted-server-adapter-fastly/fastly.toml" >"$FASTLY_MANIFEST"
 
 smoke_resolve_ts_binary "$REPO_ROOT"
 WASM_BINARY=${WASM_BINARY_PATH:-$REPO_ROOT/target/wasm32-wasip1/release/trusted-server-adapter-fastly.wasm}
@@ -89,7 +92,7 @@ run_case() {
 
     node "$SMOKE_FIXTURES" fastly-logging-level "$FASTLY_MANIFEST" "${SMOKE_LOGGING_LEVEL:-info}"
     fastly compute serve \
-        --dir "$FASTLY_PROJECT" \
+        --dir "$FASTLY_CRATE" \
         --file "$WASM_BINARY" \
         --viceroy-path "$VICEROY_BINARY" \
         --addr "127.0.0.1:$port" >"$log_path" 2>&1 &

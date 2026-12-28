@@ -1022,6 +1022,7 @@ mod managed_geo_consumers {
     use axum::response::{IntoResponse as _, Response};
     use edgezero_core::blob_envelope::BlobEnvelope;
     use reqwest::blocking::Client;
+    use reqwest::header::HeaderValue;
     use serde_json::{Value, json};
     use tokio::sync::oneshot;
     use trusted_server_core::test_support::geo_consent;
@@ -1271,11 +1272,21 @@ mod managed_geo_consumers {
                     request = request.header(name, value);
                 }
                 request = request.body(exchange.body());
+                // The shared locations include non-ASCII octets, which only the
+                // bytes constructor accepts since http 1.6.
                 if let Some(country) = location.country {
-                    request = request.header("cloudfront-viewer-country", country);
+                    request = request.header(
+                        "cloudfront-viewer-country",
+                        HeaderValue::from_bytes(country.as_bytes())
+                            .expect("should send the location's country octets"),
+                    );
                 }
                 if let Some(region) = location.region {
-                    request = request.header("cloudfront-viewer-country-region", region);
+                    request = request.header(
+                        "cloudfront-viewer-country-region",
+                        HeaderValue::from_bytes(region.as_bytes())
+                            .expect("should send the location's region octets"),
+                    );
                 }
                 let response = request.send().unwrap_or_else(|error| {
                     panic!(
