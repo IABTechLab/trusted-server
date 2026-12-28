@@ -17,6 +17,8 @@ proposed implementation in [IABTechLab/edgezero#613](https://github.com/IABTechL
 Yes. Where Trusted Server's outbound traffic can reach a private network, a
 proxied fetch that Trusted Server refuses today for a non-public IP literal must
 also be refused when its host name resolves to a non-public address.
+Throughout this decision, “non-public” refers to the IPv4 and IPv6 ranges
+listed below. The check does not determine global routability.
 
 - The check runs at connection time, on the address actually dialed, for the
   initial fetch and for every redirect hop. A name with both public and
@@ -45,8 +47,8 @@ platform facts behind each adapter row, and the requirement handed to EdgeZero.
 ## Problem
 
 `is_proxy_host_permitted` (`crates/trusted-server-core/src/proxy.rs:1599`)
-refuses an IP-literal host that is not publicly routable when the host list it
-is given is empty. `is_non_public_ip_literal` and
+refuses only the IP literals listed below when the host list is empty.
+Documentation addresses pass this check. `is_non_public_ip_literal` and
 `is_non_public_ipv4` (`proxy.rs:1616-1646`) define the refused set:
 
 - IPv4: loopback (`127.0.0.0/8`), private (`10.0.0.0/8`, `172.16.0.0/12`,
@@ -219,10 +221,11 @@ and guards only against the DNS of names the operator already chose to trust.
 Rejected; the literal check already treats a non-empty allowlist as the
 operator's decision, and the resolved-address check follows it.
 
-**Require `proxy.allowed_domains` on native adapters.** Making open mode a
-validation error on Axum closes the gap without EdgeZero work, but it removes
-zero-configuration local development, which Axum serves too. Kept as operator
-guidance instead: production deployments are already told to set the list.
+**Require `proxy.allowed_domains` on native adapters.** Requiring the list
+on Axum would restrict first-party signing, proxy fetches and the external
+Prebid bundle. Testlight, GPT and the JS asset proxy pass empty lists, so
+Testlight redirects would still be exposed. Keep this as production guidance
+to preserve zero-configuration local development.
 
 **Do nothing and document.** Leaves open-mode native deployments with a
 readable SSRF to internal names and the metadata endpoint. Rejected.
@@ -244,8 +247,8 @@ EdgeZero is asked for the following. API shape is EdgeZero's choice.
   resolution happens out of the client's sight. Either the option refuses such
   a request or the transport ignores those variables.
 - **R4. Distinguishable refusal.** A refusal is its own error kind, separate
-  from connect, DNS and timeout failures, so Trusted Server can answer `403`
-  as it does for a refused literal, without logging the target query.
+  from connect, DNS and timeout failures, so each route can handle it like a
+  refused literal without logging the target query.
 - **R5. Same address set.** IPv4-mapped IPv6 addresses are judged by their IPv4
   form. The set matches Trusted Server's, so a literal and a name pointing at it
   get the same answer.
@@ -260,8 +263,10 @@ EdgeZero is asked for the following. API shape is EdgeZero's choice.
   replay keeps the option, and Trusted Server's creative hop rebuilds the next
   request from that prepared request, so every hop, including each Testlight
   hop, carries it.
-- Map the refusal to `TrustedServerError::AllowlistViolation`, the `403` a
-  refused literal gets today.
+- Map the refusal to `TrustedServerError::AllowlistViolation`. Preserve the
+  existing route responses. Test that the first-party proxy returns `403`
+  and Testlight returns `502` for both initial and redirect refusals.
+  Testlight wraps proxy errors in `Integration` before mapping the status.
 - Set the option only where the adapter supports it. Under edgezero#613 the
   Fastly, Cloudflare and Spin adapters reject a request that sets it.
 - Add Axum route tests: a name resolving to loopback is refused in open mode

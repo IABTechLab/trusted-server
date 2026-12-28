@@ -2306,7 +2306,14 @@ index. Edit `allowed_domains` in TOML, then validate and push the file again.
 
 **Behavior**: Trusted Server checks the parsed host before signing a target, before fetching the initial proxy target, and before following each HTTP redirect (301/302/303/307/308). A host that does not match the list is blocked with a 403 error.
 
-**Default - open mode**: When `allowed_domains` is absent or empty and no external Prebid bundle is configured, every valid host is allowed for signing, initial fetches, and redirects, except an IP-literal host that is not publicly routable, such as a loopback, private or link-local address. Trusted Server does not resolve host names, so it does not refuse a name whose DNS points at such an address. On Axum and self-hosted Spin, where that fetch runs inside your network, set `allowed_domains`. The list covers the first-party proxy, signing and the Prebid bundle; other integration proxies pass their own lists, and Testlight follows its upstream's redirects without one. A self-hosted Spin host can also refuse private destinations with `block_networks` in the `[outbound_networking]` section of its runtime configuration; it applies to every outbound request, including private origins you configured. Configuring an external Prebid bundle with an empty list fails deploy validation. Open mode supports zero-config development but should not be used in production.
+**Default - open mode**: When `allowed_domains` is absent or empty and no external Prebid bundle is configured, every valid host is allowed for signing, initial fetches, and redirects, except the following IP literals.
+
+- IPv4 loopback, private and link-local addresses, limited broadcast (`255.255.255.255`), `0.0.0.0/8` and shared address space (`100.64.0.0/10`).
+- IPv6 loopback, unspecified, unique-local and unicast link-local addresses, plus IPv4-mapped addresses whose IPv4 form is blocked.
+
+This check permits documentation addresses. It does not resolve host names, so it permits names that point to blocked addresses.
+
+On Axum and self-hosted Spin, where that fetch runs inside your network, set `allowed_domains`. The list covers the first-party proxy, signing and the Prebid bundle; other integration proxies pass their own lists, and Testlight follows its upstream's redirects without one. A self-hosted Spin host can also refuse private destinations with `block_networks` in the `[outbound_networking]` section of its runtime configuration; it applies to every outbound request, including private origins you configured. Configuring an external Prebid bundle with an empty list fails deploy validation. Open mode supports zero-config development but should not be used in production.
 
 **Pattern Matching**:
 
