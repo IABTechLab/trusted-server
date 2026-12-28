@@ -300,30 +300,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shell_quote_plain_path() {
-        assert_eq!(shell_quote("/usr/bin/ts"), "'/usr/bin/ts'");
-    }
-
-    #[test]
-    fn shell_quote_path_with_spaces() {
-        assert_eq!(
-            shell_quote("/Users/Alice Q/.cargo/bin/ts"),
-            "'/Users/Alice Q/.cargo/bin/ts'"
-        );
-    }
-
-    #[test]
-    fn shell_quote_path_with_single_quote() {
-        // close, escaped quote, reopen
-        assert_eq!(shell_quote("/path/o'brien/ts"), r"'/path/o'\''brien/ts'");
-    }
-
-    #[test]
-    fn shell_quote_path_with_dollar_backtick_backslash() {
-        // $, backtick, backslash are all literal inside single quotes.
-        assert_eq!(shell_quote("/opt/$HOME/ts"), "'/opt/$HOME/ts'");
-        assert_eq!(shell_quote("/opt/`x`/ts"), "'/opt/`x`/ts'");
-        assert_eq!(shell_quote(r"/opt/a\b/ts"), r"'/opt/a\b/ts'");
+    fn shell_quote_preserves_literal_paths() {
+        for (case, path, expected) in [
+            ("plain", "/usr/bin/ts", "'/usr/bin/ts'"),
+            (
+                "spaces",
+                "/Users/Alice Q/.cargo/bin/ts",
+                "'/Users/Alice Q/.cargo/bin/ts'",
+            ),
+            // Close the quoted string, escape the quote, then reopen it.
+            ("single quote", "/path/o'brien/ts", r"'/path/o'\''brien/ts'"),
+            ("dollar", "/opt/$HOME/ts", "'/opt/$HOME/ts'"),
+            ("backtick", "/opt/`x`/ts", "'/opt/`x`/ts'"),
+            ("backslash", r"/opt/a\b/ts", r"'/opt/a\b/ts'"),
+        ] {
+            assert_eq!(
+                shell_quote(path),
+                expected,
+                "{case}: should quote path literally"
+            );
+        }
     }
 
     #[test]
@@ -607,71 +603,57 @@ mod install_hooks_tests {
     }
 
     #[test]
-    fn refuses_when_repo_config_sets_hooks_path() {
-        let temp = tempfile::tempdir().expect("should create tempdir");
-        let repo = test_support::init_repo(temp.path());
-        let config_path = repo.git_dir().join("config");
-        let mut config = fs::read_to_string(&config_path).expect("should read config");
-        config.push_str("[core]\n\thooksPath = .husky\n");
-        fs::write(&config_path, config).expect("should write config");
+    fn refuses_configured_hooks_paths_even_with_force() {
+        for (case, configured, from_override) in [
+            ("repo config", ".husky", false),
+            // An empty key still tells git to stop reading `.git/hooks`.
+            ("explicitly empty", "", false),
+            // The preflight must also see settings supplied outside repo config.
+            ("other config scope", "/tmp/globalhooks", true),
+        ] {
+            let temp = tempfile::tempdir()
+                .unwrap_or_else(|error| panic!("{case}: should create tempdir: {error}"));
+            let repo = test_support::init_repo(temp.path());
+            let repo = if from_override {
+                gix::open_opts(
+                    temp.path(),
+                    gix::open::Options::isolated()
+                        .config_overrides([format!("core.hooksPath={configured}")]),
+                )
+                .unwrap_or_else(|error| panic!("{case}: should open with overrides: {error}"))
+            } else {
+                let config_path = repo.git_dir().join("config");
+                let mut config = fs::read_to_string(&config_path)
+                    .unwrap_or_else(|error| panic!("{case}: should read config: {error}"));
+                config.push_str(&format!("[core]\n\thooksPath = {configured}\n"));
+                fs::write(&config_path, config)
+                    .unwrap_or_else(|error| panic!("{case}: should write config: {error}"));
+                repo
+            };
 
-        let err = install_hooks(temp.path(), false).expect_err("foreign core.hooksPath is refused");
-        match err.current_context() {
-            InstallHooksError::ForeignHooksPath { current } => assert_eq!(current, ".husky"),
-            other => panic!("should be ForeignHooksPath, got {other:?}"),
-        }
-        assert!(!hook_path(&repo).exists(), "refused install writes nothing");
-    }
-
-    /// An explicitly empty `core.hooksPath` is a configured override,
-    /// not an unset key: git stops reading `.git/hooks` entirely, so
-    /// installing there would claim success while doing nothing.
-    #[test]
-    fn refuses_when_hooks_path_is_explicitly_empty() {
-        let temp = tempfile::tempdir().expect("should create tempdir");
-        let repo = test_support::init_repo(temp.path());
-        let mut config =
-            fs::read_to_string(temp.path().join(".git/config")).expect("should read repo config");
-        config.push_str("[core]\n\thooksPath = \n");
-        fs::write(temp.path().join(".git/config"), config).expect("should write repo config");
-
-        let err = install_hooks(temp.path(), false).expect_err("empty core.hooksPath is refused");
-        match err.current_context() {
-            InstallHooksError::ForeignHooksPath { current } => assert_eq!(current, ""),
-            other => panic!("should be ForeignHooksPath, got {other:?}"),
-        }
-        assert!(!hook_path(&repo).exists(), "refused install writes nothing");
-
-        let err = install_hooks(temp.path(), true).expect_err("--force does not override config");
-        assert!(matches!(
-            err.current_context(),
-            InstallHooksError::ForeignHooksPath { .. }
-        ));
-    }
-
-    /// `core.hooksPath` from outside the repo config (global or
-    /// included) is just as effective; the preflight must see it too.
-    #[test]
-    fn refuses_when_hooks_path_comes_from_another_scope() {
-        let temp = tempfile::tempdir().expect("should create tempdir");
-        let _repo = test_support::init_repo(temp.path());
-        let repo = gix::open_opts(
-            temp.path(),
-            gix::open::Options::isolated().config_overrides(["core.hooksPath=/tmp/globalhooks"]),
-        )
-        .expect("should open with overrides");
-
-        let err = install_into(&repo, false).expect_err("global core.hooksPath is refused");
-        match err.current_context() {
-            InstallHooksError::ForeignHooksPath { current } => {
-                assert_eq!(current, "/tmp/globalhooks");
+            for force in [false, true] {
+                let result = if from_override {
+                    install_into(&repo, force)
+                } else {
+                    install_hooks(temp.path(), force)
+                };
+                let Err(err) = result else {
+                    panic!("{case}, force={force}: should refuse core.hooksPath");
+                };
+                match err.current_context() {
+                    InstallHooksError::ForeignHooksPath { current } => assert_eq!(
+                        current, configured,
+                        "{case}, force={force}: should report the configured path"
+                    ),
+                    other => {
+                        panic!("{case}, force={force}: should be ForeignHooksPath, got {other:?}")
+                    }
+                }
+                assert!(
+                    !hook_path(&repo).exists(),
+                    "{case}, force={force}: refused install should write nothing"
+                );
             }
-            other => panic!("should be ForeignHooksPath, got {other:?}"),
         }
-        let err = install_into(&repo, true).expect_err("--force does not override config");
-        assert!(matches!(
-            err.current_context(),
-            InstallHooksError::ForeignHooksPath { .. }
-        ));
     }
 }

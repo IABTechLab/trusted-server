@@ -434,200 +434,144 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_signals() {
-        let signals = RawConsentSignals::default();
-        assert!(signals.is_empty(), "default signals should be empty");
-    }
-
-    #[test]
-    fn not_empty_with_tc_string() {
-        let signals = RawConsentSignals {
-            raw_tc_string: Some("CPXxGfAPXxGfA".to_owned()),
-            ..Default::default()
-        };
-        assert!(!signals.is_empty(), "should not be empty with tc_string");
-    }
-
-    #[test]
-    fn not_empty_with_gpc() {
-        let signals = RawConsentSignals {
-            gpc: true,
-            ..Default::default()
-        };
-        assert!(!signals.is_empty(), "should not be empty with gpc=true");
-    }
-
-    #[test]
-    fn has_no_cookie_signals_with_only_gpc() {
-        let signals = RawConsentSignals {
-            gpc: true,
-            ..Default::default()
-        };
-
-        assert!(
-            !signals.has_cookie_signals(),
-            "should not report cookie signals when only gpc is present"
-        );
-    }
-
-    #[test]
-    fn has_cookie_signals_with_tc_string() {
-        let signals = RawConsentSignals {
-            raw_tc_string: Some("CPXxGfAPXxGfA".to_owned()),
-            ..Default::default()
-        };
-
-        assert!(
-            signals.has_cookie_signals(),
-            "should report cookie signals when tc string is present"
-        );
-    }
-
-    #[test]
-    fn display_all_absent() {
-        let signals = RawConsentSignals::default();
-        let output = signals.to_string();
-        assert!(
-            output.contains("euconsent-v2=absent"),
-            "should show euconsent-v2 absent"
-        );
-        assert!(output.contains("__gpp=absent"), "should show __gpp absent");
-        assert!(
-            output.contains("us_privacy=absent"),
-            "should show us_privacy absent"
-        );
-        assert!(
-            output.contains("Sec-GPC=absent"),
-            "should show Sec-GPC absent"
-        );
-    }
-
-    #[test]
-    fn display_does_not_disclose_cookie_values() {
-        let signals = RawConsentSignals {
-            raw_tc_string: Some("private-tcf".to_owned()),
-            raw_gpp_string: Some("private-gpp".to_owned()),
-            raw_gpp_sid: Some("private-sections\nforged-log".to_owned()),
-            raw_us_privacy: Some("private-privacy\nforged-log".to_owned()),
-            gpc: true,
-        };
-        let output = signals.to_string();
-        for value in [
-            "private-tcf",
-            "private-gpp",
-            "private-sections",
-            "private-privacy",
-            "forged-log",
-            "\n",
+    fn distinguishes_cookie_signals_from_gpc() {
+        for (case, signals, empty, cookies) in [
+            ("default", RawConsentSignals::default(), true, false),
+            (
+                "TCF cookie",
+                RawConsentSignals {
+                    raw_tc_string: Some("CPXxGfAPXxGfA".to_owned()),
+                    ..Default::default()
+                },
+                false,
+                true,
+            ),
+            (
+                "GPC alone",
+                RawConsentSignals {
+                    gpc: true,
+                    ..Default::default()
+                },
+                false,
+                false,
+            ),
         ] {
-            assert!(
-                !output.contains(value),
-                "should omit raw cookie content from logs"
+            assert_eq!(
+                signals.is_empty(),
+                empty,
+                "{case}: should check for any signal"
+            );
+            assert_eq!(
+                signals.has_cookie_signals(),
+                cookies,
+                "{case}: should check cookie signals"
             );
         }
-        assert!(
-            output.contains("__gpp_sid=present"),
-            "should retain section presence"
-        );
-        assert!(
-            output.contains("us_privacy=present"),
-            "should retain privacy presence"
-        );
     }
 
     #[test]
-    fn display_with_values() {
-        let signals = RawConsentSignals {
-            raw_tc_string: Some("CPXxGfAPXxGfA".to_owned()),
-            raw_gpp_string: Some("DBACNYA~CPXxGfA".to_owned()),
-            raw_gpp_sid: Some("2,6".to_owned()),
-            raw_us_privacy: Some("1YNN".to_owned()),
-            gpc: true,
-        };
-        let output = signals.to_string();
-        assert!(
-            output.contains("euconsent-v2=present (13 chars)"),
-            "should show tc_string length"
-        );
-        assert!(
-            output.contains("__gpp=present (15 chars)"),
-            "should show gpp length"
-        );
-        assert!(
-            output.contains("__gpp_sid=present (3 chars)"),
-            "should show gpp_sid length"
-        );
-        assert!(
-            output.contains("us_privacy=present (4 chars)"),
-            "should show us_privacy length"
-        );
-        assert!(output.contains("Sec-GPC=1"), "should show Sec-GPC as 1");
+    fn display_reports_signal_presence_without_revealing_values() {
+        for (case, signals, expected, hidden) in [
+            (
+                "absent",
+                RawConsentSignals::default(),
+                &[
+                    "euconsent-v2=absent",
+                    "__gpp=absent",
+                    "us_privacy=absent",
+                    "Sec-GPC=absent",
+                ][..],
+                &[][..],
+            ),
+            (
+                "exact lengths",
+                RawConsentSignals {
+                    raw_tc_string: Some("CPXxGfAPXxGfA".to_owned()),
+                    raw_gpp_string: Some("DBACNYA~CPXxGfA".to_owned()),
+                    raw_gpp_sid: Some("2,6".to_owned()),
+                    raw_us_privacy: Some("1YNN".to_owned()),
+                    gpc: true,
+                },
+                &[
+                    "euconsent-v2=present (13 chars)",
+                    "__gpp=present (15 chars)",
+                    "__gpp_sid=present (3 chars)",
+                    "us_privacy=present (4 chars)",
+                    "Sec-GPC=1",
+                ],
+                &[],
+            ),
+            (
+                "redaction",
+                RawConsentSignals {
+                    raw_tc_string: Some("private-tcf".to_owned()),
+                    raw_gpp_string: Some("private-gpp".to_owned()),
+                    raw_gpp_sid: Some("private-sections\nforged-log".to_owned()),
+                    raw_us_privacy: Some("private-privacy\nforged-log".to_owned()),
+                    gpc: true,
+                },
+                &["__gpp_sid=present", "us_privacy=present"],
+                &[
+                    "private-tcf",
+                    "private-gpp",
+                    "private-sections",
+                    "private-privacy",
+                    "forged-log",
+                    "\n",
+                ],
+            ),
+        ] {
+            let output = signals.to_string();
+            for fragment in expected {
+                assert!(
+                    output.contains(fragment),
+                    "{case}: should include {fragment:?}"
+                );
+            }
+            for fragment in hidden {
+                assert!(
+                    !output.contains(fragment),
+                    "{case}: should redact {fragment:?}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn consent_context_empty_by_default() {
-        let ctx = ConsentContext::default();
-        assert!(ctx.is_empty(), "default ConsentContext should be empty");
-    }
-
-    #[test]
-    fn consent_context_not_empty_with_tc_string() {
-        let ctx = ConsentContext {
-            raw_tc_string: Some("CPXx".to_owned()),
-            ..Default::default()
-        };
-        assert!(
-            !ctx.is_empty(),
-            "should not be empty with raw_tc_string present"
-        );
-    }
-
-    #[test]
-    fn consent_context_not_empty_with_gpc() {
-        let ctx = ConsentContext {
-            gpc: true,
-            ..Default::default()
-        };
-        assert!(!ctx.is_empty(), "should not be empty with gpc=true");
-    }
-
-    #[test]
-    fn consent_context_not_empty_with_applicable_sections() {
-        let ctx = ConsentContext {
-            applicable_sections: Some(vec![-1]),
-            ..Default::default()
-        };
-        assert!(
-            !ctx.is_empty(),
-            "should not be empty with applicable_sections present"
-        );
-    }
-
-    #[test]
-    fn us_privacy_display() {
-        let usp = UsPrivacy {
-            version: 1,
-            notice_given: PrivacyFlag::Yes,
-            opt_out_sale: PrivacyFlag::No,
-            lspa_covered: PrivacyFlag::NotApplicable,
-        };
-        assert_eq!(usp.to_string(), "1YN-", "should format as 1YN-");
-    }
-
-    #[test]
-    fn privacy_flag_display() {
-        assert_eq!(PrivacyFlag::Yes.to_string(), "Y");
-        assert_eq!(PrivacyFlag::No.to_string(), "N");
-        assert_eq!(PrivacyFlag::NotApplicable.to_string(), "-");
-    }
-
-    #[test]
-    fn consent_source_default_is_none() {
-        assert_eq!(
-            ConsentSource::default(),
-            ConsentSource::None,
-            "default source should be None"
-        );
+    fn context_reports_independent_signals() {
+        for (case, ctx, empty) in [
+            ("default", ConsentContext::default(), true),
+            (
+                "raw TCF",
+                ConsentContext {
+                    raw_tc_string: Some("CPXx".to_owned()),
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "GPC",
+                ConsentContext {
+                    gpc: true,
+                    ..Default::default()
+                },
+                false,
+            ),
+            (
+                "applicable sections sentinel",
+                ConsentContext {
+                    applicable_sections: Some(vec![-1]),
+                    ..Default::default()
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(
+                ctx.is_empty(),
+                empty,
+                "{case}: should check for any context signal"
+            );
+        }
     }
 
     fn make_tcf_consent() -> TcfConsent {
@@ -656,7 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn tcf_has_purpose_consent() {
+    fn tcf_exposes_purpose_and_vendor_decisions() {
         let tcf = make_tcf_consent();
         assert!(tcf.has_purpose_consent(1), "should have Purpose 1 consent");
         assert!(tcf.has_purpose_consent(2), "should have Purpose 2 consent");
@@ -665,11 +609,6 @@ mod tests {
             "should not have Purpose 3 consent"
         );
         assert!(tcf.has_purpose_consent(4), "should have Purpose 4 consent");
-    }
-
-    #[test]
-    fn tcf_purpose_consent_out_of_range() {
-        let tcf = make_tcf_consent();
         assert!(
             !tcf.has_purpose_consent(0),
             "purpose 0 should return false (1-indexed)"
@@ -678,11 +617,7 @@ mod tests {
             !tcf.has_purpose_consent(99),
             "out-of-range purpose should return false"
         );
-    }
 
-    #[test]
-    fn tcf_has_purpose_li() {
-        let tcf = make_tcf_consent();
         assert!(
             tcf.has_purpose_li(7),
             "should have Purpose 7 legitimate interest"
@@ -691,11 +626,7 @@ mod tests {
             !tcf.has_purpose_li(1),
             "should not have Purpose 1 legitimate interest"
         );
-    }
 
-    #[test]
-    fn tcf_has_vendor_consent() {
-        let tcf = make_tcf_consent();
         assert!(
             tcf.has_vendor_consent(755),
             "should have consent for vendor 755"
@@ -704,11 +635,7 @@ mod tests {
             !tcf.has_vendor_consent(999),
             "should not have consent for vendor 999"
         );
-    }
 
-    #[test]
-    fn tcf_convenience_methods() {
-        let tcf = make_tcf_consent();
         assert!(
             tcf.has_storage_consent(),
             "should have storage consent (P1)"

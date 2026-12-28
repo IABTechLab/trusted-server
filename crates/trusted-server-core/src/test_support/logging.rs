@@ -200,6 +200,8 @@ mod tests {
         log::warn!("example warning");
         log::error!("example error");
         let warnings = capture.take_warnings();
+        log::debug!("example debug");
+        log::info!("example info");
         log::warn!("example warning");
         log::error!("example error");
         let all = capture.take_all();
@@ -228,19 +230,6 @@ mod tests {
         assert!(
             capture.take_all().is_empty(),
             "should drain the records on each take"
-        );
-    }
-
-    #[test]
-    fn log_capture_ignores_debug_records() {
-        let capture = LogCapture::start();
-
-        log::debug!("example debug");
-        log::info!("example info");
-
-        assert!(
-            capture.take_all().is_empty(),
-            "should keep only warn and error records"
         );
     }
 }

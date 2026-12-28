@@ -50,7 +50,7 @@ Simulates the full Fastly production environment locally.
 Install and configure the Fastly CLI using the [Fastly setup guide](/guide/fastly), then install Viceroy:
 
 ```bash
-cargo install viceroy --version 0.22.0 --locked --force
+cargo install viceroy --version 0.23.0 --locked --force
 ```
 
 Create and push the starter config, then start the local Fastly simulator:
@@ -60,7 +60,7 @@ cp trusted-server.example.toml trusted-server.toml
 set -a && source .env.dev && set +a
 
 ts config push --adapter fastly --local --yes --no-diff
-fastly compute serve
+fastly compute serve -C crates/trusted-server-adapter-fastly
 ```
 
 The local manifest provides public development-only values for the starter
@@ -283,6 +283,16 @@ checked-out tag, else the branch, else the first 6 characters of the commit,
 and a build outside a git checkout omits the header. The value is public on
 every response, so pass a neutral value such as the commit hash when a branch
 name is sensitive.
+
+This is the source-build development path. Canonical attested release builds
+use `TRUSTED_SERVER__RELEASE_BUILD=1` with an approved full 40-character source
+commit and no Git display fallback. Their `x-ts-version` is that source identity;
+the external release tag is recorded separately in immutable release metadata.
+The header is not a binary checksum or attestation verification.
+
+For canonical Fastly bytes, use the separate
+[manual verified-byte production procedure](/guide/release-verification#deploy-the-verified-fastly-package).
+The source-build commands above do not establish canonical release provenance.
 
 ## Next Steps
 

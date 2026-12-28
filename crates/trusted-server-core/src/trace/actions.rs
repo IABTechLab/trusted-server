@@ -217,7 +217,7 @@ mod tests {
         CapturedTarget, HeaderFidelity, InboundOrigin, OriginSource, RequestIngress,
         TargetUnavailable,
     };
-    use futures::{executor::block_on, stream};
+    use futures::stream;
     use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
     use serde_json::{Value, json};
 
@@ -270,12 +270,13 @@ mod tests {
         request
     }
 
-    fn respond(settings: &Settings, request: Request<EdgeBody>) -> Response<EdgeBody> {
+    async fn respond(settings: &Settings, request: Request<EdgeBody>) -> Response<EdgeBody> {
         let hook = TracePreDispatchHook::new(
             Arc::new(settings.clone()),
             Arc::new(|_| panic!("should not load setup metadata for an action")),
         );
-        block_on(run_pre_dispatch_hook(hook, request))
+        run_pre_dispatch_hook(hook, request)
+            .await
             .expect_err("should answer every exact action route locally")
     }
 
@@ -413,8 +414,8 @@ mod tests {
         request
     }
 
-    #[test]
-    fn trace_actions_accept_authenticated_public_origin_across_transports() {
+    #[tokio::test]
+    async fn trace_actions_accept_authenticated_public_origin_across_transports() {
         let settings = forwarded_settings();
         for action in ["enable", "end"] {
             for scheme in ["http", "https"] {
@@ -435,14 +436,14 @@ mod tests {
                         cookies_before,
                         "should retain transport cookie health after forwarding"
                     );
-                    assert_mutation(respond(&settings, request), action);
+                    assert_mutation(respond(&settings, request).await, action);
                 }
             }
         }
     }
 
-    #[test]
-    fn trace_forwarding_keeps_transport_and_browser_controls_independent() {
+    #[tokio::test]
+    async fn trace_forwarding_keeps_transport_and_browser_controls_independent() {
         let settings = forwarded_settings();
         for (name, value) in [
             ("origin", "https://other.example.com"),
@@ -460,7 +461,7 @@ mod tests {
             with_request_parts(&mut request, |parts| {
                 crate::forwarder::prepare_trusted_forwarder(parts, &settings);
             });
-            private_error(respond(&settings, request), StatusCode::FORBIDDEN);
+            private_error(respond(&settings, request).await, StatusCode::FORBIDDEN);
         }
         for target in [
             "https://upstream.example.com:7676/_ts/trace/enable",
@@ -474,12 +475,12 @@ mod tests {
             with_request_parts(&mut request, |parts| {
                 crate::forwarder::prepare_trusted_forwarder(parts, &settings);
             });
-            private_error(respond(&settings, request), StatusCode::FORBIDDEN);
+            private_error(respond(&settings, request).await, StatusCode::FORBIDDEN);
         }
     }
 
-    #[test]
-    fn trace_actions_accept_enable_and_end_independently_of_cookie_health() {
+    #[tokio::test]
+    async fn trace_actions_accept_enable_and_end_independently_of_cookie_health() {
         for action in ["enable", "end"] {
             for field in [
                 None,
@@ -504,7 +505,7 @@ mod tests {
                     !frozen.observed_active(),
                     "should keep invalid or ambiguous follow-up observation inactive"
                 );
-                assert_mutation(respond(&settings(true, false), request), action);
+                assert_mutation(respond(&settings(true, false), request).await, action);
                 for _ in 0..2 {
                     let state = super::super::state_response(&frozen);
                     assert_eq!(
@@ -520,8 +521,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn trace_actions_origin_canonicalization_accepts_case_default_ports_and_ipv6() {
+    #[tokio::test]
+    async fn trace_actions_origin_canonicalization_accepts_case_default_ports_and_ipv6() {
         for (scheme, authority, origin, host) in [
             (
                 "https",
@@ -559,12 +560,12 @@ mod tests {
                 header::HOST,
                 HeaderValue::from_str(host).expect("should construct a canonical-equivalent host"),
             );
-            assert_mutation(respond(&settings(true, false), request), "enable");
+            assert_mutation(respond(&settings(true, false), request).await, "enable");
         }
     }
 
-    #[test]
-    fn trace_actions_origin_syntax_is_rejected_before_url_normalization_and_body_polling() {
+    #[tokio::test]
+    async fn trace_actions_origin_syntax_is_rejected_before_url_normalization_and_body_polling() {
         for origin in [
             "https://publisher.example/",
             "https://publisher.example/path",
@@ -606,7 +607,7 @@ mod tests {
             );
             *request.body_mut() = unpolled_body(Rc::clone(&polls));
             private_error(
-                respond(&settings(true, false), request),
+                respond(&settings(true, false), request).await,
                 StatusCode::FORBIDDEN,
             );
             assert_eq!(
@@ -617,13 +618,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn trace_actions_controls_require_exact_single_values_and_no_query() {
+    #[tokio::test]
+    async fn trace_actions_controls_require_exact_single_values_and_no_query() {
         for name in ["origin", "sec-fetch-site", "x-ts-trace-action"] {
             let mut request = request("enable");
             request.headers_mut().remove(name);
             private_error(
-                respond(&settings(true, false), request),
+                respond(&settings(true, false), request).await,
                 StatusCode::FORBIDDEN,
             );
             for second in [
@@ -643,7 +644,7 @@ mod tests {
                     HeaderValue::from_str(second).expect("should construct a repeated control"),
                 );
                 private_error(
-                    respond(&settings(true, false), request),
+                    respond(&settings(true, false), request).await,
                     StatusCode::FORBIDDEN,
                 );
             }
@@ -664,7 +665,7 @@ mod tests {
                 HeaderValue::from_str(value).expect("should construct a visible control value"),
             );
             private_error(
-                respond(&settings(true, false), request),
+                respond(&settings(true, false), request).await,
                 StatusCode::FORBIDDEN,
             );
         }
@@ -676,14 +677,14 @@ mod tests {
             let mut request = request("enable");
             *request.uri_mut() = target.parse().expect("should retain the visible query");
             private_error(
-                respond(&settings(true, false), request),
+                respond(&settings(true, false), request).await,
                 StatusCode::FORBIDDEN,
             );
         }
     }
 
-    #[test]
-    fn trace_actions_host_is_single_unfolded_valid_and_matches_trusted_authority() {
+    #[tokio::test]
+    async fn trace_actions_host_is_single_unfolded_valid_and_matches_trusted_authority() {
         for value in [
             "other.example",
             "publisher.example:8443",
@@ -706,7 +707,7 @@ mod tests {
                 HeaderValue::from_str(value).expect("should construct the visible malformed Host"),
             );
             private_error(
-                respond(&settings(true, false), request),
+                respond(&settings(true, false), request).await,
                 StatusCode::FORBIDDEN,
             );
         }
@@ -717,20 +718,20 @@ mod tests {
                 HeaderValue::from_str(value).expect("should construct the second Host"),
             );
             private_error(
-                respond(&settings(true, false), request),
+                respond(&settings(true, false), request).await,
                 StatusCode::FORBIDDEN,
             );
         }
         let mut request = request("enable");
         request.headers_mut().remove(header::HOST);
         private_error(
-            respond(&settings(true, false), request),
+            respond(&settings(true, false), request).await,
             StatusCode::FORBIDDEN,
         );
     }
 
-    #[test]
-    fn trace_actions_absolute_uri_requires_all_present_facts_to_agree() {
+    #[tokio::test]
+    async fn trace_actions_absolute_uri_requires_all_present_facts_to_agree() {
         for host in [None, Some("PUBLISHER.EXAMPLE:443")] {
             let mut request = request("enable");
             *request.uri_mut() = "https://PUBLISHER.EXAMPLE:443/_ts/trace/enable"
@@ -744,7 +745,7 @@ mod tests {
             } else {
                 request.headers_mut().remove(header::HOST);
             }
-            assert_mutation(respond(&settings(true, false), request), "enable");
+            assert_mutation(respond(&settings(true, false), request).await, "enable");
         }
         for target in [
             "http://publisher.example/_ts/trace/enable",
@@ -758,7 +759,7 @@ mod tests {
                 .parse()
                 .expect("should construct conflicting visible absolute URI facts");
             private_error(
-                respond(&settings(true, false), request),
+                respond(&settings(true, false), request).await,
                 StatusCode::FORBIDDEN,
             );
         }
@@ -770,13 +771,13 @@ mod tests {
             .headers_mut()
             .insert(header::HOST, HeaderValue::from_static("other.example"));
         private_error(
-            respond(&settings(true, false), request),
+            respond(&settings(true, false), request).await,
             StatusCode::FORBIDDEN,
         );
     }
 
-    #[test]
-    fn trace_actions_forwarded_headers_and_runtime_compatibility_cannot_supply_trust() {
+    #[tokio::test]
+    async fn trace_actions_forwarded_headers_and_runtime_compatibility_cannot_supply_trust() {
         for missing_origin in [false, true] {
             let mut request = request("enable");
             request.extensions_mut().remove::<RequestIngress>();
@@ -800,14 +801,14 @@ mod tests {
                 );
             }
             private_error(
-                respond(&settings(true, false), request),
+                respond(&settings(true, false), request).await,
                 StatusCode::FORBIDDEN,
             );
         }
     }
 
-    #[test]
-    fn trace_actions_header_failures_never_poll_a_hostile_stream() {
+    #[tokio::test]
+    async fn trace_actions_header_failures_never_poll_a_hostile_stream() {
         for (name, value, status) in [
             ("origin", "https://other.example", StatusCode::FORBIDDEN),
             (
@@ -841,7 +842,7 @@ mod tests {
                 HeaderValue::from_str(value).expect("should construct the malformed visible field"),
             );
             *request.body_mut() = unpolled_body(Rc::clone(&polls));
-            private_error(respond(&settings(true, false), request), status);
+            private_error(respond(&settings(true, false), request).await, status);
             assert_eq!(
                 polls.get(),
                 0,
@@ -859,7 +860,7 @@ mod tests {
                 .append(header::CONTENT_LENGTH, HeaderValue::from_static(second));
             *request.body_mut() = unpolled_body(Rc::clone(&polls));
             private_error(
-                respond(&settings(true, false), request),
+                respond(&settings(true, false), request).await,
                 StatusCode::PAYLOAD_TOO_LARGE,
             );
             assert_eq!(
@@ -870,38 +871,47 @@ mod tests {
         }
     }
 
-    #[test]
-    fn trace_actions_empty_buffered_body_accepts_absent_and_all_zero_lengths() {
-        for length in [None, Some("0"), Some("00"), Some("000")] {
+    #[tokio::test]
+    async fn trace_actions_require_an_empty_buffered_body_despite_zero_framing() {
+        for (length, body) in [
+            (None, ""),
+            (Some("0"), ""),
+            (Some("00"), ""),
+            (Some("000"), ""),
+            (None, "fictional-secret-body"),
+            (Some("0"), "fictional-secret-body"),
+            (Some("000"), "fictional-secret-body"),
+        ] {
             let mut request = request("end");
             if let Some(length) = length {
                 request
                     .headers_mut()
                     .insert(header::CONTENT_LENGTH, HeaderValue::from_static(length));
             }
-            assert_mutation(respond(&settings(true, false), request), "end");
-        }
-    }
-
-    #[test]
-    fn trace_actions_nonempty_buffered_body_rejects_even_with_zero_framing() {
-        for length in [None, Some("0"), Some("000")] {
-            let mut request = request("end");
-            *request.body_mut() = EdgeBody::from("fictional-secret-body");
-            if let Some(length) = length {
-                request
-                    .headers_mut()
-                    .insert(header::CONTENT_LENGTH, HeaderValue::from_static(length));
+            let mutating = body.is_empty();
+            if !mutating {
+                *request.body_mut() = EdgeBody::from(body);
             }
-            private_error(
-                respond(&settings(true, false), request),
-                StatusCode::PAYLOAD_TOO_LARGE,
-            );
+            let response = respond(&settings(true, false), request).await;
+            if mutating {
+                assert!(
+                    response.status().is_success(),
+                    "length {length:?}, empty body: should accept the action"
+                );
+                assert_mutation(response, "end");
+            } else {
+                assert_eq!(
+                    response.status(),
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "length {length:?}, nonempty body: should reject the action"
+                );
+                private_error(response, StatusCode::PAYLOAD_TOO_LARGE);
+            }
         }
     }
 
-    #[test]
-    fn trace_actions_stream_requires_clean_eof_after_empty_chunks() {
+    #[tokio::test]
+    async fn trace_actions_stream_requires_clean_eof_after_empty_chunks() {
         let polls = Rc::new(Cell::new(0));
         let captured = Rc::clone(&polls);
         let mut request = request("enable");
@@ -913,7 +923,7 @@ mod tests {
                 None
             })
         }));
-        assert_mutation(respond(&settings(true, false), request), "enable");
+        assert_mutation(respond(&settings(true, false), request).await, "enable");
         assert_eq!(
             polls.get(),
             3,
@@ -921,8 +931,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn trace_actions_stream_stops_on_first_nonempty_chunk_without_later_polling() {
+    #[tokio::test]
+    async fn trace_actions_stream_stops_on_first_nonempty_chunk_without_later_polling() {
         let polls = Rc::new(Cell::new(0));
         let captured = Rc::clone(&polls);
         let mut request = request("enable");
@@ -935,14 +945,14 @@ mod tests {
             }))
         }));
         private_error(
-            respond(&settings(true, false), request),
+            respond(&settings(true, false), request).await,
             StatusCode::PAYLOAD_TOO_LARGE,
         );
         assert_eq!(polls.get(), 2, "should stop at the first real byte");
     }
 
-    #[test]
-    fn trace_actions_stream_error_is_bounded_bad_request_without_later_polling() {
+    #[tokio::test]
+    async fn trace_actions_stream_error_is_bounded_bad_request_without_later_polling() {
         let polls = Rc::new(Cell::new(0));
         let captured = Rc::clone(&polls);
         let mut request = request("end");
@@ -957,7 +967,7 @@ mod tests {
             },
         ));
         private_error(
-            respond(&settings(true, false), request),
+            respond(&settings(true, false), request).await,
             StatusCode::BAD_REQUEST,
         );
         assert_eq!(
@@ -967,8 +977,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn trace_actions_stream_read_timeout_is_bounded_request_timeout_without_later_polling() {
+    #[tokio::test]
+    async fn trace_actions_stream_read_timeout_is_bounded_request_timeout_without_later_polling() {
         let polls = Rc::new(Cell::new(0));
         let captured = Rc::clone(&polls);
         let mut request = request("end");
@@ -983,14 +993,14 @@ mod tests {
             },
         ));
         private_error(
-            respond(&settings(true, false), request),
+            respond(&settings(true, false), request).await,
             StatusCode::REQUEST_TIMEOUT,
         );
         assert_eq!(polls.get(), 2, "should stop reading at the expired read");
     }
 
-    #[test]
-    fn trace_actions_preflight_authentication_precedes_controls_flag_and_body() {
+    #[tokio::test]
+    async fn trace_actions_preflight_authentication_precedes_controls_flag_and_body() {
         for enabled in [false, true] {
             for credentials in [
                 None,
@@ -1008,7 +1018,7 @@ mod tests {
                             .expect("should create fictional credentials"),
                     );
                 }
-                let response = respond(&settings(enabled, true), request);
+                let response = respond(&settings(enabled, true), request).await;
                 let expected = if credentials != Some("example-user:example-password") {
                     StatusCode::UNAUTHORIZED
                 } else if !enabled {
@@ -1032,7 +1042,7 @@ mod tests {
         let mut request = request("enable");
         *request.method_mut() = Method::HEAD;
         request.headers_mut().remove(header::ORIGIN);
-        let response = respond(&settings(true, false), request);
+        let response = respond(&settings(true, false), request).await;
         assert_eq!(
             response.status(),
             StatusCode::METHOD_NOT_ALLOWED,

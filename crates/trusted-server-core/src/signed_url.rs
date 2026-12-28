@@ -68,7 +68,7 @@ impl FirstPartyEndpoint {
 
 /// A validated signed first-party URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedTarget {
+pub(crate) struct SignedTarget {
     /// The canonical target base, with no query or fragment.
     pub tsurl: String,
     /// The signed pairs, in the order they were signed.
@@ -113,7 +113,7 @@ fn endpoint_token(settings: &Settings, endpoint: FirstPartyEndpoint, target: &st
 /// [`url::Url`] with the query and fragment cleared, then `to_string()`.
 /// `pairs` is the ordered list of signed pairs, extras such as `tsexp`
 /// included. `sign` does not validate its input; a non-canonical `tsurl`
-/// yields a URL that [`verify`] rejects.
+/// yields a URL that verification rejects.
 #[must_use]
 pub fn sign(
     settings: &Settings,
@@ -134,9 +134,9 @@ pub fn sign(
 }
 
 /// [`sign`] with borrowed pairs, for tests that spell pairs as literals.
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 #[must_use]
-pub fn sign_str_pairs(
+pub(crate) fn sign_str_pairs(
     settings: &Settings,
     endpoint: FirstPartyEndpoint,
     base_origin: &str,
@@ -188,8 +188,8 @@ fn now_unix_secs() -> u64 {
 /// signed parts.
 ///
 /// `endpoint` is the endpoint the caller serves; it is never inferred from the
-/// request path. `request_target` may be an absolute URL or origin-form
-/// (`/path?query`).
+/// request path.
+///
 /// Only the layout [`sign`] emits is accepted:
 ///
 /// 0. The request target has no fragment.
@@ -208,35 +208,33 @@ fn now_unix_secs() -> u64 {
 ///
 /// Returns [`TrustedServerError::Forbidden`] when the signature does not
 /// match, and [`TrustedServerError::Proxy`] for every other rejection.
-pub fn verify(
+pub(crate) fn verify(
     settings: &Settings,
     endpoint: FirstPartyEndpoint,
-    request_target: &str,
+    parsed: &url::Url,
 ) -> Result<SignedTarget, Report<TrustedServerError>> {
-    verify_at(settings, endpoint, request_target, now_unix_secs())
+    verify_at(settings, endpoint, parsed, now_unix_secs())
 }
 
 /// [`verify`] against an explicit current time in Unix seconds.
 fn verify_at(
     settings: &Settings,
     endpoint: FirstPartyEndpoint,
-    request_target: &str,
+    parsed: &url::Url,
     now: u64,
 ) -> Result<SignedTarget, Report<TrustedServerError>> {
-    let parsed = crate::proxy::parse_request_target(request_target)?;
-
     // Rule 0: the signer never emits a fragment.
     if parsed.fragment().is_some() {
         return Err(reject("unexpected fragment in signed url"));
     }
 
     // Rule 1: `tsurl` first, `tstoken` last.
-    let mut pairs: Vec<(String, String)> =
-        url::form_urlencoded::parse(parsed.query().unwrap_or_default().as_bytes())
-            .map(|(key, value)| (key.into_owned(), value.into_owned()))
-            .collect();
-    if pairs.len() < 2 {
-        return Err(reject("missing signed url parameters"));
+    let mut pairs: Vec<_> = parsed.query_pairs().into_owned().collect();
+    if !pairs.iter().any(|(key, _)| key == TSURL) {
+        return Err(reject("missing tsurl parameter"));
+    }
+    if !pairs.iter().any(|(key, _)| key == TSTOKEN) {
+        return Err(reject("missing tstoken parameter"));
     }
     if pairs.first().is_none_or(|(key, _)| key != TSURL) {
         return Err(reject("tsurl must be the first parameter"));
@@ -286,10 +284,11 @@ mod tests {
 
     use super::{
         FirstPartyEndpoint, SignedTarget, endpoint_token, now_unix_secs, sign, sign_str_pairs,
-        verify, verify_at,
+        verify_at,
     };
     use crate::creative;
     use crate::error::{IntoHttpResponse, TrustedServerError};
+    use crate::proxy::verify_signed_target as verify;
     use crate::test_support::tests::create_test_settings;
 
     const BASE_ORIGIN: &str = "https://edge.example";
@@ -592,9 +591,14 @@ mod tests {
         let t = encode(tsurl);
         for endpoint in ENDPOINTS {
             let with_x = endpoint_token(&settings, endpoint, "https://cdn.example/a?x=1");
+            let with_tsurl = endpoint_token(&settings, endpoint, "https://cdn.example/a?tsurl=x");
             let bare = endpoint_token(&settings, endpoint, tsurl);
             for (label, query) in [
                 ("tsurl not first", format!("x=1&tsurl={t}&tstoken={with_x}")),
+                (
+                    "canonical base under another first key",
+                    format!("u={t}&tsurl=x&tstoken={with_tsurl}"),
+                ),
                 ("tstoken not last", format!("tsurl={t}&tstoken={bare}&x=1")),
                 (
                     "pair after tstoken",
@@ -753,13 +757,14 @@ mod tests {
         let settings = create_test_settings();
         let now = 1_700_000_000_u64;
         let at = |expiry: u64| {
-            sign_str_pairs(
+            let signed = sign_str_pairs(
                 &settings,
                 PROXY,
                 BASE_ORIGIN,
                 "https://cdn.example/a",
                 &[("tsexp", &expiry.to_string())],
-            )
+            );
+            url::Url::parse(&signed).expect("should parse signed URL")
         };
         verify_at(&settings, PROXY, &at(now), now).expect("should accept tsexp == now");
         assert_rejected(

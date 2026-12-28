@@ -66,16 +66,15 @@ ORIGIN_PID=$SMOKE_ORIGIN_PID
 # The positive case uses the final listener in the case sequence.
 smoke_initialize_config "$REPO_ROOT" "$WORKSPACE" "$ORIGIN_PORT" "$POSITIVE_PORT" "cloudflare"
 
-CLOUDFLARE_WORK="$WORKSPACE/cloudflare"
+# EdgeZero `config push --local` needs project-relative adapter paths with the
+# manifest inside its crate, so mirror the repository layout in the workspace.
+CLOUDFLARE_WORK="$WORKSPACE/crates/trusted-server-adapter-cloudflare"
 mkdir -p "$CLOUDFLARE_WORK"
 cp "$CLOUDFLARE_ROOT/wrangler.toml" "$CLOUDFLARE_WORK/wrangler.toml"
 cp "$CLOUDFLARE_ROOT/wrangler.ci.toml" "$CLOUDFLARE_WORK/wrangler.ci.toml"
 ln -s "$CLOUDFLARE_BUILD_PATH" "$CLOUDFLARE_WORK/build"
-sed \
-    -e "s|= \"crates/|= \"$REPO_ROOT/crates/|g" \
-    -e "s|manifest = \"fastly.toml\"|manifest = \"$REPO_ROOT/fastly.toml\"|" \
-    -e "s|manifest = \"$REPO_ROOT/crates/trusted-server-adapter-cloudflare/wrangler.toml\"|manifest = \"$CLOUDFLARE_WORK/wrangler.toml\"|" \
-    "$REPO_ROOT/edgezero.toml" >"$WORKSPACE/edgezero.toml"
+cp "$REPO_ROOT/edgezero.toml" "$WORKSPACE/edgezero.toml"
+smoke_mirror_manifest "$REPO_ROOT" "$WORKSPACE" crates/trusted-server-adapter-spin/spin.toml
 
 (
     cd "$WORKSPACE"

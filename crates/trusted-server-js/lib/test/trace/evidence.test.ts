@@ -272,73 +272,104 @@ describe('bounded server auction evidence contracts', () => {
     expect(validateTraceAuctionEvidence(value)).toBe(true);
   });
 
-  it.each(['initial_navigation_ssat', 'spa_page_bids', 'auction_api'])(
-    'accepts source %s',
-    (source) => {
-      expect(validateTraceAuctionEvidence({ ...evidence(), source })).toBe(true);
-    }
-  );
-  it.each(['completed', 'execution_failed', 'dispatch_failed', 'abandoned', 'skipped'])(
-    'accepts terminal status %s',
-    (terminal_status) => {
-      expect(validateTraceAuctionEvidence({ ...evidence(), terminal_status })).toBe(true);
-    }
-  );
-  it.each([
-    'policy_skipped',
-    'no_eligible_slots',
-    'no_provider_launched',
-    'provider_execution_failed',
-    'collection_failed',
-    'unknown',
-  ])('accepts terminal reason %s', (terminal_reason) => {
-    expect(validateTraceAuctionEvidence({ ...evidence(), terminal_reason })).toBe(true);
-  });
-  it.each(['bidder', 'mediator', 'unknown'])('accepts provider role %s', (role) => {
-    const value = evidence();
-    Object.assign(value.provider_calls[0], { role });
-    expect(validateTraceAuctionEvidence(value)).toBe(true);
-  });
-  it.each(['success', 'no_bid', 'error', 'pending', 'abandoned', 'unknown'])(
-    'accepts provider status %s',
-    (status) => {
-      const value = evidence();
-      Object.assign(value.provider_calls[0], { status });
-      expect(validateTraceAuctionEvidence(value)).toBe(true);
-    }
-  );
-  it.each(['selected', 'no_candidate', 'selected_unrenderable', 'unknown'])(
-    'accepts candidate %s',
-    (candidate) => {
-      const value = evidence();
-      Object.assign(value.slots[0], { candidate });
-      expect(validateTraceAuctionEvidence(value)).toBe(true);
-    }
-  );
+  function evidenceTargets(value: ReturnType<typeof evidence>) {
+    return { auction: value, provider: value.provider_calls[0], slot: value.slots[0] };
+  }
 
-  it.each([
-    { schema_version: 2 },
-    { diagnostic_auction_id: 'internal-id-sentinel' },
-    { source: 'initial_navigation' },
-    { terminal_status: 'timeout' },
-    { terminal_reason: 'raw-error-sentinel' },
-    { total_time_ms: 4_294_967_296 },
-    { total_time_ms: -1 },
-    { total_time_ms: 0.5 },
-    { total_time_ms: Infinity },
-    { provider_calls: undefined },
-    { coverage: { provider_to_slot_no_bid: 'known' } },
-    { provider_name: 'fictional-private-provider' },
-    { price: 1 },
-    {
-      truncation: {
-        omitted_provider_calls: 65_536,
-        omitted_slots: 0,
-        omitted_nested_values: 0,
-      },
-    },
-  ])('rejects extra fields, unsafe numbers and unknown enums %j', (fields) => {
-    expect(validateTraceAuctionEvidence({ ...evidence(), ...fields })).toBe(false);
+  it('accepts every supported auction, provider and slot enum', () => {
+    const cases = [
+      ['auction', 'source', ['initial_navigation_ssat', 'spa_page_bids', 'auction_api']],
+      [
+        'auction',
+        'terminal_status',
+        ['completed', 'execution_failed', 'dispatch_failed', 'abandoned', 'skipped'],
+      ],
+      [
+        'auction',
+        'terminal_reason',
+        [
+          'policy_skipped',
+          'no_eligible_slots',
+          'no_provider_launched',
+          'provider_execution_failed',
+          'collection_failed',
+          'unknown',
+        ],
+      ],
+      ['provider', 'role', ['bidder', 'mediator', 'unknown']],
+      ['provider', 'status', ['success', 'no_bid', 'error', 'pending', 'abandoned', 'unknown']],
+      ['slot', 'candidate', ['selected', 'no_candidate', 'selected_unrenderable', 'unknown']],
+    ] as const;
+
+    for (const [target, field, options] of cases) {
+      for (const option of options) {
+        const value = evidence();
+        Object.assign(evidenceTargets(value)[target], { [field]: option });
+        expect(validateTraceAuctionEvidence(value), `${target}.${field} = ${option}`).toBe(true);
+      }
+    }
+  });
+
+  it('rejects invalid auction, provider and slot fields', () => {
+    const cases = {
+      auction: [
+        ['schema version', { schema_version: 2 }],
+        ['unredacted diagnostic ID', { diagnostic_auction_id: 'internal-id-sentinel' }],
+        ['unknown source', { source: 'initial_navigation' }],
+        ['unknown terminal status', { terminal_status: 'timeout' }],
+        ['unknown terminal reason', { terminal_reason: 'raw-error-sentinel' }],
+        ['time overflow', { total_time_ms: 4_294_967_296 }],
+        ['negative time', { total_time_ms: -1 }],
+        ['fractional time', { total_time_ms: 0.5 }],
+        ['infinite time', { total_time_ms: Infinity }],
+        ['undefined provider calls', { provider_calls: undefined }],
+        ['unknown coverage', { coverage: { provider_to_slot_no_bid: 'known' } }],
+        ['extra provider name', { provider_name: 'fictional-private-provider' }],
+        ['extra price', { price: 1 }],
+        [
+          'truncation counter overflow',
+          {
+            truncation: {
+              omitted_provider_calls: 65_536,
+              omitted_slots: 0,
+              omitted_nested_values: 0,
+            },
+          },
+        ],
+      ],
+      provider: [
+        ['zero provider number', { provider_number: 0 }],
+        ['provider number overflow', { provider_number: 65_536 }],
+        ['fractional provider number', { provider_number: 1.5 }],
+        ['unknown role', { role: 'named-provider' }],
+        ['unknown status', { status: 'raw-error' }],
+        ['negative bid count', { returned_bid_count: -1 }],
+        ['bid count overflow', { returned_bid_count: 65_536 }],
+        ['response time overflow', { response_time_ms: 4_294_967_296 }],
+      ],
+      slot: [
+        ['zero slot number', { slot_number: 0 }],
+        ['slot number overflow', { slot_number: 65_536 }],
+        ['unredacted slot reference', { slot_ref: 'raw-slot-sentinel' }],
+        ['unknown candidate', { candidate: 'filled' }],
+        ['zero requested width', { requested_sizes: [[0, 250]] }],
+        ['zero requested height', { requested_sizes: [[300, 0]] }],
+        ['requested width overflow', { requested_sizes: [[100_001, 1]] }],
+        ['fractional requested width', { requested_sizes: [[300.5, 250]] }],
+        ['extra requested size dimension', { requested_sizes: [[300, 250, 1]] }],
+        ['zero creative width', { selected_creative_size: [0, 250] }],
+        ['extra creative size dimension', { selected_creative_size: [300, 250, 1] }],
+        ['bid count overflow', { returned_bid_count: 65_536 }],
+      ],
+    } as const;
+
+    for (const target of ['auction', 'provider', 'slot'] as const) {
+      for (const [label, fields] of cases[target]) {
+        const value = evidence();
+        Object.assign(evidenceTargets(value)[target], fields);
+        expect(validateTraceAuctionEvidence(value), `${target}: ${label}`).toBe(false);
+      }
+    }
   });
 
   it('rejects unknown properties at every nested boundary', () => {
@@ -354,40 +385,6 @@ describe('bounded server auction evidence contracts', () => {
       );
       expect(validateTraceAuctionEvidence(value)).toBe(false);
     }
-  });
-
-  it.each([
-    { provider_number: 0 },
-    { provider_number: 65_536 },
-    { provider_number: 1.5 },
-    { role: 'named-provider' },
-    { status: 'raw-error' },
-    { returned_bid_count: -1 },
-    { returned_bid_count: 65_536 },
-    { response_time_ms: 4_294_967_296 },
-  ])('rejects invalid provider fields %j', (fields) => {
-    const value = evidence();
-    Object.assign(value.provider_calls[0], fields);
-    expect(validateTraceAuctionEvidence(value)).toBe(false);
-  });
-
-  it.each([
-    { slot_number: 0 },
-    { slot_number: 65_536 },
-    { slot_ref: 'raw-slot-sentinel' },
-    { candidate: 'filled' },
-    { requested_sizes: [[0, 250]] },
-    { requested_sizes: [[300, 0]] },
-    { requested_sizes: [[100_001, 1]] },
-    { requested_sizes: [[300.5, 250]] },
-    { requested_sizes: [[300, 250, 1]] },
-    { selected_creative_size: [0, 250] },
-    { selected_creative_size: [300, 250, 1] },
-    { returned_bid_count: 65_536 },
-  ])('rejects invalid slot fields %j', (fields) => {
-    const value = evidence();
-    Object.assign(value.slots[0], fields);
-    expect(validateTraceAuctionEvidence(value)).toBe(false);
   });
 
   it('rejects oversized inner models without truncating them', () => {

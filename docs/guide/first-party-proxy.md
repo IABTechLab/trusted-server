@@ -235,6 +235,8 @@ fetch('/first-party/sign?url=' + encodeURIComponent(imageUrl))
 Re-signs an existing signed click URL after creative script adds or removes
 query parameters. The original `tstoken` is validated before any change is
 applied, and `tsurl`, `tstoken`, and `tsexp` may never be added or deleted.
+The server processes `del` before `add`. To replace an ordinary parameter,
+include its name in `del` and its new value in `add`.
 
 JSON POST, GET navigation, and form-encoded POST navigation are supported,
 differing only in transport and response.
@@ -252,11 +254,11 @@ Content-Type: application/json
 }
 ```
 
-| Field     | Required | Description                                              |
-| --------- | -------- | -------------------------------------------------------- |
-| `tsclick` | Yes      | The signed click URL, root-relative or absolute          |
-| `add`     | No       | Object of parameters to add; keys must not already exist |
-| `del`     | No       | Array of parameter names to remove                       |
+| Field     | Required | Description                                                  |
+| --------- | -------- | ------------------------------------------------------------ |
+| `tsclick` | Yes      | The signed click URL, root-relative or absolute              |
+| `add`     | No       | Object of parameters to add; keys must be absent after `del` |
+| `del`     | No       | Array of parameter names to remove                           |
 
 Responds `200` with the rebuilt URL and diagnostics:
 
@@ -726,12 +728,10 @@ asset capability is future work under #982; it is not part of this policy.
 
 ### Common Errors
 
-**Invalid Signature**:
+For the following signing errors, the response body is always
+`An internal error occurred`. Check the server logs for the specific reason.
 
-```
-HTTP 403 Forbidden
-Forbidden: invalid tstoken
-```
+**Invalid Signature (403 Forbidden)**:
 
 **Solutions**:
 
@@ -742,12 +742,7 @@ Forbidden: invalid tstoken
   `/first-party/click` and `/first-party/proxy-rebuild`
 - Ensure no URL encoding issues
 
-**Expired URL**:
-
-```
-HTTP 502 Bad Gateway
-Proxy error: expired tsexp
-```
+**Expired URL (502 Bad Gateway)**:
 
 **Solutions**:
 
@@ -755,12 +750,7 @@ Proxy error: expired tsexp
 - Re-sign URL if needed
 - Check client/server clock sync
 
-**Missing or Malformed Parameters**:
-
-```
-HTTP 502 Bad Gateway
-Proxy error: tsurl must be the first parameter
-```
+**Missing or Malformed Parameters (502 Bad Gateway)**:
 
 **Solutions**:
 
