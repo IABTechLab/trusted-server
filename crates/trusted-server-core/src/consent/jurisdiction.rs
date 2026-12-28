@@ -123,6 +123,13 @@ mod tests {
         let config = ConsentConfig::default();
         let cases = [
             ("EU", Some(("DE", None)), Jurisdiction::Gdpr),
+            ("Åland", Some(("AX", None)), Jurisdiction::Gdpr),
+            ("French Guiana", Some(("GF", None)), Jurisdiction::Gdpr),
+            ("Guadeloupe", Some(("GP", None)), Jurisdiction::Gdpr),
+            ("Martinique", Some(("MQ", None)), Jurisdiction::Gdpr),
+            ("Réunion", Some(("RE", None)), Jurisdiction::Gdpr),
+            ("Mayotte", Some(("YT", None)), Jurisdiction::Gdpr),
+            ("Saint Martin", Some(("MF", None)), Jurisdiction::Gdpr),
             ("EEA", Some(("NO", None)), Jurisdiction::Gdpr),
             ("UK", Some(("GB", None)), Jurisdiction::Gdpr),
             (
@@ -196,7 +203,7 @@ mod tests {
         config.us_states.privacy_states = vec!["zz".to_owned()];
 
         let country_cases = ["XK", "t1"].map(|country| (country, None, Jurisdiction::Gdpr));
-        let excluded = ["DE", "", "XX", "ZZ", "UK", "USA"]
+        let excluded = ["DE", "RE", "", "XX", "ZZ", "UK", "USA"]
             .map(|country| (country, None, Jurisdiction::NonRegulated));
         let state_cases = [
             ("us", Some("ZZ"), Jurisdiction::UsState("ZZ".to_owned())),
@@ -226,6 +233,7 @@ mod tests {
             (make_geo("US", None), true, false),
             (make_geo("US", Some("ZZ")), true, true),
             (make_geo("GB", None), false, false),
+            (make_geo("RE", None), false, false),
             (make_geo("US", Some("CA")), true, false),
         ] {
             let mut context = ConsentContext {

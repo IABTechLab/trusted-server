@@ -1734,7 +1734,7 @@ consent decision comes from its live signals.
 | `mode`                                         | String        | `"interpreter"`             | `interpreter` decodes signals; `proxy` forwards raw strings           |
 | `check_expiration`                             | Boolean       | `true`                      | Check TCF timestamps                                                  |
 | `max_consent_age_days`                         | Integer       | `395`                       | Clamped to `1..=3650`                                                 |
-| `gdpr.applies_in`                              | Array[String] | EU/EEA and UK codes         | Observability only; does not synthesize consent                       |
+| `gdpr.applies_in`                              | Array[String] | EU/EEA and UK codes         | Selects GDPR opt-in rules by country or territory code                |
 | `us_states.all_states`                         | Boolean       | `false`                     | Apply US state rules to every US reader, including unresolved regions |
 | `us_states.privacy_states`                     | Array[String] | Checked built-in state list | Jurisdictions with active comprehensive privacy laws                  |
 | `us_privacy_defaults.notice_given`             | Boolean       | `true`                      | Publisher policy used for GPC-only requests                           |
@@ -1791,6 +1791,15 @@ EC. The same explicit signals withdraw a held EC when jurisdiction is unknown;
 missing geo alone continues to block creation without withdrawing it. Malformed
 or absent decoded consent is not an explicit refusal. Proxy mode skips decoding,
 so only the directly extracted GPC signal can establish these refusals there.
+
+The default `gdpr.applies_in` list includes Åland (`AX`), French Guiana (`GF`),
+Guadeloupe (`GP`), Martinique (`MQ`), Réunion (`RE`), Mayotte (`YT`) and
+Saint Martin (`MF`). A match selects the GDPR opt-in rules without granting
+consent. An explicit list replaces the defaults.
+
+`ts config push` stores the resolved list. To pick up new defaults, republish
+from source with the updated CLI. If you maintain an explicit list, update it
+before publishing.
 
 `applies_in` and `privacy_states` are policy inputs. Review them against the
 publisher's operating jurisdictions instead of assuming the built-in lists are
