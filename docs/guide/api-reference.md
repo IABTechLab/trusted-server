@@ -1301,8 +1301,10 @@ full JA4 when available.
 
 The request needs no body. A successful response is `200 text/plain` with
 `Cache-Control: no-store, private` and
-`Vary: User-Agent, Sec-CH-UA-Mobile, Sec-CH-UA-Platform`. It has no dedicated
-CORS policy or rate limiter. Example: `curl -i https://edge.example.com/_ts/debug/ja4`.
+`Vary: User-Agent, Sec-CH-UA-Mobile, Sec-CH-UA-Platform`. `[response_headers]`
+entries cannot change its `Content-Type`, `Cache-Control` or `Vary`; other
+entries still apply. The route has no dedicated CORS policy or rate limiter.
+Example: `curl -i https://edge.example.com/_ts/debug/ja4`.
 
 | Adapter    | `ja4`                | `h2_fp` | `cipher` and `tls_version` |
 | ---------- | -------------------- | ------- | -------------------------- |
