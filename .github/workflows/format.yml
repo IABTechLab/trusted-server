@@ -89,11 +89,20 @@ jobs:
 
       - name: Run shellcheck (release scripts)
         if: ${{ !cancelled() }}
-        run: shellcheck scripts/release/phase1-build.sh
+        run: |
+          shellcheck scripts/release/phase1-build.sh scripts/release/validate-fastly-package.sh \
+            scripts/release/publish.sh scripts/release/release-tag.sh scripts/release/test-*.sh
 
-      - name: Test release producer scripts
+      - name: Test that Fastly companion creation fails closed
         if: ${{ !cancelled() }}
-        run: node --test scripts/release/phase1.test.mjs
+        run: bash scripts/release/test-companion-workflow.sh
+
+      - name: Test release signing and publication scripts
+        if: ${{ !cancelled() }}
+        run: |
+          bash scripts/release/test-release-workflow.sh
+          bash scripts/release/test-publish.sh
+          bash scripts/release/test-producer.sh
 
       - name: Run shellcheck (native AWS runtime wrapper)
         if: ${{ !cancelled() }}
@@ -212,6 +221,12 @@ jobs:
 
       - name: Run host-target CLI clippy
         run: cargo clippy --package trusted-server-cli --target x86_64-unknown-linux-gnu --all-targets --all-features -- -D warnings
+
+      - name: Run host-target release producer clippy
+        run: cargo clippy --package trusted-server-release --target x86_64-unknown-linux-gnu --all-targets --all-features --locked -- -D warnings
+
+      - name: Lint native JS release build fixtures
+        run: cargo clippy --package trusted-server-js --target x86_64-unknown-linux-gnu --all-targets --all-features --locked -- -D warnings
 
       # The codegen crate is a workspace member but is not a default member and
       # is not covered by any adapter-scoped alias, so lint it explicitly.

@@ -84,6 +84,7 @@ fn build_state_with_services(
         .ec
         .resolve_storage(trusted_server_core::ec::storage::EcRuntime::Native)?;
     settings.proxy.prepare_runtime()?;
+    settings.warn_unsupported_auction_events("axum");
     let plan = Arc::new(compile_auction_plan(&settings)?);
     trusted_server_core::auction::plan::reject_auction_mtls(&plan, "Axum")?;
     let orchestrator = build_orchestrator_with_plan(Arc::clone(&plan), &settings)?;
@@ -1033,6 +1034,7 @@ mod trace_dispatch_tests {
     use trusted_server_core::http_util::RequestInfo;
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::settings::{TrustedClientIpConfig, TrustedForwarderConfig};
+    use trusted_server_core::test_support::logging::LogCapture;
     use trusted_server_core::trace::TraceTerminalResponse;
 
     #[test]
@@ -1261,6 +1263,47 @@ mod trace_dispatch_tests {
         assert_eq!(info.host, "upstream.example.com");
         assert_eq!(info.scheme, "http");
         assert!(!request.headers().contains_key(FORWARDER_AUTH_HEADER));
+    }
+
+    #[test]
+    fn unsupported_event_delivery_warns_once_and_does_not_block_startup() {
+        let mut settings = trace_settings(false);
+        settings.events = serde_json::from_value(serde_json::json!({
+            "destinations": {"warehouse": {"fastly": {"endpoint": "auction_events"}}}
+        }))
+        .expect("should parse event binding");
+        let capture = LogCapture::start();
+        let writer_warnings = || {
+            capture
+                .take_warnings()
+                .into_iter()
+                .map(|warning| warning.message)
+                .filter(|message| message.contains("event writers"))
+                .collect::<Vec<_>>()
+        };
+
+        TrustedServerApp::routes_with_settings(settings.clone())
+            .expect("should serve with an unused event binding");
+        let unused = writer_warnings();
+        settings
+            .telemetry
+            .auction
+            .destinations
+            .push("warehouse".into());
+        TrustedServerApp::routes_with_settings(settings)
+            .expect("should serve without a platform event writer");
+
+        assert!(
+            unused.is_empty(),
+            "should not warn when no destination is selected: {unused:?}"
+        );
+        assert_eq!(
+            writer_warnings(),
+            [
+                "axum does not support event writers; telemetry.auction.destinations will not emit on this adapter"
+            ],
+            "should warn once at startup, naming the adapter"
+        );
     }
 
     fn router(enabled: bool) -> RouterService {

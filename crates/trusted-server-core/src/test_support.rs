@@ -985,3 +985,16 @@ pub mod fixtures {
         )
     }
 }
+
+/// Checks a posted snapshot directly for native adapter resource tests.
+///
+/// # Examples
+///
+/// ```ignore
+/// assert!(!valid_posted_gpp_string(""));
+/// ```
+#[cfg(feature = "test-utils")]
+#[must_use]
+pub fn valid_posted_gpp_string(value: &str) -> bool {
+    crate::consent::gpp::valid_posted_gpp_string(value)
+}

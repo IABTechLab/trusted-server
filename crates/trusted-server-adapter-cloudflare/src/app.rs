@@ -213,6 +213,7 @@ fn build_state_with_services(
         .resolve_storage(trusted_server_core::ec::storage::EcRuntime::Cloudflare)?;
     trusted_server_core::ec::provider::reject_enabled_providers(&settings.ec, "Cloudflare")?;
     settings.proxy.prepare_runtime()?;
+    settings.warn_unsupported_auction_events("cloudflare");
     let plan = Arc::new(compile_auction_plan(&settings)?);
     trusted_server_core::auction::plan::reject_auction_mtls(&plan, "Cloudflare")?;
     let orchestrator = build_orchestrator_with_plan(Arc::clone(&plan), &settings)?;
@@ -1077,6 +1078,7 @@ mod trace_dispatch_tests {
     use super::*;
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::settings::TrustedClientIpConfig;
+    use trusted_server_core::test_support::logging::LogCapture;
     use trusted_server_core::trace::TraceTerminalResponse;
 
     fn trace_settings(enabled: bool) -> Settings {
@@ -1108,6 +1110,47 @@ mod trace_dispatch_tests {
     fn router(enabled: bool) -> RouterService {
         TrustedServerApp::routes_with_settings(trace_settings(enabled))
             .expect("should build adapter routes")
+    }
+
+    #[test]
+    fn unsupported_event_delivery_warns_once_and_does_not_block_startup() {
+        let mut settings = trace_settings(false);
+        settings.events = serde_json::from_value(serde_json::json!({
+            "destinations": {"warehouse": {"fastly": {"endpoint": "auction_events"}}}
+        }))
+        .expect("should parse event binding");
+        let capture = LogCapture::start();
+        let writer_warnings = || {
+            capture
+                .take_warnings()
+                .into_iter()
+                .map(|warning| warning.message)
+                .filter(|message| message.contains("event writers"))
+                .collect::<Vec<_>>()
+        };
+
+        TrustedServerApp::routes_with_settings(settings.clone())
+            .expect("should serve with an unused event binding");
+        let unused = writer_warnings();
+        settings
+            .telemetry
+            .auction
+            .destinations
+            .push("warehouse".into());
+        TrustedServerApp::routes_with_settings(settings)
+            .expect("should serve without a platform event writer");
+
+        assert!(
+            unused.is_empty(),
+            "should not warn when no destination is selected: {unused:?}"
+        );
+        assert_eq!(
+            writer_warnings(),
+            [
+                "cloudflare does not support event writers; telemetry.auction.destinations will not emit on this adapter"
+            ],
+            "should warn once per state build, naming the adapter"
+        );
     }
 
     #[tokio::test]
