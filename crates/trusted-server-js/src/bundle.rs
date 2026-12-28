@@ -87,6 +87,8 @@ fn concatenated_module_ids(ids: &[&str]) -> Vec<&'static str> {
 }
 
 fn hash_concatenated_modules(ids: &[&'static str]) -> String {
+    #[cfg(test)]
+    tests::STREAMING_CALLS.with(|calls| calls.set(calls.get() + 1));
     let mut hasher = Sha256::new();
     visit_concatenated_module_parts(ids, |part| hasher.update(part.as_bytes()));
     encode(hasher.finalize())
@@ -138,6 +140,10 @@ fn concatenated_hash_cache() -> &'static Mutex<HashMap<Vec<&'static str>, String
 mod tests {
     use super::*;
 
+    thread_local! {
+        pub(super) static STREAMING_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn sha256_hex(bytes: &[u8]) -> String {
         encode(Sha256::digest(bytes))
     }
@@ -167,9 +173,16 @@ mod tests {
     fn common_bundles_skip_runtime_hashing() {
         for ids in [&["creative"][..], all_module_ids()] {
             let key = concatenated_module_ids(ids);
+            let expected = hash_concatenated_modules(&key);
+            let before = STREAMING_CALLS.get();
+            let actual = concatenated_hash(ids);
             assert_eq!(
-                concatenated_hash(ids),
-                hash_concatenated_modules(&key),
+                STREAMING_CALLS.get(),
+                before,
+                "should use the precomputed digest for {ids:?}"
+            );
+            assert_eq!(
+                actual, expected,
                 "should match the streaming digest for {ids:?}"
             );
             assert!(

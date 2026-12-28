@@ -733,6 +733,6 @@ The cause of the spike remains unknown. No header or body median
 or p95 regression exceeded its baseline range in all three pairs. These
 local timings do not establish a general latency improvement on Fastly.
 
-The existing parity job tests the runner and compiles a temporary probed
-Wasm guest. Measurements stay local. A local negative control injected a
+The parity job tests the runner and compiles the instrumentation tool.
+A separate job exports and builds the probed Wasm guest on pushes to `main`. Measurements stay local. A local negative control injected a
 compilation error into the exported guest and the build rejected it.

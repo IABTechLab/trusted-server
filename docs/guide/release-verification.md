@@ -26,10 +26,14 @@ GitHub release API and a checksum-verified GitHub CLI 2.102.0.
 | `ts-x86_64-apple-darwin`      | macOS 15 Intel runner, deployment target 13.0; runtime compatibility qualification remains pending                                                          |
 
 The Fastly release omits DWARF debug sections and keeps function names.
-For source locations, download the `fastly-diagnostics` workflow artifact from
-the same tag run within its retention period (up to 90 days). Put the verified
-release Wasm beside `trusted-server-fastly.unstripped.wasm` in a separate
-directory. Run `shasum -a 256 --check SHA256SUMS` there using the diagnostic
+To keep source locations available for older deployments, download the
+`fastly-diagnostics` workflow artifact from the same tag run at release time.
+Archive the unstripped module and its `SHA256SUMS` for as long as you run
+that release. The artifact expires after at most 90 days, and a rebuild may
+produce different code offsets.
+
+Put the verified release Wasm beside `trusted-server-fastly.unstripped.wasm`
+in a separate directory. Run `shasum -a 256 --check SHA256SUMS` there using the diagnostic
 checksums. Resolve code-relative offsets against the unstripped file only when
 both digests match. The diagnostic copy is outside the signed release and
 should never replace the verified deployment artifact.
