@@ -6,6 +6,7 @@ const currentScriptDescriptor = Object.getOwnPropertyDescriptor(document, 'curre
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
   if (currentScriptDescriptor) {
     Object.defineProperty(document, 'currentScript', currentScriptDescriptor);
   } else {
@@ -16,6 +17,7 @@ afterEach(() => {
 
 it('leaves configured-origin images and iframes unchanged through setters and mutation processing', async () => {
   vi.resetModules();
+  vi.useFakeTimers();
   const fetchMock = vi.fn().mockRejectedValue(new Error('unexpected signing request'));
   vi.stubGlobal('fetch', fetchMock);
   const script = document.createElement('script');
@@ -36,12 +38,12 @@ it('leaves configured-origin images and iframes unchanged through setters and mu
   const container = document.createElement('div');
   container.innerHTML = `<img src="${proxy}"><iframe src="${proxy}"></iframe>`;
   document.body.appendChild(container);
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await vi.advanceTimersByTimeAsync(0);
   for (const element of document.querySelectorAll('img, iframe')) {
     expect(element.getAttribute('src')).toBe(proxy);
     element.setAttribute('src', `${proxy}&version=2`);
   }
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await vi.advanceTimersByTimeAsync(0);
   for (const element of document.querySelectorAll('img, iframe')) {
     expect(element.getAttribute('src')).toBe(`${proxy}&version=2`);
   }

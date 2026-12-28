@@ -93,6 +93,11 @@ jobs:
           cargo test -p trusted-server-core --target x86_64-unknown-linux-gnu --lib trace_document_skipped_emitted_script_leaves_ad_state_untouched -- --ignored
           cargo test -p trusted-server-core --target x86_64-unknown-linux-gnu --lib trace_document_emitted_script_deep_freezes_owned_context_in_node -- --ignored
 
+      # Native-only (`cfg(not(target_arch = "wasm32"))`): `cargo test-fastly`
+      # compiles core for wasm32-wasip1, where these tests do not exist.
+      - name: Run native publisher ownership regressions
+        run: cargo test -p trusted-server-core --target x86_64-unknown-linux-gnu --lib publisher::tests::owner_tests
+
       - name: Run tests (reusable-sandbox feature)
         run: cargo test-fastly-reuse
 
@@ -168,14 +173,15 @@ jobs:
   test-axum:
     name: cargo test (axum native)
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
       - name: Set up Rust toolchain
         uses: ./.github/actions/setup-rust
         with:
-          # wasm32-wasip1 is required by the "Verify Fastly WASM release
-          # build" step below; the axum build and tests are native.
+          # wasm32-wasip1 is required by the "Verify Fastly Wasm release build
+          # and packaging" step below; the axum build and tests are native.
           target: wasm32-wasip1
           components: clippy
           # Sole saver of rust-native (debug native builds and tests on Linux).
@@ -258,18 +264,47 @@ jobs:
         # skips the optimised bench build that `cargo bench -- --test` needs.
         run: cargo test -p trusted-server-core --bench html_processor_bench --bench consent_decode
 
+      - name: Run release producer primitive and process tests
+        run: |
+          set -euo pipefail
+          cargo test --package trusted-server-release --target x86_64-unknown-linux-gnu --locked
+          cargo test --package trusted-server-release --target x86_64-unknown-linux-gnu --locked --test commands ordinary_compare_mismatch_writes_no_companion -- --exact > "$RUNNER_TEMP/ordinary-negative-result.txt"
+          cat "$RUNNER_TEMP/ordinary-negative-result.txt"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/ordinary-negative-result.txt"
+
+      - name: Run ordinary JS release build fixtures
+        shell: bash
+        run: |
+          cargo test --package trusted-server-js --target x86_64-unknown-linux-gnu --locked --test release_prebuilt
+
       # The codegen crate is not a default member and no adapter alias builds it,
       # so its tests only run if invoked explicitly on the host target.
       - name: Run host-target OpenRTB codegen tests
         run: |
           cargo test --package trusted-server-openrtb-codegen --target "$(rustc -vV | sed -n 's/host: //p')"
 
-      - name: Verify Fastly WASM release build
-        run: cargo build --package trusted-server-adapter-fastly --release --target wasm32-wasip1
+      - name: Verify Fastly Wasm release build and packaging
+        shell: bash
+        run: |
+          cargo build --locked --package trusted-server-adapter-fastly --release --target wasm32-wasip1
+          # `ordinary-measure` accepts only this build-script layout and runs only after merge,
+          # so catch a Cargo layout change here.
+          js_build=target/wasm32-wasip1/release/build/trusted-server-js
+          if ! find "$js_build" -mindepth 3 -maxdepth 3 -name tsjs-dist | grep -E '/[0-9a-f]{16}/out/tsjs-dist$'; then
+            echo "::error::Cargo no longer writes $js_build/<hash>/out; update ordinary/inputs.rs with the toolchain"
+            exit 1
+          fi
+          # Cargo can hard-link its build output. Stage a fresh file as the release build does.
+          package_dir=$(mktemp -d "$RUNNER_TEMP/fastly-package.XXXXXX")
+          cp target/wasm32-wasip1/release/trusted-server-adapter-fastly.wasm "$package_dir/trusted-server-fastly.wasm"
+          cargo run --locked --package trusted-server-release --target x86_64-unknown-linux-gnu -- \
+            pack-fastly-package --wasm "$package_dir/trusted-server-fastly.wasm" \
+            --output "$package_dir/trusted-server-fastly.tar.gz"
 
   test-cloudflare:
     name: cargo check (cloudflare native + wasm32-unknown-unknown)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -310,6 +345,7 @@ jobs:
   test-spin:
     name: cargo check/build/test (spin native + wasm32-wasip1)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -359,6 +395,7 @@ jobs:
   test-parity:
     name: cargo test (cross-adapter parity)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -401,6 +438,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -431,6 +469,11 @@ jobs:
       - name: cargo clippy
         run: |
           cargo clippy --manifest-path crates/trusted-server-cli/Cargo.toml --target "$(rustc -vV | sed -n 's/host: //p')" --all-targets -- -D warnings
+
+      - name: Run producer process supervision on macOS
+        if: runner.os == 'macOS'
+        run: |
+          cargo test --package trusted-server-release --target "$(rustc -vV | sed -n 's/host: //p')" --locked --bin trusted-server-release process::
 
       - name: Set up Chrome for browser fixture tests
         if: runner.os == 'macOS'
@@ -513,6 +556,7 @@ jobs:
     name: ts dev lint domains (changed lines)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       # A PR checkout is GitHub's merge commit; depth 2 also fetches its
       # parents, so `HEAD^1` is the exact base commit the PR merges into.
@@ -545,6 +589,7 @@ jobs:
   test-typescript:
     name: vitest
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: crates/trusted-server-js/lib
