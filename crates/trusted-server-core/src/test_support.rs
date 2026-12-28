@@ -15,6 +15,9 @@ pub mod record_ec;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod scripted_client;
 
+#[cfg(feature = "test-utils")]
+pub use crate::signed_url::sign as sign_first_party_url;
+
 #[cfg(any(test, feature = "test-utils"))]
 use std::io::Write as _;
 

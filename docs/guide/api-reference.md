@@ -754,9 +754,10 @@ are limited to 64 KiB. A JSON POST returns `200` with the response below; GET
 and form-encoded POST return `302` to the rebuilt click URL. All success forms
 are `no-store, private`. A bad original token returns `403`; malformed input,
 an expired token, a non-click `tsclick`, a reserved-field mutation, or an
-attempt to overwrite an existing query parameter uses the shared error
-mapping; oversized bodies return `413`. There is no dedicated CORS grant or
-rate limiter. Rebuild validates the old signature before minting its
+attempt to add a key still present after deletions uses the shared error
+mapping; oversized bodies return `413`. To replace an ordinary parameter,
+list it in `del` and supply its new value in `add`. There is no dedicated CORS
+grant or rate limiter. Rebuild validates the old signature before minting its
 replacement and never permits `tsurl`, `tstoken`, or `tsexp` mutation.
 Validation and re-signing depend on `publisher.proxy_secret`.
 
@@ -770,7 +771,7 @@ checked. The switch is the same as for
 
 ```json
 {
-  "tsclick": "/first-party/click?tsurl=https%3A%2F%2Fadvertiser.example%2F&campaign=123&tstoken=original...",
+  "tsclick": "/first-party/click?tsurl=https%3A%2F%2Fadvertiser.example%2F&campaign=123&old_param=1&tstoken=original...",
   "add": {
     "utm_source": "banner"
   },

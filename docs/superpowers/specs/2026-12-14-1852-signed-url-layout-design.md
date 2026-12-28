@@ -24,8 +24,8 @@ only when `tsexp` arrives as a top-level pair. So an attacker can move the
 expiry into `tsurl` and the signature still matches:
 
 ```text
-signed:  tsurl=https://x/a&tsexp=T&tstoken=S          signed text: https://x/a?tsexp=T
-replay:  tsurl=https%3A%2F%2Fx%2Fa%3Ftsexp%3DT&tstoken=S   signed text: https://x/a?tsexp=T
+signed:  tsurl=https://example.com/a&tsexp=T&tstoken=S          signed text: https://example.com/a?tsexp=T
+replay:  tsurl=https%3A%2F%2Fexample.com%2Fa%3Ftsexp%3DT&tstoken=S   signed text: https://example.com/a?tsexp=T
 ```
 
 The replay validates, and because no top-level `tsexp` remains, the expiry is
@@ -54,12 +54,9 @@ Add `crates/trusted-server-core/src/signed_url.rs`. It owns the following:
   signed pairs, extras included. `sign` does not validate. Both
   `build_signed_url_for` (creative.rs) and the rebuild endpoint call it.
   `build_signed_url_for` keeps its current target-splitting behavior and
-  delegates the encoding. Because `sign` is `pub`, it doubles as the test
-  helper. Tests in `proxy.rs`, `creative.rs`,
-  `trusted-server-adapter-fastly/src/app.rs` and
-  `trusted-server-integration-tests/tests/parity.rs` call it, or a small
-  `#[cfg(any(test, feature = "test-utils"))]` wrapper, instead of
-  concatenating strings for `compute_encrypted_sha256_token`. #1853 can then
+  delegates the encoding. The module is private. With `test-utils`, Fastly and
+  parity tests use the same encoder via `test_support::sign_first_party_url`.
+  Core tests can use `sign_str_pairs` for borrowed literals. #1853 can then
   change the signed text in one place.
   - Some tests do not fit the helper. The raw-token assertion near
     `creative.rs:4552` and the hard-coded `tstoken=` digests in
@@ -70,7 +67,7 @@ Add `crates/trusted-server-core/src/signed_url.rs`. It owns the following:
     layout check before the fetch. Update them to assert the new rejection,
     and keep a separate test that the fetch path refuses an unsupported
     scheme.
-- **Validation:** `verify(settings, request_target) -> Result<SignedTarget, …>`
+- **Validation:** `verify(settings, parsed: &Url) -> Result<SignedTarget, …>`
   replaces `reconstruct_and_validate_signed_target`. `SignedTarget` exposes:
   - `tsurl`, the canonical base with no query;
   - `pairs`, the ordered signed pairs;
@@ -88,10 +85,9 @@ Add `crates/trusted-server-core/src/signed_url.rs`. It owns the following:
 
 ### The validator accepts only the signer's layout
 
-The validator parses the request target with `parse_request_target`, which
-accepts both origin-form and absolute targets. It then decodes the target's
-query with `url::form_urlencoded::parse`. It rejects the request unless all
-of the following hold:
+The handlers use `parse_request_target` for both origin-form and absolute
+targets. The validator decodes the parsed URL's query with `query_pairs()`.
+It rejects the request unless all of the following hold:
 
 0. The request target has no fragment (`parsed.fragment().is_none()`). The
    signer never emits one. This matters for a `tsclick` sent to the rebuild
@@ -143,7 +139,9 @@ its working map from `SignedTarget.pairs` and `tsurl`, then re-signs with
 
 - The reserved keys `tsurl`, `tstoken` and `tsexp` cannot be added or
   deleted.
-- Existing keys cannot be modified.
+- Deletions run before additions. An addition must not overwrite a key that
+  remains after deletions. The click guard replaces an ordinary parameter by
+  deleting it and adding its new value in the same request.
 - The output stays in `BTreeMap` order.
 
 The output layout is still `tsurl`, then the signed pairs, then `tstoken`, so
@@ -290,13 +288,11 @@ canonical. Accepted findings:
 
 ### Implementation notes
 
-- `parse_request_target` stays in `proxy.rs` and becomes `pub(crate)` so
-  `signed_url::verify` reuses it; the sign and rebuild handlers still call it.
+- `parse_request_target` stays private to `proxy.rs`. Proxy and click use
+  `verify_signed_target`; rebuild passes the URL it already parsed for its
+  path check directly to `signed_url::verify`.
 - `verify` delegates to a private `verify_at(settings, target, now)` so the
   `tsexp == now` / `now - 1` boundary test does not depend on the wall clock.
-- The `#[cfg(any(test, feature = "test-utils"))]` wrapper is
-  `signed_url::sign_str_pairs`, which takes `&[(&str, &str)]`. Tests in other
-  crates sign targets without pairs and call `sign` directly.
 - Rejection messages: `unexpected fragment in signed url`,
   `missing signed url parameters` (fewer than two pairs),
   `tsurl must be the first parameter`, `tstoken must be the last parameter`,
@@ -309,9 +305,15 @@ canonical. Accepted findings:
 - `proxy_request_refuses_unsupported_scheme` keeps fetch-path coverage for an
   `ftp://` target now that `proxy_rejects_unsupported_scheme` and
   `proxy_invalid_target_url_errors` are rejected by the layout check.
-- Docs: besides the listed fixes, the `first-party-proxy.md` error examples now
-  show the actual `502` messages for expired and malformed URLs, and the
-  injection example uses a canonical `tsurl`. The parity "bad signature" case
-  uses a canonical `tsurl` so it still exercises a missing `tstoken`.
+- The injection example uses a canonical `tsurl`.
 - The optional JS test alignment was done: the mocked sign URLs in
   `iframe`/`image`/`proxy_sign` `.test.ts` put `tsexp` before `tstoken`.
+
+### Round 2: implementation self-review of `99d894a50`
+
+- Correct the example hosts, distinguish client responses from logged errors,
+  and document the click guard's delete-then-add replacement semantics.
+- Exercise missing and mismatched tokens separately in adapter parity tests,
+  including the generic response body for these errors and expired URLs.
+- Keep verification internal, parse each click URL once, and consume the
+  sorted rebuild map after computing diagnostics instead of cloning its pairs.

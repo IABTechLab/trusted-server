@@ -1683,7 +1683,7 @@ pub async fn handle_first_party_proxy(
     }
 
     // Parse, reconstruct, and validate the signed target URL
-    let SignedTarget { target_url, .. } = signed_url::verify(settings, &req.uri().to_string())?;
+    let SignedTarget { target_url, .. } = verify_signed_target(settings, &req.uri().to_string())?;
 
     proxy_request_with_mode(
         settings,
@@ -1753,7 +1753,7 @@ pub async fn handle_first_party_click(
         target_url: full_for_token,
         had_params,
         ..
-    } = signed_url::verify(settings, &req.uri().to_string())?;
+    } = verify_signed_target(settings, &req.uri().to_string())?;
 
     let ec_id = match get_ec_id(&req) {
         Ok(id) => id,
@@ -2088,7 +2088,7 @@ pub async fn handle_first_party_proxy_rebuild(
     // Validate the tstoken on the original click URL before applying any changes.
     // Without this, an attacker could submit an unsigned tsclick and mint valid
     // click redirects to arbitrary URLs.
-    let SignedTarget { tsurl, pairs, .. } = signed_url::verify(settings, c_url.as_str())?;
+    let SignedTarget { tsurl, pairs, .. } = signed_url::verify(settings, &c_url)?;
 
     // Security invariant: insert the signed pairs in forward order so the last
     // value of a key wins. The signer appends its own `tsexp` after the
@@ -2148,19 +2148,6 @@ pub async fn handle_first_party_proxy_rebuild(
         }
     }
 
-    // Re-sign tsurl + updated params, in BTreeMap order.
-    let signed_pairs: Vec<(String, String)> = orig
-        .iter()
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    let public_origin = settings.publisher.effective_public_origin();
-    let href = signed_url::sign(
-        settings,
-        &first_party_url(&public_origin, "/first-party/click"),
-        &tsurl,
-        &signed_pairs,
-    );
-
     // Compute diagnostics: added and removed
     let mut added: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for (k, v) in &orig {
@@ -2174,6 +2161,16 @@ pub async fn handle_first_party_proxy_rebuild(
             removed.push(k.clone());
         }
     }
+
+    // Re-sign the updated params in BTreeMap order.
+    let signed_pairs: Vec<_> = orig.into_iter().collect();
+    let public_origin = settings.publisher.effective_public_origin();
+    let href = signed_url::sign(
+        settings,
+        &first_party_url(&public_origin, "/first-party/click"),
+        &tsurl,
+        &signed_pairs,
+    );
 
     if redirect_response {
         // Redirect for navigation usage (GET, or a form-encoded POST)
@@ -2193,7 +2190,7 @@ pub async fn handle_first_party_proxy_rebuild(
     } else {
         let json = serde_json::to_string(&ProxyRebuildResp {
             href,
-            base: tsurl.clone(),
+            base: tsurl,
             added,
             removed,
         })
@@ -2214,6 +2211,14 @@ pub async fn handle_first_party_proxy_rebuild(
     }
 }
 
+/// Parse and verify an absolute or origin-form signed proxy or click URL.
+pub(crate) fn verify_signed_target(
+    settings: &Settings,
+    request_target: &str,
+) -> Result<SignedTarget, Report<TrustedServerError>> {
+    signed_url::verify(settings, &parse_request_target(request_target)?)
+}
+
 /// Placeholder authority used to parse origin-form request targets.
 ///
 /// Only the path and query of the parsed value are ever read, so the authority
@@ -2232,7 +2237,7 @@ const REQUEST_TARGET_BASE: &str = "https://request.invalid";
 /// # Errors
 ///
 /// Returns [`TrustedServerError::Proxy`] when the target parses as neither form.
-pub(crate) fn parse_request_target(req_url: &str) -> Result<url::Url, Report<TrustedServerError>> {
+fn parse_request_target(req_url: &str) -> Result<url::Url, Report<TrustedServerError>> {
     match url::Url::parse(req_url) {
         Ok(url) => Ok(url),
         Err(url::ParseError::RelativeUrlWithoutBase) => url::Url::parse(REQUEST_TARGET_BASE)
@@ -2262,6 +2267,7 @@ mod tests {
         handle_asset_proxy_request, handle_first_party_click, handle_first_party_proxy,
         handle_first_party_proxy_rebuild, handle_first_party_proxy_sign, is_host_allowed,
         is_host_permitted, is_proxy_host_permitted, proxy_request, rebuild_response_with_body,
+        verify_signed_target,
     };
     use crate::cache_policy::{CachePolicy, EdgeCacheHeader};
     use crate::consent::ConsentContext;
@@ -2286,7 +2292,7 @@ mod tests {
         ImageOptimizerCropOffsetsConfig, ImageOptimizerProfileSet, ImageOptimizerSettings,
         OriginQueryPolicy, ProxyAssetRoute, S3SigV4AuthConfig, Settings, UnknownProfilePolicy,
     };
-    use crate::signed_url::{self, sign, sign_str_pairs};
+    use crate::signed_url::{sign, sign_str_pairs};
     use crate::test_support::body_read::body_read_failure_cases;
     use crate::test_support::logging::{LogCapture, RecordCapture};
     use crate::test_support::scripted_client::{
@@ -3620,7 +3626,7 @@ mod tests {
         );
 
         let err: Report<TrustedServerError> =
-            signed_url::verify(&settings, &url).expect_err("expected expiration failure");
+            verify_signed_target(&settings, &url).expect_err("expected expiration failure");
         assert_eq!(err.current_context().status_code(), StatusCode::BAD_GATEWAY);
     }
 
@@ -3638,7 +3644,7 @@ mod tests {
         );
 
         let err: Report<TrustedServerError> =
-            signed_url::verify(&settings, &url).expect_err("should reject tampered token");
+            verify_signed_target(&settings, &url).expect_err("should reject tampered token");
         assert_eq!(
             err.current_context().status_code(),
             StatusCode::FORBIDDEN,
@@ -4794,7 +4800,7 @@ mod tests {
             let json: serde_json::Value =
                 serde_json::from_str(&response_body_string(resp)).expect("should return JSON");
             let href = json["href"].as_str().expect("should return href");
-            let signed = signed_url::verify(&settings, href).expect("sign output should verify");
+            let signed = verify_signed_target(&settings, href).expect("sign output should verify");
             assert_eq!(signed.tsurl, "https://cdn.example/asset.js");
             assert_eq!(
                 signed.pairs.last().map(|(key, _)| key.as_str()),
@@ -4806,14 +4812,15 @@ mod tests {
                 &settings,
                 serde_json::json!({
                     "tsclick": signed_click_target(&settings),
-                    "add": {"y": "2"},
+                    "del": ["x"],
+                    "add": {"x": "3", "y": "2"},
                 }),
             )
             .await;
-            let signed = signed_url::verify(&settings, &rebuilt).expect("rebuild should verify");
+            let signed = verify_signed_target(&settings, &rebuilt).expect("rebuild should verify");
             assert_eq!(
-                signed.target_url,
-                "https://cdn.example/landing.html?x=1&y=2"
+                signed.target_url, "https://cdn.example/landing.html?x=3&y=2",
+                "should replace x by deleting it before applying additions"
             );
         });
     }
@@ -4841,7 +4848,7 @@ mod tests {
             )
             .await;
 
-            let signed = signed_url::verify(&settings, &rebuilt).expect("rebuild should verify");
+            let signed = verify_signed_target(&settings, &rebuilt).expect("rebuild should verify");
             let expiries: Vec<&str> = signed
                 .pairs
                 .iter()
@@ -4865,7 +4872,7 @@ mod tests {
                 "https://advertiser.example/land?tsurl=x&a=1&tstoken=y",
                 "",
             );
-            signed_url::verify(&settings, &tsclick).expect("click should verify");
+            verify_signed_target(&settings, &tsclick).expect("click should verify");
 
             let rebuilt = rebuild_href(
                 &settings,
@@ -4873,7 +4880,7 @@ mod tests {
             )
             .await;
 
-            let signed = signed_url::verify(&settings, &rebuilt).expect("rebuild should verify");
+            let signed = verify_signed_target(&settings, &rebuilt).expect("rebuild should verify");
             assert_eq!(signed.tsurl, "https://advertiser.example/land");
             assert_eq!(
                 signed.target_url, "https://advertiser.example/land?a=1&b=2&tstoken=y&tsurl=x",
@@ -4914,7 +4921,7 @@ mod tests {
             clear,
             &settings.publisher.effective_public_origin(),
         );
-        let st = signed_url::verify(&settings, &first_party).expect("reconstruct ok");
+        let st = verify_signed_target(&settings, &first_party).expect("reconstruct ok");
         assert!(st.had_params);
         assert_eq!(st.target_url, canonical_clear_url(clear));
     }
@@ -4928,7 +4935,7 @@ mod tests {
             clear,
             &settings.publisher.effective_public_origin(),
         );
-        let st = signed_url::verify(&settings, &first_party).expect("reconstruct ok");
+        let st = verify_signed_target(&settings, &first_party).expect("reconstruct ok");
         assert!(!st.had_params);
         assert_eq!(st.target_url, clear);
     }

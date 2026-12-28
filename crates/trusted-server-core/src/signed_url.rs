@@ -34,7 +34,7 @@ const TSEXP: &str = "tsexp";
 
 /// A validated signed first-party URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SignedTarget {
+pub(crate) struct SignedTarget {
     /// The canonical target base, with no query or fragment.
     pub tsurl: String,
     /// The signed pairs, in the order they were signed.
@@ -65,7 +65,7 @@ fn signed_text(tsurl: &str, pairs: &[(String, String)]) -> String {
 /// [`url::Url`] with the query and fragment cleared, then `to_string()`.
 /// `pairs` is the ordered list of signed pairs, extras such as `tsexp`
 /// included. `sign` does not validate its input; a non-canonical `tsurl`
-/// yields a URL that [`verify`] rejects.
+/// yields a URL that verification rejects.
 #[must_use]
 pub fn sign(
     settings: &Settings,
@@ -84,9 +84,9 @@ pub fn sign(
 }
 
 /// [`sign`] with borrowed pairs, for tests that spell pairs as literals.
-#[cfg(any(test, feature = "test-utils"))]
+#[cfg(test)]
 #[must_use]
-pub fn sign_str_pairs(
+pub(crate) fn sign_str_pairs(
     settings: &Settings,
     endpoint_url: &str,
     tsurl: &str,
@@ -135,7 +135,6 @@ fn now_unix_secs() -> u64 {
 
 /// Validate a signed first-party request target and return its signed parts.
 ///
-/// `request_target` may be an absolute URL or origin-form (`/path?query`).
 /// Only the layout [`sign`] emits is accepted:
 ///
 /// 0. The request target has no fragment.
@@ -153,31 +152,26 @@ fn now_unix_secs() -> u64 {
 ///
 /// Returns [`TrustedServerError::Forbidden`] when the signature does not
 /// match, and [`TrustedServerError::Proxy`] for every other rejection.
-pub fn verify(
+pub(crate) fn verify(
     settings: &Settings,
-    request_target: &str,
+    parsed: &url::Url,
 ) -> Result<SignedTarget, Report<TrustedServerError>> {
-    verify_at(settings, request_target, now_unix_secs())
+    verify_at(settings, parsed, now_unix_secs())
 }
 
 /// [`verify`] against an explicit current time in Unix seconds.
 fn verify_at(
     settings: &Settings,
-    request_target: &str,
+    parsed: &url::Url,
     now: u64,
 ) -> Result<SignedTarget, Report<TrustedServerError>> {
-    let parsed = crate::proxy::parse_request_target(request_target)?;
-
     // Rule 0: the signer never emits a fragment.
     if parsed.fragment().is_some() {
         return Err(reject("unexpected fragment in signed url"));
     }
 
     // Rule 1: `tsurl` first, `tstoken` last.
-    let mut pairs: Vec<(String, String)> =
-        url::form_urlencoded::parse(parsed.query().unwrap_or_default().as_bytes())
-            .map(|(key, value)| (key.into_owned(), value.into_owned()))
-            .collect();
+    let mut pairs: Vec<_> = parsed.query_pairs().into_owned().collect();
     if pairs.len() < 2 {
         return Err(reject("missing signed url parameters"));
     }
@@ -227,9 +221,10 @@ mod tests {
     use error_stack::Report;
     use http::StatusCode;
 
-    use super::{SignedTarget, now_unix_secs, sign, sign_str_pairs, verify, verify_at};
+    use super::{SignedTarget, now_unix_secs, sign, sign_str_pairs, verify_at};
     use crate::creative;
     use crate::error::{IntoHttpResponse, TrustedServerError};
+    use crate::proxy::verify_signed_target as verify;
     use crate::settings::Settings;
     use crate::test_support::tests::create_test_settings;
 
@@ -575,12 +570,13 @@ mod tests {
         let settings = create_test_settings();
         let now = 1_700_000_000_u64;
         let at = |expiry: u64| {
-            sign_str_pairs(
+            let signed = sign_str_pairs(
                 &settings,
                 PROXY,
                 "https://cdn.example/a",
                 &[("tsexp", &expiry.to_string())],
-            )
+            );
+            url::Url::parse(&signed).expect("should parse signed URL")
         };
         verify_at(&settings, &at(now), now).expect("should accept tsexp == now");
         assert_rejected(verify_at(&settings, &at(now - 1), now), "tsexp == now - 1");
