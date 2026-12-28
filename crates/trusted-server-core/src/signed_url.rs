@@ -172,8 +172,11 @@ fn verify_at(
 
     // Rule 1: `tsurl` first, `tstoken` last.
     let mut pairs: Vec<_> = parsed.query_pairs().into_owned().collect();
-    if pairs.len() < 2 {
-        return Err(reject("missing signed url parameters"));
+    if !pairs.iter().any(|(key, _)| key == TSURL) {
+        return Err(reject("missing tsurl parameter"));
+    }
+    if !pairs.iter().any(|(key, _)| key == TSTOKEN) {
+        return Err(reject("missing tstoken parameter"));
     }
     if pairs.first().is_none_or(|(key, _)| key != TSURL) {
         return Err(reject("tsurl must be the first parameter"));
@@ -423,10 +426,15 @@ mod tests {
         let settings = create_test_settings();
         let tsurl = "https://cdn.example/a";
         let with_x = token(&settings, "https://cdn.example/a?x=1");
+        let with_tsurl = token(&settings, "https://cdn.example/a?tsurl=x");
         let bare = token(&settings, tsurl);
         let t = encode(tsurl);
         for (label, query) in [
             ("tsurl not first", format!("x=1&tsurl={t}&tstoken={with_x}")),
+            (
+                "canonical base under another first key",
+                format!("u={t}&tsurl=x&tstoken={with_tsurl}"),
+            ),
             ("tstoken not last", format!("tsurl={t}&tstoken={bare}&x=1")),
             (
                 "pair after tstoken",

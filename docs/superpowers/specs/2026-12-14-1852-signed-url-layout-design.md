@@ -257,8 +257,8 @@ Docs to correct:
 - Optionally, align the mocked sign URLs in the JS tests
   (`proxy_sign`/`iframe`/`image` `.test.ts`).
 
-Add a CHANGELOG entry to the `### Security` subsection of the topmost,
-undated `## [1.0.0]` section, matching the style of the entries around it.
+Add a CHANGELOG entry to the `### Security` subsection of `## [Unreleased]`,
+matching the style of the entries around it. 1.0.0 shipped without this fix.
 
 ## Review log
 
@@ -294,7 +294,7 @@ canonical. Accepted findings:
 - `verify` delegates to a private `verify_at(settings, target, now)` so the
   `tsexp == now` / `now - 1` boundary test does not depend on the wall clock.
 - Rejection messages: `unexpected fragment in signed url`,
-  `missing signed url parameters` (fewer than two pairs),
+  `missing tsurl parameter`, `missing tstoken parameter`,
   `tsurl must be the first parameter`, `tstoken must be the last parameter`,
   `non-canonical tsurl`, `invalid tsexp`, `expired tsexp` (all `Proxy`), and
   `invalid tstoken` (`Forbidden`).
@@ -307,7 +307,8 @@ canonical. Accepted findings:
   `proxy_invalid_target_url_errors` are rejected by the layout check.
 - The injection example uses a canonical `tsurl`.
 - The optional JS test alignment was done: the mocked sign URLs in
-  `iframe`/`image`/`proxy_sign` `.test.ts` put `tsexp` before `tstoken`.
+  `dynamic_src_guard.test.ts`, which replaced `iframe.test.ts` and
+  `image.test.ts`, and in `proxy_sign.test.ts` put `tsexp` before `tstoken`.
 
 ### Round 2: implementation self-review of `99d894a50`
 
