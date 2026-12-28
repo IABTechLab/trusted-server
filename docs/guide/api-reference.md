@@ -623,7 +623,9 @@ rewritten to `/first-party/proxy` returns `403`.
 
 - Validates `tstoken` against the proxy label and the reconstructed URL
 - Follows redirects (301/302/303/307/308, max 4 hops)
-- Injects EC ID as `ts-ec` query parameter
+- Injects `ts-ec` only when the request has a canonical `ts-ec` cookie,
+  current-request consent permits disclosure, and the destination matches a
+  `[[proxy.identity_endpoints]]` grant; every other fetch has `ts-ec` removed
 - Logs 1×1 pixel impressions
 - Enforces `proxy.allowed_domains` on the initial fetch and every redirect;
   an empty list is open mode
@@ -717,8 +719,8 @@ wrapping is off when `[auction].rewrite_clicks = false`, or when
 **Example:**
 
 ```bash
-curl -I "https://edge.example.com/first-party/click?tsurl=https://advertiser.com/landing&campaign=123&tstoken=xyz..."
-# → 302 Location: https://advertiser.com/landing?campaign=123&ts-ec=abc123
+curl -I "https://edge.example.com/first-party/click?tsurl=https://advertiser.example.com/landing&campaign=123&tstoken=xyz..."
+# → 302 Location: https://advertiser.example.com/landing?campaign=123&ts-ec=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.abc123
 #   (ts-ec only when a grant matches the landing page and consent allows it)
 ```
 
