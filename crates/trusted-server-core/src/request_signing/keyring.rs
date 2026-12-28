@@ -164,7 +164,20 @@ impl SigningKeyring {
             seed: STANDARD.encode(Keypair::generate().signing_key.as_bytes()),
         });
         let previous = std::mem::replace(&mut self.0.current, kid);
-        if let Err(error) = self.encode() {
+        // Each future soft retirement expands JSON true to false by one byte.
+        let reserve = self
+            .0
+            .keys
+            .iter()
+            .filter(|key| key.active && key.kid != self.0.current)
+            .count();
+        if let Err(error) = self.encode().and_then(|bytes| {
+            ensure!(
+                bytes.len() + reserve <= MAX_KEYRING_BYTES,
+                invalid("signing keyring lacks space to retain retired keys")
+            );
+            Ok(())
+        }) {
             self.0.current = previous;
             self.0.keys.pop();
             return Err(error);
@@ -346,6 +359,38 @@ mod tests {
         assert!(
             SigningSnapshot::parse(&bytes).is_err(),
             "should reject even one extra byte"
+        );
+    }
+
+    #[test]
+    fn rotation_reserves_space_for_every_soft_retirement() {
+        let mut ids = vec!["a".repeat(102)];
+        ids.extend((1..19).map(|i| format!("k{i:a<118}")));
+        let mut ring = SigningKeyring::initialize(Some(ids[0].clone())).expect("should initialize");
+        for id in &ids[1..] {
+            ring.rotate(Some(id.clone()))
+                .expect("should add previous key");
+        }
+        let before = ring.encode().expect("should encode");
+        assert!(
+            ring.rotate(Some("z".repeat(110))).is_err(),
+            "should reject a rotation that leaves too little space for retirement"
+        );
+        assert_eq!(
+            ring.encode().expect("should encode"),
+            before,
+            "should preserve the previous keyring"
+        );
+        ring.rotate(Some("z".repeat(109)))
+            .expect("should accept the exact retirement budget");
+        for id in ids {
+            ring.deactivate(&id, false)
+                .expect("should retire without deleting");
+        }
+        assert_eq!(
+            ring.encode().expect("should encode").len(),
+            MAX_KEYRING_BYTES,
+            "should fit all retained keys"
         );
     }
 

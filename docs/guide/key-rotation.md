@@ -136,7 +136,9 @@ Set `version` to the number `1`, `current` to the existing `current-kid`, and
 in standard padded base64). Use unique seeds and IDs. IDs must start with
 a lowercase ASCII letter and contain 1–128 ASCII letters, digits or `-_.:`.
 `active-kids` and `current-kid` are reserved. The whole document must fit
-in 4096 bytes, including any subsequently retired entries. Axum also
+in 4096 bytes, including retired entries. Leave one byte free per active
+non-current key because changing `true` to `false` increases the size.
+The CLI reserves this space when rotating. Axum also
 applies the startup provider’s per-secret and aggregate read limits.
 
 If a seed is unavailable or an ID is incompatible, stay on legacy storage
@@ -540,7 +542,8 @@ ts keys deactivate --service https://edge.example.com --kid ts-2024-01-15 --dele
 sending. A run whose stdin or stderr is not a terminal (CI, cron, or stderr
 redirected to a log) must pass `--yes` alongside `--delete`, or the command
 refuses. The command prints the deactivated kid,
-whether it was deleted and the remaining active kids. The server's refusals —
+whether it was deleted and the active IDs accepted by the management API.
+Confirm edge propagation separately through discovery. The server's refusals —
 an invalid kid, deactivating the current kid, deactivating the last active key
 — exit non-zero with the server's `error` message.
 
@@ -800,7 +803,7 @@ missing Fastly API token and a Fastly API call that the API refused.
 
 ### Cannot Deactivate Key
 
-**Error**: `Cannot deactivate the last active key`
+**Error**: `cannot deactivate '<kid>' because it is the current signing key; rotate first`
 
 **Solutions**:
 

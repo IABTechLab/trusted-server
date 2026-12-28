@@ -223,15 +223,16 @@ impl KeyRotationManager {
         services: &RuntimeServices,
         kid: &str,
     ) -> Result<(), Report<TrustedServerError>> {
-        self.retire_key(services, kid, "deactivate").await
+        self.retire_key(services, kid, false).await.map(|_| ())
     }
 
-    async fn retire_key(
+    /// Return the accepted active list even before edge reads reflect the write.
+    pub(super) async fn retire_key(
         &self,
         services: &RuntimeServices,
         kid: &str,
-        operation: &str,
-    ) -> Result<(), Report<TrustedServerError>> {
+        delete: bool,
+    ) -> Result<Vec<String>, Report<TrustedServerError>> {
         // Legacy identifiers may predate the lowercase-leading creation rule.
         validate_kid_format(kid)?;
         let RotationState {
@@ -244,6 +245,7 @@ impl KeyRotationManager {
             }));
         };
         if current == kid {
+            let operation = if delete { "delete" } else { "deactivate" };
             return Err(Report::new(TrustedServerError::Configuration {
                 message: format!(
                     "cannot {operation} '{kid}' because it is the current signing key; rotate first"
@@ -251,25 +253,13 @@ impl KeyRotationManager {
             }));
         }
         active_kids.retain(|key| key != kid);
-        self.update_active_kids(services, &active_kids).await
-    }
+        self.update_active_kids(services, &active_kids).await?;
+        if !delete {
+            return Ok(active_kids);
+        }
 
-    /// Deletes a key by deactivating it and removing it from storage.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if deactivation fails or if the key cannot be deleted from storage.
-    pub async fn delete_key(
-        &self,
-        services: &RuntimeServices,
-        kid: &str,
-    ) -> Result<(), Report<TrustedServerError>> {
-        self.retire_key(services, kid, "delete").await?;
-
-        // Delete the private key first. A failure here leaves the JWK in the
-        // config store but no private key. Active membership has already been
-        // removed, so the retained JWK cannot authorize verification. Both
-        // deletes treat 404 as success so retries converge after partial failures.
+        // Membership is removed first. If either delete fails, retained entries
+        // cannot authorize verification. Both deletes accept 404 on retry.
         services
             .secret_store()
             .delete(&self.secret_store_id, kid)
@@ -286,7 +276,19 @@ impl KeyRotationManager {
                 message: "failed to delete JWK from config store".into(),
             })?;
 
-        Ok(())
+        Ok(active_kids)
+    }
+
+    /// Delete a key after removing it from the active list.
+    ///
+    /// # Errors
+    /// Returns an error if retirement or either store deletion fails.
+    pub async fn delete_key(
+        &self,
+        services: &RuntimeServices,
+        kid: &str,
+    ) -> Result<(), Report<TrustedServerError>> {
+        self.retire_key(services, kid, true).await.map(|_| ())
     }
 }
 

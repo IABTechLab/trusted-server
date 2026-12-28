@@ -435,19 +435,11 @@ pub async fn handle_deactivate_key(
 
     let manager = KeyRotationManager::new(config_store_id, secret_store_id);
 
-    let result = if deactivate_req.delete {
-        manager.delete_key(services, &deactivate_req.kid).await
-    } else {
-        manager.deactivate_key(services, &deactivate_req.kid).await
-    };
-
-    match result {
-        Ok(()) => {
-            let remaining_keys = manager.list_active_keys(services).unwrap_or_else(|e| {
-                log::warn!("failed to list active keys after deactivation: {}", e);
-                vec![]
-            });
-
+    match manager
+        .retire_key(services, &deactivate_req.kid, deactivate_req.delete)
+        .await
+    {
+        Ok(remaining_keys) => {
             let response = DeactivateKeyResponse {
                 success: true,
                 message: if deactivate_req.delete {
@@ -554,6 +546,61 @@ mod tests {
                 .to_vec(),
         )
         .expect("should decode response body")
+    }
+
+    // Management writes succeed before the edge read snapshot refreshes.
+    struct DelayedConfigStore;
+
+    #[async_trait::async_trait(?Send)]
+    impl PlatformConfigStore for DelayedConfigStore {
+        fn get(&self, _: &StoreName, key: &str) -> Result<String, Report<PlatformError>> {
+            match key {
+                "active-kids" => Ok("old,current".to_owned()),
+                "current-kid" => Ok("current".to_owned()),
+                _ => Err(Report::new(PlatformError::ConfigEntryMissing)),
+            }
+        }
+
+        async fn put(
+            &self,
+            _: &StoreId,
+            key: &str,
+            value: &str,
+        ) -> Result<(), Report<PlatformError>> {
+            assert_eq!(
+                (key, value),
+                ("active-kids", "current"),
+                "should publish only the current key"
+            );
+            Ok(())
+        }
+
+        async fn delete(&self, _: &StoreId, _: &str) -> Result<(), Report<PlatformError>> {
+            Err(Report::new(PlatformError::ConfigStore))
+        }
+    }
+
+    #[tokio::test]
+    async fn deactivation_reports_the_published_list_before_edge_reads_refresh() {
+        let settings = crate::test_support::tests::create_test_settings();
+        let services = build_services_with_config(DelayedConfigStore);
+        let body = serde_json::json!({"kid":"old"}).to_string();
+        let request = build_request(Method::POST, "/_ts/admin/keys/deactivate", Some(&body));
+        let response = handle_deactivate_key(&settings, &services, request)
+            .await
+            .expect("should answer");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "should accept retirement"
+        );
+        let reply: DeactivateKeyResponse =
+            serde_json::from_str(&response_body_string(response)).expect("should decode response");
+        assert_eq!(
+            reply.remaining_active_kids,
+            ["current"],
+            "should report the accepted update"
+        );
     }
 
     /// Config store stub that returns a minimal JWKS with one Ed25519 key.
