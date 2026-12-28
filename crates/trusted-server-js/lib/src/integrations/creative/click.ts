@@ -372,20 +372,20 @@ function navigationRelTokens(anchor: AnchorLike, target: string): string[] {
   return [];
 }
 
-// Navigate to the resolved URL while honoring middle clicks, targets, and `rel`.
-// `_top`, `_parent`, and named targets go through `window.open` (never
+// Navigate to the resolved URL while honoring new-tab clicks, targets, and `rel`.
+// A new-tab click always opens `_blank`, whatever the link's target. `_top`,
+// `_parent`, and named targets go through `window.open` (never
 // `window.top.location`, which throws when blocked) inside `try/catch` so a
 // blocked navigation never falls back and navigates twice.
-function navigate(a: AnchorLike, url: string, isMiddle: boolean): void {
+function navigate(a: AnchorLike, url: string, newTab: boolean): void {
   const resolved = resolveSafeNavigationUrl(url);
   if (!resolved) return;
-  const target = isMiddle ? '_blank' : effectiveTarget(a);
+  const target = newTab ? '_blank' : effectiveTarget(a);
   const relTokens = navigationRelTokens(a, target);
   try {
     // An over-long recovery URL would be rejected by the platform before the
     // handler runs, losing the click entirely. Carry it in a form body instead.
     if (
-      !isMiddle &&
       resolved.length > MAX_REBUILD_URL_LENGTH &&
       resolved.includes(REBUILD_PATH) &&
       submitRebuildNavigation(resolved, target, relTokens)
@@ -454,17 +454,17 @@ async function rebuildIfNeeded(anchor: AnchorLike, tsClickStr: string): Promise<
 async function guardNavigation(
   anchor: AnchorLike,
   tsClickStr: string,
-  isMiddle: boolean
+  newTab: boolean
 ): Promise<void> {
   const finalUrl = await rebuildIfNeeded(anchor, tsClickStr);
   if (finalUrl && finalUrl !== tsClickStr) {
     persistRebuiltClick(anchor, finalUrl);
   }
-  navigate(anchor, finalUrl || tsClickStr, isMiddle);
+  navigate(anchor, finalUrl || tsClickStr, newTab);
 }
 
 // Entry point for click/auxclick handlers: prevent default and queue guarded nav.
-function handleGuardedClick(ev: Event, isMiddle: boolean): void {
+function handleGuardedClick(ev: Event, newTab: boolean): void {
   const anchor = closestAnchor(ev.target);
   if (!anchor) return;
 
@@ -474,9 +474,9 @@ function handleGuardedClick(ev: Event, isMiddle: boolean): void {
   ev.preventDefault();
 
   const runNavigation = () => {
-    void guardNavigation(anchor, tsClickStr, isMiddle).catch((err) => {
+    void guardNavigation(anchor, tsClickStr, newTab).catch((err) => {
       log.warn('tsjs-creative:click: failed to compute final URL', err);
-      navigate(anchor, tsClickStr, isMiddle);
+      navigate(anchor, tsClickStr, newTab);
     });
   };
 
@@ -530,8 +530,10 @@ export function installClickGuard(): void {
   enableDebugFromEnv();
   log.info('tsjs-creative:click: installing click guard');
 
-  const onClick = (ev: Event) => {
-    handleGuardedClick(ev, false);
+  // Ctrl, Cmd, or Shift with the primary button asks the browser for a new tab or
+  // window. The guard cancels that default, so it has to open one itself.
+  const onClick = (ev: MouseEvent) => {
+    handleGuardedClick(ev, ev.ctrlKey || ev.metaKey || ev.shiftKey);
   };
 
   const onAuxClick = (ev: MouseEvent) => {

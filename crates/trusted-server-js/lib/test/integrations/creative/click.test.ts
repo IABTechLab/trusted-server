@@ -371,12 +371,13 @@ describe('creative/click.ts', () => {
       return anchor;
     }
 
-    async function clickAndSettle(anchor: HTMLAnchorElement, middle = false): Promise<void> {
-      anchor.dispatchEvent(
-        middle
-          ? new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 })
-          : new MouseEvent('click', { bubbles: true, cancelable: true })
-      );
+    // Browsers send `auxclick`, not `click`, for any button but the primary one.
+    async function clickAndSettle(
+      anchor: HTMLAnchorElement,
+      init: MouseEventInit = {}
+    ): Promise<void> {
+      const type = init.button ? 'auxclick' : 'click';
+      anchor.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, ...init }));
       await Promise.resolve();
       await vi.runAllTimersAsync();
     }
@@ -450,7 +451,7 @@ describe('creative/click.ts', () => {
         if (rel !== undefined) anchor.setAttribute('rel', rel);
         await importCreativeModule();
 
-        await clickAndSettle(anchor, middle);
+        await clickAndSettle(anchor, middle ? { button: 1 } : {});
 
         expect(openMock).toHaveBeenCalledTimes(1);
         if (expectedFeatures) {
@@ -464,6 +465,26 @@ describe('creative/click.ts', () => {
         }
       }
     );
+
+    it.each([
+      ['Ctrl', '_top', { ctrlKey: true }],
+      ['Cmd', '_top', { metaKey: true }],
+      ['Shift', '_top', { shiftKey: true }],
+      ['Ctrl', 'AdFrame', { ctrlKey: true }],
+      ['Ctrl', undefined, { ctrlKey: true }],
+    ])('opens a new tab for a %s click on target %s', async (_key, anchorTarget, init) => {
+      const anchor = guardedAnchor(anchorTarget);
+      await importCreativeModule();
+
+      await clickAndSettle(anchor, init);
+
+      expect(openMock).toHaveBeenCalledTimes(1);
+      expect(openMock).toHaveBeenCalledWith(
+        absolute(FIRST_PARTY_CLICK),
+        '_blank',
+        'noopener,noreferrer'
+      );
+    });
 
     it('lets an empty anchor target override <base target>', async () => {
       addBaseTarget('_top');
@@ -522,9 +543,27 @@ describe('creative/click.ts', () => {
       ],
       ['_top with rel="noopener"', '_top', undefined, '_top', 'noopener', null],
       ['a mixed-case keyword', '_Parent', undefined, '_parent', undefined, null],
+      [
+        'a new tab for a middle click on _top',
+        '_top',
+        undefined,
+        '_blank',
+        undefined,
+        'noopener noreferrer',
+        { button: 1 },
+      ],
+      [
+        'a new tab for a Ctrl click on _top',
+        '_top',
+        undefined,
+        '_blank',
+        undefined,
+        'noopener noreferrer',
+        { ctrlKey: true },
+      ],
     ])(
       'submits an over-long rebuild form to %s',
-      async (_label, anchorTarget, baseTarget, expected, rel, expectedRel) => {
+      async (_label, anchorTarget, baseTarget, expected, rel, expectedRel, init = {}) => {
         const originDescriptor = Object.getOwnPropertyDescriptor(window, 'origin');
         Object.defineProperty(window, 'origin', { value: 'null', configurable: true });
         const submits: HTMLFormElement[] = [];
@@ -545,7 +584,7 @@ describe('creative/click.ts', () => {
           anchor.setAttribute('href', `https://example.com/landing?pad=${filler}&bar=2`);
           await Promise.resolve();
           await vi.runAllTimersAsync();
-          await clickAndSettle(anchor);
+          await clickAndSettle(anchor, init);
 
           expect(submits).toHaveLength(1);
           expect(submits[0].target).toBe(expected);

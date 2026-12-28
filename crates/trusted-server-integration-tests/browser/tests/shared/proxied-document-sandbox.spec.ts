@@ -2,6 +2,7 @@ import {
   test,
   expect,
   type APIRequestContext,
+  type Locator,
   type Page,
   type Response,
 } from "@playwright/test";
@@ -150,6 +151,31 @@ async function embedInRuntimeParent(
   return documentResponse;
 }
 
+// Embed the creative and resolve with its `_top` link once the injected click
+// guard owns it. The creative pass wraps the link in a signed click, so a click
+// on it runs through the guard's navigation instead of the browser's default.
+async function embedGuardedTopLink(page: Page): Promise<Locator> {
+  const signed = await sign(page.request, "/creative.html");
+  await expectIsolationHeaders(
+    await embedInRuntimeParent(page, signed),
+    "clicked document",
+  );
+
+  const frame = page.frameLocator("#proxied");
+  await expect(frame.locator("#origin-marker")).toHaveText("null");
+  const link = frame.locator("#top-link");
+  await expect(link).toHaveAttribute("data-tsclick", /\/first-party\/click\?/);
+  await expect(link).toHaveAttribute("target", "_top");
+  const handle = await page.locator("#proxied").elementHandle();
+  const contentFrame = await handle!.contentFrame();
+  await contentFrame!.waitForFunction(
+    () =>
+      (window as { __ts_creative_installed?: boolean })
+        .__ts_creative_installed === true,
+  );
+  return link;
+}
+
 test.describe("Documents served through /first-party/proxy", () => {
   test.beforeAll(async () => {
     fixtures = createServer(serveFixture);
@@ -191,29 +217,7 @@ test.describe("Documents served through /first-party/proxy", () => {
   test("a user click on a _top link in an embedded proxied document navigates the top page", async ({
     page,
   }) => {
-    const signed = await sign(page.request, "/creative.html");
-    await expectIsolationHeaders(
-      await embedInRuntimeParent(page, signed),
-      "clicked document",
-    );
-
-    const frame = page.frameLocator("#proxied");
-    await expect(frame.locator("#origin-marker")).toHaveText("null");
-    const link = frame.locator("#top-link");
-    // The creative pass wraps the link in a signed click and injects the
-    // click guard, so the click runs through the guard's `_top` navigation.
-    await expect(link).toHaveAttribute(
-      "data-tsclick",
-      /\/first-party\/click\?/,
-    );
-    await expect(link).toHaveAttribute("target", "_top");
-    const handle = await page.locator("#proxied").elementHandle();
-    const contentFrame = await handle!.contentFrame();
-    await contentFrame!.waitForFunction(
-      () =>
-        (window as { __ts_creative_installed?: boolean })
-          .__ts_creative_installed === true,
-    );
+    const link = await embedGuardedTopLink(page);
 
     const clickRedirect = page.waitForResponse(
       (response) =>
@@ -225,6 +229,22 @@ test.describe("Documents served through /first-party/proxy", () => {
     expect((await clickRedirect).status()).toBe(302);
     await page.waitForURL(`${fixtureOrigin}/landing.html`);
     await expect(page.locator("body")).toHaveText("landed");
+  });
+
+  test("a Ctrl or Cmd click on a _top link in an embedded proxied document opens a new tab", async ({
+    page,
+    context,
+  }) => {
+    const link = await embedGuardedTopLink(page);
+    const topUrl = page.url();
+
+    const newTab = context.waitForEvent("page");
+    await link.click({ modifiers: ["ControlOrMeta"] });
+
+    const opened = await newTab;
+    await opened.waitForURL(`${fixtureOrigin}/landing.html`);
+    await expect(opened.locator("body")).toHaveText("landed");
+    expect(page.url()).toBe(topUrl);
   });
 
   test("a proxied document opened directly cannot read the publisher's cookies", async ({
