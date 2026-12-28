@@ -659,6 +659,13 @@ async fn execute_named(
 ) -> Result<Response, EdgeError> {
     let services = build_per_request_services(&state, &ctx)?;
     let mut req = ctx.into_request()?;
+    if matches!(handler, NamedRouteHandler::FirstPartyProxy)
+        && state.settings.auction.rewrite_creatives
+        && let Some(response) =
+            trusted_server_core::response_privacy::refuse_service_worker(req.headers())
+    {
+        return Ok(response);
+    }
     if matches!(handler, NamedRouteHandler::ConsentUpdate) {
         req = match IdentityApp::prepare_consent_update(&services, req).await {
             Ok(req) => req,
@@ -839,15 +846,40 @@ async fn execute_fallback(
     Ok(dispatch_fallback(&state, &services, req).await)
 }
 
-async fn dispatch_fallback(
-    state: &AppState,
-    services: &RuntimeServices,
-    mut req: Request,
-) -> Response {
+async fn dispatch_fallback(state: &AppState, services: &RuntimeServices, req: Request) -> Response {
     if let Some(response) = deny_admin_diagnostic_fallback(&req) {
         return response;
     }
 
+    // Resolve the asset fallback before filters can send a request or return
+    // their own response. Keep dynamic scripts and integrations ahead of assets.
+    let path = req.uri().path();
+    let asset = matches!(*req.method(), Method::GET | Method::HEAD)
+        .then(|| state.settings.asset_route_for_path(path))
+        .flatten()
+        .filter(|_| {
+            !uses_dynamic_tsjs_fallback(req.method(), path)
+                && !state.registry.has_route(req.method(), path)
+        });
+    if asset.is_some()
+        && let Some(response) =
+            trusted_server_core::response_privacy::refuse_service_worker(req.headers())
+    {
+        return response;
+    }
+    let mut response = run_fallback(state, services, req, asset).await;
+    if asset.is_some() {
+        trusted_server_core::response_privacy::protect_proxy_script(&mut response);
+    }
+    response
+}
+
+async fn run_fallback(
+    state: &AppState,
+    services: &RuntimeServices,
+    mut req: Request,
+    asset: Option<&ProxyAssetRoute>,
+) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
 
@@ -905,10 +937,7 @@ async fn dispatch_fallback(
         // publisher origin. Must be checked after tsjs/integration routes and
         // before the publisher fallback. Asset responses skip EC finalization
         // (no EcFinalizeState attached), matching legacy's `should_finalize_ec = false`.
-        let matched_asset_route = matches!(method, Method::GET | Method::HEAD)
-            .then(|| state.settings.asset_route_for_path(&path))
-            .flatten();
-        if let Some(asset_route) = matched_asset_route {
+        if let Some(asset_route) = asset {
             return dispatch_asset_fallback(state, services, req, asset_route, &effects).await;
         }
 
@@ -6939,6 +6968,100 @@ mod tests {
             Some(&b"blocked"[..]),
             "should return the filter's own response body"
         );
+    }
+
+    #[test]
+    fn service_worker_scope_is_removed_on_asset_auth_challenges() {
+        let mut settings = test_settings();
+        settings
+            .proxy
+            .asset_routes
+            .push(super::ProxyAssetRoute::new(
+                "/admin/assets/",
+                "https://assets.example.com",
+            ));
+        settings
+            .response_headers
+            .insert("service-worker-allowed".to_owned(), "/".to_owned());
+        let router = router_with_settings_and_request_filters(settings, vec![]);
+        let response = route(
+            &router,
+            empty_request(Method::GET, "/admin/assets/script.js"),
+        );
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "should keep authentication first"
+        );
+        assert!(
+            !response.headers().contains_key("service-worker-allowed"),
+            "should remove scope even on a challenge"
+        );
+    }
+
+    #[test]
+    fn service_worker_refusal_precedes_filters_and_preserves_publisher_workers() {
+        let mut settings = test_settings();
+        settings.auction.rewrite_creatives = true;
+        settings
+            .proxy
+            .asset_routes
+            .push(super::ProxyAssetRoute::new(
+                "/assets/",
+                "https://assets.example.com",
+            ));
+        settings
+            .response_headers
+            .insert("service-worker-allowed".to_owned(), "/".to_owned());
+        let router = router_with_settings_and_request_filters(
+            settings,
+            vec![Arc::new(ChallengeRequestFilter)],
+        );
+        for path in ["/first-party/proxy", "/assets/script.js", "/publisher.js"] {
+            for worker in [true, false] {
+                let mut request = empty_request(Method::GET, path);
+                if worker {
+                    request
+                        .headers_mut()
+                        .insert("sec-fetch-dest", HeaderValue::from_static("serviceworker"));
+                }
+                let mut response = route(&router, request);
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "should refuse or challenge"
+                );
+                let protected = path != "/publisher.js";
+                assert_eq!(
+                    response
+                        .extensions()
+                        .get::<RequestFilterEffects>()
+                        .is_none(),
+                    worker && protected,
+                    "should bypass the challenge only for protected worker requests on {path}"
+                );
+                assert_eq!(
+                    response.headers().contains_key("service-worker-allowed"),
+                    !protected,
+                    "should enforce scope after operator overrides on {path}"
+                );
+                response
+                    .headers_mut()
+                    .insert("service-worker-allowed", HeaderValue::from_static("/"));
+                response.headers_mut().remove("vary");
+                crate::apply_terminal_response_effects(&mut response);
+                assert_eq!(
+                    response.headers().contains_key("service-worker-allowed"),
+                    !protected,
+                    "should enforce scope after late effects on {path}"
+                );
+                assert_eq!(
+                    response.headers().contains_key("vary"),
+                    protected,
+                    "should restore variation only for protected responses"
+                );
+            }
+        }
     }
 
     #[test]

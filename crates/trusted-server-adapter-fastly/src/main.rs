@@ -737,6 +737,7 @@ async fn apply_edgezero_ec_finalize(
 
 /// Restores privacy after identity finalization and request-filter effects.
 fn apply_terminal_response_effects(response: &mut HttpResponse) {
+    trusted_server_core::response_privacy::enforce_proxy_script_policy(response);
     let must_remain_private = response
         .extensions()
         .get::<TerminalPrivateResponse>()

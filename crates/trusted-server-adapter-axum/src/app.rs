@@ -269,6 +269,13 @@ async fn dispatch_ec_route(
     mut req: Request,
     route: EcRoute,
 ) -> Result<Response, Report<TrustedServerError>> {
+    if matches!(route, EcRoute::FirstPartyProxy)
+        && state.settings.auction.rewrite_creatives
+        && let Some(response) =
+            trusted_server_core::response_privacy::refuse_service_worker(req.headers())
+    {
+        return Ok(response);
+    }
     let scheduler = req
         .extensions()
         .get::<edgezero_core::after_response::AfterResponseHandle>()

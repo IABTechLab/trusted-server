@@ -9,7 +9,9 @@
 //! cache such as Cloudflare would otherwise serve an operator/origin
 //! `Cache-Control: public` on a cookie-bearing response as-is.
 
-use edgezero_core::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, Uri, header};
+use edgezero_core::http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, Uri, header,
+};
 
 use crate::cache_policy::{
     CacheControlPolicy, EdgeCacheHeader, cache_control_headers_are_private_or_no_store,
@@ -24,6 +26,86 @@ use crate::settings::Settings;
 /// late integrations run without rewriting unrelated origin-private responses.
 #[derive(Clone, Copy, Debug)]
 pub struct TerminalPrivateResponse;
+
+/// Identifies proxy and asset responses through late header changes.
+#[derive(Clone, Copy, Debug)]
+struct ProxyScriptResponse;
+
+fn has_token(headers: &HeaderMap, name: &str, token: &[u8]) -> bool {
+    headers.get_all(name).iter().any(|value| {
+        value
+            .as_bytes()
+            .split(|&byte| byte == b',')
+            .any(|part| part.trim_ascii().eq_ignore_ascii_case(token))
+    })
+}
+
+/// Refuse service worker script loads before proxy dispatch or networked filters.
+///
+/// # Examples
+///
+/// ```
+/// use edgezero_core::http::{HeaderMap, HeaderValue};
+/// use trusted_server_core::response_privacy::refuse_service_worker;
+/// let mut headers = HeaderMap::new();
+/// headers.insert("service-worker", HeaderValue::from_static("script"));
+/// assert!(refuse_service_worker(&headers).is_some());
+/// ```
+#[must_use]
+pub fn refuse_service_worker(headers: &HeaderMap) -> Option<Response> {
+    if !has_token(headers, "service-worker", b"script")
+        && !has_token(headers, "sec-fetch-dest", b"serviceworker")
+    {
+        return None;
+    }
+    let mut response = Response::new(edgezero_core::body::Body::empty());
+    *response.status_mut() = StatusCode::FORBIDDEN;
+    enforce_terminal_private_cache_privacy(&mut response);
+    protect_proxy_script(&mut response);
+    Some(response)
+}
+
+/// Protect a creative or asset response, including local errors and filter replies.
+///
+/// # Examples
+///
+/// ```
+/// use edgezero_core::{body::Body, http::Response};
+/// use trusted_server_core::response_privacy::protect_proxy_script;
+/// let mut response = Response::new(Body::empty());
+/// protect_proxy_script(&mut response);
+/// ```
+pub fn protect_proxy_script(response: &mut Response) {
+    response.extensions_mut().insert(ProxyScriptResponse);
+    enforce_proxy_script_policy(response);
+}
+
+/// Restore the proxy policy after operator or request-filter response mutations.
+///
+/// # Examples
+///
+/// ```
+/// use edgezero_core::{body::Body, http::Response};
+/// use trusted_server_core::response_privacy::{protect_proxy_script, enforce_proxy_script_policy};
+/// let mut response = Response::new(Body::empty());
+/// protect_proxy_script(&mut response);
+/// enforce_proxy_script_policy(&mut response);
+/// ```
+pub fn enforce_proxy_script_policy(response: &mut Response) {
+    if response.extensions().get::<ProxyScriptResponse>().is_none() {
+        return;
+    }
+    let headers = response.headers_mut();
+    headers.remove("service-worker-allowed");
+    // A cached ordinary script must miss when either worker signal changes.
+    if !has_token(headers, "vary", b"*") {
+        for name in ["Service-Worker", "Sec-Fetch-Dest"] {
+            if !has_token(headers, "vary", name.as_bytes()) {
+                headers.append(header::VARY, HeaderValue::from_static(name));
+            }
+        }
+    }
+}
 
 /// Error privacy selected before a creative request is dispatched.
 #[derive(Debug, Clone, Copy)]
@@ -48,7 +130,7 @@ impl CreativeProxyErrorPrivacy {
         }
     }
 
-    /// Mark creative client/server errors before adapter finalization.
+    /// Protect creative GET responses and make errors private before finalization.
     ///
     /// # Examples
     ///
@@ -61,9 +143,11 @@ impl CreativeProxyErrorPrivacy {
     /// assert_eq!(response.headers()["cache-control"], "no-store, private");
     /// ```
     pub fn apply(self, response: &mut Response) {
-        if self.applies
-            && (response.status().is_client_error() || response.status().is_server_error())
-        {
+        if !self.applies {
+            return;
+        }
+        protect_proxy_script(response);
+        if response.status().is_client_error() || response.status().is_server_error() {
             enforce_terminal_private_cache_privacy(response);
         }
     }
@@ -332,6 +416,7 @@ fn apply_operator_response_headers(
     {
         enforce_private_no_store(response);
     }
+    enforce_proxy_script_policy(response);
 }
 
 /// Logs one warning for each configured response header that
@@ -392,6 +477,77 @@ mod tests {
 
     use crate::cache_policy::EDGE_CACHE_HEADER_NAMES;
     use crate::test_support::logging::LogCapture;
+
+    #[test]
+    fn service_worker_policy_preserves_repeated_vary_and_wildcard() {
+        for last in ["*", "Service-Worker, Sec-Fetch-Dest"] {
+            let mut response = response_builder()
+                .header(header::VARY, "Accept-Encoding")
+                .header(header::VARY, last)
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build response");
+            protect_proxy_script(&mut response);
+            enforce_proxy_script_policy(&mut response);
+            let vary: Vec<_> = response
+                .headers()
+                .get_all(header::VARY)
+                .iter()
+                .map(HeaderValue::as_bytes)
+                .collect();
+            assert_eq!(
+                vary,
+                [b"Accept-Encoding".as_slice(), last.as_bytes()],
+                "should retain all fields without redundant variation"
+            );
+        }
+    }
+
+    #[test]
+    fn service_worker_policy_survives_operator_overrides_only_on_proxy_get() {
+        let settings = settings_with_response_headers(&[
+            ("Service-Worker-Allowed", "/"),
+            ("Vary", "Accept-Encoding, SERVICE-worker"),
+        ]);
+        for (method, path, protected) in [
+            (Method::GET, "/first-party/proxy", true),
+            (Method::HEAD, "/first-party/proxy", false),
+            (Method::GET, "/publisher.js", false),
+        ] {
+            for status in [200, 304, 403, 502] {
+                let mut response = response_builder()
+                    .status(status)
+                    .body(edgezero_core::body::Body::empty())
+                    .expect("should build response");
+                CreativeProxyErrorPrivacy::for_request(&method, &Uri::from_static(path))
+                    .apply(&mut response);
+                apply_response_headers_with_cache_privacy(&settings, &mut response);
+                assert_eq!(
+                    response.headers().contains_key("service-worker-allowed"),
+                    !protected,
+                    "should scope protection to proxy GET"
+                );
+                let vary: Vec<_> = response
+                    .headers()
+                    .get_all(header::VARY)
+                    .iter()
+                    .map(HeaderValue::as_bytes)
+                    .collect();
+                assert_eq!(
+                    vary[0], b"Accept-Encoding, SERVICE-worker",
+                    "should keep operator variation"
+                );
+                if protected {
+                    assert_eq!(
+                        &vary[1..],
+                        &[b"Sec-Fetch-Dest".as_slice()],
+                        "should append only missing field"
+                    );
+                } else {
+                    assert_eq!(vary.len(), 1, "should preserve publisher variation");
+                }
+            }
+        }
+    }
 
     #[test]
     fn operator_response_header_keeps_non_ascii_values() {

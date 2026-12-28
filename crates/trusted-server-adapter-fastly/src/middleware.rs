@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use edgezero_core::body::Body;
 use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
-use edgezero_core::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
+use edgezero_core::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
 use edgezero_core::middleware::{Middleware, Next};
 use edgezero_core::response_headers::{
     SynthesizedResponseHeaders, SynthesizedResponseHeadersError,
@@ -136,13 +136,21 @@ impl AuthMiddleware {
 #[async_trait(?Send)]
 impl Middleware for AuthMiddleware {
     async fn handle(&self, mut ctx: RequestContext, next: Next<'_>) -> Result<Response, EdgeError> {
-        match enforce_basic_auth(&self.settings, ctx.parts_mut()) {
-            Ok(Some(response)) => return Ok(response),
-            Ok(None) => {}
-            Err(report) => return Ok(http_error(&report)),
+        let mut response = match enforce_basic_auth(&self.settings, ctx.parts_mut()) {
+            Ok(Some(response)) => response,
+            Ok(None) => return next.run(ctx).await,
+            Err(report) => http_error(&report),
+        };
+        // A challenge on an asset prefix returns before fallback dispatch.
+        if matches!(*ctx.method(), Method::GET | Method::HEAD)
+            && self
+                .settings
+                .asset_route_for_path(ctx.uri().path())
+                .is_some()
+        {
+            trusted_server_core::response_privacy::protect_proxy_script(&mut response);
         }
-
-        next.run(ctx).await
+        Ok(response)
     }
 }
 
