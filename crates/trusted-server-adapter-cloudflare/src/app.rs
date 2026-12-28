@@ -245,10 +245,10 @@ fn build_state_with_services(
 
 impl AppState {
     fn services_for_request(&self, ctx: &RequestContext) -> Result<RuntimeServices, EdgeError> {
-        self.services
-            .clone()
-            .map_or_else(|| build_runtime_services(ctx), Ok)
-            .map(|services| services.with_signing_snapshot(self.signing.as_ref()))
+        if let Some(services) = &self.services {
+            return Ok(services.clone());
+        }
+        Ok(build_runtime_services(ctx)?.with_signing_snapshot(self.signing.as_ref()))
     }
 }
 

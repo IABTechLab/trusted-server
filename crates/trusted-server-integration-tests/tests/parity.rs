@@ -53,7 +53,8 @@ use trusted_server_adapter_cloudflare::app::TrustedServerApp as CloudflareApp;
 use trusted_server_adapter_spin::app::TrustedServerApp as SpinApp;
 use trusted_server_core::constants::{HEADER_X_TS_VERSION, TS_GIT_VERSION};
 use trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY;
-use trusted_server_core::settings::Settings;
+use trusted_server_core::request_signing::{SigningKeyring, SigningSnapshot, get_active_jwks};
+use trusted_server_core::settings::{RequestSigning, Settings};
 use trusted_server_core::test_support::nextjs_auction;
 use trusted_server_core::test_support::scripted_client::{
     ScriptedHttpClient, ScriptedReply, TestClock,
@@ -1363,6 +1364,62 @@ async fn send_raw(address: SocketAddr, request: &str) -> String {
         .expect("should close the connection promptly")
         .expect("should read the raw response");
     String::from_utf8_lossy(&response).into_owned()
+}
+
+#[tokio::test]
+async fn discovery_preserves_the_injected_signing_snapshot() {
+    let mut settings = test_settings();
+    settings.request_signing = Some(RequestSigning {
+        enabled: true,
+        keyring: true,
+        config_store_id: "jwks_store".to_owned(),
+        secret_store_id: "signing_keys".to_owned(),
+    });
+    let ring = SigningKeyring::initialize(Some("injected".to_owned())).expect("should initialize");
+    let snapshot =
+        SigningSnapshot::parse(&ring.encode().expect("should encode")).expect("should prepare");
+    let client = nextjs_auction::NextJsAuctionOrigin::default();
+    let services = nextjs_auction::services(&client).with_signing_snapshot(Some(&snapshot));
+    let expected: serde_json::Value =
+        serde_json::from_str(&get_active_jwks(&services).expect("should project keys"))
+            .expect("should decode keys");
+    let routers = [
+        (
+            "Axum",
+            AxumApp::routes_with_settings_and_services(settings.clone(), services.clone()),
+        ),
+        (
+            "Cloudflare",
+            CloudflareApp::routes_with_settings_and_services(settings.clone(), services.clone()),
+        ),
+        (
+            "Spin",
+            SpinApp::routes_with_settings_and_services(settings, services),
+        ),
+    ];
+    for (adapter, router) in routers {
+        let request = request_builder()
+            .uri("https://test-publisher.example.com/.well-known/trusted-server.json")
+            .header("host", "test-publisher.example.com")
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build discovery request");
+        let response = router
+            .expect("should build router")
+            .oneshot(request)
+            .await
+            .expect("should serve discovery");
+        assert_eq!(response.status(), 200, "{adapter} should serve discovery");
+        let body = response
+            .into_body()
+            .into_bytes()
+            .expect("should read response");
+        let discovery: serde_json::Value =
+            serde_json::from_slice(&body).expect("should parse discovery");
+        assert_eq!(
+            discovery["jwks"], expected,
+            "{adapter} should preserve the injected key"
+        );
+    }
 }
 
 /// A known non-regulated location permits the fixture's server-side auction.
