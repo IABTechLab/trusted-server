@@ -597,7 +597,7 @@ Unified proxy for resources referenced by creatives (images, scripts, CSS, etc.)
 | Parameter | Type    | Required | Description                                                                 |
 | --------- | ------- | -------- | --------------------------------------------------------------------------- |
 | `tsurl`   | string  | Yes      | Target URL without query parameters (base URL)                              |
-| `tstoken` | string  | Yes      | Base64url SHA-256 token derived from the encrypted reconstructed target URL |
+| `tstoken` | string  | Yes      | Base64url SHA-256 token derived from the encrypted `proxy` label and target |
 | `tsexp`   | integer | No       | Unix expiry carried by newly minted URLs and covered by `tstoken`           |
 | `*`       | any     | No       | Original target URL query parameters (preserved as-is)                      |
 
@@ -621,7 +621,7 @@ rewritten to `/first-party/proxy` returns `403`.
 
 **Behavior:**
 
-- Validates `tstoken` against reconstructed URL
+- Validates `tstoken` against the proxy label and the reconstructed URL
 - Follows redirects (301/302/303/307/308, max 4 hops)
 - Injects EC ID as `ts-ec` query parameter
 - Logs 1×1 pixel impressions
@@ -670,7 +670,7 @@ Click tracking redirect endpoint.
 | Parameter | Type    | Required | Description                                                                 |
 | --------- | ------- | -------- | --------------------------------------------------------------------------- |
 | `tsurl`   | string  | Yes      | Target redirect URL without query parameters                                |
-| `tstoken` | string  | Yes      | Base64url SHA-256 token derived from the encrypted reconstructed target URL |
+| `tstoken` | string  | Yes      | Base64url SHA-256 token derived from the encrypted `click` label and target |
 | `tsexp`   | integer | No       | Optional Unix expiry covered by `tstoken`                                   |
 | `*`       | any     | No       | Original target URL query parameters                                        |
 

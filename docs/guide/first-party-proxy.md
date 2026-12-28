@@ -164,7 +164,7 @@ With an existing cookie EC, current-request disclosure consent and a grant for
 
 ```
 HTTP/1.1 302 Found
-Location: https://advertiser.example.com/buy?product=widget&ts-ec=xyz
+Location: https://advertiser.example.com/buy?product=widget&ts-ec=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.abc123
 ```
 
 ::: tip Click vs Proxy
@@ -528,7 +528,7 @@ With disclosure consent, the redirect includes the ID:
 
 ```
 302 Found
-Location: https://advertiser.example.com?ts-ec=user123
+Location: https://advertiser.example.com/?ts-ec=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.abc123
 ```
 
 ::: tip Forwarding Conditions

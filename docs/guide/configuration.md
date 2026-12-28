@@ -2435,7 +2435,9 @@ referrer, or client IP. Terminal 3xx responses carrying a retained normalized
 Location fail with 502. The pinned SDK can remove Location without preserving its
 original presence in the finished response; that case can return a headerless
 3xx instead. See the [original-evidence limitation](/guide/first-party-proxy#redirect-handling).
-Click behavior is unchanged. See [First-Party Proxy](/guide/first-party-proxy)
+Click redirects apply the same grant, cookie and consent checks. When they
+withhold the EC, they keep the signed target's query unchanged, including any
+`ts-ec` already in it. See [First-Party Proxy](/guide/first-party-proxy)
 for execution, response protections, and the separate future #982 capability.
 
 Inspect inventory samples without fetching or changing config:

@@ -157,7 +157,7 @@ Further compatibility effects:
    reports no rule, even though `/first-party/click` discloses the EC there.
    Changing the CLI is out of scope; document the caveat.
 
-The CHANGELOG `### Changed` entry under `## [1.0.0]` must say both, using the
+The CHANGELOG `### Changed` entry under `## [Unreleased]` must say both, using the
 `- **Breaking (creative-visible):**` label that #1693 uses, and must link
 `docs/guide/first-party-proxy.md`.
 
@@ -252,8 +252,9 @@ Rust unit tests:
     `format!("{}.Pd1234", "9".repeat(64))`), update their fixtures.
     `click_appends_ec_id_when_present` is rewritten for cookie plus grant.
 
-Every test that builds a token by hand goes through `signed_url::sign`
-with the right endpoint, in `proxy.rs`, `creative.rs`,
+Every test that builds a token by hand goes through `signed_url::sign` (or its
+`test_support::sign_first_party_url` re-export outside the core crate) with the
+right endpoint, in `proxy.rs`, `creative.rs`,
 `trusted-server-adapter-fastly/src/app.rs` and
 `trusted-server-integration-tests/tests/parity.rs`. The hard-coded
 `tstoken=` digests in `MATRIX_DEFAULT_AUCTION_OUTPUT` and
@@ -371,9 +372,14 @@ findings duplicate round 1. These are newly accepted:
   when signing and verifying. `FirstPartyEndpoint::label()` and `path()` are
   `pub const fn`.
 - `sign(settings, endpoint, base_origin, tsurl, pairs)` builds a root-relative
-  URL when `base_origin` is empty. Tests in other crates pass `""` or the
-  publisher origin. `build_signed_url_for` now takes `(endpoint, base_origin)`
-  in place of an endpoint URL string.
+  URL when `base_origin` is empty. `signed_url` is private to the core crate, so
+  tests in other crates call `test_support::sign_first_party_url` with a
+  `test_support::FirstPartyEndpoint`, and pass `""` or the publisher origin.
+  `build_signed_url_for` now takes `(endpoint, base_origin)` in place of an
+  endpoint URL string.
+- `verify(settings, endpoint, parsed)` takes a parsed `url::Url`. The proxy and
+  click handlers call `proxy::verify_signed_target(settings, endpoint, …)`,
+  which also accepts origin-form request targets.
 - The `disclosure` log field uses `{:?}` of `ProxyDisclosureReason`
   (`Eligible`, `ConsentWithheld`, `NoCanonicalCookie`), the same as the
   proxy's existing `creative proxy … disclosure={:?}` line.
