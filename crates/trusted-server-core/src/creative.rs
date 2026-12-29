@@ -4311,6 +4311,53 @@ mod tests {
         }
     }
 
+    /// Browsers use the first copy of a duplicated attribute. Removing only
+    /// that copy would make the next, unchecked one effective.
+    #[test]
+    fn sanitize_removes_every_copy_of_a_disallowed_attribute() {
+        for (tag, attributes) in [
+            ("a", r#"href="custom:item" href="javascript:item""#),
+            (
+                "a",
+                r#"HREF="custom:item" title="keep" href="javascript:item""#,
+            ),
+            ("a", r#"ping="custom:item" ping="javascript:item""#),
+            (
+                "img",
+                r#"srcset="custom:item 1x" srcset="javascript:item 1x""#,
+            ),
+            (
+                "set",
+                r#"attributeName="href" attributeName="href" to="javascript:item""#,
+            ),
+            ("p", r#"onclick="first()" onclick="second()""#),
+            (
+                "p",
+                r#"style="width:expression(1)" style="width:expression(2)""#,
+            ),
+        ] {
+            let html = format!("<{tag} {attributes}>");
+            let out = sanitize_creative_html(&html).to_ascii_lowercase();
+            for name in [
+                "href=",
+                "ping=",
+                "srcset=",
+                "attributename=",
+                "onclick=",
+                "style=",
+            ] {
+                assert!(
+                    !out.contains(name),
+                    "should remove every copy of {name} from {html:?}: {out}"
+                );
+            }
+            assert!(
+                out.starts_with(&format!("<{tag}")),
+                "should keep the element from {html:?}: {out}"
+            );
+        }
+    }
+
     #[test]
     fn sanitize_disables_svg_animation_of_link_targets() {
         for (tag, name, value) in [
@@ -4349,6 +4396,8 @@ mod tests {
                 "data:image/png;base64,AAAA 1x, &#106avascript:item 2x",
                 "https://example.com/a 1x, file:item 2x",
                 "custom:item 1x, /last 2x",
+                // A trailing comma ends the first candidate.
+                "/first, custom:item 2x",
             ] {
                 let html = format!(r#"<img {name}="{value}" alt="keep">"#);
                 assert_eq!(
@@ -4376,6 +4425,8 @@ mod tests {
             r##"<a href="#fragment:item">jump</a>"##,
             r#"<img srcset="data:image/png;base64,AAAA 1x, /b 2x">"#,
             r#"<img srcset="/path,part:item 1x, /b 2x">"#,
+            r#"<img srcset="/a 1x(,custom:item), /b 2x">"#,
+            r#"<img srcset="/a, /b 2x">"#,
         ] {
             assert_eq!(sanitize_creative_html(html), html, "should retain {html}");
         }
