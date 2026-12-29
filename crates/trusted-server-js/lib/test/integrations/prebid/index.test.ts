@@ -3447,6 +3447,23 @@ describe('prebid/installPrebidNpm', () => {
       expect(hasEidsCookie()).toBe(false);
     });
 
+    it('withholds auction FPD EIDs in forwardOnlyEids after an applicable refusal', () => {
+      const rtdEid = { source: 'uidapi.com', uids: [{ id: 'synthetic-rtd-token', atype: 3 }] };
+      const vendor = cmp(gppReading({ usnat: usnat() }));
+      gppWindow.__gpp = vendor.api;
+      const { spec } = install();
+      const buildPayload = () =>
+        JSON.parse(
+          spec.buildRequests([bidRequest], { ortb2: { user: { ext: { eids: [rtdEid] } } } })
+            .data as unknown as string
+        );
+      expect(buildPayload().forwardOnlyEids).toEqual([rtdEid]);
+
+      vendor.change(gppReading(refused, [7], 'synthetic-gpp-refused'));
+
+      expect(buildPayload()).not.toHaveProperty('forwardOnlyEids');
+    });
+
     it('sends EIDs when the applicable section has no refusal', () => {
       gppWindow.__gpp = cmp(gppReading({ usnat: usnat() })).api;
       const { spec } = install();

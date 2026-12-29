@@ -162,9 +162,10 @@ the CMP parsed. TSJS reads the CMP's `parsedSections` because it does not
 decode GPP strings, and decides when the ready reading arrives, so later edits
 to that object do not change the decision.
 
-After a refusal, `/auction` requests still run but carry no `eids`, and TSJS
-deletes the `ts-eids` cookie and stops writing it in both modes. The deletion
-happens when the CMP reports the refusal, not at the next auction.
+After a refusal, `/auction` requests still run but carry no `eids` or
+`forwardOnlyEids`, and TSJS deletes the `ts-eids` cookie and stops writing it in
+both modes. The deletion happens when the CMP reports the refusal, not at the
+next auction.
 
 A later reading without a refusal lifts only the GPP block; `_pbjs_id_optout`
 still withholds EIDs. Otherwise the next auction sends any EIDs Prebid has, and
@@ -992,9 +993,10 @@ source and the EC record already holds its value, the stored value goes to
 bidders and the forward-only uid is dropped. Because the adapter reads its own
 bid request, Prebid's per-bidder `transmitEids` redaction for `trustedServer`
 applies to RTD EIDs. It does not apply to the first two sources, which the shim
-reads directly. A Prebid user ID opt-out (`_pbjs_id_optout`) clears both
-`eids` and `forwardOnlyEids`. RTD EIDs never enter the `ts-eids` cookie, and
-identity mode, which installs no `trustedServer` adapter, does not read them.
+reads directly. A Prebid user ID opt-out (`_pbjs_id_optout`) or a
+[GPP US opt-out](#gpp-us-opt-out) clears both `eids` and `forwardOnlyEids`. RTD
+EIDs never enter the `ts-eids` cookie, and identity mode, which installs no
+`trustedServer` adapter, does not read them.
 
 User ID submodules come from the publisher's Prebid build. The installer does
 not add a preset or replace the publisher's `userSync` settings.

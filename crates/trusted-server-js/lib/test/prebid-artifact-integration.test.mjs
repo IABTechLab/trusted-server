@@ -665,10 +665,10 @@ describe('tsjs-prebid production artifacts', () => {
     expect(shimCode).not.toContain(prebidVersion);
     expect(shimCode).not.toContain('_pbjsGlobals');
     // The minified rehost + identity shim, with Relay consent handling, the GPP
-    // US refusal rule, auction floors and auction context, measures 76,059
-    // bytes. Leave about 1 KB for small changes without letting Prebid itself
-    // slip into the shim.
-    expect(Buffer.byteLength(shimCode)).toBeLessThan(77_000);
+    // US refusal rule, auction floors, auction context and forward-only EIDs,
+    // measures 76,455 bytes. Leave about 1 KB for small changes without
+    // letting Prebid itself slip into the shim.
+    expect(Buffer.byteLength(shimCode)).toBeLessThan(77_500);
     expect(shimCode).toContain('markWinningBidAsUsed');
   });
 
