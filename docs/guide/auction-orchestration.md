@@ -273,11 +273,15 @@ provider = "pbs-main"
 
 **How winner selection works:**
 
-1. Collect bids from all providers.
-2. Group bids by slot ID.
-3. Skip bids without a decoded numeric price.
-4. Select the highest CPM for each slot.
-5. Apply floor prices and drop winners below the slot's floor.
+1. Keep bids from successful providers with a decoded price and a render source the delivery path supports.
+2. For each slot, rank bids that meet its floor by descending CPM. Ties keep provider and bid order.
+3. Prepare the highest bid. If creative processing rejects its markup and it has no usable typed renderer, try the next eligible bid for that slot. Stop at the first success or leave the slot empty. This does not send another bidder request or retry a browser render failure.
+
+Both `POST /auction` and page auctions support nonblank markup and typed APS renderers. Only page auctions (initial navigation and `/_ts/page-bids`) can use a PBS Cache entry instead of markup. This requires absent `adm`, a nonblank cache ID and an HTTPS cache URL with a host and non-root path. The bridge constructs `?uuid=<cache ID>` itself, so the URL must have no query or just the matching `uuid`. Empty, whitespace-only or rejected markup must never be replaced with the unprocessed cached copy.
+
+For page delivery, GAM must be able to echo an existing, nonblank `hb_adid` of at most 40 characters. Inline and renderer bids use the first usable cache, renderer, ad or bid ID, in that order. Cache-only bids require the cache ID itself. A local candidate without a usable ID gives way to the next eligible bid. This requirement does not apply to `POST /auction`.
+
+Targeting, notices and winner attribution use the delivered bid. Provider summaries still count the original bids. In auction telemetry, winning rows report the delivered CPM (`price_cpm`), including any price set by the mediator. Previously a matched provider’s submitted price took precedence. Losing rows retain the submitted price. This affects winning CPM quantiles for mediated auctions.
 
 APS OpenRTB supplies decoded prices, so eligible APS bids participate directly without requiring a mediator.
 
@@ -317,10 +321,10 @@ timeout_ms = 500
 
 1. Run all providers in parallel (same as parallel_only).
 2. Collect all responses.
-3. Forward bids with decoded numeric prices to the mediator.
+3. Forward only bids with decoded numeric prices and a supported render source to the mediator.
 4. Let the mediator apply policy and choose a winner.
-5. Restore render/accounting state from the selected source bid.
-6. Filter any mediator winner without a decoded price.
+5. Restore render/accounting state from the uniquely matched source bid. If the mediator omits markup, process the original markup rather than exposing the raw cached copy. A genuinely cache-only source remains eligible on page auctions.
+6. Omit any mediator winner without a decoded price, below the slot floor or rejected during delivery. A mediator decision, including no-bid, is final; only a failed or skipped mediation returns to local ranking.
 
 Mediation is optional for APS. APS reduces to one candidate per impression before mediation so the selected renderer can be restored without same-slot ambiguity.
 
@@ -1104,10 +1108,10 @@ complete migration, upgrade-sequencing, and rollback guidance.
 
 ## Floor Prices
 
-Floor prices can be set per-slot in the auction request. The orchestrator enforces floors after winner selection:
+Floor prices can be set per slot in the auction request.
 
-- In **parallel_only** mode: bids below the floor are dropped after selection
-- In **parallel_mediation** mode: the floor is sent to the mediator in `ext.config.price_floor`, and also enforced locally as a safety net
+- In **parallel_only** mode: every candidate, including a fallback, must meet the slot floor
+- In **parallel_mediation** mode: the orchestrator checks the returned winner against the slot floor. The mock mediator’s own `ext.config.price_floor` is configured separately
 - Bids without a decoded numeric price are dropped before delivery in both strategies
 
 ## Error Handling

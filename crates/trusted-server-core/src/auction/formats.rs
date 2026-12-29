@@ -29,9 +29,9 @@ use crate::response_privacy::enforce_terminal_private_cache_privacy;
 use crate::settings::Settings;
 use crate::trace::{TraceAuctionCarry, TraceAuctionTransportV1, TraceClientSlotRefs};
 
-use super::orchestrator::OrchestrationResult;
+use super::orchestrator::{OrchestrationResult, RankedAuction};
 use super::types::{
-    AdFormat, AdSlot, AuctionRequest, BidRenderer, DeviceInfo, MediaType, OrchestratorExt,
+    AdFormat, AdSlot, AuctionRequest, Bid, BidRenderer, DeviceInfo, MediaType, OrchestratorExt,
     ProviderSummary, PublisherInfo, SiteInfo, UserInfo,
 };
 
@@ -366,138 +366,187 @@ pub(crate) fn convert_to_openrtb_response_with_trace(
     ec_allowed: bool,
     trace: Option<&TraceAuctionCarry>,
 ) -> Result<OpenRtbResponseConversion, Report<TrustedServerError>> {
-    let mut seatbids = Vec::with_capacity(result.winning_bids.len());
-    let rewrite_creatives = settings.auction.rewrite_creatives;
-    let mut delivery = AuctionDeliveryReport::default();
+    let prepared = result
+        .winning_bids
+        .values()
+        .map(|bid| prepare_bid(bid, settings, auction_request));
+    serialize_auction(
+        result,
+        prepared,
+        settings,
+        auction_request,
+        ec_allowed,
+        trace,
+    )
+}
 
-    for (slot_id, bid) in &result.winning_bids {
-        let Some(price) = bid.price else {
+pub(crate) fn convert_ranked_auction(
+    auction: &mut RankedAuction,
+    settings: &Settings,
+    auction_request: &AuctionRequest,
+    ec_allowed: bool,
+    trace: Option<&TraceAuctionCarry>,
+) -> Result<OpenRtbResponseConversion, Report<TrustedServerError>> {
+    let prepared = auction.deliver(|bid| prepare_bid(bid, settings, auction_request));
+    serialize_auction(
+        &auction.result,
+        prepared,
+        settings,
+        auction_request,
+        ec_allowed,
+        trace,
+    )
+}
+
+type PreparedBid = Result<(String, SeatBid), &'static str>;
+
+fn prepare_bid(bid: &Bid, settings: &Settings, auction_request: &AuctionRequest) -> PreparedBid {
+    let slot_id = &bid.slot_id;
+    let rewrite_creatives = settings.auction.rewrite_creatives;
+    let Some(price) = bid.price else {
+        log::warn!(
+            "Auction {}: skipping bid for slot '{}' from '{}' because it has no decoded price",
+            auction_request.id,
+            slot_id,
+            bid.bidder
+        );
+        return Err("no_decoded_price");
+    };
+
+    let bid_context = format!(
+        "auction {} slot {} bidder {}",
+        auction_request.id, slot_id, bid.bidder
+    );
+    let width = to_openrtb_i32(bid.width, "width", &bid_context);
+    let height = to_openrtb_i32(bid.height, "height", &bid_context);
+
+    // Ordinary markup goes through the configured creative processing:
+    // sanitization is opt-in, asset rewriting and click wrapping are on by
+    // default, and with all three disabled the creative ships exactly as
+    // the bidder returned it. A typed renderer is serialized separately and
+    // never enters that pipeline.
+    let serialize_renderer = |renderer: &BidRenderer| {
+        (BidExt {
+            trusted_server: BidTrustedServerExt { renderer },
+        })
+        .to_ext()
+    };
+    let (adm, ext) = if let Some(raw_creative) = bid
+        .creative
+        .as_deref()
+        .filter(|creative| !creative.trim().is_empty())
+    {
+        if bid.renderer.is_some() {
             log::warn!(
-                "Auction {}: skipping winning bid for slot '{}' from '{}' because it has no decoded price",
+                "Auction {}: bid for slot '{}' from '{}' has both creative markup and a renderer; using creative markup when it remains renderable",
                 auction_request.id,
                 slot_id,
                 bid.bidder
             );
-            delivery.record_drop("no_decoded_price");
-            continue;
-        };
+        }
+        let processed = creative::process_auction_creative(settings, raw_creative);
 
-        let bid_context = format!(
-            "auction {} slot {} bidder {}",
-            auction_request.id, slot_id, bid.bidder
+        log::debug!(
+            "Processed creative for auction {} slot {} bidder {} (sanitize {}, rewrite {}, clicks {}, raw {} bytes, output {} bytes)",
+            auction_request.id,
+            slot_id,
+            bid.bidder,
+            settings.auction.sanitize_creatives,
+            rewrite_creatives,
+            settings.auction.rewrites_auction_clicks(),
+            raw_creative.len(),
+            processed.len()
         );
-        let width = to_openrtb_i32(bid.width, "width", &bid_context);
-        let height = to_openrtb_i32(bid.height, "height", &bid_context);
 
-        // Ordinary markup goes through the configured creative processing:
-        // sanitization is opt-in, asset rewriting and click wrapping are on by
-        // default, and with all three disabled the creative ships exactly as
-        // the bidder returned it. A typed renderer is serialized separately and
-        // never enters that pipeline.
-        let serialize_renderer = |renderer: &BidRenderer| {
-            (BidExt {
-                trusted_server: BidTrustedServerExt { renderer },
-            })
-            .to_ext()
-        };
-        let (adm, ext) = if let Some(raw_creative) = bid
-            .creative
-            .as_deref()
-            .filter(|creative| !creative.trim().is_empty())
-        {
-            if bid.renderer.is_some() {
+        if processed.trim().is_empty() {
+            let Some(renderer) = bid.renderer.as_ref() else {
                 log::warn!(
-                    "Auction {}: winning bid for slot '{}' from '{}' has both creative markup and a renderer; using creative markup when it remains renderable",
+                    "Auction {}: skipping bid for slot '{}' from '{}' because creative processing rejected its only render source",
                     auction_request.id,
                     slot_id,
                     bid.bidder
                 );
-            }
-            let processed = creative::process_auction_creative(settings, raw_creative);
-
-            log::debug!(
-                "Processed creative for auction {} slot {} bidder {} (sanitize {}, rewrite {}, clicks {}, raw {} bytes, output {} bytes)",
-                auction_request.id,
-                slot_id,
-                bid.bidder,
-                settings.auction.sanitize_creatives,
-                rewrite_creatives,
-                settings.auction.rewrites_auction_clicks(),
-                raw_creative.len(),
-                processed.len()
-            );
-
-            if processed.trim().is_empty() {
-                let Some(renderer) = bid.renderer.as_ref() else {
-                    log::warn!(
-                        "Auction {}: skipping winning bid for slot '{}' from '{}' because creative processing rejected its only render source",
-                        auction_request.id,
-                        slot_id,
-                        bid.bidder
-                    );
-                    delivery.record_drop("creative_processing_rejected");
-                    continue;
-                };
-                let Some(ext) = serialize_renderer(renderer) else {
-                    log::warn!(
-                        "Auction {}: skipping winning bid for slot '{}' from '{}' because its renderer extension could not be serialized",
-                        auction_request.id,
-                        slot_id,
-                        bid.bidder
-                    );
-                    delivery.record_drop("renderer_extension_serialization_failed");
-                    continue;
-                };
-                (None, Some(ext))
-            } else {
-                (Some(processed), None)
-            }
-        } else if let Some(renderer) = bid.renderer.as_ref() {
+                return Err("creative_processing_rejected");
+            };
             let Some(ext) = serialize_renderer(renderer) else {
                 log::warn!(
-                    "Auction {}: skipping winning bid for slot '{}' from '{}' because its renderer extension could not be serialized",
+                    "Auction {}: skipping bid for slot '{}' from '{}' because its renderer extension could not be serialized",
                     auction_request.id,
                     slot_id,
                     bid.bidder
                 );
-                delivery.record_drop("renderer_extension_serialization_failed");
-                continue;
+                return Err("renderer_extension_serialization_failed");
             };
             (None, Some(ext))
         } else {
+            (Some(processed), None)
+        }
+    } else if let Some(renderer) = bid.renderer.as_ref() {
+        let Some(ext) = serialize_renderer(renderer) else {
             log::warn!(
-                "Auction {}: skipping winning bid for slot '{}' from '{}' because it has no render source",
+                "Auction {}: skipping bid for slot '{}' from '{}' because its renderer extension could not be serialized",
                 auction_request.id,
                 slot_id,
                 bid.bidder
             );
-            delivery.record_drop("no_render_source");
-            continue;
+            return Err("renderer_extension_serialization_failed");
         };
+        (None, Some(ext))
+    } else {
+        log::warn!(
+            "Auction {}: skipping bid for slot '{}' from '{}' because it has no render source",
+            auction_request.id,
+            slot_id,
+            bid.bidder
+        );
+        return Err("no_render_source");
+    };
 
-        let openrtb_bid = OpenRtbBid {
-            id: bid
-                .bid_id
-                .clone()
-                .or_else(|| Some(format!("{}-{}", bid.bidder, slot_id))),
-            impid: Some(slot_id.to_string()),
-            price: Some(price),
-            adm,
-            adid: bid.ad_id.clone(),
-            crid: bid.creative_id.clone(),
-            w: width,
-            h: height,
-            adomain: bid.adomain.clone().unwrap_or_default(),
-            ext,
-            ..Default::default()
-        };
+    let openrtb_bid = OpenRtbBid {
+        id: bid
+            .bid_id
+            .clone()
+            .or_else(|| Some(format!("{}-{}", bid.bidder, slot_id))),
+        impid: Some(slot_id.to_string()),
+        price: Some(price),
+        adm,
+        adid: bid.ad_id.clone(),
+        crid: bid.creative_id.clone(),
+        w: width,
+        h: height,
+        adomain: bid.adomain.clone().unwrap_or_default(),
+        ext,
+        ..Default::default()
+    };
 
-        seatbids.push(SeatBid {
+    Ok((
+        slot_id.clone(),
+        SeatBid {
             seat: Some(bid.bidder.clone()),
             bid: vec![openrtb_bid],
             ..Default::default()
-        });
-        delivery.delivered_winner_slots.insert(slot_id.clone());
+        },
+    ))
+}
+
+fn serialize_auction(
+    result: &OrchestrationResult,
+    prepared: impl IntoIterator<Item = PreparedBid>,
+    settings: &Settings,
+    auction_request: &AuctionRequest,
+    ec_allowed: bool,
+    trace: Option<&TraceAuctionCarry>,
+) -> Result<OpenRtbResponseConversion, Report<TrustedServerError>> {
+    let mut seatbids = Vec::with_capacity(result.winning_bids.len());
+    let mut delivery = AuctionDeliveryReport::default();
+    for bid in prepared {
+        match bid {
+            Ok((slot, seat)) => {
+                delivery.delivered_winner_slots.insert(slot);
+                seatbids.push(seat);
+            }
+            Err(reason) => delivery.record_drop(reason),
+        }
     }
 
     // Determine strategy name for response metadata

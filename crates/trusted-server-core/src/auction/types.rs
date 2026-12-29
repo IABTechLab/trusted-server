@@ -264,7 +264,7 @@ impl BidRenderer {
 }
 
 /// Individual bid from a provider.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bid {
     /// Slot this bid is for
     pub slot_id: String,
@@ -324,6 +324,20 @@ pub struct Bid {
     pub cache_path: Option<String>,
     /// Provider-specific bid metadata.
     pub metadata: HashMap<String, serde_json::Value>,
+}
+
+impl Bid {
+    /// Complete coordinates used by the page bridge's HTTPS cache lookup.
+    pub(crate) fn page_cache(&self) -> Option<(&str, &str, &str)> {
+        let id = self.cache_id.as_deref()?;
+        let host = self.cache_host.as_deref()?;
+        let path = self.cache_path.as_deref()?;
+        (!id.trim().is_empty()
+            && !host.trim().is_empty()
+            && path.starts_with('/')
+            && path.len() > 1)
+            .then_some((id, host, path))
+    }
 }
 
 /// Per-provider summary included in the auction response.

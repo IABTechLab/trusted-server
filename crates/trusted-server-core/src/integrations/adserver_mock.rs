@@ -100,12 +100,13 @@ impl IntegrationConfig for AdServerMockConfig {
 /// mediation response to restore render/accounting fields that the mock
 /// mediator endpoint does not echo back.
 ///
-/// Keyed by `(provider_name, slot_id, bidder_name)`.
-type BidIndex = HashMap<(String, String, String), Bid>;
+/// Keyed by `(provider_name, slot_id, bidder_name)`. `None` marks an ambiguous
+/// key: the response cannot tell us which creative or cache entry was chosen.
+type BidIndex<'a> = HashMap<(String, String, String), Option<&'a Bid>>;
 
 /// Builds the SSP-bid lookup index from the orchestrator-provided
 /// bidder responses on the auction context.
-fn build_bid_index(bidder_responses: &[AuctionResponse]) -> BidIndex {
+fn build_bid_index(bidder_responses: &[AuctionResponse]) -> BidIndex<'_> {
     let mut index = BidIndex::new();
     for response in bidder_responses {
         for bid in &response.bids {
@@ -114,19 +115,15 @@ fn build_bid_index(bidder_responses: &[AuctionResponse]) -> BidIndex {
                 bid.slot_id.clone(),
                 bid.bidder.clone(),
             );
-            // OpenRTB permits a seat to return multiple bids per imp. This index
-            // is last-write-wins, so a collision means an earlier bid's
-            // nurl/burl/cache_* are dropped and win/billing-URL restoration can
-            // be mis-attributed during mediation. Low severity for the mock
-            // mediator, but log it so the collision is visible.
-            if index.insert(key, bid.clone()).is_some() {
+            index.entry(key).and_modify(|source| {
                 log::warn!(
-                    "adserver_mock: duplicate bid for (provider '{}', slot '{}', bidder '{}'); keeping the last — win/billing URL restoration may be mis-attributed",
+                    "adserver_mock: ambiguous source for provider '{}', slot '{}', bidder '{}'; skipping field restoration",
                     response.provider,
                     bid.slot_id,
                     bid.bidder
                 );
-            }
+                *source = None;
+            }).or_insert(Some(bid));
         }
     }
     index
@@ -265,7 +262,7 @@ impl AdServerMockProvider {
         &self,
         json: &Json,
         response_time_ms: u64,
-        bid_index: &BidIndex,
+        bid_index: &BidIndex<'_>,
         dimensions_by_slot: Option<&BidDimensionIndex>,
     ) -> AuctionResponse {
         let empty_array = vec![];
@@ -291,7 +288,7 @@ impl AdServerMockProvider {
                     ""
                 });
                 let key = (seat_name.to_string(), slot_id.clone(), bidder.to_string());
-                let original = bid_index.get(&key);
+                let original = bid_index.get(&key).copied().flatten();
                 let restored_bidder =
                     original.map_or_else(|| seat_name.to_string(), |b| b.bidder.clone());
 
@@ -326,10 +323,14 @@ impl AdServerMockProvider {
                     slot_id,
                     price: bid["price"].as_f64(),
                     currency: "USD".to_string(),
-                    creative: if original.is_some_and(|bid| bid.renderer.is_some()) {
-                        None
-                    } else {
-                        bid["adm"].as_str().map(String::from)
+                    // The mock sends null for an absent creative. When it omits
+                    // markup, restore the selected source so normal processing
+                    // cannot be bypassed by fetching its raw PBS Cache copy.
+                    creative: match &bid["adm"] {
+                        _ if original.is_some_and(|source| source.renderer.is_some()) => None,
+                        Json::Null => original.and_then(|source| source.creative.clone()),
+                        Json::String(markup) => Some(markup.clone()),
+                        _ => continue,
                     },
                     width,
                     height,
@@ -381,7 +382,7 @@ impl AdServerMockProvider {
         &self,
         response: OutboundResponse,
         response_time_ms: u64,
-        bid_index: &BidIndex,
+        bid_index: &BidIndex<'_>,
         dimensions_by_slot: Option<&BidDimensionIndex>,
     ) -> Result<AuctionResponse, Report<TrustedServerError>> {
         // OpenRTB signals an empty auction with a bodiless 204, and the bidder
@@ -864,45 +865,39 @@ mod tests {
             ],
             "cur": "USD"
         });
-        let mut bid_index = BidIndex::new();
-        bid_index.insert(
-            (
-                "prebid".to_string(),
-                "header-banner".to_string(),
-                "mocktioneer".to_string(),
-            ),
-            Bid {
-                slot_id: "header-banner".to_string(),
-                price: Some(0.20),
-                currency: "USD".to_string(),
-                creative: Some("<div>Original Ad</div>".to_string()),
-                adomain: Some(vec!["example.com".to_string()]),
-                bidder: "mocktioneer".to_string(),
-                returned_seat: Some("upstream-seat".to_string()),
+        let source = Bid {
+            slot_id: "header-banner".to_string(),
+            price: Some(0.20),
+            currency: "USD".to_string(),
+            creative: Some("<div>Original Ad</div>".to_string()),
+            adomain: Some(vec!["example.com".to_string()]),
+            bidder: "mocktioneer".to_string(),
+            returned_seat: Some("upstream-seat".to_string()),
+            width: 728,
+            height: 90,
+            nurl: Some("https://ssp.example/win".to_string()),
+            burl: Some("https://ssp.example/bill".to_string()),
+            bid_id: Some("source-bid-id".to_string()),
+            ad_id: Some("bid-impression-id".to_string()),
+            creative_id: Some("source-creative-id".to_string()),
+            renderer: Some(BidRenderer::Aps(ApsRendererV1 {
+                version: 1,
+                account_id: "example-account".to_string(),
+                bid_id: "source-bid-id".to_string(),
+                creative_id: Some("source-creative-id".to_string()),
+                tag_type: ApsTagType::Iframe,
+                creative_url: "https://creative.example/render".to_string(),
+                aax_response: "fictional-base64".to_string(),
                 width: 728,
                 height: 90,
-                nurl: Some("https://ssp.example/win".to_string()),
-                burl: Some("https://ssp.example/bill".to_string()),
-                bid_id: Some("source-bid-id".to_string()),
-                ad_id: Some("bid-impression-id".to_string()),
-                creative_id: Some("source-creative-id".to_string()),
-                renderer: Some(BidRenderer::Aps(ApsRendererV1 {
-                    version: 1,
-                    account_id: "example-account".to_string(),
-                    bid_id: "source-bid-id".to_string(),
-                    creative_id: Some("source-creative-id".to_string()),
-                    tag_type: ApsTagType::Iframe,
-                    creative_url: "https://creative.example/render".to_string(),
-                    aax_response: "fictional-base64".to_string(),
-                    width: 728,
-                    height: 90,
-                })),
-                cache_id: Some("cache-uuid".to_string()),
-                cache_host: Some("cache.example".to_string()),
-                cache_path: Some("/cache".to_string()),
-                metadata: HashMap::new(),
-            },
-        );
+            })),
+            cache_id: Some("cache-uuid".to_string()),
+            cache_host: Some("cache.example".to_string()),
+            cache_path: Some("/cache".to_string()),
+            metadata: HashMap::new(),
+        };
+        let response = AuctionResponse::success("prebid", vec![source], 1);
+        let bid_index = build_bid_index(std::slice::from_ref(&response));
 
         let auction_response =
             provider.parse_mediation_response(&mediation_response, 42, &bid_index, None);
@@ -978,35 +973,29 @@ mod tests {
             }],
             "cur": "USD"
         });
-        let mut bid_index = BidIndex::new();
-        bid_index.insert(
-            (
-                "prebid".to_string(),
-                "header-banner".to_string(),
-                "example-bidder".to_string(),
-            ),
-            Bid {
-                slot_id: "header-banner".to_string(),
-                price: Some(0.20),
-                currency: "USD".to_string(),
-                creative: Some("<div>Original Ad</div>".to_string()),
-                adomain: None,
-                bidder: "example-bidder".to_string(),
-                returned_seat: None,
-                width: 728,
-                height: 90,
-                nurl: None,
-                burl: None,
-                bid_id: Some("019f7e2a-b45b-70b0-a2d1-b651c430700b".to_string()),
-                ad_id: None,
-                creative_id: None,
-                renderer: None,
-                cache_id: None,
-                cache_host: None,
-                cache_path: None,
-                metadata: HashMap::new(),
-            },
-        );
+        let source = Bid {
+            slot_id: "header-banner".to_string(),
+            price: Some(0.20),
+            currency: "USD".to_string(),
+            creative: Some("<div>Original Ad</div>".to_string()),
+            adomain: None,
+            bidder: "example-bidder".to_string(),
+            returned_seat: None,
+            width: 728,
+            height: 90,
+            nurl: None,
+            burl: None,
+            bid_id: Some("019f7e2a-b45b-70b0-a2d1-b651c430700b".to_string()),
+            ad_id: None,
+            creative_id: None,
+            renderer: None,
+            cache_id: None,
+            cache_host: None,
+            cache_path: None,
+            metadata: HashMap::new(),
+        };
+        let response = AuctionResponse::success("prebid", vec![source], 1);
+        let bid_index = build_bid_index(std::slice::from_ref(&response));
 
         let auction_response =
             provider.parse_mediation_response(&mediation_response, 42, &bid_index, None);
@@ -1022,25 +1011,21 @@ mod tests {
     fn reduced_aps_bid_avoids_mediation_index_renderer_collision() {
         let provider = AdServerMockProvider::new(AdServerMockConfig::default());
 
-        // Document why APS must reduce before mediation: the mediator index is
-        // intentionally last-write-wins for identical provider/slot/bidder keys.
+        // Without APS reduction, the mediator key cannot identify a renderer.
         let unreduced = AuctionResponse::success(
             "aps",
             vec![aps_bid("selected", 2.0), aps_bid("losing-last", 1.0)],
             1,
         );
-        let collision_index = build_bid_index(&[unreduced]);
+        let collision_index = build_bid_index(std::slice::from_ref(&unreduced));
         let key = (
             "aps".to_string(),
             "header-banner".to_string(),
             "aps".to_string(),
         );
-        assert_eq!(
-            collision_index
-                .get(&key)
-                .and_then(|bid| bid.bid_id.as_deref()),
-            Some("losing-last"),
-            "an unreduced response would restore the last candidate's renderer"
+        assert!(
+            matches!(collision_index.get(&key), Some(None)),
+            "should not restore an ambiguous renderer"
         );
 
         let reduced = AuctionResponse::success("aps", vec![aps_bid("selected", 2.0)], 1);
@@ -1057,7 +1042,7 @@ mod tests {
             Some(1)
         );
 
-        let reduced_index = build_bid_index(&[reduced]);
+        let reduced_index = build_bid_index(std::slice::from_ref(&reduced));
         let mediated = provider.parse_mediation_response(
             &json!({
                 "seatbid": [{
