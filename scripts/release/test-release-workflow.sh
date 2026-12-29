@@ -120,6 +120,32 @@ grep -Eq 'ORAS_SHA256: [a-f0-9]{64}$' <<< "$packages"
 grep -Fq -- '--file Dockerfile' <<< "$image_build"
 grep -Fq -- "--build-arg \"TRUSTED_SERVER__GIT_VERSION=\$SOURCE_COMMIT\"" <<< "$image_build"
 [[ $(grep -c 'uses: actions/attest@' <<< "$sign") == 2 ]]
+# Artifact names join the jobs, and nothing else checks them before a tag run.
+# Derive what build and signing upload, then require signing to cover every
+# built asset and the release job to download exactly those uploads.
+build_job=$(job_section "$workflow" build)
+# shellcheck disable=SC2016 # Literal GitHub expressions, not shell ones.
+grep -Fxq '          name: release-${{ matrix.asset }}' <<< "$build_job"
+# shellcheck disable=SC2016
+grep -Fxq '          name: signed-${{ matrix.asset }}' <<< "$sign"
+built_assets=$(
+  {
+    sed -n 's/^          name: release-\(trusted-server-fastly\.wasm\)$/\1/p' <<< "$(job_section "$workflow" fastly-canonical)"
+    sed -n 's/^            asset: //p' <<< "$build_job"
+  } | sort
+)
+signed_assets=$(awk '
+  /^        asset:$/ { list = 1; next }
+  list && /^          \[$/ { next }
+  list && /^          \]$/ { exit }
+  list { gsub(/[ ,]/, ""); print }
+' <<< "$sign" | sort)
+[[ $(grep -c . <<< "$built_assets") == 4 ]] || fail "Expected four built release assets: $built_assets"
+[[ "$built_assets" == "$signed_assets" ]] || fail "Signing must cover exactly the built assets: $signed_assets"
+expected_downloads=$(sed -e 's/^/release-/p' -e 's/^release-/signed-/' <<< "$built_assets" | sort)
+release_downloads=$(sed -n 's/^          name: //p' <<< "$release" | sort)
+[[ "$release_downloads" == "$expected_downloads" ]] ||
+  fail "The release job must download exactly the build and signing uploads: $release_downloads"
 grep -Fq 'actions: read' "$workflow"
 
 fixture() {

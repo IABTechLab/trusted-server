@@ -336,7 +336,7 @@ TAG=v1.2.3
 COMMIT=0123456789abcdef0123456789abcdef01234567
 TARGET=x86_64-unknown-linux-gnu
 OWNER=$(printf '%s' "${REPO%%/*}" | tr '[:upper:]' '[:lower:]')
-asset="ts-$TARGET"
+asset="trusted-server-cli-$TARGET"
 # The per-asset loop in "Download and verify" reads these two.
 ASSETS=("$asset")
 WORKFLOW="$REPO/.github/workflows/release-build.yml"

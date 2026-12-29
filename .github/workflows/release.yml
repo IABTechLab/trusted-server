@@ -36,27 +36,27 @@ jobs:
           path: signed/trusted-server-fastly.wasm
       - uses: actions/download-artifact@v7
         with:
-          name: release-ts-aarch64-apple-darwin
+          name: release-trusted-server-cli-aarch64-apple-darwin
           path: build/trusted-server-cli-aarch64-apple-darwin
       - uses: actions/download-artifact@v7
         with:
-          name: signed-ts-aarch64-apple-darwin
+          name: signed-trusted-server-cli-aarch64-apple-darwin
           path: signed/trusted-server-cli-aarch64-apple-darwin
       - uses: actions/download-artifact@v7
         with:
-          name: release-ts-x86_64-apple-darwin
+          name: release-trusted-server-cli-x86_64-apple-darwin
           path: build/trusted-server-cli-x86_64-apple-darwin
       - uses: actions/download-artifact@v7
         with:
-          name: signed-ts-x86_64-apple-darwin
+          name: signed-trusted-server-cli-x86_64-apple-darwin
           path: signed/trusted-server-cli-x86_64-apple-darwin
       - uses: actions/download-artifact@v7
         with:
-          name: release-ts-x86_64-unknown-linux-gnu
+          name: release-trusted-server-cli-x86_64-unknown-linux-gnu
           path: build/trusted-server-cli-x86_64-unknown-linux-gnu
       - uses: actions/download-artifact@v7
         with:
-          name: signed-ts-x86_64-unknown-linux-gnu
+          name: signed-trusted-server-cli-x86_64-unknown-linux-gnu
           path: signed/trusted-server-cli-x86_64-unknown-linux-gnu
       # Run only the publisher and its notes template from the tagged commit;
       # never check out build inputs here.
