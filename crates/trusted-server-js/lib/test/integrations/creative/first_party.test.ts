@@ -53,26 +53,53 @@ describe('creative/first_party.ts', () => {
     ).toBe(false);
   });
 
-  it.each([
-    [`${SCRIPT_ORIGIN}/first-party/proxy?token=1`, true],
-    ['https://configured.example:9443/first-party/proxy?token=1', true],
-    ['https://configured.example:9443/first-party/proxy-extra', false],
-    ['https://configured.example:9443/first-party/proxy/', false],
-    ['https://configured.example:9443/first-party/Proxy', false],
-    ['https://configured.example/first-party/proxy', false],
-    ['https://configured.example:8443/first-party/proxy', false],
-    ['http://configured.example:9443/first-party/proxy', false],
-    ['https://foreign.example/first-party/proxy', false],
-  ])('recognizes exact proxy paths on either captured origin: %s', async (value, expected) => {
-    setCurrentScript(`${SCRIPT_ORIGIN}/static/runtime.js`, 'https://configured.example:9443');
-    const { isFirstPartyProxyUrl, resolveFirstPartyPath } =
-      await import('../../../src/integrations/creative/first_party');
+  it('recognizes exact proxy paths on the captured and configured origins', async () => {
+    const settings = [
+      {
+        metadata: 'https://configured.example:9443',
+        routes: [
+          [`${SCRIPT_ORIGIN}/first-party/proxy?token=1`, true],
+          ['https://configured.example:9443/first-party/proxy?token=1', true],
+          ['https://configured.example:9443/first-party/proxy-extra', false],
+          ['https://configured.example:9443/first-party/proxy/', false],
+          ['https://configured.example:9443/first-party/Proxy', false],
+          ['https://configured.example/first-party/proxy', false],
+          ['https://configured.example:8443/first-party/proxy', false],
+          ['http://configured.example:9443/first-party/proxy', false],
+          ['https://foreign.example/first-party/proxy', false],
+        ],
+      },
+      {
+        metadata: 'https://CONFIGURED.example:443/',
+        routes: [
+          ['https://configured.example/first-party/proxy', true],
+          ['https://configured.example:9443/first-party/proxy', false],
+        ],
+      },
+      {
+        metadata: 'http://CONFIGURED.example:80/',
+        routes: [
+          ['http://configured.example/first-party/proxy', true],
+          ['http://configured.example:9443/first-party/proxy', false],
+        ],
+      },
+    ] as const;
+    for (const { metadata, routes } of settings) {
+      vi.resetModules();
+      setCurrentScript(`${SCRIPT_ORIGIN}/static/runtime.js`, metadata);
+      const { isFirstPartyProxyUrl, resolveFirstPartyPath } =
+        await import('../../../src/integrations/creative/first_party');
 
-    expect(isFirstPartyProxyUrl(value)).toBe(expected);
-    expect(resolveFirstPartyPath('/first-party/sign')).toBe(`${SCRIPT_ORIGIN}/first-party/sign`);
-    expect(resolveFirstPartyPath('/first-party/proxy-rebuild')).toBe(
-      `${SCRIPT_ORIGIN}/first-party/proxy-rebuild`
-    );
+      for (const [url, expected] of routes) {
+        expect(isFirstPartyProxyUrl(url), `${metadata} / ${url}`).toBe(expected);
+      }
+      expect(resolveFirstPartyPath('/first-party/sign'), metadata).toBe(
+        `${SCRIPT_ORIGIN}/first-party/sign`
+      );
+      expect(resolveFirstPartyPath('/first-party/proxy-rebuild'), metadata).toBe(
+        `${SCRIPT_ORIGIN}/first-party/proxy-rebuild`
+      );
+    }
   });
 
   it.each([
@@ -90,16 +117,6 @@ describe('creative/first_party.ts', () => {
     expect(firstPartyOrigin()).toBe(SCRIPT_ORIGIN);
     expect(isFirstPartyProxyUrl(`${SCRIPT_ORIGIN}/first-party/proxy`)).toBe(true);
     expect(isFirstPartyProxyUrl('https://configured.example/first-party/proxy')).toBe(false);
-  });
-
-  it.each([
-    ['https://CONFIGURED.example:443/', 'https://configured.example'],
-    ['http://CONFIGURED.example:80/', 'http://configured.example'],
-  ])('normalizes configured default ports: %s', async (metadata, origin) => {
-    setCurrentScript(`${SCRIPT_ORIGIN}/static/runtime.js`, metadata);
-    const { isFirstPartyProxyUrl } = await import('../../../src/integrations/creative/first_party');
-    expect(isFirstPartyProxyUrl(`${origin}/first-party/proxy`)).toBe(true);
-    expect(isFirstPartyProxyUrl(`${origin}:9443/first-party/proxy`)).toBe(false);
   });
 
   it('reads the executing script once and pins metadata against later mutation and replacement', async () => {
@@ -222,20 +239,32 @@ describe('creative/first_party.ts', () => {
     );
   });
 
-  it.each(['https://foreign.example/creative', 'about:srcdoc'])(
-    'falls back to the pinned parent stamp without currentScript at %s',
-    async (href) => {
+  it('falls back to the pinned parent stamp when currentScript has no usable origin', async () => {
+    const cases = [
+      { name: 'missing script / HTTP', href: 'https://foreign.example/creative' },
+      { name: 'missing script / srcdoc', href: 'about:srcdoc' },
+      {
+        name: 'unusable script',
+        href: 'https://foreign.example/creative',
+        src: 'data:text/javascript,void%200',
+      },
+    ];
+    for (const { name, href, src } of cases) {
+      vi.resetModules();
       vi.stubGlobal('location', { href, origin: new URL(href).origin });
+      setCurrentScript(src);
       setStamp(STAMP_ORIGIN);
       const { firstPartyOrigin, resolveFirstPartyPath } =
         await import('../../../src/integrations/creative/first_party');
 
-      expect(firstPartyOrigin()).toBe(STAMP_ORIGIN);
-      expect(resolveFirstPartyPath('/first-party/sign')).toBe(`${STAMP_ORIGIN}/first-party/sign`);
+      expect(firstPartyOrigin(), name).toBe(STAMP_ORIGIN);
+      expect(resolveFirstPartyPath('/first-party/sign'), name).toBe(
+        `${STAMP_ORIGIN}/first-party/sign`
+      );
       setStamp('https://changed.example');
-      expect(firstPartyOrigin()).toBe(STAMP_ORIGIN);
+      expect(firstPartyOrigin(), name).toBe(STAMP_ORIGIN);
     }
-  );
+  });
 
   it('uses the inherited base origin for unstamped srcdoc without currentScript', async () => {
     vi.stubGlobal('location', { href: 'about:srcdoc', origin: 'null' });
@@ -260,12 +289,5 @@ describe('creative/first_party.ts', () => {
     expect(firstPartyOrigin()).toBeNull();
     expect(resolveFirstPartyPath('/first-party/sign')).toBe('/first-party/sign');
     expect(isFirstPartyProxyUrl('/first-party/proxy')).toBe(false);
-  });
-
-  it('ignores an unusable script origin and falls back to the pinned stamp', async () => {
-    setCurrentScript('data:text/javascript,void%200');
-    setStamp(STAMP_ORIGIN);
-    const { firstPartyOrigin } = await import('../../../src/integrations/creative/first_party');
-    expect(firstPartyOrigin()).toBe(STAMP_ORIGIN);
   });
 });

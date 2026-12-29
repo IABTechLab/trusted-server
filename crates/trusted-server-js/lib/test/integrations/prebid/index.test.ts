@@ -340,6 +340,8 @@ import {
   reservePublisherFirstImpressionFallback,
 } from '../../../src/core/first_impression';
 import { log } from '../../../src/core/log';
+import type { GppApi, GppWindow } from '../../../src/shared/gpp_capture';
+import { cmp, ready, usnat } from '../../helpers/gpp_cmp';
 import type { TsjsApi } from '../../../src/core/types';
 import { GptDiagnosticsObserver } from '../../../src/integrations/gpt_diagnostics/observer';
 import { GptDiagnosticsStore } from '../../../src/integrations/gpt_diagnostics/store';
@@ -2968,19 +2970,18 @@ describe('prebid/installPrebidNpm', () => {
         return JSON.parse(spec.buildRequests(bids).data as unknown as string).adUnits;
       }
 
-      it('sends the priceFloors wildcard floor in USD', () => {
+      it('sends the priceFloors wildcard floor in USD when no banner size parses', () => {
         const getFloor = vi.fn(() => ({ currency: 'USD', floor: 1.25 }));
 
-        const [unit] = builtUnits([floorBid({ getFloor })]);
+        const [unit] = builtUnits([floorBid({ getFloor, mediaTypes: { banner: {} } })]);
 
         expect(unit).toMatchObject({ bidfloor: 1.25, bidfloorcur: 'USD' });
         expect(getFloor).toHaveBeenCalledTimes(1);
         expect(getFloor).toHaveBeenCalledWith({ currency: 'USD', mediaType: 'banner', size: '*' });
       });
 
-      it('sends the lowest per-size floor when the wildcard has none and every size has one', () => {
+      it('sends the lowest per-size floor when every size has one', () => {
         const getFloor = vi.fn(({ size }: { size: unknown }) => {
-          if (size === '*') return {};
           const [width] = size as number[];
           return { currency: 'USD', floor: width === 300 ? 0.8 : 0.5 };
         });
@@ -2989,10 +2990,24 @@ describe('prebid/installPrebidNpm', () => {
 
         expect(unit).toMatchObject({ bidfloor: 0.5, bidfloorcur: 'USD' });
         expect(getFloor.mock.calls.map(([params]) => params.size)).toEqual([
-          '*',
           [300, 250],
           [728, 90],
         ]);
+      });
+
+      it('ignores a wildcard default above every per-size floor', () => {
+        // priceFloors stores `default` as the all-`*` rule, so a wildcard
+        // query returns it even though each size has a lower rule.
+        const getFloor = vi.fn(({ size }: { size: unknown }) => {
+          if (size === '*') return { currency: 'USD', floor: 1.0 };
+          const [width] = size as number[];
+          return { currency: 'USD', floor: width === 300 ? 0.5 : 0.8 };
+        });
+
+        const [unit] = builtUnits([floorBid({ getFloor })]);
+
+        expect(unit).toMatchObject({ bidfloor: 0.5, bidfloorcur: 'USD' });
+        expect(getFloor).not.toHaveBeenCalledWith(expect.objectContaining({ size: '*' }));
       });
 
       it.each([
@@ -3002,14 +3017,13 @@ describe('prebid/installPrebidNpm', () => {
         ['a NaN floor', { currency: 'USD', floor: Number.NaN }],
       ])('sends no floor when one size has %s', (_label, unfloored) => {
         const getFloor = vi.fn(({ size }: { size: unknown }) => {
-          if (size === '*') return {};
           const [width] = size as number[];
           return width === 300 ? { currency: 'USD', floor: 0.8 } : unfloored;
         });
 
         const [unit] = builtUnits([floorBid({ getFloor })]);
 
-        expect(getFloor).toHaveBeenCalledTimes(3);
+        expect(getFloor).toHaveBeenCalledTimes(2);
         expect(unit).not.toHaveProperty('bidfloor');
         expect(unit).not.toHaveProperty('bidfloorcur');
       });
@@ -3182,6 +3196,192 @@ describe('prebid/installPrebidNpm', () => {
 
       expect(bidsA[0].requestId).toBe('bid-a');
       expect(bidsB[0].requestId).toBe('bid-b');
+    });
+  });
+
+  describe('GPP US refusal', () => {
+    const gppWindow = window as GppWindow;
+    const syntheticEid = {
+      source: 'sharedid.org',
+      uids: [{ id: 'synthetic-shared-id', atype: 1 }],
+    };
+    const bidRequest = {
+      adUnitCode: 'div-gpt-1',
+      bidder: 'trustedServer',
+      mediaTypes: { banner: { sizes: [[300, 250]] } },
+      params: {},
+    };
+    const refused = {
+      usnat: usnat({ SaleOptOut: 1, SharingOptOut: 1, TargetedAdvertisingOptOut: 1 }),
+    };
+    const gppReading = (
+      parsedSections: Record<string, unknown>,
+      applicableSections = [7],
+      gppString = 'synthetic-gpp'
+    ) => ({ ...ready(gppString, applicableSections), parsedSections });
+
+    function hasEidsCookie(): boolean {
+      return document.cookie.split('; ').some((part) => part.startsWith('ts-eids='));
+    }
+
+    function install(): { pbjs: ReturnType<typeof installPrebidNpm>; spec: TestAdapterSpec } {
+      const pbjs = installPrebidNpm();
+      return { pbjs, spec: mockRegisterBidAdapter.mock.calls[0][2] as TestAdapterSpec };
+    }
+
+    function build(spec: TestAdapterSpec) {
+      const request = spec.buildRequests([bidRequest]);
+      return { request, payload: JSON.parse(request.data as unknown as string) };
+    }
+
+    beforeEach(() => {
+      delete gppWindow.__gpp;
+      mockGetUserIdsAsEids.mockReturnValue([syntheticEid]);
+    });
+
+    afterEach(() => {
+      delete gppWindow.__gpp;
+      document.cookie = 'ts-eids=; Path=/; Max-Age=0';
+    });
+
+    it('runs the auction without EIDs and drops ts-eids after an applicable refusal', () => {
+      document.cookie = 'ts-eids=synthetic-stale; Path=/';
+      gppWindow.__gpp = cmp(gppReading(refused)).api;
+      const { spec } = install();
+
+      const { request, payload } = build(spec);
+
+      expect(request.method).toBe('POST');
+      expect(request.url).toBe('/auction');
+      expect(payload.adUnits.map((unit: { code: string }) => unit.code)).toEqual(['div-gpt-1']);
+      expect(payload).not.toHaveProperty('eids');
+      expect(hasEidsCookie()).toBe(false);
+    });
+
+    it('sends EIDs when the applicable section has no refusal', () => {
+      gppWindow.__gpp = cmp(gppReading({ usnat: usnat() })).api;
+      const { spec } = install();
+
+      expect(build(spec).payload.eids).toEqual([syntheticEid]);
+    });
+
+    it('follows a refusal saved on the page before the next auction', () => {
+      mockRequestBids.mockImplementation((opts?: { bidsBackHandler?: () => void }) => {
+        opts?.bidsBackHandler?.();
+      });
+      const vendor = cmp(gppReading({ usnat: usnat() }));
+      gppWindow.__gpp = vendor.api;
+      const { pbjs, spec } = install();
+      expect(build(spec).payload.eids).toEqual([syntheticEid]);
+      pbjs.requestBids({ adUnits: [] } as unknown as RequestBidsArg);
+      expect(hasEidsCookie()).toBe(true);
+
+      vendor.change(gppReading(refused, [7], 'synthetic-gpp-refused'));
+      expect(hasEidsCookie(), 'the refusal withdraws ts-eids before any auction').toBe(false);
+
+      expect(build(spec).payload).not.toHaveProperty('eids');
+      pbjs.requestBids({ adUnits: [] } as unknown as RequestBidsArg);
+      expect(hasEidsCookie(), 'bidsBackHandler does not rewrite ts-eids').toBe(false);
+    });
+
+    it('sends EIDs and rewrites ts-eids after a later reading without a refusal', () => {
+      mockRequestBids.mockImplementation((opts?: { bidsBackHandler?: () => void }) => {
+        opts?.bidsBackHandler?.();
+      });
+      const vendor = cmp(gppReading(refused));
+      gppWindow.__gpp = vendor.api;
+      const { pbjs, spec } = install();
+      expect(build(spec).payload).not.toHaveProperty('eids');
+
+      vendor.change(gppReading({ usnat: usnat() }, [7], 'synthetic-gpp-allowed'));
+
+      expect(build(spec).payload.eids).toEqual([syntheticEid]);
+      pbjs.requestBids({ adUnits: [] } as unknown as RequestBidsArg);
+      expect(hasEidsCookie()).toBe(true);
+    });
+
+    it('keeps a ready refusal while the CMP edits its parsed sections', () => {
+      const parsedSections = { usnat: usnat({ SaleOptOut: 1 }) };
+      const vendor = cmp({ ...ready('synthetic-gpp'), parsedSections });
+      gppWindow.__gpp = vendor.api;
+      const { spec } = install();
+      expect(build(spec).payload).not.toHaveProperty('eids');
+
+      // A draft in the CMP UI reuses the handed-over object before it is ready.
+      (parsedSections.usnat[0] as Record<string, unknown>).SaleOptOut = 2;
+      vendor.change({ ...ready('synthetic-gpp'), signalStatus: 'not ready', parsedSections });
+
+      expect(build(spec).payload).not.toHaveProperty('eids');
+    });
+
+    it('installs and builds when a third-party __gpp accessor throws from the start', () => {
+      Object.defineProperty(gppWindow, '__gpp', {
+        configurable: true,
+        get() {
+          throw new Error('synthetic unreadable accessor');
+        },
+      });
+
+      const { spec } = install();
+
+      expect(spec).toBeDefined();
+      expect(build(spec).payload.eids).toEqual([syntheticEid]);
+    });
+
+    it('keeps the last reading when a third-party __gpp accessor throws', () => {
+      gppWindow.__gpp = cmp(gppReading(refused)).api;
+      const { spec } = install();
+      Object.defineProperty(gppWindow, '__gpp', {
+        configurable: true,
+        get() {
+          throw new Error('synthetic unreadable accessor');
+        },
+      });
+
+      const { request, payload } = build(spec);
+
+      expect(request.url).toBe('/auction');
+      expect(payload).not.toHaveProperty('eids');
+    });
+
+    it('decides a synchronous first refusal before the CMP edits its parsed sections', () => {
+      document.cookie = 'ts-eids=synthetic-stale; Path=/';
+      const parsedSections = { usnat: usnat({ SaleOptOut: 1 }) };
+      const vendor = cmp({ ...ready('synthetic-gpp'), parsedSections });
+      gppWindow.__gpp = ((command, callback, parameter) => {
+        const result = vendor.api(command, callback, parameter);
+        // The CMP reuses the handed-over object for a draft once ping returns.
+        if (command === 'ping') (parsedSections.usnat[0] as Record<string, unknown>).SaleOptOut = 2;
+        return result;
+      }) as GppApi;
+      const { spec } = install();
+
+      expect(build(spec).payload).not.toHaveProperty('eids');
+      expect(hasEidsCookie()).toBe(false);
+    });
+
+    it('refuses through an applicable state section', () => {
+      gppWindow.__gpp = cmp(gppReading({ usca: { SaleOptOut: 2, SharingOptOut: 1 } }, [8])).api;
+      const { spec } = install();
+
+      expect(build(spec).payload).not.toHaveProperty('eids');
+    });
+
+    it.each([
+      ['a refusal in a section that does not apply', () => cmp(gppReading(refused, [8])).api],
+      ['[-1]', () => cmp(gppReading(refused, [-1])).api],
+      ['a CMP without parsed sections', () => cmp(ready('synthetic-gpp', [7])).api],
+      [
+        'a CMP that is not ready',
+        () => cmp({ ...gppReading(refused), signalStatus: 'not ready' }).api,
+      ],
+      ['no GPP API', () => undefined],
+    ])('keeps sending EIDs with %s', (_name, api) => {
+      const value = api();
+      if (value) gppWindow.__gpp = value;
+      const { spec } = install();
+
+      expect(build(spec).payload.eids).toEqual([syntheticEid]);
     });
   });
 
@@ -4099,6 +4299,38 @@ describe('prebid/installRefreshHandler', () => {
     element.id = code;
     document.body.appendChild(element);
   }
+
+  it('wraps refresh when the publisher bootstraps GPT after installation', () => {
+    const originalRefresh = vi.fn();
+    const gptSlot = {
+      getSlotElementId: vi.fn(() => 'div-late-gpt'),
+      getTargeting: vi.fn(() => []),
+    };
+    const pubads = { refresh: originalRefresh, getSlots: vi.fn(() => [gptSlot]) };
+
+    // The installer runs as the first pbjs.que entry, before the publisher's
+    // first queue callback has created googletag.
+    installRefreshHandler(750);
+
+    // Publisher bootstrap in a later callback, then GPT loads and drains cmd.
+    type LateGoogletag = { cmd: Array<() => void>; pubads?: () => typeof pubads };
+    const lateWindow = window as unknown as { googletag?: LateGoogletag };
+    lateWindow.googletag = lateWindow.googletag || { cmd: [] };
+    const googletag = lateWindow.googletag;
+    googletag.cmd = googletag.cmd || [];
+    googletag.pubads = () => pubads;
+    const queued = googletag.cmd.splice(0);
+    queued.forEach((fn) => fn());
+
+    pubads.refresh();
+
+    expect(mockRequestBids).toHaveBeenCalledWith(
+      expect.objectContaining({
+        timeout: 750,
+        adUnits: [expect.objectContaining({ code: 'div-late-gpt' })],
+      })
+    );
+  });
 
   it('builds refresh ad units from injected slot metadata', () => {
     const originalRefresh = vi.fn();

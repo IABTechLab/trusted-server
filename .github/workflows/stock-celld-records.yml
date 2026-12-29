@@ -2,11 +2,20 @@ name: Stock celld record integration
 
 on:
   pull_request:
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!*.md"
+      - "docs/guide/integration-guide.md"
   push:
     branches: [main]
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 
 jobs:
   stock-celld-records:
@@ -50,7 +59,10 @@ jobs:
         with:
           target: x86_64-unknown-linux-gnu
           components: clippy
-          cache-key: cargo-stock-celld-records
+          # Restore-only: explicit --target builds live in target/<triple>/, the
+          # same layout as the host-triple CLI builds saved by test-cli.
+          cache-key: rust-cli
+          save-cache: "false"
 
       - name: Install the official pinned celld runtime
         shell: bash

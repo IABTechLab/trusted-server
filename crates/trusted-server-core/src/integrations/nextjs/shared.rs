@@ -294,70 +294,122 @@ mod tests {
     use super::*;
 
     #[test]
-    fn finds_double_quoted_payload() {
-        let script = r#"self.__next_f.push([1,"hello world"])"#;
-        let (start, end) = find_rsc_push_payload_range(script).expect("should find payload");
-        assert_eq!(&script[start..end], "hello world");
+    fn finds_payload_in_quoted_and_assignment_push_forms() {
+        for (case, script, expected) in [
+            (
+                "finds double quoted payload",
+                r#"self.__next_f.push([1,"hello world"])"#,
+                "hello world",
+            ),
+            (
+                "finds single quoted payload",
+                "self.__next_f.push([1,'hello world'])",
+                "hello world",
+            ),
+            (
+                "finds assignment form",
+                r#"(self.__next_f=self.__next_f||[]).push([1,"payload"])"#,
+                "payload",
+            ),
+        ] {
+            let (start, end) = find_rsc_push_payload_range(script)
+                .unwrap_or_else(|| panic!("{case}: should find payload"));
+            assert_eq!(
+                &script[start..end],
+                expected,
+                "{case}: should return the payload string contents"
+            );
+        }
     }
 
     #[test]
-    fn finds_single_quoted_payload() {
-        let script = "self.__next_f.push([1,'hello world'])";
-        let (start, end) = find_rsc_push_payload_range(script).expect("should find payload");
-        assert_eq!(&script[start..end], "hello world");
-    }
-
-    #[test]
-    fn finds_assignment_form() {
-        let script = r#"(self.__next_f=self.__next_f||[]).push([1,"payload"])"#;
-        let (start, end) = find_rsc_push_payload_range(script).expect("should find payload");
-        assert_eq!(&script[start..end], "payload");
-    }
-
-    #[test]
-    fn returns_none_for_trailing_backslash() {
-        let script = r#"self.__next_f.push([1,"incomplete\"])"#;
-        assert!(find_rsc_push_payload_range(script).is_none());
-    }
-
-    #[test]
-    fn returns_none_for_unterminated_string() {
-        let script = r#"self.__next_f.push([1,"no closing quote"#;
-        assert!(find_rsc_push_payload_range(script).is_none());
+    fn returns_none_for_unterminated_payload_strings() {
+        for (case, script) in [
+            (
+                "returns none for trailing backslash",
+                r#"self.__next_f.push([1,"incomplete\"])"#,
+            ),
+            (
+                "returns none for unterminated string",
+                r#"self.__next_f.push([1,"no closing quote"#,
+            ),
+        ] {
+            assert!(
+                find_rsc_push_payload_range(script).is_none(),
+                "{case}: should not find a payload without a closing quote"
+            );
+        }
     }
 
     // RscUrlRewriter tests
 
     #[test]
-    fn rsc_url_rewriter_rewrites_https_url() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"url":"https://origin.example.com/path"}"#;
-        let result = rewriter.rewrite(input, "origin.example.com", "proxy.example.com", "https");
-        assert_eq!(result, r#"{"url":"https://proxy.example.com/path"}"#);
-    }
-
-    #[test]
-    fn rsc_url_rewriter_rewrites_http_url() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"url":"http://origin.example.com/path"}"#;
-        let result = rewriter.rewrite(input, "origin.example.com", "proxy.example.com", "http");
-        assert_eq!(result, r#"{"url":"http://proxy.example.com/path"}"#);
-    }
-
-    #[test]
-    fn rsc_url_rewriter_rewrites_protocol_relative_url() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"url":"//origin.example.com/path"}"#;
-        let result = rewriter.rewrite(input, "origin.example.com", "proxy.example.com", "https");
-        assert_eq!(result, r#"{"url":"//proxy.example.com/path"}"#);
-    }
-
-    #[test]
-    fn rsc_url_rewriter_rewrites_escaped_slashes() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"url":"\/\/origin.example.com/path"}"#;
-        let result = rewriter.rewrite(input, "origin.example.com", "proxy.example.com", "https");
-        assert_eq!(result, r#"{"url":"\/\/proxy.example.com/path"}"#);
+    fn rsc_url_rewriter_rewrites_only_exact_origin_host_in_each_url_form() {
+        for (case, input, origin, scheme, expected) in [
+            (
+                "rsc url rewriter rewrites https url",
+                r#"{"url":"https://origin.example.com/path"}"#,
+                "origin.example.com",
+                "https",
+                r#"{"url":"https://proxy.example.com/path"}"#,
+            ),
+            (
+                "rsc url rewriter rewrites http url",
+                r#"{"url":"http://origin.example.com/path"}"#,
+                "origin.example.com",
+                "http",
+                r#"{"url":"http://proxy.example.com/path"}"#,
+            ),
+            (
+                "rsc url rewriter rewrites protocol relative url",
+                r#"{"url":"//origin.example.com/path"}"#,
+                "origin.example.com",
+                "https",
+                r#"{"url":"//proxy.example.com/path"}"#,
+            ),
+            (
+                "rsc url rewriter rewrites escaped slashes",
+                r#"{"url":"\/\/origin.example.com/path"}"#,
+                "origin.example.com",
+                "https",
+                r#"{"url":"\/\/proxy.example.com/path"}"#,
+            ),
+            (
+                "rsc url rewriter rewrites bare host",
+                r#"{"siteProductionDomain":"origin.example.com"}"#,
+                "origin.example.com",
+                "https",
+                r#"{"siteProductionDomain":"proxy.example.com"}"#,
+            ),
+            (
+                "rsc url rewriter rewrites explicit port urls",
+                r#"{"url":"https://origin.example.com:8443/path","asset":"//origin.example.com:9443/file.js"}"#,
+                "origin.example.com",
+                "https",
+                r#"{"url":"https://proxy.example.com:8443/path","asset":"//proxy.example.com:9443/file.js"}"#,
+            ),
+            (
+                "rsc url rewriter does not rewrite partial hostname",
+                r#"{"domain":"subexample.com"}"#,
+                "example.com",
+                "https",
+                r#"{"domain":"subexample.com"}"#,
+            ),
+            (
+                "rsc url rewriter supports regex metacharacters in origin literal",
+                r#"{"url":"https://origin.(example).test/path"}"#,
+                "origin.(example).test",
+                "https",
+                r#"{"url":"https://proxy.example.com/path"}"#,
+            ),
+        ] {
+            let rewriter = RscUrlRewriter::new();
+            let result = rewriter.rewrite(input, origin, "proxy.example.com", scheme);
+            assert_eq!(
+                result, expected,
+                "{case}: should rewrite exactly the origin host occurrences"
+            );
+        }
     }
 
     #[test]
@@ -386,34 +438,6 @@ mod tests {
     }
 
     #[test]
-    fn rsc_url_rewriter_rewrites_bare_host() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"siteProductionDomain":"origin.example.com"}"#;
-        let result = rewriter.rewrite(input, "origin.example.com", "proxy.example.com", "https");
-        assert_eq!(result, r#"{"siteProductionDomain":"proxy.example.com"}"#);
-    }
-
-    #[test]
-    fn rsc_url_rewriter_rewrites_explicit_port_urls() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"url":"https://origin.example.com:8443/path","asset":"//origin.example.com:9443/file.js"}"#;
-        let result = rewriter.rewrite(input, "origin.example.com", "proxy.example.com", "https");
-        assert_eq!(
-            result,
-            r#"{"url":"https://proxy.example.com:8443/path","asset":"//proxy.example.com:9443/file.js"}"#
-        );
-    }
-
-    #[test]
-    fn rsc_url_rewriter_does_not_rewrite_partial_hostname() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"domain":"subexample.com"}"#;
-        let result = rewriter.rewrite(input, "example.com", "proxy.example.com", "https");
-        // Should not rewrite because "example.com" is not a standalone host here
-        assert_eq!(result, r#"{"domain":"subexample.com"}"#);
-    }
-
-    #[test]
     fn rsc_url_rewriter_no_change_when_origin_not_present() {
         let rewriter = RscUrlRewriter::new();
         let input = r#"{"url":"https://other.example.com/path"}"#;
@@ -424,92 +448,111 @@ mod tests {
     }
 
     #[test]
-    fn rsc_url_rewriter_supports_regex_metacharacters_in_origin_literal() {
-        let rewriter = RscUrlRewriter::new();
-        let input = r#"{"url":"https://origin.(example).com/path"}"#;
-        let result = rewriter.rewrite(input, "origin.(example).com", "proxy.example.com", "https");
-        assert_eq!(result, r#"{"url":"https://proxy.example.com/path"}"#);
-    }
-
-    #[test]
-    fn strip_origin_host_with_optional_port_enforces_boundaries() {
-        assert_eq!(
-            strip_origin_host_with_optional_port(
+    fn strip_origin_host_enforces_host_and_port_boundaries() {
+        for (case, input, origin, expected) in [
+            (
+                "numeric port",
                 "origin.example.com:8443/path",
-                "origin.example.com"
+                "origin.example.com",
+                Some(":8443/path"),
             ),
-            Some(":8443/path")
-        );
-        assert_eq!(
-            strip_origin_host_with_optional_port("origin.example.com/path", "origin.example.com"),
-            Some("/path")
-        );
-        assert_eq!(
-            strip_origin_host_with_optional_port(
+            (
+                "no port",
+                "origin.example.com/path",
+                "origin.example.com",
+                Some("/path"),
+            ),
+            (
+                "host suffix",
                 "origin.example.com.evil/path",
-                "origin.example.com"
+                "origin.example.com",
+                None,
             ),
-            None
-        );
-        assert_eq!(
-            strip_origin_host_with_optional_port(
+            (
+                "invalid port",
                 "origin.example.com:not-a-port/path",
-                "origin.example.com"
+                "origin.example.com",
+                None,
             ),
-            None
-        );
-    }
-
-    #[test]
-    fn strip_origin_host_with_optional_port_does_not_match_bracketed_ipv6_authority() {
-        assert_eq!(
-            strip_origin_host_with_optional_port("[2001:db8::1]/path", "2001:db8::1"),
-            None
-        );
-    }
-
-    #[test]
-    fn find_rsc_push_payload_range_accepts_qualified_receivers() {
-        for script in [
-            r#"self.__next_f.push([1,"payload"])"#,
-            r#"window.__next_f.push([1,"payload"])"#,
-            r#";(self.__next_f=self.__next_f||[]).push([1,"payload"])"#,
+            (
+                "bracketed IPv6 vs unbracketed origin",
+                "[2001:db8::1]/path",
+                "2001:db8::1",
+                None,
+            ),
         ] {
-            let (start, end) = find_rsc_push_payload_range(script)
-                .unwrap_or_else(|| panic!("should match qualified receiver in `{script}`"));
             assert_eq!(
-                &script[start..end],
-                "payload",
-                "should capture the Flight payload of `{script}`"
+                strip_origin_host_with_optional_port(input, origin),
+                expected,
+                "{case}: should match only the exact host with a valid boundary"
             );
         }
     }
 
     #[test]
-    fn find_rsc_push_payload_range_requires_a_qualified_receiver() {
-        assert_eq!(
-            find_rsc_push_payload_range(r#"__next_f.push([1,"payload"])"#),
-            None,
-            "should not claim an unqualified push whose receiver cannot be verified"
-        );
-    }
-
-    #[test]
-    fn find_rsc_push_payload_range_rejects_foreign_receivers() {
-        for script in [
-            r#"myAnalytics.__next_f.push([1,"https://origin.example.com/track"])"#,
-            r#"foo.bar.__next_f.push([1,"payload"])"#,
-            r#"window.myapp.__next_f.push([1,"payload"])"#,
-            r#"a__next_f.push([1,"payload"])"#,
-            r#"var x=1; other.__next_f.push([1,"payload"])"#,
-            r#"foo.window.__next_f.push([1,"payload"])"#,
-            r#"myself.__next_f.push([1,"payload"])"#,
-            r#"(myself.__next_f=self.__next_f||[]).push([1,"payload"])"#,
-        ] {
-            assert_eq!(
-                find_rsc_push_payload_range(script),
+    fn finds_payload_only_for_qualified_flight_receivers() {
+        for (case, script, expected) in [
+            (
+                "self receiver",
+                r#"self.__next_f.push([1,"payload"])"#,
+                Some("payload"),
+            ),
+            (
+                "window receiver",
+                r#"window.__next_f.push([1,"payload"])"#,
+                Some("payload"),
+            ),
+            (
+                "self initializer",
+                r#";(self.__next_f=self.__next_f||[]).push([1,"payload"])"#,
+                Some("payload"),
+            ),
+            ("unqualified", r#"__next_f.push([1,"payload"])"#, None),
+            (
+                "application receiver",
+                r#"myAnalytics.__next_f.push([1,"https://origin.example.com/track"])"#,
                 None,
-                "should not treat `{script}` as a Next.js Flight push"
+            ),
+            (
+                "nested receiver",
+                r#"foo.bar.__next_f.push([1,"payload"])"#,
+                None,
+            ),
+            (
+                "property of window",
+                r#"window.myapp.__next_f.push([1,"payload"])"#,
+                None,
+            ),
+            (
+                "identifier suffix",
+                r#"a__next_f.push([1,"payload"])"#,
+                None,
+            ),
+            (
+                "ordinary statement then foreign receiver",
+                r#"var x=1; other.__next_f.push([1,"payload"])"#,
+                None,
+            ),
+            (
+                "window-like property",
+                r#"foo.window.__next_f.push([1,"payload"])"#,
+                None,
+            ),
+            (
+                "self-like object",
+                r#"myself.__next_f.push([1,"payload"])"#,
+                None,
+            ),
+            (
+                "foreign initializer",
+                r#"(myself.__next_f=self.__next_f||[]).push([1,"payload"])"#,
+                None,
+            ),
+        ] {
+            let range = find_rsc_push_payload_range(script).map(|(start, end)| &script[start..end]);
+            assert_eq!(
+                range, expected,
+                "{case}: should capture only Next.js Flight payloads"
             );
         }
     }

@@ -111,43 +111,33 @@ mod tests {
 
     #[test]
     fn reaches_reserved_path_judges_every_downstream_form() {
-        for path in [
-            "/_ts/x",
-            "/%5Fts/x",
-            "/_ts%252Fx",
-            "/x/../_ts/x",
-            "/x/%2e%2e/_ts/x",
-            "//_ts/x",
-            "/./_ts",
-            "/%5Fts/x%FF",
-            "/_ts;p/x",
-            "/_ts;p",
-            "/x/..;/_ts/x",
-            "/_ts%3Bp/x",
+        for (path, expected) in [
+            ("/_ts/x", true),
+            ("/%5Fts/x", true),
+            ("/_ts%252Fx", true),
+            ("/x/../_ts/x", true),
+            ("/x/%2e%2e/_ts/x", true),
+            ("//_ts/x", true),
+            ("/./_ts", true),
+            ("/%5Fts/x%FF", true),
+            ("/_ts;p/x", true),
+            ("/_ts;p", true),
+            ("/x/..;/_ts/x", true),
+            ("/_ts%3Bp/x", true),
+            ("/", false),
+            ("/_tsx", false),
+            ("/_ts-foo", false),
+            ("/articles/_ts/x", false),
+            ("/_tsx;p/x", false),
+            ("/articles;p/_ts/x", false),
+            ("//articles/_ts/x", false),
+            ("/articles/", false),
+            ("/100%25-organic", false),
         ] {
-            assert!(
+            assert_eq!(
                 reaches_reserved_path(path, under_ts),
-                "should reserve {path}"
-            );
-        }
-    }
-
-    #[test]
-    fn reaches_reserved_path_leaves_look_alikes_alone() {
-        for path in [
-            "/",
-            "/_tsx",
-            "/_ts-foo",
-            "/articles/_ts/x",
-            "/_tsx;p/x",
-            "/articles;p/_ts/x",
-            "//articles/_ts/x",
-            "/articles/",
-            "/100%25-organic",
-        ] {
-            assert!(
-                !reaches_reserved_path(path, under_ts),
-                "should not reserve {path}"
+                expected,
+                "{path}: should match the expected reservation decision"
             );
         }
     }

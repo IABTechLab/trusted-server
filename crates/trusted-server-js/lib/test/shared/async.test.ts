@@ -1,43 +1,46 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { delay, queueTask } from '../../src/shared/async';
 
 describe('shared/async', () => {
-  it('queueTask uses queueMicrotask when available', async () => {
-    const microtaskSpy = vi.fn();
-    const originalQueue = global.queueMicrotask;
-
-    global.queueMicrotask = (cb: () => void) => {
-      microtaskSpy();
-      cb();
-    };
-
-    const callback = vi.fn();
-    queueTask(callback);
-    await Promise.resolve();
-
-    expect(microtaskSpy).toHaveBeenCalled();
-    expect(callback).toHaveBeenCalled();
-
-    global.queueMicrotask = originalQueue;
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
   });
 
-  it('queueTask falls back to setTimeout and delay resolves after given time', async () => {
-    vi.useFakeTimers();
+  it('queues a microtask without invoking the callback synchronously', async () => {
+    const enqueue = vi.spyOn(globalThis, 'queueMicrotask');
     const callback = vi.fn();
-    queueTask(callback);
-    expect(callback).not.toHaveBeenCalled();
 
+    queueTask(callback);
+
+    expect(enqueue).toHaveBeenCalledWith(callback);
+    expect(callback).not.toHaveBeenCalled();
+    await Promise.resolve();
+    expect(callback).toHaveBeenCalledOnce();
+  });
+
+  it('falls back to a timer without queueMicrotask and honors the delay boundary', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('queueMicrotask', undefined);
+    const callback = vi.fn();
     const resolver = vi.fn();
+
+    queueTask(callback);
     const promise = delay(50).then(resolver);
+    await Promise.resolve();
     expect(callback).not.toHaveBeenCalled();
     expect(resolver).not.toHaveBeenCalled();
 
-    vi.advanceTimersByTime(50);
-    await promise;
-    expect(callback).toHaveBeenCalled();
-    expect(resolver).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(callback).toHaveBeenCalledOnce();
+    expect(resolver).not.toHaveBeenCalled();
 
-    vi.useRealTimers();
+    await vi.advanceTimersByTimeAsync(49);
+    expect(resolver).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await promise;
+    expect(resolver).toHaveBeenCalledOnce();
   });
 });

@@ -230,8 +230,15 @@ browser             TS (navigation)                          providers   KV
   conflict the row is read again and the update re-planned against it once,
   never resending the stale plan: results superseded by a provider opt-out
   recorded since dispatch are discarded, and a row missing or withdrawn at the
-  re-read is skipped. A row withdrawn and given consent again before that read
-  is not detected, on either attempt (#1664). The bounded re-read, re-plan and
+  re-read is skipped. Results of lookups dispatched before a withdrawal that
+  the row has since been revived from are discarded on either attempt, an
+  opt-out included, as the tombstone already dropped any remembered one. Each
+  revive writes a new random `consent.revival` marker that every other write
+  keeps. The dispatch records the marker of the row it read, and the planner
+  writes no results to a row whose marker differs (D9, §5.7). The marker is
+  not a time, so a second revival within the same second, or one after a
+  tombstone stamped by a node whose clock runs behind, still changes it. The
+  page-load write applies the same check. The bounded re-read, re-plan and
   conditional write is EdgeZero's `RecordHandle::update`, which
   `KvIdentityGraph` calls through `EcKvStore::update` with its own planner.
   The graph spends the `AfterResponseWrite` permit before that call and makes
@@ -353,7 +360,8 @@ permit, and the navigation's own write is unchanged. The `/auction` request's
   tombstone that loses its CAS to such a write retries, so the withdrawal still
   wins.
 - After fresh consent, the existing revive path creates a new row; previous IDs
-  are not restored.
+  are not restored. The row gets a new revival marker, so lookups dispatched
+  before the withdrawal write nothing to it (§5.2.1).
 
 ## 6. Type design
 
@@ -547,15 +555,17 @@ which that provider's opt-out is remembered (30 days, §8.3), `opt_out_uids`,
 hashes of the UIDs known when that opt-out was recorded (§8.3), and
 `revocations`, a map from provider ID to the Unix time of the latest opt-out
 the provider reported that removed its sources from the row (kept for one day,
-§8.3).
+§8.3). A row that the revive path (`create_or_revive`, §5.7) wrote also carries
+`consent.revival`, the random marker it wrote (§5.2.1).
 
 `uid` is rewritten on every write to the first live UID of `eids`, and new code
 ignores it when `eids` is non-empty. A known limitation of staying on `v: 1`
 (D12): during a rollout or rollback, older code reads only `uid`, so it can
 serve that UID after its `exp`, and an older writer that re-saves the row drops
-`eids`, `opt_outs`, `opt_out_uids` and `revocations`. A UID served past its `exp` and dropped `eids` end at the
+`eids`, `opt_outs`, `opt_out_uids`, `revocations` and `consent.revival`. A UID served past its `exp` and dropped `eids` end at the
 next write by new code; a dropped opt-out is lost, so that provider is called
-again. Stored values are built only by validation
+again. A dropped revival marker lets results of lookups dispatched before that
+revive be written, as before the marker existed. Stored values are built only by validation
 (§8.2) or by deserializing rows TS wrote, so `KvEid` and `KvUid` fields are
 private to the `ec` module and exposed through accessors.
 
@@ -1364,15 +1374,23 @@ For each provider with a `Found` outcome and each source in its response:
   dispatch (its cookies' and the row's, at most 16); cookies holding only those
   UIDs repeat the opted-out identity, because a server refresh never rewrites
   them, so the provider stays skipped. An opt-out recorded without hashes knew
-  no UID, so any cookie ID is new. Generated and cookie IDs merge like
-  `Found`.
+  no UID, so any cookie ID is new. A server opt-out reported while one is
+  still recorded keeps its end time and hashes unless it knows a UID the
+  recorded one did not, as after a renewed cookie ID opted the visitor back in
+  or when a concurrent report knew other UIDs: that newer opt-out restarts the
+  30 days, adds its hashes to the recorded ones (newest first, at most 16) and
+  takes an end time that always changes, even within one second. Generated and
+  cookie IDs merge like `Found`.
 - An `OptedOut` outcome that removes a source also records the time in the
   row's `revocations` map (a later value if one from the same second is held).
-  Dispatch captures the row's `revocations`; a result for a provider whose
-  revocation differs at the write was superseded by a newer opt-out, from a
-  cookie or a server, and is discarded. An opt-out that removes nothing
-  records none, so it adds no write. Revocations older than a day are pruned
-  with a real change.
+  Dispatch captures the row's `revocations` and the end times in its
+  `opt_outs` map. At write time, discard the provider's result if the row
+  still holds a revocation with a different timestamp or a live recorded
+  opt-out with a different end time than dispatch saw. Pruning an expired
+  revocation does not supersede the result.
+  An opt-back-in forgets only the recorded opt-out its dispatch saw. An opt-out
+  that removes nothing records none, so it adds no write. Revocations older
+  than a day are pruned with a real change.
 
 Browser ingest (§8.4) is applied in the same in-memory merge, before provider
 results, so the write order never lets browser data overwrite provider data.
