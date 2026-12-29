@@ -60,6 +60,7 @@ pub fn refuse_service_worker(headers: &HeaderMap) -> Option<Response> {
     if !has_token(headers, "service-worker", b"script") {
         return None;
     }
+    log::debug!("Refusing a service worker script request on a proxy or asset route");
     let mut response = Response::new(edgezero_core::body::Body::empty());
     *response.status_mut() = StatusCode::FORBIDDEN;
     enforce_terminal_private_cache_privacy(&mut response);

@@ -1779,4 +1779,51 @@ mod tests {
             "should apply the filter's response-header effect"
         );
     }
+
+    #[tokio::test]
+    async fn service_worker_refusal_precedes_request_filters() {
+        let origin = NextJsAuctionOrigin::default();
+        let services = nextjs_auction::services(&origin);
+        let client = services.outbound_client().clone();
+        let mut settings = nextjs_auction::settings();
+        settings.auction.rewrite_creatives = true;
+        let mut state =
+            build_state_with_services(settings, Some(services)).expect("should build app state");
+        Arc::get_mut(&mut state)
+            .expect("should uniquely own new app state")
+            .registry = Arc::new(IntegrationRegistry::from_request_filters(vec![Arc::new(
+            ChallengeRequestFilter,
+        )]));
+        let router = router_builder(&state).with_state(client).build();
+
+        // The ordinary request shows that the filter covers this route.
+        for (worker, challenged) in [(false, true), (true, false)] {
+            let mut request = axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("https://test-publisher.example.com/first-party/proxy");
+            if worker {
+                request = request.header("service-worker", "script");
+            }
+            let request = request
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build proxy request");
+
+            let response = router
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("should route proxy request");
+
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "should refuse or challenge the request with worker={worker}"
+            );
+            assert_eq!(
+                response.headers().contains_key("x-challenge"),
+                challenged,
+                "should run the request filter only for ordinary scripts, worker={worker}"
+            );
+        }
+    }
 }

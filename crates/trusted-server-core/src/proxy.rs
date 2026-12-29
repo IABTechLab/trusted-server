@@ -2651,10 +2651,7 @@ mod tests {
         let settings = image_optimizer_settings(test_profile_set());
         let target = "https://cdn.example.com/banner.js";
         let signed = creative::build_proxy_url(&settings, target, "https://publisher.example.com");
-        for (name, value) in [
-            ("service-worker", "script"),
-            ("service-worker", "other, ScRiPt"),
-        ] {
+        for value in ["script", "other, ScRiPt"] {
             let (_clock, client, services) = scripted_services();
             for method in [Method::GET, Method::HEAD] {
                 let mut request = build_http_request(
@@ -2663,10 +2660,10 @@ mod tests {
                 );
                 request
                     .headers_mut()
-                    .append(name, HeaderValue::from_static("other"));
+                    .append("service-worker", HeaderValue::from_static("other"));
                 request
                     .headers_mut()
-                    .append(name, HeaderValue::from_static(value));
+                    .append("service-worker", HeaderValue::from_static(value));
                 let result = handle_asset_proxy_request(
                     &settings,
                     &services,
@@ -2676,7 +2673,7 @@ mod tests {
                 .await;
                 assert!(
                     client.requests().is_empty(),
-                    "should skip even S3 preflight for {name}"
+                    "should skip even S3 preflight for {value}"
                 );
                 let asset = result.expect("should refuse asset worker locally");
                 assert_worker_refusal(asset.response());
@@ -2689,14 +2686,14 @@ mod tests {
             let mut request = build_http_request(Method::GET, &signed);
             request
                 .headers_mut()
-                .append(name, HeaderValue::from_static(value));
+                .append("service-worker", HeaderValue::from_static(value));
             let response =
                 handle_first_party_proxy(&settings, &services, &EcContext::default(), request)
                     .await
                     .expect("should refuse worker locally");
             assert!(
                 client.requests().is_empty(),
-                "should skip creative fetch for {name}"
+                "should skip creative fetch for {value}"
             );
             assert_worker_refusal(&response);
         }
