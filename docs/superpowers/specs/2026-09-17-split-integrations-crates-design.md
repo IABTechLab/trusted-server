@@ -595,8 +595,9 @@ This design does not introduce:
 - Upstream EdgeZero lifecycle, host-evidence, store, or adapter changes. One
   narrow typed-config validation extension is allowed: a source-bytes check and
   a post-parse command-validation callback over the same loaded value, plus a
-  read-only check of the destination before a push writes it. It does not change
-  target selection, deployment, storage, or adapter behavior.
+  read-only check of the destination after each of the two reads that a push makes
+  before it writes. It does not change target selection, deployment, storage, or
+  adapter behavior.
 - New auction protocols, pricing algorithms, notification policies, or
   telemetry schemas. Configuration order intentionally replaces lexical
   provider-ID order wherever deterministic provider priority is observable.
@@ -1323,7 +1324,8 @@ after the move. First the file moves with its bytes unchanged. Then a test runs
 the old and new versions through the same sequences of claims, renders,
 releases, and navigations and compares the resulting state. Only when they match
 does the shared code replace the copy, and GPT no longer has a second claim
-algorithm.
+algorithm. Core's strict adoption rule for the bootstrap switches on in that same
+second change. "When each browser change takes effect" describes the order.
 
 Installing dependencies is the only write the two browser builds share. The
 existing build script already handles it. It takes an operating-system file lock
@@ -1424,10 +1426,38 @@ The trace console's browser sources, manifest, and digest are neutral and stay
 in `trusted-server-js`. The release producer in `trusted-server-release` finds
 the `trusted-server-js` package, its `OUT_DIR/tsjs-dist`, and
 `lib/src/integrations` by name, and it rejects a bundle set that does not match
-the source directories. With two browser crates it verifies both packages, both
-source roots, and both output sets, and it fails if either is missing or comes
-from another checkout. Release builds keep refusing `TSJS_PREBUILT_DIR`,
+the source directories. Once the adapters link both browser crates, it verifies
+both packages, both source roots, and both output sets, and it fails if either is
+missing or comes from another checkout. Release builds keep refusing `TSJS_PREBUILT_DIR`,
 `TSJS_SKIP_BUILD`, and `TSJS_TEST` for both crates.
+
+The trace viewer's `v1.js` and `v1.css` have shipped with the same bytes since
+release 1.0.0, so those bytes are fixed. A committed digest, `source_sha256` in
+`trace-assets-manifest.json`, covers more than the viewer uses: every file in
+`src/trace/`, the files that `trace-build-inputs.json` names, and Vite's locked
+dependencies. A change to any of them must rerun `npm run build:trace-assets` in
+the same commit, or the prebuilt check fails. Only `source_sha256` may change.
+The viewer bundles `trace/validation.ts`, so this design doesn't edit that file. A
+change that alters the viewer's bytes needs a `v2`, and the build can't publish
+one until the trace asset versioning follow-up has landed.
+
+Core serves the integration bundles from `trusted-server-js` until every adapter
+uses the composition root, because core must not link
+`trusted-server-integrations-js`. Up to that switch, `trusted-server-js` keeps
+building and embedding today's full set. The second crate builds the same source
+files, nothing serves its output yet, and a test compares the two sets byte for
+byte. The switch removes the integration bundles from `trusted-server-js` in the
+same pull request.
+
+The release producer follows the same switch. It reads the build results of the
+Fastly release build, and before the switch that build doesn't include the second
+crate. Requiring it earlier would make every release fail. Until the switch the
+producer keeps checking today's one crate, which holds every bundle that ships. It
+rejects any file it doesn't expect, so the commit that first builds the finalizer
+into that crate also adds the finalizer to the expected set. The switch makes it
+require both crates' sets. While browser owners are still moving, it collects the
+expected integration bundles from both source roots, and an integration ID that
+exists in both fails.
 
 Outside releases, CI may still pass prebuilt bundles to a check build.
 `TSJS_PREBUILT_DIR` stays one variable and gains one subdirectory per crate,
@@ -1438,10 +1468,10 @@ browser build script sets no Cargo environment values, and it keeps that check f
 both crates. Owner digests therefore travel in a generated Rust file, as core's
 template digest does, and not through `cargo:rustc-env`.
 
-The producer, the release fixtures, and three places in `test.yml` change in the
-same commit that creates the second browser crate. Those are the prebuilt digest
-check, the `release_prebuilt` test selection, and the check on the Fastly build's
-output directory.
+Three places in `test.yml` name the browser crate. The prebuilt digest check and
+the `release_prebuilt` test selection change in the commit that creates the second
+crate, with the release fixtures and the finalizer's entry in the producer. The check on the Fastly build's output directory
+changes with the producer, at the switch.
 
 The generated Rust API exposes typed module identifiers rather than accepting
 unchecked strings. A Rust registration referencing a missing browser module
@@ -2817,22 +2847,29 @@ version for every edit, and a copy of all the unrelated entries.
 
 The writer release needs one safeguard: the first schema-2 push must not reach a
 store that a binary older than the reader release still reads. `ts config push`
-can't see which binaries read a store, so it asks the operator to confirm, once.
+can't see which binaries read a store, so it asks the operator to confirm, once
+for each remote store.
 
-EdgeZero reads the stored entry before it shows a diff, asks for consent, and
-writes. The check runs right after that read. It needs a new EdgeZero hook that
-passes the application the adapter, the logical store and key, whether the push
-is `--local`, `--staging`, or a dry run, and the state of the stored entry.
+EdgeZero reads the stored entry twice. The first read comes before the diff and
+the consent prompt. The second comes right before the write, because someone else
+may have pushed while the prompt was open. Today a change found by the second read
+only logs a warning, and the push writes anyway. So the check runs after each
+read, on the state that this read returned, and a refusal stops the push before
+any write.
+
+This needs a new EdgeZero hook. After each read, it passes the application the
+adapter, the logical store and key, whether the push is `--local`, `--staging`, or
+a dry run, and the state of the stored entry, and it lets the application refuse.
 EdgeZero PR #466 does not provide this. It is a separate request to EdgeZero, and
 the writer release waits for it. Trusted Server does not read the store on its
-own to work around the gap.
+own to work around the gap, because a third read could see yet another state.
 
 | Stored entry                                                      | Result                                                                                               |
 | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | Any, with `--local`                                               | Allowed. Local stores are never checked.                                                             |
 | Schema 2                                                          | Allowed. This is every push after the first.                                                         |
-| Missing key or missing store                                      | Allowed. Nothing has read this store yet.                                                            |
 | Schema 1                                                          | Refused without the confirmation flag. The message says to deploy the reader release or newer first. |
+| Missing key or missing store                                      | Refused without the flag, because nothing shows which binaries use this store.                       |
 | Corrupt, or its hash doesn't match                                | Refused without the flag, because its schema is unknown.                                             |
 | Unreadable, as on remote Spin, where EdgeZero cannot read entries | Refused without the flag, on every push. This is Spin's supported path, including for a kill switch. |
 
@@ -2842,12 +2879,33 @@ follows the same table against the staging store. A dry run reports that the fla
 would be needed and exits 0. Each row has a test that also checks that a refused
 push left the entry unchanged.
 
+A missing entry doesn't prove that a store is unused. A service on an old binary
+can already point at it, for example before its first push or after its entry was
+deleted. So the first push of a new service needs the flag too.
+
+Both reads use the same table. If the first read finds schema 2 and the second
+finds schema 1, a corrupt entry, or nothing, the push is refused unless the
+operator gave the flag. That protects a rollback: when an operator restores the
+old configuration while another push waits at its prompt, the waiting push can't
+overwrite it. A dry run has only the first read, and an unreadable store has no
+second one. One gap stays. EdgeZero's write isn't conditional, and its lock covers
+one checkout, so nothing notices a push from another machine that lands between
+the second read and the write.
+
+EdgeZero's `config-push-fastly` GitHub action builds a fixed `ts config push`
+command and has no input for the flag. An operator who publishes with that action
+makes the first schema-2 push to each store from a terminal. After that, the
+action works as it does today. Until then it fails and writes nothing.
+
 An older `ts` can still write schema 1 after the cutover. That does no harm while
 the runtime reads both schemas, so nothing blocks it and no special event reports
 it. The next push from the new `ts` is a schema-1 replacement, and it asks for the
 flag again.
 
 #### Order on each adapter
+
+The first schema-2 push to each remote store needs the confirmation flag, on every
+adapter. After that, only Spin needs it on each push.
 
 | Adapter           | Order                                                                                                                                                                                                                                                                                           |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -3675,6 +3733,42 @@ goldens—not a blanket byte-for-byte promise—are the acceptance contract. A s
 guard fails when a new production executable integration algorithm is
 introduced directly in Rust without an explicitly reviewed data-only exception.
 
+### When each browser change takes effect
+
+The sections above describe the final state. The pieces land in separate pull
+requests, and a release may be cut between any two, so each step must leave a page
+whose parts work together:
+
+| Step                                    | GPT bootstrap on the page                                                  | Core's rule for the bootstrap                              | What drains the queue |
+| --------------------------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------- | --------------------- |
+| The facade lands                        | Today's file, with its own claim functions                                 | Adopts it as today, without a marker                       | The completion marker |
+| Every adapter uses the composition root | Today's file                                                               | Adopts it as today, without a marker                       | The finalizer         |
+| GPT's browser code moves, second change | The shared claim service, stamped with the facade version and the ABI hash | Strict: an unmarked or mismatched bootstrap is not adopted | The finalizer         |
+
+Today the bootstrap and core's own claim module already share one plain object,
+`window.tsjs.firstImpression`, and each has its own functions for it. Until the
+last step, core's service keeps its claims in that object with the same shape, so
+the two still agree. The strict rule must not come earlier: it would reject the
+bootstrap that core itself still puts on the page. The rule, the marker, and the
+shared service therefore land in one commit. An unmarked bootstrap that appears
+after that step comes from an older cached page, and it is handled as described
+above.
+
+The finalizer has the same kind of dependency. The page pipeline adds the
+`data-ts-finalizer` attribute only in the change that also adds the finalizer tag
+after it. Before that, the attribute is absent and the completion marker drains
+the queue. The queue and the bootstrap rule don't depend on each other, so they
+can take effect at different steps.
+
+Facade version 1 describes the marker and the "service unavailable" result from
+the start, although nothing returns that result before the last step. Otherwise
+the last step would change a facade version that a release may already have
+published.
+
+At every step, the production-artifact tests load the bootstrap, bundles, and tags
+that this revision really emits. The tests for the strict rule arrive with the last
+step, together with a frozen copy of today's bootstrap as the unmarked case.
+
 ## Error Handling
 
 Failures occur as early as the available information allows, with policy
@@ -3987,7 +4081,9 @@ transitional catalog.
    operator-asset-policy call sites to neutral contracts, add the script capture
    phase and move both Next.js script stages into it, move the non-UTF-8
    Cookie drop into core, and replace the four identity facts listed above. Pass
-   the identity vendor defaults into core instead of reading `KIND_DEFAULTS`.
+   the identity vendor defaults into core instead of reading `KIND_DEFAULTS`. In
+   browser code, install the shared runtime facade while the integrations still
+   live in the neutral package. It adopts today's GPT bootstrap as it is.
 3. Create both new crates and update Cargo aliases, native/WASM checks, JS
    discovery/typecheck/lint/format commands, Dependabot inputs, and test package
    selection in the same change. Update compiled documentation snippets and
@@ -3998,7 +4094,10 @@ transitional catalog.
    the shared converter. Move catalog-dependent loading, inactive integration-
    secret preprocessing, resolved-value validation, mediator lookup, every
    settings reload caller, and configuration-fixture generator behind that
-   facade. Identity provider composition lands here too: Fastly and Axum take
+   facade. The switch to the composition root also makes the composed browser
+   assets authoritative: pages get the finalizer tag with its attribute, the
+   integration bundles leave `trusted-server-js`, and the release producer starts
+   to require both browser crates. Identity provider composition lands here too: Fastly and Axum take
    their identity providers from the composition root, provider and per-adapter
    checks join the shared validation, and the CLI's three app-config wrapper
    types are deleted. First add neutral
@@ -4029,8 +4128,11 @@ transitional catalog.
    GPT bootstrap, APS renderer document, integration-owned executable inline
    programs, registry inputs, and shared fixtures. Each move removes one legacy
    manifest path and updates its JS gates immediately. Complete the cross-root
-   import audit, remove browser-core APS imports, adopt the shared runtime
-   facade, and make composed assets authoritative. Under schema 1, immediate
+   import audit and remove browser-core APS imports. Composed assets are already
+   authoritative since step 3, which is also when the queue finalizer starts to
+   appear on pages. In GPT's move, replace the bootstrap's claim functions after
+   the unchanged file has moved, and switch on the strict adoption rule in the same
+   commit. Under schema 1, immediate
    concatenation reproduces the corrected frozen legacy order through the new
    registration-sequence dispatcher; schema 2 later changes only the order
    source. Cross-adapter system tests remain in
@@ -4445,6 +4547,13 @@ to preserve `cfg(test)` imports.
   `--staging`, and in a dry run. A refused push writes nothing and names the flag,
   and `--yes` alone doesn't replace it. The smoke scripts and guides that use
   `config push --local` need no new flag.
+- Destination tests with a controlled second read start from schema 2 and change
+  the entry to schema 1, to a corrupt value, to a missing key, and to a missing
+  store while the prompt is open. Without the flag, each push is refused and the
+  changed state stays as it is. With the flag, the push continues to EdgeZero's
+  write, which still fails when the store itself is missing on Fastly. One more
+  case is a service on an old binary whose store has no entry: its first push is
+  refused.
 - Rollback tests cover both directions on the Fastly and Axum local stores. A
   schema-2 blob runs on the reader release's code. An archived old source, pushed
   as schema 1 over a schema-2 entry, runs on the writer release's code and on the
@@ -4662,7 +4771,7 @@ and each is shown to fail on a deliberate violation afterwards:
 | `template_build_digest` test                   | It loads core's `../build.rs` by path, and CI and the AWS example's `test-workflow.mjs` name the test. It follows the generator into shared build support, and both names stay valid.                                                                         |
 | `admin_endpoints_match_fastly_router` test     | It searches the Fastly `app.rs` source for `path: "/_ts/admin/`. Once the routes come from typed declarations, that search finds nothing and passes. It reads the declarations instead, and fails if it finds none.                                           |
 | Shared JSON fixtures read by core tests        | `aps-renderer-v1.json` and `ec-route-contract.json` are read by path. The APS one moves with its owner, and the core test that needs it moves or gets a neutral fixture. The EC one stays.                                                                    |
-| Release producer                               | It verifies one browser crate's embedded bundles. It verifies both.                                                                                                                                                                                           |
+| Release producer                               | It verifies one browser crate's bundles. It verifies both from the composition switch on.                                                                                                                                                                     |
 | CI Node pin and concurrency guards             | They check every workflow. Jobs added for the new crates follow the same rules.                                                                                                                                                                               |
 
 Linking the identity kinds makes the Cloudflare and Spin artifacts larger, and
@@ -4750,11 +4859,13 @@ fails at startup if a push or a rollback puts the two together.
 Mitigation: ship the dual reader one release before the schema-2 writer, so the
 binary that operators are most likely to roll back to can read both. Refuse the
 first schema-2 push to a store until the operator confirms that every reader is
-new enough. Document the order for each adapter, and the one rollback that needs
-the old configuration restored first. What remains is an operator who confirms
-wrongly, publishes to AppConfig out of order, or skips the restore step. The
-result is a 503 from every request until the configuration or the binary is
-corrected, never a configuration read wrongly.
+new enough, and check again right before the write. Document the order for each
+adapter, and the one rollback that needs the old configuration restored first.
+What remains is an operator who confirms wrongly, publishes to AppConfig out of
+order, or skips the restore step, and a push from another machine that lands
+between the second read and the write. The result is a 503 from every request
+until the configuration or the binary is corrected, never a configuration read
+wrongly.
 
 ### Configuration order silently changes auction priority
 
@@ -4892,10 +5003,11 @@ The change is complete when:
 17. The reader release has shipped before the writer release. Schema-1 blobs stay
     readable until the later cleanup release, and schema-2 blobs preserve every
     existing secret path except the identity provider token's, which moves with
-    its entry. Every row of the destination check passes its test, `--local`
-    pushes are never gated, and rolling back to the reader release needs no
-    configuration change. The older rollback, with the archived
-    source and the older `ts`, passes on the Fastly and Axum local stores.
+    its entry. Every row of the destination check passes its test on both of
+    EdgeZero's reads, `--local` pushes are never gated, and rolling back to the
+    reader release needs no configuration change. The older rollback, with the
+    archived source and the older `ts`, passes on the Fastly and Axum local
+    stores.
     Cloudflare's outer primary/legacy binding shape is preserved and tested.
 18. Browser assets carry bytes and hashes through composition; the versioned,
     unambiguously framed document fingerprint feeds the unambiguously framed
