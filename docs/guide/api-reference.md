@@ -618,6 +618,10 @@ rewritten to `/first-party/proxy` returns `403`.
   - HTML responses: Rewritten with creative processor
   - Image responses: Proxied with content-type inference
   - Other: Passed through
+- **Isolation:** Every proxied response carries a `Content-Security-Policy`
+  with the `sandbox` directive and `X-Content-Type-Options: nosniff`, so a
+  proxied document runs in an opaque origin. See
+  [Response Isolation](/guide/first-party-proxy#response-isolation)
 
 **Behavior:**
 
