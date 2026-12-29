@@ -76,18 +76,12 @@ pub fn tsjs_single_module_script_src(module_id: &str) -> String {
     format!("/static/tsjs=tsjs-{module_id}.min.js?v={hash}")
 }
 
-/// `/static` URL for a single deferred module with its own cache-busting hash.
-#[must_use]
-pub fn tsjs_deferred_script_src(module_id: &str) -> String {
-    tsjs_single_module_script_src(module_id)
-}
-
 /// `<script defer>` tag for a single deferred module.
 #[must_use]
 pub fn tsjs_deferred_script_tag(module_id: &str) -> String {
     format!(
         "<script src=\"{}\" defer></script>",
-        tsjs_deferred_script_src(module_id)
+        tsjs_single_module_script_src(module_id)
     )
 }
 
@@ -308,15 +302,15 @@ mod tests {
     }
 
     #[test]
-    fn tsjs_deferred_script_src_hashes_prebid_shim_and_empties_unknown_module() {
-        let prebid_src = tsjs_deferred_script_src("prebid");
+    fn tsjs_single_module_script_src_hashes_prebid_shim_and_empties_unknown_module() {
+        let prebid_src = tsjs_single_module_script_src("prebid");
         assert!(
             prebid_src.starts_with("/static/tsjs=tsjs-prebid.min.js?v="),
             "prebid shim should be served from the deferred tsjs route"
         );
         assert_sha256_hex_hash("prebid shim", hash_query_value(&prebid_src));
         assert_eq!(
-            tsjs_deferred_script_src("unknown-module"),
+            tsjs_single_module_script_src("unknown-module"),
             "/static/tsjs=tsjs-unknown-module.min.js?v=",
             "should document current unknown-module hash behavior"
         );
@@ -324,7 +318,7 @@ mod tests {
 
     #[test]
     fn tsjs_deferred_script_tag_marks_script_defer() {
-        let src = tsjs_deferred_script_src("prebid");
+        let src = tsjs_single_module_script_src("prebid");
 
         assert_eq!(
             tsjs_deferred_script_tag("prebid"),
