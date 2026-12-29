@@ -187,6 +187,18 @@ smoke_resolve_ts_binary() {
     SMOKE_TS_BIN="$candidate"
 }
 
+# EdgeZero `config push` accepts only project-relative adapter paths and
+# validates every declared adapter (Spin's check reads spin.toml), so a smoke
+# project carries real copies of the manifests it needs at their
+# repository-relative paths.
+smoke_mirror_manifest() {
+    local repository="$1"
+    local project="$2"
+    local relative="$3"
+    mkdir -p "$project/$(dirname "$relative")"
+    cp "$repository/$relative" "$project/$relative"
+}
+
 smoke_initialize_config() {
     local repository="$1"
     local workspace="$2"

@@ -267,90 +267,107 @@ mod tests {
     }
 
     #[test]
-    fn authority_defaults_port_443_for_tls() {
-        let a = Authority::parse("staging.example.net", false).expect("should parse");
-        assert_eq!(a.host(), "staging.example.net", "should keep host");
-        assert_eq!(a.port, 443, "should default to 443 for TLS");
-        assert!(a.is_default_port(), "443 is default for TLS");
-        assert_eq!(
-            a.host_with_port(),
-            "staging.example.net",
-            "default port omitted"
-        );
-    }
+    fn authority_parsing_keeps_wire_host_and_connection_identity_distinct() {
+        for (case, input, plaintext, host, port, default, header) in [
+            (
+                "TLS default",
+                "staging.example.net",
+                false,
+                "staging.example.net",
+                443,
+                true,
+                "staging.example.net",
+            ),
+            (
+                "plaintext default",
+                "localhost",
+                true,
+                "localhost",
+                80,
+                true,
+                "localhost",
+            ),
+            (
+                "plaintext custom port",
+                "localhost:3000",
+                true,
+                "localhost",
+                3000,
+                false,
+                "localhost:3000",
+            ),
+            (
+                "IPv6 custom port",
+                "[::1]:8443",
+                false,
+                "::1",
+                8443,
+                false,
+                "[::1]:8443",
+            ),
+            ("bare IPv6", "::1", false, "::1", 443, true, "[::1]"),
+            (
+                "TLS on port 80",
+                "host.example.com:80",
+                false,
+                "host.example.com",
+                80,
+                false,
+                "host.example.com:80",
+            ),
+            (
+                "plaintext on port 443",
+                "host.example.com:443",
+                true,
+                "host.example.com",
+                443,
+                false,
+                "host.example.com:443",
+            ),
+        ] {
+            let authority = Authority::parse(input, plaintext).expect("should parse authority");
+            assert_eq!(
+                authority.host(),
+                host,
+                "{case}: should report identity without brackets or port"
+            );
+            assert_eq!(authority.port, port, "{case}: should use the expected port");
+            assert_eq!(
+                authority.is_default_port(),
+                default,
+                "{case}: should recognize defaults relative to scheme"
+            );
+            assert_eq!(
+                authority.host_with_port(),
+                header,
+                "{case}: should render the wire Host field"
+            );
+        }
 
-    #[test]
-    fn authority_defaults_port_80_for_plaintext() {
-        let a = Authority::parse("localhost", true).expect("should parse");
-        assert_eq!(a.port, 80, "should default to 80 for plaintext");
-        assert_eq!(a.host_with_port(), "localhost", "default port omitted");
-    }
-
-    #[test]
-    fn authority_keeps_non_default_port_in_host_header_only() {
-        let a = Authority::parse("localhost:3000", true).expect("should parse");
-        assert_eq!(a.port, 3000, "should parse explicit port");
-        assert!(!a.is_default_port(), "3000 is not default");
-        assert_eq!(a.host(), "localhost", "SNI host must exclude port");
-        assert_eq!(
-            a.host_with_port(),
-            "localhost:3000",
-            "Host header includes non-default port"
-        );
-    }
-
-    #[test]
-    fn authority_normalizes_ipv6_identity_and_brackets_host_header() {
-        let explicit = Authority::parse("[::1]:8443", false).expect("should parse IPv6");
-        assert_eq!(explicit.host(), "::1", "identity should omit brackets");
-        assert_eq!(explicit.port, 8443, "should parse explicit port");
-        assert_eq!(
-            explicit.host_with_port(),
-            "[::1]:8443",
-            "Host should retain IPv6 brackets"
-        );
-
-        let default = Authority::parse("::1", false).expect("should parse bare IPv6");
-        assert_eq!(default.host(), "::1", "should preserve bare IP identity");
-        assert_eq!(default.port, 443, "should use the TLS default port");
-        assert_eq!(
-            default.host_with_port(),
-            "[::1]",
-            "Host should bracket IPv6 even when the port is omitted"
-        );
-    }
-
-    #[test]
-    fn is_default_port_is_scheme_relative() {
-        // TLS authority on :80 is NOT default — :80 must appear in Host.
-        let tls_80 = Authority::parse("host.example.com:80", false).expect("parse");
-        assert!(!tls_80.is_default_port(), "80 is not the TLS default");
-        assert_eq!(
-            tls_80.host_with_port(),
-            "host.example.com:80",
-            "Host keeps :80 for TLS"
-        );
-        // Plaintext authority on :443 is NOT default — :443 must appear in Host.
-        let plain_443 = Authority::parse("host.example.com:443", true).expect("parse");
+        let error =
+            Authority::parse("host.example.com:", true).expect_err("should reject trailing colon");
         assert!(
-            !plain_443.is_default_port(),
-            "443 is not the plaintext default"
-        );
-        assert_eq!(
-            plain_443.host_with_port(),
-            "host.example.com:443",
-            "Host keeps :443 for plaintext"
+            matches!(error, RuleError::Port { .. }),
+            "trailing colon: should report a port error"
         );
     }
 
     #[test]
     fn matching_is_case_insensitive_and_port_stripped() {
-        let table = RuleTable(vec![rule(
-            "www.example-publisher.com",
-            "to.edgecompute.app",
-            false,
-            false,
-        )]);
+        let table = RuleTable(vec![
+            rule(
+                "www.example-publisher.com",
+                "first.edgecompute.app",
+                false,
+                false,
+            ),
+            rule(
+                "www.example-publisher.com",
+                "second.edgecompute.app",
+                false,
+                false,
+            ),
+        ]);
         let m = table
             .first_match("WWW.Example-Publisher.COM:443")
             .expect("should match");
@@ -358,25 +375,14 @@ mod tests {
             m.from, "www.example-publisher.com",
             "match ignores case and port"
         );
+        assert_eq!(
+            m.to.host(),
+            "first.edgecompute.app",
+            "should use the first matching rule"
+        );
         assert!(
             table.first_match("other.example.com").is_none(),
             "unmatched host returns None"
-        );
-    }
-
-    #[test]
-    fn first_match_wins() {
-        let table = RuleTable(vec![
-            rule("a.example.com", "first.edgecompute.app", false, false),
-            rule("a.example.com", "second.edgecompute.app", false, false),
-        ]);
-        assert_eq!(
-            table
-                .first_match("a.example.com")
-                .expect("should match")
-                .to
-                .host(),
-            "first.edgecompute.app"
         );
     }
 
@@ -403,56 +409,46 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_default_preserves_from_host_and_sets_sni_to_to() {
-        let r = rule(
-            "www.example-publisher.com",
-            "to.edgecompute.app:8443",
-            false,
-            false,
-        );
-        let out = rewrite_for(&r);
-        assert_eq!(
-            out.sni,
-            Some(ServerName::try_from("to.edgecompute.app").expect("should parse server name")),
-            "SNI is TO host only, no port"
-        );
-        assert_eq!(
-            out.host_header, "www.example-publisher.com",
-            "default Host is FROM"
-        );
-        assert_eq!(
-            out.orig_host, "www.example-publisher.com",
-            "X-Orig-Host is FROM"
-        );
-        assert!(out.scheme_is_tls, "TLS rule yields a TLS outcome");
-    }
+    fn rewrite_outcome_preserves_the_original_host_and_uses_scheme_relative_sni() {
+        let from = "www.example-publisher.com";
+        for (case, to, rewrite_host, plaintext, host, sni) in [
+            (
+                "TLS with preserved Host",
+                "to.edgecompute.app:8443",
+                false,
+                false,
+                from,
+                Some("to.edgecompute.app"),
+            ),
+            (
+                "rewritten plaintext Host",
+                "localhost:3000",
+                true,
+                true,
+                "localhost:3000",
+                None,
+            ),
+        ] {
+            let configured = rule(from, to, rewrite_host, plaintext);
+            let out = rewrite_for(&configured);
+            let sni = sni.map(|name| ServerName::try_from(name).expect("should parse named SNI"));
 
-    #[test]
-    fn rewrite_host_uses_to_authority_with_port() {
-        let r = rule("www.example-publisher.com", "localhost:3000", true, true);
-        let out = rewrite_for(&r);
-        assert_eq!(out.sni, None, "plaintext rules do not need TLS SNI");
-        assert_eq!(
-            out.host_header, "localhost:3000",
-            "rewrite-host sends TO host:port"
-        );
-        assert_eq!(
-            out.orig_host, "www.example-publisher.com",
-            "X-Orig-Host stays FROM"
-        );
-        assert!(
-            !out.scheme_is_tls,
-            "plaintext rule yields a non-TLS outcome"
-        );
-    }
-
-    #[test]
-    fn rejects_empty_or_missing_port() {
-        let err =
-            Authority::parse("host.example.com:", true).expect_err("should reject trailing colon");
-        assert!(
-            matches!(err, RuleError::Port { .. }),
-            "trailing colon should be a Port error, got: {err}"
-        );
+            assert_eq!(
+                out.sni, sni,
+                "{case}: should set SNI only for TLS and without a port"
+            );
+            assert_eq!(
+                out.host_header, host,
+                "{case}: should use the configured Host"
+            );
+            assert_eq!(
+                out.orig_host, from,
+                "{case}: should retain the original host"
+            );
+            assert_eq!(
+                out.scheme_is_tls, !plaintext,
+                "{case}: should retain the transport"
+            );
+        }
     }
 }

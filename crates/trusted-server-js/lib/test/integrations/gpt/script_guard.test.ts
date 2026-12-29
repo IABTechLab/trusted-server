@@ -63,39 +63,6 @@ describe('GPT script guard', () => {
     }).not.toThrow();
   });
 
-  it('rewrites document.write script URLs by hostname', () => {
-    const nativeWriteSpy = vi.fn<(...args: string[]) => void>();
-    document.write = nativeWriteSpy as unknown as typeof document.write;
-
-    installGptGuard();
-
-    document.write(
-      '<script src="https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/m202603020101/pubads_impl.js?foo=bar"></script>'
-    );
-
-    expect(nativeWriteSpy).toHaveBeenCalledTimes(1);
-    const [writtenHtml] = nativeWriteSpy.mock.calls[0] ?? [];
-    expect(writtenHtml).toContain(window.location.host);
-    expect(writtenHtml).toContain(
-      '/integrations/gpt/pagead/managed/js/gpt/m202603020101/pubads_impl.js?foo=bar'
-    );
-  });
-
-  it('does not rewrite document.write URLs that only mention GPT domains in query text', () => {
-    const nativeWriteSpy = vi.fn<(...args: string[]) => void>();
-    document.write = nativeWriteSpy as unknown as typeof document.write;
-
-    installGptGuard();
-
-    const originalHtml =
-      '<script src="https://cdn.example.com/loader.js?ref=securepubads.g.doubleclick.net/tag/js/gpt.js"></script>';
-
-    document.write(originalHtml);
-
-    expect(nativeWriteSpy).toHaveBeenCalledTimes(1);
-    expect(nativeWriteSpy).toHaveBeenCalledWith(originalHtml);
-  });
-
   it('rewrites through instance patch when src descriptor install is unavailable', () => {
     const nativeGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
     const descriptorSpy = vi
@@ -154,195 +121,155 @@ describe('GPT script guard', () => {
     );
   });
 
-  // -----------------------------------------------------------------------
-  // document.write edge-cases (DOMParser-based rewriting)
-  // -----------------------------------------------------------------------
+  const gptHost = 'securepubads.g.doubleclick.net';
+  const currentPath = '/pagead/managed/js/gpt/current/pubads_impl.js';
 
-  it('rewrites document.write script src with single-quoted attribute', () => {
-    const nativeWriteSpy = vi.fn<(...args: string[]) => void>();
-    document.write = nativeWriteSpy as unknown as typeof document.write;
-
-    installGptGuard();
-
-    document.write(
-      "<script src='https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/current/pubads_impl.js'></script>"
-    );
-
-    expect(nativeWriteSpy).toHaveBeenCalledTimes(1);
-    const [writtenHtml] = nativeWriteSpy.mock.calls[0] ?? [];
-    expect(writtenHtml).toContain(window.location.host);
-    expect(writtenHtml).toContain('/integrations/gpt/pagead/managed/js/gpt/current/pubads_impl.js');
-    expect(writtenHtml).not.toContain('securepubads.g.doubleclick.net');
-  });
-
-  it('rewrites document.write script src with extra whitespace around =', () => {
-    const nativeWriteSpy = vi.fn<(...args: string[]) => void>();
-    document.write = nativeWriteSpy as unknown as typeof document.write;
-
-    installGptGuard();
-
-    document.write(
-      '<script  src  =  "https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/current/pubads_impl.js" ></script>'
-    );
-
-    expect(nativeWriteSpy).toHaveBeenCalledTimes(1);
-    const [writtenHtml] = nativeWriteSpy.mock.calls[0] ?? [];
-    expect(writtenHtml).toContain(window.location.host);
-    expect(writtenHtml).toContain('/integrations/gpt/pagead/managed/js/gpt/current/pubads_impl.js');
-    expect(writtenHtml).not.toContain('securepubads.g.doubleclick.net');
-  });
-
-  it('rewrites multiple script tags in a single document.write call', () => {
-    const nativeWriteSpy = vi.fn<(...args: string[]) => void>();
-    document.write = nativeWriteSpy as unknown as typeof document.write;
-
-    installGptGuard();
-
-    document.write(
-      '<script src="https://securepubads.g.doubleclick.net/pagead/a.js"></script>' +
-        '<script src="https://securepubads.g.doubleclick.net/pagead/b.js"></script>'
-    );
-
-    expect(nativeWriteSpy).toHaveBeenCalledTimes(1);
-    const [writtenHtml] = nativeWriteSpy.mock.calls[0] ?? [];
-    expect(writtenHtml).toContain('/integrations/gpt/pagead/a.js');
-    expect(writtenHtml).toContain('/integrations/gpt/pagead/b.js');
-    expect(writtenHtml).not.toContain('securepubads.g.doubleclick.net');
-  });
-
-  it('rewrites document.writeln the same as document.write', () => {
-    const nativeWritelnSpy = vi.fn<(...args: string[]) => void>();
-    document.writeln = nativeWritelnSpy as unknown as typeof document.writeln;
-
-    installGptGuard();
-
-    document.writeln(
-      '<script src="https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/current/pubads_impl.js"></script>'
-    );
-
-    expect(nativeWritelnSpy).toHaveBeenCalledTimes(1);
-    const [writtenHtml] = nativeWritelnSpy.mock.calls[0] ?? [];
-    expect(writtenHtml).toContain(window.location.host);
-    expect(writtenHtml).toContain('/integrations/gpt/pagead/managed/js/gpt/current/pubads_impl.js');
-    expect(writtenHtml).not.toContain('securepubads.g.doubleclick.net');
-  });
-
-  it('passes through HTML with no GPT domain reference unchanged', () => {
-    const nativeWriteSpy = vi.fn<(...args: string[]) => void>();
-    document.write = nativeWriteSpy as unknown as typeof document.write;
-
-    installGptGuard();
-
-    const html = '<script src="https://example.com/tracker.js"></script>';
-    document.write(html);
-
-    expect(nativeWriteSpy).toHaveBeenCalledWith(html);
-  });
-
-  it('rewrites protocol-relative GPT URLs in document.write', () => {
-    const nativeWriteSpy = vi.fn<(...args: string[]) => void>();
-    document.write = nativeWriteSpy as unknown as typeof document.write;
-
-    installGptGuard();
-
-    document.write(
-      '<script src="//securepubads.g.doubleclick.net/pagead/managed/js/gpt/current/pubads_impl.js"></script>'
-    );
-
-    expect(nativeWriteSpy).toHaveBeenCalledTimes(1);
-    const [writtenHtml] = nativeWriteSpy.mock.calls[0] ?? [];
-    expect(writtenHtml).toContain(window.location.host);
-    expect(writtenHtml).toContain('/integrations/gpt/pagead/managed/js/gpt/current/pubads_impl.js');
-    expect(writtenHtml).not.toContain('securepubads.g.doubleclick.net');
-  });
-
-  // -----------------------------------------------------------------------
-  // Fail-closed behaviour
-  // -----------------------------------------------------------------------
-
-  it('fails closed when DOMParser is unavailable', () => {
-    const nativeWriteSpy = vi.fn<(...args: string[]) => void>();
-    document.write = nativeWriteSpy as unknown as typeof document.write;
-
-    const originalDOMParser = globalThis.DOMParser;
-    // @ts-expect-error — simulating an environment without DOMParser
-    delete globalThis.DOMParser;
-
-    try {
-      installGptGuard();
-
-      document.write('<script src="https://securepubads.g.doubleclick.net/pagead/a.js"></script>');
-
-      expect(nativeWriteSpy).toHaveBeenCalledTimes(1);
-      expect(nativeWriteSpy).toHaveBeenCalledWith('');
-    } finally {
-      globalThis.DOMParser = originalDOMParser;
-    }
-  });
-
-  it('fails closed when DOMParser throws', () => {
-    const nativeWriteSpy = vi.fn<(...args: string[]) => void>();
-    document.write = nativeWriteSpy as unknown as typeof document.write;
-
-    const originalDOMParser = globalThis.DOMParser;
-    // @ts-expect-error — injecting a broken DOMParser
-    globalThis.DOMParser = class {
-      parseFromString() {
-        throw new Error('boom');
-      }
+  it('rewrites GPT scripts and passes unrelated URLs through in document.write and writeln', () => {
+    const nativeWrites = {
+      write: vi.fn<(...args: string[]) => void>(),
+      writeln: vi.fn<(...args: string[]) => void>(),
     };
-
-    try {
-      installGptGuard();
-
-      document.write('<script src="https://securepubads.g.doubleclick.net/pagead/a.js"></script>');
-
-      expect(nativeWriteSpy).toHaveBeenCalledTimes(1);
-      expect(nativeWriteSpy).toHaveBeenCalledWith('');
-    } finally {
-      globalThis.DOMParser = originalDOMParser;
-    }
-  });
-
-  it('passes non-GPT HTML through unchanged when DOMParser is unavailable', () => {
-    const nativeWriteSpy = vi.fn<(...args: string[]) => void>();
-    document.write = nativeWriteSpy as unknown as typeof document.write;
-
-    const originalDOMParser = globalThis.DOMParser;
-    // @ts-expect-error — simulating an environment without DOMParser
-    delete globalThis.DOMParser;
-
-    try {
-      installGptGuard();
-
-      const html = '<p>Hello, world!</p>';
-      document.write(html);
-
-      expect(nativeWriteSpy).toHaveBeenCalledTimes(1);
-      expect(nativeWriteSpy).toHaveBeenCalledWith(html);
-    } finally {
-      globalThis.DOMParser = originalDOMParser;
-    }
-  });
-
-  // -----------------------------------------------------------------------
-  // HTML-entity-encoded URLs
-  // -----------------------------------------------------------------------
-
-  it('rewrites GPT URLs that contain HTML-escaped entities like &amp;', () => {
-    const nativeWriteSpy = vi.fn<(...args: string[]) => void>();
-    document.write = nativeWriteSpy as unknown as typeof document.write;
-
+    document.write = nativeWrites.write;
+    document.writeln = nativeWrites.writeln;
     installGptGuard();
 
-    document.write(
-      '<script src="https://securepubads.g.doubleclick.net/pagead/managed/js/gpt/current/pubads_impl.js?x=1&amp;y=2"></script>'
-    );
+    const versionedPath = '/pagead/managed/js/gpt/m202603020101/pubads_impl.js?foo=bar';
+    const currentUrl = `https://${gptHost}${currentPath}`;
+    const currentHtml = `<script src="${currentUrl}"></script>`;
+    const rewrittenCurrent = [window.location.host, `/integrations/gpt${currentPath}`];
+    const cases = [
+      {
+        label: 'hostname and query',
+        method: 'write',
+        html: `<script src="https://${gptHost}${versionedPath}"></script>`,
+        contains: [window.location.host, `/integrations/gpt${versionedPath}`],
+      },
+      {
+        label: 'GPT hostname only in the query',
+        method: 'write',
+        html: `<script src="https://cdn.example.com/loader.js?ref=${gptHost}/tag/js/gpt.js"></script>`,
+        unchanged: true,
+      },
+      {
+        label: 'single-quoted src',
+        method: 'write',
+        html: `<script src='${currentUrl}'></script>`,
+        contains: rewrittenCurrent,
+        excludesGptHost: true,
+      },
+      {
+        label: 'whitespace around src assignment',
+        method: 'write',
+        html: `<script  src  =  "${currentUrl}" ></script>`,
+        contains: rewrittenCurrent,
+        excludesGptHost: true,
+      },
+      {
+        label: 'multiple scripts',
+        method: 'write',
+        html:
+          `<script src="https://${gptHost}/pagead/a.js"></script>` +
+          `<script src="https://${gptHost}/pagead/b.js"></script>`,
+        contains: ['/integrations/gpt/pagead/a.js', '/integrations/gpt/pagead/b.js'],
+        excludesGptHost: true,
+      },
+      {
+        label: 'writeln',
+        method: 'writeln',
+        html: currentHtml,
+        contains: rewrittenCurrent,
+        excludesGptHost: true,
+      },
+      {
+        label: 'unrelated script',
+        method: 'write',
+        html: '<script src="https://example.com/tracker.js"></script>',
+        unchanged: true,
+      },
+      {
+        label: 'protocol-relative URL',
+        method: 'write',
+        html: `<script src="//${gptHost}${currentPath}"></script>`,
+        contains: rewrittenCurrent,
+        excludesGptHost: true,
+      },
+      {
+        label: 'HTML-escaped query',
+        method: 'write',
+        html: `<script src="${currentUrl}?x=1&amp;y=2"></script>`,
+        contains: rewrittenCurrent,
+        excludesGptHost: true,
+      },
+    ] as const;
 
-    expect(nativeWriteSpy).toHaveBeenCalledTimes(1);
-    const [writtenHtml] = nativeWriteSpy.mock.calls[0] ?? [];
-    expect(writtenHtml).toContain(window.location.host);
-    expect(writtenHtml).toContain('/integrations/gpt/pagead/managed/js/gpt/current/pubads_impl.js');
-    expect(writtenHtml).not.toContain('securepubads.g.doubleclick.net');
+    for (const row of cases) {
+      const { html, label, method } = row;
+      const nativeWrite = nativeWrites[method];
+      nativeWrite.mockClear();
+      document[method](html);
+
+      expect(nativeWrite, label).toHaveBeenCalledTimes(1);
+      if ('unchanged' in row) {
+        expect(nativeWrite, label).toHaveBeenCalledWith(html);
+      } else {
+        const [writtenHtml] = nativeWrite.mock.calls[0] ?? [];
+        for (const fragment of row.contains) {
+          expect(writtenHtml, label).toContain(fragment);
+        }
+        if ('excludesGptHost' in row) {
+          expect(writtenHtml, label).not.toContain(gptHost);
+        }
+      }
+    }
+  });
+
+  it('blocks GPT HTML when DOMParser fails but passes through unrelated HTML', () => {
+    const gptHtml = `<script src="https://${gptHost}/pagead/a.js"></script>`;
+    const unrelatedHtml = '<p>Hello, world!</p>';
+    const cases = [
+      { label: 'GPT HTML with no DOMParser', html: gptHtml, parser: 'missing', expected: '' },
+      {
+        label: 'GPT HTML with a throwing DOMParser',
+        html: gptHtml,
+        parser: 'throws',
+        expected: '',
+      },
+      {
+        label: 'unrelated HTML with no DOMParser',
+        html: unrelatedHtml,
+        parser: 'missing',
+        expected: unrelatedHtml,
+      },
+    ] as const;
+
+    for (const { label, html, parser, expected } of cases) {
+      const nativeWrite = vi.fn<(...args: string[]) => void>();
+      document.write = nativeWrite;
+      const originalDOMParser = globalThis.DOMParser;
+
+      if (parser === 'missing') {
+        Reflect.deleteProperty(globalThis, 'DOMParser');
+      } else {
+        Reflect.set(
+          globalThis,
+          'DOMParser',
+          class {
+            parseFromString() {
+              throw new Error('boom');
+            }
+          }
+        );
+      }
+
+      try {
+        installGptGuard();
+        document.write(html);
+        expect(nativeWrite, label).toHaveBeenCalledTimes(1);
+        expect(nativeWrite, label).toHaveBeenCalledWith(expected);
+      } finally {
+        globalThis.DOMParser = originalDOMParser;
+        resetGuardState();
+      }
+    }
   });
 });

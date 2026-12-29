@@ -320,8 +320,19 @@ fn test_ec_lifecycle_fastly() {
     let runtime = environments::fastly::FastlyViceroy;
     let wasm_path = wasm_binary_path();
 
-    let process = runtime
-        .spawn(&wasm_path)
+    // The consent-origin scenario needs an authenticated forwarder. Requests
+    // without its synthetic credential behave as in the default fixture.
+    let (process, _stdout) = runtime
+        .spawn_with_config(&wasm_path, |config| {
+            common::config::viceroy_config_with_trusted_forwarder(
+                config,
+                &common::config::FixtureForwarder {
+                    auth_header: frameworks::scenarios::CONSENT_FORWARDER_AUTH_HEADER,
+                    secret_key: frameworks::scenarios::CONSENT_FORWARDER_SECRET_KEY,
+                    secret_value: frameworks::scenarios::CONSENT_FORWARDER_SECRET,
+                },
+            )
+        })
         .expect("should spawn Viceroy for EC tests");
 
     log::info!(

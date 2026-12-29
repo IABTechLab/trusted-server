@@ -164,6 +164,7 @@ struct Store {
     pause_writes: Arc<AtomicBool>,
     started: Arc<Notify>,
     resume: Arc<Notify>,
+    write_wait_dropped: Arc<Notify>,
     _directory: Arc<tempfile::TempDir>,
 }
 
@@ -183,6 +184,7 @@ impl Default for Store {
             pause_writes: Arc::default(),
             started: Arc::default(),
             resume: Arc::default(),
+            write_wait_dropped: Arc::default(),
             _directory: directory,
         }
     }
@@ -196,6 +198,14 @@ impl Store {
             .expect("should inspect persistent fixture rows")
             .keys
             .is_empty()
+    }
+}
+
+struct WriteWait<'a>(&'a Notify);
+
+impl Drop for WriteWait<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
     }
 }
 
@@ -216,6 +226,7 @@ impl EcKvStore for Store {
         write: EcKvWrite<'_>,
     ) -> Result<EcKvWriteOutcome, Report<TrustedServerError>> {
         if self.pause_writes.load(Ordering::SeqCst) {
+            let _wait = WriteWait(&self.write_wait_dropped);
             self.started.notify_one();
             self.resume.notified().await;
         }
@@ -603,22 +614,62 @@ async fn consent_update_grant_without_identity_does_not_mint() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn missing_consent_unknown_geo_storage_failure_and_non_navigation_do_not_mint() {
-    let store = Store::default();
-    for geo in [
-        None,
-        Some(GeoInfo::country_region("US", Some("TN".to_owned()))),
+async fn eligible_consent_is_required_to_mint_only_on_navigation() {
+    for (case, geo, signal, gpc, allowed) in [
+        ("unknown geography", None, None, false, false),
+        ("missing US consent", Some("US"), None, false, false),
+        (
+            "qualifying US consent",
+            Some("US"),
+            Some("us_privacy=1YNN"),
+            false,
+            true,
+        ),
+        (
+            "GPC overrides US consent",
+            Some("US"),
+            Some("us_privacy=1YNN"),
+            true,
+            false,
+        ),
     ] {
-        let response = call(
-            &router(store.clone(), geo),
-            request(Method::GET, "/article", None),
-        )
-        .await;
-        assert!(
-            ec_cookie(&response).is_none(),
-            "should preserve missing-consent policy"
+        let store = Store::default();
+        let app = router(
+            store.clone(),
+            geo.map(|country| GeoInfo::country_region(country, Some("TN".to_owned()))),
         );
+        let mut request = request(Method::GET, "/article", signal);
+        if gpc {
+            request
+                .headers_mut()
+                .insert("sec-gpc", "1".parse().expect("should set GPC input"));
+        }
+
+        let response = call(&app, request).await;
+        let ec = ec_cookie(&response);
+
+        assert_eq!(
+            ec.is_some(),
+            allowed,
+            "{case}: should issue an EC only with qualifying consent"
+        );
+        if let Some(ec) = ec {
+            assert!(
+                store
+                    .key_exists(&ec)
+                    .await
+                    .expect("should look up regulated fixture identity"),
+                "{case}: should persist the identity from the decoded US Privacy signal"
+            );
+        } else {
+            assert!(
+                store.is_empty().await,
+                "{case}: should persist no identity without qualifying consent"
+            );
+        }
     }
+
+    let store = Store::default();
     let app = allowed_router(store.clone());
     for (method, path) in [
         (Method::GET, "/health"),
@@ -717,37 +768,6 @@ async fn integration_route_navigation_does_not_mint() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn regulated_fixture_uses_decoded_signal_and_gpc_keeps_precedence() {
-    let store = Store::default();
-    let app = router(
-        store.clone(),
-        Some(GeoInfo::country_region("US", Some("TN".to_owned()))),
-    );
-    // Encoded, synthetic US Privacy input exercises the real core decoder.
-    // This is not evidence of consent capture from a real publisher CMP.
-    let accepted = call(
-        &app,
-        request(Method::GET, "/article", Some("us_privacy=1YNN")),
-    )
-    .await;
-    let ec = ec_cookie(&accepted).expect("should honor the decoded qualifying fixture signal");
-    assert!(
-        store
-            .key_exists(&ec)
-            .await
-            .expect("should confirm regulated fixture row")
-    );
-    let mut denied = request(Method::GET, "/article", Some("us_privacy=1YNN"));
-    denied
-        .headers_mut()
-        .insert("sec-gpc", "1".parse().expect("should set GPC input"));
-    assert!(
-        ec_cookie(&call(&app, denied).await).is_none(),
-        "GPC must override the non-opt-out fixture signal"
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn delayed_storage_yields_to_health_and_cancels_without_cookie() {
     let store = Store::default();
     store.pause_writes.store(true, Ordering::SeqCst);
@@ -775,9 +795,13 @@ async fn delayed_storage_yields_to_health_and_cancels_without_cookie() {
     // Dropping the pending request models cancellation before acknowledgement.
     // Releasing storage afterwards must not complete the cancelled write.
     drop(article);
+    tokio::time::timeout(
+        Duration::from_millis(250),
+        store.write_wait_dropped.notified(),
+    )
+    .await
+    .expect("should drop the in-flight store future before releasing it");
     store.resume.notify_one();
-    // A write detached from its request would land within this window.
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(
         store.is_empty().await,
         "should leave no identity row once the cancelled write is released"
@@ -1065,76 +1089,26 @@ async fn ec_route_creates_record_and_rejects_cross_origin_before_writes() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn identify_withdrawal_tombstones_and_expires_browser_ec() {
-    let store = Store::default();
-    let created = call(
-        &allowed_router(store.clone()),
-        request(Method::GET, "/article", None),
-    )
-    .await;
-    let ec = ec_cookie(&created).expect("should create live record");
-    let app = router(
-        store.clone(),
-        Some(GeoInfo::country_region("US", Some("TN".to_owned()))),
-    );
-    let mut identify = request(
-        Method::GET,
-        "/_ts/api/v1/identify",
-        Some(&format!("ts-ec={ec}")),
-    );
-    identify
-        .headers_mut()
-        .insert("sec-gpc", "1".parse().expect("should request withdrawal"));
-    identify.headers_mut().insert(
-        header::AUTHORIZATION,
-        "Bearer native-fixture-partner-token-32-bytes-minimum"
-            .parse()
-            .expect("should authenticate partner"),
-    );
-    let denied = call(&app, identify).await;
-    assert_eq!(
-        denied.status(),
-        403,
-        "should refuse withdrawn identity lookup"
-    );
-    let cookies: Vec<_> = denied
-        .headers()
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .collect();
-    assert_eq!(
-        cookies.len(),
-        1,
-        "should emit only EC withdrawal deletion on identify"
-    );
-    let deletion = cookies[0].to_str().expect("should decode EC deletion");
-    assert!(
-        deletion.starts_with("ts-ec=;") && deletion.contains("Max-Age=0"),
-        "should expire browser EC on the tombstoning response"
-    );
-    let row: serde_json::Value = serde_json::from_slice(
-        &store
-            .lookup(&ec)
-            .await
-            .expect("should read store")
-            .expect("should retain withdrawal record")
-            .body,
-    )
-    .expect("should decode record");
-    assert_eq!(
-        row["consent"]["ok"], false,
-        "should tombstone withdrawal on identify"
-    );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn first_party_route_withdrawal_tombstones_and_expires_browser_ec() {
-    for path in [
-        "/first-party/click?tsurl=https%3A%2F%2Fads.example.com%2Fland",
-        "/first-party/proxy?tsurl=https%3A%2F%2Fads.example.com%2Fpixel.gif",
-        "/first-party/sign?url=https%3A%2F%2Fads.example.com%2Fpixel.gif",
-        "/.well-known/trusted-server.json",
-        "/static/tsjs=tsjs-unified.min.js",
+async fn withdrawal_tombstones_and_expires_browser_ec_across_routes() {
+    for (case, path, partner) in [
+        ("identify", "/_ts/api/v1/identify", true),
+        (
+            "click",
+            "/first-party/click?tsurl=https%3A%2F%2Fads.example.com%2Fland",
+            false,
+        ),
+        (
+            "proxy",
+            "/first-party/proxy?tsurl=https%3A%2F%2Fads.example.com%2Fpixel.gif",
+            false,
+        ),
+        (
+            "sign",
+            "/first-party/sign?url=https%3A%2F%2Fads.example.com%2Fpixel.gif",
+            false,
+        ),
+        ("discovery", "/.well-known/trusted-server.json", false),
+        ("TSJS", "/static/tsjs=tsjs-unified.min.js", false),
     ] {
         let store = Store::default();
         let created = call(
@@ -1143,7 +1117,7 @@ async fn first_party_route_withdrawal_tombstones_and_expires_browser_ec() {
         )
         .await;
         let ec = ec_cookie(&created).expect("should create live record");
-        let regulated = router(
+        let app = router(
             store.clone(),
             Some(GeoInfo::country_region("US", Some("TN".to_owned()))),
         );
@@ -1151,14 +1125,44 @@ async fn first_party_route_withdrawal_tombstones_and_expires_browser_ec() {
         withdrawal
             .headers_mut()
             .insert("sec-gpc", "1".parse().expect("should request withdrawal"));
+        if partner {
+            withdrawal.headers_mut().insert(
+                header::AUTHORIZATION,
+                "Bearer native-fixture-partner-token-32-bytes-minimum"
+                    .parse()
+                    .expect("should authenticate partner"),
+            );
+        }
 
-        let response = call(&regulated, withdrawal).await;
+        let response = call(&app, withdrawal).await;
 
         assert_eq!(
             ec_cookie(&response).as_deref(),
             Some(""),
-            "should expire the browser EC on {path}"
+            "{case}: should expire the browser EC"
         );
+        if partner {
+            assert_eq!(
+                response.status(),
+                403,
+                "{case}: should refuse the withdrawn lookup"
+            );
+            let cookies: Vec<_> = response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .collect();
+            assert_eq!(
+                cookies.len(),
+                1,
+                "{case}: should emit only EC withdrawal deletion"
+            );
+            let deletion = cookies[0].to_str().expect("should decode EC deletion");
+            assert!(
+                deletion.starts_with("ts-ec=;") && deletion.contains("Max-Age=0"),
+                "{case}: should expire the cookie immediately"
+            );
+        }
         let row: serde_json::Value = serde_json::from_slice(
             &store
                 .lookup(&ec)
@@ -1170,7 +1174,7 @@ async fn first_party_route_withdrawal_tombstones_and_expires_browser_ec() {
         .expect("should decode record");
         assert_eq!(
             row["consent"]["ok"], false,
-            "should tombstone the withdrawal on {path}"
+            "{case}: should tombstone the withdrawal"
         );
     }
 }

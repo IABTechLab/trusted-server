@@ -148,6 +148,47 @@ and route IDs. The copy runs at load, on visibility changes, before each route
 report and before each `requestBids`. In identity mode it also runs once per
 second while the document is visible.
 
+### GPP US opt-out
+
+TSJS reads the publisher's GPP CMP through one listener, which the EC route
+client also uses when an EC route is configured. A ready reading refuses
+identifiers when a governing US section (IDs 7 to 23) has `SaleOptOut`,
+`SharingOptOut` or `TargetedAdvertisingOptOut` set to opted out, a known-child
+consent entry set to no consent (`KnownChildSensitiveDataConsents`, or
+Tennessee's singular `KnownChildSensitiveDataConsent`), or an asserted GPC
+subsection. Governing sections are the positive `applicableSections` IDs.
+`[-1]` names none. An empty list, `[0]` or `[-1, 0]` checks every US section
+the CMP parsed. TSJS reads the CMP's `parsedSections` because it does not
+decode GPP strings, and decides when the ready reading arrives, so later edits
+to that object do not change the decision.
+
+After a refusal, `/auction` requests still run but carry no `eids` or
+`forwardOnlyEids`, and TSJS deletes the `ts-eids` cookie and stops writing it in
+both modes. The deletion happens when the CMP reports the refusal, not at the
+next auction.
+
+A later reading without a refusal lifts only the GPP block; `_pbjs_id_optout`
+still withholds EIDs. Otherwise the next auction sends any EIDs Prebid has, and
+TSJS writes the cookie again when that auction's bids come back or, in identity
+mode, on the next capture tick.
+
+If the CMP API disappears after a refusal, TSJS keeps that refusal until a GPP
+CMP reports a new ready reading.
+
+Without a GPP API or before the CMP's first ready reading, TSJS sends EIDs as
+before. Missing or malformed parsed data for a governing US section does not
+withhold EIDs by itself, but a refusal in any other governing section still
+does. The server still applies its own consent checks to everything it
+receives. This does not change what Prebid.js sends to client-side bidders.
+
+One case is not covered. If another script, such as the Sourcepoint
+integration, installed its `window.__gpp` accessor first, and the CMP then
+replaces its API without a page load event and without carrying over existing
+listeners, TSJS keeps the previous reading. It checks for a replacement at the
+next resource `load` or `DOMContentLoaded` event. With an EC route it also
+checks on visibility changes, when the page is restored from the back-forward
+cache, and, in identity mode, once per second while the page is visible.
+
 ## Configuration
 
 Prebid configuration has two independent owners:
@@ -233,6 +274,7 @@ provider = "pbs-main"
 | `account_id`                                    | `None`                                                                 | Optional browser-injected account value                                             |
 | `timeout_ms`                                    | `1000`                                                                 | Browser Prebid.js timeout only                                                      |
 | `debug`                                         | `false`                                                                | Browser Prebid.js debug only                                                        |
+| `relay_soft_vendor_exception`                   | `false`                                                                | Testing opt-in for the relay basic-ads soft vendor exception                        |
 | `client_side_bidders`                           | `[]`                                                                   | Native browser adapters that are not folded into `trustedServer`                    |
 | `excluded_gam_ad_unit_path_suffixes`            | `[]`                                                                   | GAM suffixes omitted from Trusted Server refresh auctions                           |
 | `script_patterns`                               | `["/prebid.js", "/prebid.min.js", "/prebidjs.js", "/prebidjs.min.js"]` | Publisher Prebid scripts intercepted to prevent duplicate instances                 |
@@ -471,6 +513,32 @@ For rollback on a shared store, remove Prebid again before restoring the old
 binary. Once it's healthy, restore its matching config and bundle. Do not push
 the removed build table while the new binary is serving.
 
+The `trustedServer` bidder is a first-party auction relay without its own GVL
+vendor ID. Set `integrations.prebid.relay_soft_vendor_exception = true` to opt
+into a testing exception. With `consentManagement.gdpr` configured, before each
+relay auction the shim adds `trustedServer` to the `basicAds` rule's
+`softVendorExceptions`. Purpose 2 enforcement remains active; unrelated bidders,
+storage, and User ID modules keep their existing rules. Publisher rules and
+existing exceptions are preserved. If the publisher supplies a
+`gvlMapping.trustedServer` identity, that identity's vendor consent is enforced
+instead. The relay forwards the original consent signals; downstream auction
+endpoints remain responsible for enforcing consent for their individual vendors.
+Legacy top-level TCF settings are left unchanged; use the namespaced
+`consentManagement.gdpr` configuration for relay consent handling. When the
+automatic managed-ID collector described below is active, the shim writes these
+rule updates through that collector: they do not count as a publisher taking
+GDPR ownership, and a later publisher GDPR configuration still takes over.
+
+For production, omit `relay_soft_vendor_exception`; it defaults to false. The
+shim then leaves publisher consent rules unchanged. Binaries older than this
+setting reject the key, even when it is set to false, so remove it from the
+stored configuration before rolling back.
+
+Without a publisher-configured relay GVL identity or exception, Prebid's normal
+TCF vendor enforcement can still block relay auctions. Enabling this testing
+option is not a substitute for a production consent policy, and it does not set
+Prebid Server's `test_mode` or mark auction traffic as non-billable.
+
 When managed User IDs are configured and the page exposes a callable
 `window.__tcfapi`, the Trusted Server shim activates Prebid's standard IAB GDPR
 collector by adding only `consentManagement.gdpr.cmpApi = "iab"`. It does not
@@ -641,12 +709,15 @@ Full OpenRTB protocol conversion:
 
 - Converts ad units to OpenRTB `imp` objects
 - Injects publisher domain and page URL
-- Injects EC ID into bid requests for user recognition
 - Supports banner formats (video and native are currently not emitted by the Prebid provider)
 
-### EC ID Injection
+### Edge Cookie forwarding
 
-Automatically injects EC ID into bid requests for user recognition via first-party context.
+Prebid Server requests omit OpenRTB `user.id` by default. Set
+`send_to_bidders = true` under `[ec]` to send an eligible EC when current
+consent permits it. When an EC store is configured, forwarding also requires
+a matching live, consented record. See
+[Sending the EC to bidders](/guide/configuration#sending-the-ec-to-bidders).
 
 ### Request Signing
 
@@ -846,19 +917,30 @@ In auction mode, the shim sends the publisher's Prebid.js floor with each ad
 unit it posts to `/auction`. For the ad unit's `trustedServer` bid:
 
 1. With the `priceFloors` module in the publisher's build, the shim calls
-   `bid.getFloor({ currency: 'USD', mediaType: 'banner', size: '*' })`. If that
-   gives no floor, it calls `getFloor` once per banner size. When every size
-   has a floor, it sends the lowest. When any size has none, it sends no floor,
-   so no size is held to a floor it doesn't have.
+   `bid.getFloor({ currency: 'USD', mediaType: 'banner', size })` once per
+   banner size. A size without its own rule gets the catch-all rule or the
+   floors `default`, as in Prebid.js. When every size has a floor, it sends
+   the lowest. When any size has none, it sends no floor, so no size is held
+   to a floor it doesn't have. Only when the unit has no usable banner size
+   does the shim query `size: '*'`. The shim doesn't query `'*'` alongside the
+   sizes, because `priceFloors` stores `default` as the all-`*` rule: that
+   query returns the `default` even when every size has a lower rule.
 2. Without `priceFloors`, it uses `ortb2Imp.bidfloor` when
    `ortb2Imp.bidfloorcur` is absent or `USD`.
 3. It keeps only a USD floor that is finite and `>= 0`. If `getFloor` throws,
    it logs at debug and sends no floor.
 
 The floor travels as the ad unit's `bidfloor` and `bidfloorcur`. The server
-sends it to every provider as `imp.bidfloor` and drops winning bids below it.
-Prebid.js still enforces its own floors on the bids that come back to the
-browser. Native browser bidders use the publisher's floors directly.
+sends it to every provider as `imp.bidfloor` but doesn't drop winning bids
+below it. `priceFloors` enforces the publisher's floors on the bids that come
+back to the browser, using each bid's own size, the `enforcement` settings
+(`enforceJS`, `enforceBidders`, `floorDeals`) and bid adjustments, which a
+single server-side floor can't reproduce. Native browser bidders use the
+publisher's floors directly.
+
+`ortb2Imp.bidfloor` is only a signal to bidders. Prebid.js doesn't enforce it,
+so a lower bid can still win. To have floors enforced, include `priceFloors` in
+the publisher's build and configure them there.
 
 Limits:
 
@@ -867,9 +949,14 @@ Limits:
   `trustedServer`, not the folded bidders, and per-bidder bid adjustments for
   the folded codes don't change the floor.
 - One floor goes with each ad unit, for banner only. When sizes have different
-  floors, the server enforces the lowest, and a unit with an unfloored size
-  gets no server floor. Per-format floors (`imp.banner.format[].ext.bidfloor`)
-  are not sent.
+  floors, bidders receive the lowest, and a unit with an unfloored size sends
+  bidders no floor. Per-format floors (`imp.banner.format[].ext.bidfloor`) are
+  not sent.
+- The server returns one winning bid per ad unit. If that bid fails the
+  floor for its own size in Prebid.js, the unit gets no `trustedServer` bid,
+  even when a lower bid of another size would have met that size's floor.
+- `/auction` doesn't return a bid's deal ID, so Prebid.js floors deal bids
+  from `trustedServer` even when `floorDeals` is false.
 - The shim asks for USD. With floor data in another currency, Prebid.js
   converts it only when its currency module can; otherwise it returns the
   original currency, and the shim sends no floor.
@@ -908,9 +995,10 @@ source and the EC record already holds its value, the stored value goes to
 bidders and the forward-only uid is dropped. Because the adapter reads its own
 bid request, Prebid's per-bidder `transmitEids` redaction for `trustedServer`
 applies to RTD EIDs. It does not apply to the first two sources, which the shim
-reads directly. A Prebid user ID opt-out (`_pbjs_id_optout`) clears both
-`eids` and `forwardOnlyEids`. RTD EIDs never enter the `ts-eids` cookie, and
-identity mode, which installs no `trustedServer` adapter, does not read them.
+reads directly. A Prebid user ID opt-out (`_pbjs_id_optout`) or a
+[GPP US opt-out](#gpp-us-opt-out) clears both `eids` and `forwardOnlyEids`. RTD
+EIDs never enter the `ts-eids` cookie, and identity mode, which installs no
+`trustedServer` adapter, does not read them.
 
 User ID submodules come from the publisher's Prebid build. The installer does
 not add a preset or replace the publisher's `userSync` settings.
@@ -1151,7 +1239,7 @@ not passed by this implementation.
 
 Trusted Server uses a **hybrid EID forwarding model** for Prebid-routed auctions:
 
-1. **Current-request EIDs from Prebid.js** are read from `pbjs.getUserIdsAsEids()` and the `ortb2.user.ext.eids` Prebid config in the browser and sent in the `/auction` request body as `eids`. EIDs found only in the auction's first-party data, such as an RTD provider's, are sent as `forwardOnlyEids` (see [User ID Modules](#user-id-modules)).
+1. **Current-request EIDs from Prebid.js** are read from `pbjs.getUserIdsAsEids()` and the `ortb2.user.ext.eids` Prebid config in the browser and sent in the `/auction` request body as `eids`. EIDs found only in the auction's first-party data, such as an RTD provider's, are sent as `forwardOnlyEids` (see [User ID Modules](#user-id-modules)). `_pbjs_id_optout` or a [GPP US opt-out](#gpp-us-opt-out) withholds both.
 2. **Server-side EIDs from the EC/KV identity graph** are resolved on the edge from the current EC ID.
 3. Trusted Server **merges and deduplicates** both sets before calling Prebid Server.
 4. The merged result is forwarded downstream as `user.eids` in the OpenRTB request. Forward-only EIDs merge last, after the KV-derived and body EIDs.
@@ -1171,7 +1259,7 @@ sequenceDiagram
     participant P as Prebid Server
 
     B->>B: User ID modules resolve EIDs
-    B->>T: POST /auction\n(adUnits + current-request eids)
+    B->>T: POST /auction\n(adUnits + current-request eids,\nomitted after a GPP US refusal)
     T->>K: Resolve EC-backed source-domain IDs
     K-->>T: KV-derived EIDs
     T->>T: Merge + dedupe client + KV EIDs
@@ -1194,7 +1282,7 @@ sequenceDiagram
 
 The downstream Prebid Server request includes:
 
-- `user.id` when EC forwarding is allowed
+- `user.id` only when `[ec].send_to_bidders` is enabled and the EC passes the consent and record checks
 - `user.eids` containing the merged, deduplicated EID set
 - only allowlisted consent cookies in `both` and `cookies_only`; no Cookie header in `openrtb_only`
 - `ext.prebid.bidderconfig` entries with each routed bidder's Permutive first-party data, when `auction.allowed_context_keys` lists `permutive_bidder_ortb2` (see [Permutive data reaching bidders](#permutive-data-reaching-bidders))
@@ -1294,7 +1382,7 @@ The shared OpenRTB driver builds Prebid Server requests:
 - Marks impressions as `secure: 1` (HTTPS-only creatives)
 - Sets `tagid` from the slot ID
 - Adds site metadata with publisher domain, a validated publisher-owned page URL with query and fragment removed, `site.publisher` from the domain, and the browser `Referer` as `site.ref`. Removing query and fragment data from `site.page` can reduce contextual targeting or per-page reporting for sites whose page identity depends on query parameters
-- Injects EC ID in the user object
+- Sends the EC as `user.id` only when `[ec].send_to_bidders` is enabled and the EC passes the consent and record checks
 - Merges current-request browser EIDs with KV-resolved EIDs and forwards the deduplicated result as `user.eids`
 - Forwards user consent string and sets the GDPR flag based on geo and consent presence
 - Translates the `Sec-GPC` header to a US Privacy string (`us_privacy`)

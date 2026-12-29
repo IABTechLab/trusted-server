@@ -270,70 +270,53 @@ mod tests {
     }
 
     #[test]
-    fn sign_produces_non_empty_url_safe_base64_signature() {
-        let services = build_request_signing_services();
-        let signer =
-            RequestSigner::from_services(&services).expect("should create signer from services");
-
-        let signature = signer
-            .sign(b"these pretzels are making me thirsty")
-            .expect("should sign payload");
-
-        assert!(!signature.is_empty(), "should produce non-empty signature");
-        assert!(
-            signature.len() > 32,
-            "should produce a full-length signature"
-        );
-    }
-
-    #[test]
-    fn sign_and_verify_roundtrip_succeeds() {
+    fn sign_and_verify_distinguish_invalid_signatures_and_inputs() {
         let services = build_request_signing_services();
         let signer =
             RequestSigner::from_services(&services).expect("should create signer from services");
         let payload = b"test payload for verification";
-
         let signature = signer.sign(payload).expect("should sign payload");
-        let verified = verify_signature(payload, &signature, &signer.kid, &services)
-            .expect("should attempt verification");
+        assert!(
+            signature.len() > 32,
+            "should produce a nonempty, full-length signature"
+        );
 
-        assert!(verified, "should verify a valid signature");
-    }
-
-    #[test]
-    fn verify_returns_false_for_wrong_payload() {
-        let services = build_request_signing_services();
-        let signer =
-            RequestSigner::from_services(&services).expect("should create signer from services");
-        let signature = signer.sign(b"original").expect("should sign");
-
-        let verified = verify_signature(b"wrong payload", &signature, &signer.kid, &services)
-            .expect("should attempt verification");
-
-        assert!(!verified, "should not verify signature for wrong payload");
-    }
-
-    #[test]
-    fn verify_errors_for_unknown_kid() {
-        let services = build_request_signing_services();
-        let signer =
-            RequestSigner::from_services(&services).expect("should create signer from services");
-        let signature = signer.sign(b"payload").expect("should sign");
-
-        let result = verify_signature(b"payload", &signature, "nonexistent-kid", &services);
-
-        assert!(result.is_err(), "should error for unknown kid");
-    }
-
-    #[test]
-    fn verify_errors_for_malformed_signature() {
-        let services = build_request_signing_services();
-        let signer =
-            RequestSigner::from_services(&services).expect("should create signer from services");
-
-        let result = verify_signature(b"payload", "not-valid-base64!!!", &signer.kid, &services);
-
-        assert!(result.is_err(), "should error for malformed signature");
+        for (label, payload, signature, kid, expected) in [
+            (
+                "authentic",
+                payload.as_slice(),
+                signature.as_str(),
+                signer.kid.as_str(),
+                Some(true),
+            ),
+            (
+                "wrong payload",
+                b"wrong payload".as_slice(),
+                signature.as_str(),
+                signer.kid.as_str(),
+                Some(false),
+            ),
+            (
+                "unknown key",
+                payload.as_slice(),
+                signature.as_str(),
+                "nonexistent-kid",
+                None,
+            ),
+            (
+                "malformed base64",
+                payload.as_slice(),
+                "not-valid-base64!!!",
+                signer.kid.as_str(),
+                None,
+            ),
+        ] {
+            assert_eq!(
+                verify_signature(payload, signature, kid, &services).ok(),
+                expected,
+                "{label}: should distinguish true, false and invalid verification inputs"
+            );
+        }
     }
 
     #[test]
@@ -360,75 +343,68 @@ mod tests {
     }
 
     #[test]
-    fn signing_params_new_creates_recent_timestamp() {
+    fn signing_params_timestamp_is_captured_during_construction() {
+        let millis = || {
+            web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
+                .expect("should read current Unix time")
+                .as_millis() as u64
+        };
+        let before = millis();
         let params = SigningParams::new(
             "req-123".to_owned(),
             "example.com".to_owned(),
             "https".to_owned(),
         );
-
-        let now_ms = web_time::SystemTime::now()
-            .duration_since(web_time::UNIX_EPOCH)
-            .expect("should get system time")
-            .as_millis() as u64;
-
+        let after = millis();
         assert!(
-            params.timestamp <= now_ms,
-            "timestamp should not be in the future"
-        );
-        assert!(
-            params.timestamp >= now_ms - 60_000,
-            "timestamp should be within the last minute"
+            (before..=after).contains(&params.timestamp),
+            "should capture the timestamp between the two samples"
         );
     }
 
     #[test]
-    fn sign_request_enhanced_produces_verifiable_signature() {
+    fn request_signatures_are_bound_to_the_host() {
         let services = build_request_signing_services();
         let signer =
             RequestSigner::from_services(&services).expect("should create signer from services");
-        let params = SigningParams::new(
-            "auction-123".to_owned(),
-            "publisher.com".to_owned(),
-            "https".to_owned(),
-        );
-
-        let signature = signer.sign_request(&params).expect("should sign request");
-        let payload = params
-            .build_payload(&signer.kid)
-            .expect("should build payload");
-
-        let verified = verify_signature(payload.as_bytes(), &signature, &signer.kid, &services)
-            .expect("should verify");
-
-        assert!(verified, "enhanced request signature should be verifiable");
-    }
-
-    #[test]
-    fn sign_request_different_hosts_produce_different_signatures() {
-        let services = build_request_signing_services();
-        let signer =
-            RequestSigner::from_services(&services).expect("should create signer from services");
-
-        let params1 = SigningParams {
+        let params_for_host = |host: &str| SigningParams {
             request_id: "req-1".to_owned(),
-            request_host: "host1.com".to_owned(),
+            request_host: host.to_owned(),
             request_scheme: "https".to_owned(),
             timestamp: 1_706_900_000,
         };
-        let params2 = SigningParams {
-            request_id: "req-1".to_owned(),
-            request_host: "host2.com".to_owned(),
-            request_scheme: "https".to_owned(),
-            timestamp: 1_706_900_000,
-        };
-
-        let sig1 = signer.sign_request(&params1).expect("should sign params1");
-        let sig2 = signer.sign_request(&params2).expect("should sign params2");
-
+        let first = params_for_host("one.example.com");
+        let second = params_for_host("two.example.com");
+        let sign = |params| signer.sign_request(params).expect("should sign request");
+        let first_signature = sign(&first);
+        let second_signature = sign(&second);
         assert_ne!(
-            sig1, sig2,
+            first_signature, second_signature,
             "different hosts should produce different signatures"
         );
+
+        for (params, own, other) in [
+            (&first, &first_signature, &second_signature),
+            (&second, &second_signature, &first_signature),
+        ] {
+            let payload = params
+                .build_payload(&signer.kid)
+                .expect("should build payload");
+            let verify = |signature| {
+                verify_signature(payload.as_bytes(), signature, &signer.kid, &services)
+                    .expect("should attempt verification")
+            };
+            assert!(
+                verify(own),
+                "{}: should verify its own signature",
+                params.request_host
+            );
+            assert!(
+                !verify(other),
+                "{}: should reject the other host's signature",
+                params.request_host
+            );
+        }
     }
 }

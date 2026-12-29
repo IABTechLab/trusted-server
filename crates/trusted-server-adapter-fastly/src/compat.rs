@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 
-use edgezero_core::http::{HeaderMap, HeaderName, HeaderValue};
+use edgezero_core::http::{HeaderMap, HeaderName};
 use trusted_server_core::forwarder::ForwarderPreparation;
 use trusted_server_core::http_util::SPOOFABLE_FORWARDED_HEADERS;
 use trusted_server_core::settings::Settings;
@@ -55,32 +55,22 @@ pub(crate) fn capture_fastly_forwarder(
         return ForwarderPreparation::default();
     };
     let mut headers = HeaderMap::new();
-    let mut valid = true;
     for name in [
         config.auth_header.as_str(),
         "x-forwarded-host",
         "x-forwarded-proto",
     ] {
+        let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        // `capture` validates every value, including bytes the host did not check,
+        // so it can name why an unreadable credential or field was declined.
         for value in req.get_header_all(name) {
-            match (
-                HeaderName::from_bytes(name.as_bytes()),
-                HeaderValue::from_bytes(value.as_bytes()),
-            ) {
-                (Ok(name), Ok(value)) => {
-                    headers.append(name, value);
-                }
-                _ => {
-                    valid = false;
-                }
-            }
+            headers.append(header_name.clone(), value.clone());
         }
     }
     req.remove_header(config.auth_header.as_str());
-    if valid {
-        ForwarderPreparation::capture(&headers, settings)
-    } else {
-        ForwarderPreparation::default()
-    }
+    ForwarderPreparation::capture(&headers, settings)
 }
 
 #[cfg(test)]
@@ -156,83 +146,56 @@ mod tests {
 
     #[test]
     fn sanitize_fastly_forwarded_headers_strips_spoofable() {
-        let mut req = fastly::Request::get("https://example.com/");
-        req.set_header("forwarded", "for=1.2.3.4");
-        req.set_header("x-forwarded-host", "evil.example.com");
-        req.set_header("x-forwarded-proto", "http");
-        req.set_header("fastly-ssl", "1");
-        req.set_header("fastly-client-ip", "198.51.100.7");
-        req.set_header("host", "example.com");
+        let spoofable = [
+            ("forwarded", "for=198.51.100.7"),
+            ("x-forwarded-host", "alternate.example.com"),
+            ("x-forwarded-proto", "http"),
+            ("fastly-ssl", "1"),
+            ("fastly-client-ip", "198.51.100.7"),
+        ];
+        for (case, ip_header) in [
+            ("static only", None),
+            ("configured headers", Some("x-trusted-client-ip")),
+            (
+                "overlapping static and configured headers",
+                Some("fastly-client-ip"),
+            ),
+        ] {
+            let mut request = fastly::Request::get("https://example.com/");
+            request.set_header("host", "example.com");
+            for (name, value) in spoofable {
+                request.set_header(name, value);
+            }
+            let config = ip_header.map(trusted_client_ip_config);
+            if let Some(name) = ip_header {
+                request.set_header(name, "198.51.100.7");
+                request.set_header(
+                    "x-trusted-client-auth",
+                    "fictional-shared-secret-0123456789",
+                );
+            }
 
-        sanitize_fastly_forwarded_headers(&mut req, None);
+            sanitize_fastly_forwarded_headers(&mut request, config.as_ref());
 
-        assert!(
-            req.get_header("forwarded").is_none(),
-            "should strip forwarded"
-        );
-        assert!(
-            req.get_header("x-forwarded-host").is_none(),
-            "should strip x-forwarded-host"
-        );
-        assert!(
-            req.get_header("x-forwarded-proto").is_none(),
-            "should strip x-forwarded-proto"
-        );
-        assert!(
-            req.get_header("fastly-ssl").is_none(),
-            "should strip fastly-ssl"
-        );
-        assert!(
-            req.get_header("fastly-client-ip").is_none(),
-            "should strip fastly-client-ip"
-        );
-        assert!(req.get_header("host").is_some(), "should preserve host");
-    }
-
-    #[test]
-    fn sanitize_fastly_forwarded_headers_strips_configured_headers() {
-        let config = trusted_client_ip_config("x-trusted-client-ip");
-        let mut req = fastly::Request::get("https://example.com/");
-        req.set_header("x-trusted-client-ip", "198.51.100.7");
-        req.set_header(
-            "x-trusted-client-auth",
-            "fictional-shared-secret-0123456789",
-        );
-        req.set_header("host", "example.com");
-
-        sanitize_fastly_forwarded_headers(&mut req, Some(&config));
-
-        assert!(
-            req.get_header("x-trusted-client-ip").is_none(),
-            "should strip the configured IP header"
-        );
-        assert!(
-            req.get_header("x-trusted-client-auth").is_none(),
-            "should strip the configured auth header"
-        );
-        assert!(req.get_header("host").is_some(), "should preserve host");
-    }
-
-    #[test]
-    fn sanitize_fastly_forwarded_headers_allows_static_and_dynamic_overlap() {
-        let config = trusted_client_ip_config("fastly-client-ip");
-        let mut req = fastly::Request::get("https://example.com/");
-        req.set_header("fastly-client-ip", "198.51.100.7");
-        req.set_header(
-            "x-trusted-client-auth",
-            "fictional-shared-secret-0123456789",
-        );
-
-        sanitize_fastly_forwarded_headers(&mut req, Some(&config));
-
-        assert!(
-            req.get_header("fastly-client-ip").is_none(),
-            "should tolerate removing fastly-client-ip twice"
-        );
-        assert!(
-            req.get_header("x-trusted-client-auth").is_none(),
-            "should strip the configured auth header"
-        );
+            for (name, _) in spoofable {
+                assert!(
+                    request.get_header(name).is_none(),
+                    "{case}: should strip {name}"
+                );
+            }
+            if let Some(name) = ip_header {
+                for name in [name, "x-trusted-client-auth"] {
+                    assert!(
+                        request.get_header(name).is_none(),
+                        "{case}: should strip configured header {name}"
+                    );
+                }
+            }
+            assert!(
+                request.get_header("host").is_some(),
+                "{case}: should preserve host"
+            );
+        }
     }
 
     #[test]

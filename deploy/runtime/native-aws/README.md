@@ -22,7 +22,7 @@ selects the logical `trusted_server_kv` store; the store-binding TOML this
 wrapper publishes carries its `aws-dynamodb-records` connector.
 
 CI does not build this image. The native container workflow builds only the
-root `Dockerfile`, and the `native-aws-wrapper` job runs `entrypoint.sh` on
+root `Dockerfile`, and the `repository scripts` job in `format.yml` runs `entrypoint.sh` on
 the host with a stub application and checks this `Dockerfile` as text. Before
 a deployment first uses a wrapper image, build it from the reviewed provider and
 runtime digests, run it as UID 10001 with a read-only root filesystem and a
