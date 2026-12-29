@@ -4,9 +4,13 @@
 //! `ja4plus-mapping.csv`, the source `ec::ja4_family` cites. The others are
 //! marked test-only and fictional.
 
-use edgezero_core::http::{Extensions, HeaderValue, Request, header};
+use edgezero_core::body::Body;
+use edgezero_core::http::{Extensions, HeaderValue, Request, StatusCode, header, request_builder};
 use edgezero_core::ingress::{CapturedTarget, HeaderFidelity, RequestIngress, TargetUnavailable};
 use edgezero_core::ja4::{CapturedJa4, Ja4Fingerprint, Ja4Source};
+use edgezero_core::router::RouterService;
+
+use crate::http_util::ENDPOINT_TURNED_OFF_BODY;
 
 /// A Chrome on macOS User-Agent.
 pub const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
@@ -88,4 +92,90 @@ pub fn insert_browser_signals(request: &mut Request) {
         request.extensions_mut(),
         captured_ja4(CHROMIUM_JA4, Ja4Source::RuntimeTls),
     );
+}
+
+/// Exercise the same GET through each adapter's router, including synthetic
+/// ingress for runtimes such as Spin where no real JA4 is exposed.
+///
+/// # Panics
+///
+/// Panics if the router does not enforce the flag or the wire contract.
+pub async fn assert_debug_route(build: impl Fn(bool) -> RouterService) {
+    let request = || {
+        request_builder()
+            .uri("https://publisher.example.com/_ts/debug/ja4")
+            .header("cloudfront-viewer-ja4-fingerprint", PYTHON_JA4)
+            .header("x-ts-tls-cipher", "untrusted")
+            .header("x-ts-tls-protocol", "untrusted")
+            .body(Body::empty())
+            .expect("should build debug request")
+    };
+    let disabled = build(false)
+        .oneshot(request())
+        .await
+        .expect("should route disabled GET");
+    assert_eq!(
+        disabled.status(),
+        StatusCode::NOT_FOUND,
+        "should disable locally"
+    );
+    assert_eq!(
+        disabled.body().as_bytes(),
+        Some(ENDPOINT_TURNED_OFF_BODY.as_bytes()),
+        "should not reach the fallback"
+    );
+
+    let router = build(true);
+    for (capture, expected) in [
+        (
+            Some(captured_ja4(CHROMIUM_JA4, Ja4Source::RuntimeTls)),
+            CHROMIUM_JA4,
+        ),
+        (
+            Some(CapturedJa4::from_runtime_tls(Some("invalid"))),
+            "unavailable",
+        ),
+        (None, "unavailable"),
+    ] {
+        let mut req = request();
+        if let Some(value) = capture {
+            insert_ja4(req.extensions_mut(), value);
+        }
+        let response = router.oneshot(req).await.expect("should route debug GET");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "should serve the diagnostic"
+        );
+        let headers = response.headers();
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8",
+            "should return plain text"
+        );
+        assert_eq!(
+            headers[header::CACHE_CONTROL],
+            "no-store, private",
+            "should not cache fingerprints"
+        );
+        assert_eq!(
+            headers[header::VARY],
+            "User-Agent, Sec-CH-UA-Mobile, Sec-CH-UA-Platform",
+            "should vary on reflected headers"
+        );
+        let body = format!(
+            "ja4:         {expected}\n\
+             h2_fp:       unavailable\n\
+             cipher:      unavailable\n\
+             tls_version: unavailable\n\
+             user-agent:  none\n\
+             ch-mobile:   not sent\n\
+             ch-platform: not sent\n"
+        );
+        assert_eq!(
+            response.body().as_bytes(),
+            Some(body.as_bytes()),
+            "should report only trusted network fields"
+        );
+    }
 }
