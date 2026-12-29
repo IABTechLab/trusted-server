@@ -312,31 +312,48 @@ deriving the binary's `LC_UUID`. Recreate those paths to compare your build
 with the signed release asset.
 
 Match the Xcode, linker and SDK versions printed by **Choose the build root**
-in the release job. Use a Mac of the same architecture. For the Intel binary on
-Apple silicon, run the commands under `arch -x86_64 /bin/bash` with an x86-64 Node.
-The pinned Node from `.tool-versions` must be first on `PATH`.
-`/private/tmp/ts-release` must not exist yet. Use the same `COMMIT` and `TARGET`
-as for verification.
+in the release job. GitHub deletes that log after 90 days and nothing else
+records these versions, so save them when you verify a release. The commands
+below print yours first. To build with an Xcode other than your default, export
+`DEVELOPER_DIR`, for example `/Applications/Xcode_16.4.app/Contents/Developer`.
+
+Use a Mac of the same architecture. For the Intel binary on Apple silicon, run
+the commands under `arch -x86_64 /bin/bash` with an x86-64 Node. The pinned Node
+from `.tool-versions` must be first on `PATH`. `rustup` and `cargo` must be the
+real programs, because version manager shims such as asdf's replace the fixed
+toolchain and Cargo paths. With asdf, first run
+`PATH="$(dirname "$(asdf which rustup)"):$PATH"` in a Trusted Server checkout.
+
+Set `COMMIT` to the release commit you verified and `TARGET` to the asset name
+without `ts-`. `/private/tmp/ts-release` must not exist yet.
 
 ```bash
 set -euo pipefail
 COMMIT=0123456789abcdef0123456789abcdef01234567
 TARGET=aarch64-apple-darwin
 ROOT=/private/tmp/ts-release
+export DEVELOPER_DIR="${DEVELOPER_DIR:-$(xcode-select -p)}"
+xcodebuild -version
+ld -v 2>&1 | sed -n '1p'
+echo "SDK $(xcrun --show-sdk-version)"
 mkdir -m 700 "$ROOT"
 mkdir "$ROOT/cargo-home" "$ROOT/rustup" "$ROOT/temp"
+if [[ "$(RUSTUP_HOME="$ROOT/rustup" rustup show home)" != "$ROOT/rustup" ]]; then
+  echo "This rustup ignores RUSTUP_HOME. Put the real one first on PATH and remove $ROOT." >&2
+  exit 1
+fi
 git clone --quiet https://github.com/IABTechLab/trusted-server.git "$ROOT/source"
 git -C "$ROOT/source" checkout --quiet --detach "$COMMIT"
 cd "$ROOT/source"
 RUST=$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml)
 RUSTUP_HOME="$ROOT/rustup" rustup set default-host "$TARGET"
-RUSTUP_HOME="$ROOT/rustup" rustup toolchain install "$RUST" --profile minimal --target "$TARGET"
+RUSTUP_HOME="$ROOT/rustup" rustup toolchain install "$RUST" --profile minimal --no-self-update --target "$TARGET"
 # The build script's checks need the release producer; build it elsewhere,
 # with the target also installed in the default toolchain home, as CI does.
-rustup toolchain install "$RUST" --profile minimal --target "$TARGET"
+rustup toolchain install "$RUST" --profile minimal --no-self-update --target "$TARGET"
 CARGO_TARGET_DIR="$HOME/ts-release-producer" \
   cargo build --package trusted-server-release --release --target "$TARGET" --locked
-env -i PATH="$PATH" HOME="$HOME" CARGO_HOME="$ROOT/cargo-home" \
+env -i PATH="$PATH" HOME="$HOME" DEVELOPER_DIR="$DEVELOPER_DIR" CARGO_HOME="$ROOT/cargo-home" \
   RUSTUP_HOME="$ROOT/rustup" TMPDIR=/tmp RUNNER_TEMP="$ROOT/temp" SOURCE_COMMIT="$COMMIT" \
   ORDINARY_RELEASE_PRODUCER="$HOME/ts-release-producer/$TARGET/release/trusted-server-release" \
   bash scripts/release/phase1-build.sh trusted-server-cli "$TARGET" "ts-$TARGET"
