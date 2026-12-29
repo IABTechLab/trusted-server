@@ -1280,8 +1280,12 @@ shared configuration does more than include that sibling source root:
 - TypeScript includes both source roots and supplies exact package paths where
   Node's ancestor walk cannot reach the canonical `node_modules`. Milestone 1
   first adds ambient `?inline`/`?raw` module declarations and a separate
-  production config, `tsconfig.production.json`, with both roots, `vite/client`,
-  `DOM.Iterable`, and the current target. It leaves `tsconfig.json` alone, because
+  production config, `tsconfig.production.json`, with `vite/client`,
+  `DOM.Iterable`, and the current target. That config starts with today's root. The
+  change that creates the second crate adds the second root to it and to the
+  Vitest, ESLint, and Prettier settings, together with one small module and its
+  test, so that no glob is empty before the first integration moves. It leaves
+  `tsconfig.json` alone, because
   that file is an input to the committed trace-console digest. It fixes the
   existing production errors listed below, then enables a no-emit typecheck of
   production sources; legacy Vitest typing is not hidden behind that production
@@ -1614,25 +1618,28 @@ imposing an operator script-source outcome. Its own transition is `Unchanged`;
 other enabled rewriters may still change or remove the element. This preserves
 the existing three-state `JsAssetProxyMode` behavior.
 
-Runtime repeats the overlap check. For a schema-1 blob a conflict fails startup,
-as it does today. For a schema-2 blob, a conflict can appear only when a newer
-binary widens an integration's claim over data that an older one accepted. That
-is not a reason to take the whole site down, so startup continues and logs a
+Runtime repeats the overlap check on the stored entry, with one rule for both
+schemas. Every push runs the same check, so a conflict in a stored entry means
+that a newer binary claims more than the `ts` that pushed it. That is not a
+reason to take the whole site down, so startup continues and logs a
 sampled structured error with the same non-disclosing fields plus the build ID.
 The asset policy still wins, because it runs first and is final. No separate
-correction step after the chain is needed. When a newly
+correction step after the chain is needed. Today a stored entry with this conflict
+fails startup, so the milestone-1 change list names the difference. When a newly
 declared integration-owned native route collides with an operator asset path,
 the asset route is kept and that integration route is dropped with the same
-diagnostic. Fixed application routes are never droppable. Native/native and
+diagnostic. Fixed application routes are never droppable; the paragraphs on
+reserved routes below cover them. Native/native and
 other configuration errors still fail composition.
 
 Operators find such a conflict before they deploy, not from the log. Each
 operator runs the candidate release's `ts config validate --target <adapter>` on
-their own source, which applies the candidate binary's claims to it. For 2.0.0
-they first run `ts config migrate` on a copy and validate the result, because its
-`ts` doesn't accept the old source. The checks
-need no resolved secret values, because a source-visible claim may not depend on
-one. The project has no central list of deployments, so no release gate can
+their own source, which applies the candidate binary's claims to it. The 2.0.0
+`ts` doesn't accept the old source, so for that upgrade they first run
+`ts config migrate` on a copy and validate the result. There the migration report
+is what shows an asset conflict, because the migrated copy no longer contains
+the asset. The checks need no resolved secret values, because a source-visible
+claim may not depend on one. The project has no central list of deployments, so no release gate can
 promise to check them all. Inside the repository, the schema-1 golden fixtures
 compare this release's reader with the baseline's results for normalized
 settings, activation, hook, browser, route and provider order, external labels,
@@ -1640,7 +1647,11 @@ and error types.
 
 `ts config migrate` runs the same overlap check. Reordering cannot resolve a
 conflict, so it comments out a conflicting asset table with a preservation and
-report block instead of emitting a candidate that will fail.
+report block instead of emitting a candidate that will fail. The report says that
+the stored entry still has the asset, that 2.0.0 starts on it and logs the
+conflict, and that the asset stops being proxied once the migrated file is pushed.
+The operator decides what to do about the asset before that push. An asset or a
+configured integration path at a reserved route is reported in the same way.
 
 Route claims likewise carry method plus canonical path/pattern ownership and
 are derived from pure configuration, including Prebid `script_patterns` and
@@ -1668,8 +1679,9 @@ admin counterpart recognize:
 
 Core also claims these fixed paths outside the namespaces: discovery, auction,
 the legacy page-bids alias, the first-party routes, `POST /verify-signature`,
-and `GET` and `HEAD` for `/health` and `/ready`, which a pre-dispatch hook
-answers before routing on every adapter.
+every `GET` path that starts with `/static/tsjs=`, and `GET` and `HEAD` for
+`/health` and `/ready`, which a pre-dispatch hook answers before routing on every
+adapter.
 
 The route parity gate still needs the full list of what each adapter serves
 inside `/_ts`:
@@ -1684,9 +1696,10 @@ inside `/_ts`:
 - on Fastly only: the tester-cookie routes `/_ts/set-tester` and
   `/_ts/clear-tester`.
 
-Two dispatch details are part of that list, because router registrations alone
-don't show them. Cloudflare and Spin match `/_ts/consent` inside their fallback
-handler. Fastly checks the operator asset routes (`asset_route_for_path`) after
+Three dispatch details are part of that list, because router registrations alone
+don't show them. Every adapter matches the `/static/tsjs=` prefix inside its
+fallback handler, before the integration routes. Cloudflare and Spin match
+`/_ts/consent` inside their fallback handler. Fastly checks the operator asset routes (`asset_route_for_path`) after
 integration routes and before the publisher fallback.
 
 Claims come from the same typed route declarations that register
@@ -1699,16 +1712,28 @@ fallback at the cache-purge path must stay intercepted so an unsupported method
 cannot forward authenticated admin credentials to the publisher origin; methods
 rejected by the adapter before fallback are outside this claim. Target-neutral validation checks the
 common set; `validate_for_targets` adds the selected adapter set; runtime uses
-the identical combined helper before inserting integration claims. A
-configured asset or integration claim colliding with a
-reserved route is always a hard source/startup error, including under catalog
-drift. The asset-wins exception applies only to a newly added
+the identical combined helper before inserting integration claims.
+
+What a collision with a reserved route does depends on where the colliding path
+comes from:
+
+- **A path from the operator's configuration**, such as an asset path or a Prebid
+  `script_patterns` entry. Validate, diff, and push reject it from milestone 1.
+  That is stricter than today: only asset paths that start with `//` are refused,
+  so an asset or a pattern at `/health`, `/first-party/proxy`, or an unused
+  `/_ts/` path passes validation. Entries like that can already be stored and
+  running, so they don't stop startup, in either schema. Startup logs a warning
+  with the asset index or the integration ID, and never the path. Requests are
+  answered as they are today. Where the adapter serves a fixed route, that route
+  answers, because every adapter checks it first. At an unused `/_ts/` path the
+  asset or pattern keeps answering. In schema 2 this can happen only when a newer
+  binary adds a fixed route.
+- **A route that an integration declares in its own code.** This is a mistake in
+  the release and not in anyone's configuration, so composition fails. A test
+  composes every definition for every target, so such a release can't be built.
+
+The asset-wins exception applies only to a newly added
 integration-owned route competing with an already stored operator asset.
-Reserving all of `/_ts` is stricter than today, where only `//` paths are
-refused and an asset may sit at an unused `/_ts/` path. Validate, diff, and push
-reject such a path from milestone 1. A stored schema-1 blob that has one still
-starts and serves it, with a warning, unless it hits a route the adapter itself
-serves.
 
 The OpenRTB profile boundary has three stages:
 
@@ -2450,11 +2475,22 @@ a normal checkout, with no older binary:
 - The current reader decodes every frozen byte string, with the same normalized
   result, apart from documented default changes. Removing or changing a stored
   field fails here.
-- The current writer produces the same bytes for the frozen sources. The
-  previous release's reader can therefore still decode anything that doesn't use
-  a new field.
+- The current parser and writer together produce the same bytes from the frozen
+  sources. The previous release's reader can therefore still decode anything that
+  doesn't use a new field. The writer fills in vendor defaults for identity
+  entries, and a release may change those. So the corpus also freezes the table of
+  vendor defaults and the timestamp it was written with, and the test passes both
+  in.
 - The current reader decodes the frozen schema-1 corpus, for as long as the
   schema-1 reader exists.
+
+From 2.0.0 on, the frozen files can't be regenerated to match a changed writer.
+The change that cuts 2.0.0 marks the corpus as published. After that a CI guard
+compares it with the merge base, like the guard for published facade snapshots,
+and rejects a change to a published file or its deletion. New cases may be added.
+The expected normalized results are separate files that the guard doesn't cover,
+because a documented default change alters them. Only the change that drops the
+schema-1 reader may delete the schema-1 half.
 
 A new stored field follows the policy `ProviderConfig` already documents. It is
 omitted at its default, so configurations that don't use it stay readable by
@@ -2743,7 +2779,10 @@ values. It exits 0 for a valid candidate needing no unaccepted decision, 1 when 
 acceptance, unknown-table disposition, or another reported manual edit is still
 required, and at least 2 for invalid input or tool failure. An asset that another
 integration would remove is one such manual edit: migration comments out the
-asset table and reports the exact decision, because no reorder resolves it.
+asset table and reports the exact decision, because no reorder resolves it. An
+asset or a Prebid script pattern at a reserved route is another. The stored entry
+keeps working with either one until the migrated file is pushed, and the report
+says so.
 
 For migrate, validate, diff, and push, `--no-env` skips both overlay values and
 the stale environment-name scan and reports that the scan was skipped. Without
@@ -2797,8 +2836,9 @@ One shared legacy DTO-to-neutral converter serves both the milestone-one source
 normalizer and the schema-one stored-blob reader. The two callers keep the
 baseline's different strictness. The source normalizer rejects unknown
 integration IDs and fields, as deploy validation does today. The stored-blob
-reader accepts exactly what the baseline typed loader plus runtime validation
-accepts: unknown integration IDs
+reader accepts everything that the baseline typed loader plus runtime validation
+accepts. It is more lenient in one case, the script overlap described with the
+asset policy, which it logs instead of failing. Unknown integration IDs
 are ignored with a warning, integration-specific omitted
 `enabled` fields retain their baseline defaults, implicit APS activation
 remains, and providers enter the independent flat sequence in global lexical
@@ -2831,7 +2871,10 @@ runbook recommends running 2.0.0 on the old configuration until the operator is
 sure that they won't go back to 1.x, because until that push a rollback needs only
 the binary. An operator who must change a setting in that time edits the old
 source and pushes it with the 1.x `ts`, because the 2.0.0 `ts` no longer accepts
-that source.
+that source. The 1.x `ts` knows only the 1.x claims, so the operator first repeats
+the check from before the upgrade: `ts config migrate` from 2.0.0 on a copy, then
+`ts config validate --target`. A conflict that slips through is logged at the next
+start and doesn't stop the site.
 
 Milestone 1 changes no configuration. It can ship in an ordinary 1.x release or
 inside 2.0.0, and nothing requires either.
@@ -2874,22 +2917,25 @@ any write.
 This needs a new EdgeZero hook. After each read, it passes the application the
 adapter, the logical store and key, whether the push is `--local`, `--staging`, or
 a dry run, and the state of the stored entry, and it lets the application refuse.
-EdgeZero PR #466 does not provide this. It is a separate request to EdgeZero, and
+EdgeZero PR #466 does not provide this. It is a separate request,
+[EdgeZero #643](https://github.com/IABTechLab/edgezero/issues/643), and
 2.0.0 waits for it. Trusted Server does not read the store on its
 own to work around the gap, because a third read could see yet another state.
 
-| Stored entry                                                      | Result                                                                                               |
-| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Any, with `--local`                                               | Allowed. Local stores are never checked.                                                             |
-| Schema 2                                                          | Allowed. This is every push after the first.                                                         |
-| Schema 1                                                          | Refused without the confirmation flag. The message says to deploy 2.0.0 or newer first.              |
-| Missing key or missing store                                      | Refused without the flag, because nothing shows which binaries use this store.                       |
-| Corrupt, or its hash doesn't match                                | Refused without the flag, because its schema is unknown.                                             |
-| Unreadable, as on remote Spin, where EdgeZero cannot read entries | Refused without the flag, on every push. This is Spin's supported path, including for a kill switch. |
+| Stored entry                                                      | Result                                                                                                                                                                                       |
+| ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Any, in a push that writes a local file                           | Allowed. That is every push with `--local`, and every Axum push, because EdgeZero writes the same local file for Axum with or without `--local`.                                             |
+| Schema 2                                                          | Allowed. This is every push after the first.                                                                                                                                                 |
+| Schema 1                                                          | Refused without the confirmation flag. The message says to deploy 2.0.0 or newer first.                                                                                                      |
+| Missing key or missing store                                      | Refused without the flag, because nothing shows which binaries use this store. The message says that a new service passes the flag here, and that no 1.x binary may be linked to this store. |
+| Corrupt, or its hash doesn't match                                | Refused without the flag, because its schema is unknown.                                                                                                                                     |
+| Unreadable, as on remote Spin, where EdgeZero cannot read entries | Refused without the flag, on every push. This is Spin's supported path, including for a kill switch.                                                                                         |
 
 The working name of the flag is `--confirm-schema-2-cutover`. It answers only this
 question and skips no validation. `--yes` does not imply it. A staging push
-follows the same table against the staging store. A dry run reports that the flag
+follows the same table against the staging store. If staging shares production's
+physical store, a staging push replaces the entry that production reads, so there
+the flag also stands for production's binaries. A dry run reports that the flag
 would be needed and exits 0. Remote Spin is the exception: EdgeZero already refuses
 a dry run there, because it can't read the entry. Each row has a test that also
 checks that a refused push left the entry unchanged.
@@ -2919,8 +2965,11 @@ flag again.
 
 #### Order on each adapter
 
-The first schema-2 push to each remote store needs the confirmation flag, on every
-adapter. After that, only Spin needs it on each push.
+The first schema-2 push to each remote store needs the confirmation flag, on
+Fastly, Cloudflare, and Spin. After that, only Spin needs it on each push. Axum
+pushes never need it.
+
+This table is for upgrading a service whose store already has an entry:
 
 | Adapter           | Order                                                                                                                                                                                                                                                                                           |
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -2929,6 +2978,25 @@ adapter. After that, only Spin needs it on each push.
 | Axum on AWS       | Two applies. First roll out the 2.0.0 image or newer. Then export the schema-2 envelope with `ts config push --adapter axum --local` and publish it to AppConfig with Terraform. Tasks read AppConfig only at startup, so the second apply also needs new tasks.                                |
 | Cloudflare        | Deploy one Worker version with the new code and the new `TRUSTED_SERVER_CONFIG` value. The runtime reads only that variable, so a KV push alone changes nothing. The value is built from the pushed envelope as `docs/guide/cloudflare.md` describes, and the nested JSON shape stays the same. |
 | Spin              | Deploy the component, then push to its KV store with the flag.                                                                                                                                                                                                                                  |
+
+A Fastly store with no entry yet needs the opposite order, for a new service and
+for a new staging store. A managed deploy reads the linked entry before it
+publishes, also when event delivery is off, and a missing entry blocks it. So the
+operator does this instead, as `docs/guide/cli.md` already says today:
+
+1. Provision the physical config store.
+2. Push a base configuration with no platform event destinations. With the 2.0.0
+   `ts` this writes schema 2, so it needs the flag. Passing it is correct only if
+   no 1.x version is linked to that store.
+3. Run the managed deploy of 2.0.0.
+4. Turn on event destinations once that version serves.
+
+If a 1.x version is linked to the empty store, the operator pushes the first entry
+with the 1.x `ts`, from the old source, and then follows the upgrade table.
+
+Either way the deploy reads only the `events` and `telemetry` sections of the
+stored entry. Both schemas keep them in the same place, so the 2.0.0 `ts` can
+deploy over a schema-1 entry.
 
 No check covers the AWS path. `--local` writes only the export file, EdgeZero's
 own push refuses AWS-bound stores, and Terraform checks the envelope's shape and
@@ -2945,7 +3013,8 @@ The operator checks a cutover with what exists already plus one log line:
 - A route that depends on a changed setting answers as expected.
 
 Before deploying 2.0.0, the operator migrates a copy of the source. `ts config
-migrate --dry-run` lists every order change, and `ts config validate --target
+migrate --dry-run` lists every order change and every asset that needs a decision,
+and `ts config validate --target
 <adapter>` runs the candidate's checks on the migrated copy. Dashboards,
 alerts, and mediator settings that match a provider name need the qualified name
 from the moment of the push. The operator guide lists them.
@@ -2965,7 +3034,9 @@ first schema-2 push has happened:
   binary. Rolling back only the binary fails, on every adapter where the two are
   separate.
 - **To 2.0.0 or anything newer:** roll back the binary only. It reads schema 2, so
-  the configuration stays.
+  the configuration stays. The exception is a configuration that sets a field the
+  older version doesn't know. A reader rejects unknown fields, so the operator
+  first pushes a configuration without that field and waits for it to propagate.
 - **On Cloudflare:** rolling back the Worker version restores the code and the
   configuration together.
 - **On AWS:** an ECS rollback does not restore AppConfig. Before going back to
@@ -3242,7 +3313,8 @@ is the authority for every public value-level member and every named type
 reachable from its arguments, results, callbacks, or adoption markers. It
 generates the TypeScript declaration consumed by both browser crates and the
 ABI record set; the implementation typechecks against that declaration, and an
-artifact gate enumerates actual public value members so undeclared extras fail.
+artifact gate enumerates actual public value members so undeclared extras fail,
+apart from the `apsPrebidRenderers` alias described below.
 The canonical type grammar admits explicit primitive/literal types, ordered
 tuples, arrays, records and objects with UTF-8-sorted field names and explicit
 optional/nullable flags, unions sorted by their canonical member encoding,
@@ -3377,6 +3449,14 @@ registry. The alias ships with milestone 1. It stays in 2.0.0, because that can 
 the first release with the split, and pages cached from 1.x still need it then. The
 later major release that drops the schema-1 reader removes it. The changelog names
 both.
+
+The alias is not part of facade version 1, because a published version can't
+change. Only assets from before the split use it, and those declare no facade
+version. So it has no entry in the interface definition or the ABI records, and
+the gate that rejects undeclared public members has one named exception for it. A
+source guard rejects any use of the name outside the alias itself and its tests.
+Removing the alias then changes neither the version nor the hash, and an
+integration asset built for version 1 keeps working.
 
 Every integration IIFE declares the facade version it requires. A mismatched
 deferred or stale asset fails closed for that integration with a diagnostic
@@ -3937,9 +4017,10 @@ The intentional compatibility breaks are:
   though active-only value checks remain deferred. For disabled identity entries
   the type check itself is new in schema 2: `main` stores one with an invalid
   `settings` value, or with an unknown `kind`, without complaint.
-- No integration or operator asset may use a path beneath `/_ts`. Until now only
-  paths starting with `//` were refused. Validate, diff, and push apply this from
-  milestone 1; a stored schema-1 blob keeps working with a warning.
+- No operator asset or Prebid script pattern may use a fixed route, such as
+  `/health`, or a path beneath `/_ts`. Until now only asset paths starting with `//`
+  were refused. Validate, diff, and push apply this from milestone 1; a stored
+  entry that has one keeps working with a warning.
 - An unknown integration ID in a schema-2 blob fails startup. In a schema-1 blob
   it still only logs a warning.
 - Integration and provider parents must use ordinary table headers in
@@ -4061,7 +4142,12 @@ Milestone exit criteria are independent:
     `build_orchestrator_with_plan` catches; and more than 160 distinct Fastly
     backends. These configurations already fail to start. The changelog lists
     them, because a push that used to succeed now fails.
-  - The reserved `/_ts` namespace, as described with the route claims.
+  - Configured paths at reserved routes, as described with the route claims:
+    `validate`, `diff`, and `push` reject an asset or a Prebid script pattern at a
+    fixed route or anywhere beneath `/_ts`. A stored entry that has one still
+    starts, with a warning, and answers requests as it does today.
+  - A stored entry with an asset that another integration would remove starts and
+    logs the conflict. Today it fails startup. `push` still rejects it.
   - The GDPR exclusions that Cloudflare and Spin start to apply, because they now
     get the identity registry from the shared builder.
   - The browser-state corrections in the compatibility contract, one-time
@@ -4256,14 +4342,15 @@ to preserve `cfg(test)` imports.
 - Every stored schema-2 integration object emits `enabled`; a missing value is
   rejected, and a disabled block remains disabled after push and reload.
 - Schema-1 stored blobs normalize through the transition reader; schema N+1 and
-  every other unknown schema value fail before secrets are resolved. A blob with
-  the schema-2 marker fails against the baseline's `Settings` type, which is what
-  makes an older binary stop instead of misreading it. The marker sits inside the
+  every other unknown schema value fail before secrets are resolved. A 1.x binary,
+  built from its release tag as described with the rollback test, answers 503 to a
+  blob with the schema-2 marker instead of misreading it. The marker sits inside the
   envelope's data, and the outer `BlobEnvelope` version stays 1, because EdgeZero
   treats an unknown envelope version as an error.
-- The schema-2 corpus has generated leaf/variant coverage. The current writer
-  reproduces its frozen bytes, and the current reader decodes them with the same
-  normalized result, apart from documented default changes. Its minimal,
+- The schema-2 corpus has generated leaf/variant coverage. The current parser and
+  writer reproduce its frozen bytes from its frozen sources, and the current reader
+  decodes them with the same normalized result, apart from documented default changes. A deliberate edit to a
+  published corpus file fails the merge-base guard, and a new case passes it. Its minimal,
   explicit-default, disabled, and maximal cases prove absent and
   semantically default-valued leaves under `integrations` stay omitted, later
   defaults apply without a repush, and disabled source-shaped
@@ -4412,13 +4499,19 @@ to preserve `cfg(test)` imports.
 - `adserver_mock` registers and is selected through the mediator capability.
 - Route tables and duplicate detection retain behavior.
 - Common and target-specific reserved-route claims are inserted before
-  integration claims. Asset and integration collisions with discovery, admin,
+  integration claims. A configured path, tested once as an asset path and once as a
+  Prebid script pattern, fails source validation, diff, and push for every affected
+  adapter when it collides with discovery, admin,
   auction, page-bids, `POST /verify-signature`, first-party, dynamic TSJS,
-  `/health`, `/ready`, and adapter-only routes fail source validation and startup
-  on every affected adapter. So does an asset or integration path anywhere
+  `/health`, `/ready`, or an adapter-only route, or lies anywhere
   beneath `/_ts` or the denied legacy `/admin/keys`, including a path that no
-  adapter serves. A stored schema-1 blob with an asset at an unused `/_ts/` path
-  starts with a warning and serves it. A route-manifest parity
+  adapter serves. A stored entry with the same path starts on every adapter, in
+  schema 1 and, for a fixed route added later, in schema 2. It logs a warning
+  without the path, and each request gets the answer that the baseline harness
+  captured: the fixed route's where there is one, and the asset's or the
+  pattern's at an unused `/_ts/` path. A route that a definition declares in code
+  and that collides with a reserved route fails composition, and a test composes
+  the full catalog for every target. A route-manifest parity
   gate proves actual fixed registrations and reserved claims have the same
   method, canonical pattern, precedence, and fallthrough behavior, including
   prefix-dispatched TSJS and root/catch-all behavior. It covers all nine
@@ -4429,14 +4522,16 @@ to preserve `cfg(test)` imports.
   at the authenticated cache-purge path remain intercepted. Adapters without a
   record store still answer identify and batch-sync with 501. The asset-wins
   route exception is tested only against a newly added integration route.
-- A schema-2 blob accepted by catalog N is exercised under candidate N+1 after
-  N+1 widens both a script-source claim and a native route into conflicts. The
+- A schema-1 and a schema-2 blob accepted by catalog N are exercised under
+  candidate N+1 after N+1 widens both a script-source claim and a native route into conflicts. The
   runtime remains available, enforces the exact operator asset policy, drops
   only the colliding integration-owned route, and emits sampled diagnostics
   identifying source fields or asset indexes, participating integration IDs,
   element kind, transition and final actions, and build ID without raw URLs or
   configured route paths. `ts config validate --target` from candidate N+1 reports
-  the same conflict on the source file before anyone deploys.
+  the same conflict on the source file before anyone deploys. For an old source,
+  `ts config migrate --dry-run` reports the conflict and exits 1, although the
+  migrated copy then validates.
 - Conflict-diagnostic sentinel tests put credentials in original and replacement
   URL userinfo, paths, and query strings, and in colliding configured route paths.
   CLI validate/diff/push errors and runtime structured
@@ -4452,8 +4547,8 @@ to preserve `cfg(test)` imports.
   composition.
 - The overlap check rejects an enabled asset whose origin URL another enabled
   integration would remove, using Prebid's `script_patterns` as the real case. It
-  fails validate, diff, push, and schema-1 startup. On schema-2 startup it logs
-  and continues.
+  fails validate, diff, and push. Startup logs it and continues, for a schema-1 and
+  for a schema-2 entry.
 - DataDome preserves unconditional HTML origin-representation handling without
   selecting buffering, and scopes privacy to body-carrying synthesized HTML.
 - GPT diagnostics preparation, bootstrap injection, finalization, and caching
@@ -4566,9 +4661,16 @@ to preserve `cfg(test)` imports.
   buffers created per HTML processor.
 - The destination check has one test for each row of its table, in the CLI, with a
   fake EdgeZero hook input: every kind of stored entry, with `--local`, with
-  `--staging`, and in a dry run. A refused push writes nothing and names the flag,
+  `--staging`, and in a dry run. An Axum push without `--local` passes for every
+  kind of stored entry, like the one with it. A refused push writes nothing and
+  names the flag,
   and `--yes` alone doesn't replace it. The smoke scripts and guides that use
   `config push --local` need no new flag.
+- The order for a new Fastly service has its own tests. The first push to an empty
+  production store and to an empty staging store is refused without the flag and
+  written with it. The deploy's projection then reads the `events` and `telemetry`
+  sections of that schema-2 entry, and it reads the same sections of a schema-1
+  entry.
 - Destination tests with a controlled second read start from schema 2 and change
   the entry to schema 1, to a corrupt value, to a missing key, and to a missing
   store while the prompt is open. Without the flag, each push is refused and the
@@ -4576,12 +4678,21 @@ to preserve `cfg(test)` imports.
   write, which still fails when the store itself is missing on Fastly. One more
   case is a service on an old binary whose store has no entry: its first push is
   refused.
-- Upgrade and rollback tests use the Fastly and Axum local stores. The 2.0.0
-  runtime starts on a schema-1 entry that the baseline's code wrote, then on the
-  schema-2 entry that replaces it. For a rollback, an archived old source, pushed
-  as schema 1 over a schema-2 entry, runs on this code and on the baseline's
-  schema-1 types. Without that restore, the baseline's types reject the schema-2
-  entry.
+- Upgrade and rollback tests use the Fastly and Axum local stores and real 1.x
+  programs. The 1.0.0, 1.1.0, and 1.2.0 releases have no binaries to download, and
+  by then `main` no longer has the 1.x configuration types. So a CI job checks out
+  a 1.x release tag into its own directory and builds that tag's `ts`, Fastly
+  adapter, and Axum adapter, with that tag's own toolchain files and `Cargo.lock`.
+  A checked-in setting names the tag and its commit: v1.2.0 today, and the latest 1.x release when 2.0.0 is cut. A
+  moved tag fails the job. The job runs until the schema-1 reader is removed, and
+  it checks this sequence on both adapters:
+  1. The 1.x `ts` pushes the old source. The 1.x binary and the new binary both
+     start on it.
+  2. The new `ts` pushes the migrated source. The new binary starts on it. The 1.x
+     binary answers 503 on `/ready` and 200 on `/health`.
+  3. The 1.x `ts` pushes the archived old source over that schema-2 entry. Both
+     binaries start again, and a route that depends on the configuration answers
+     as in step 1.
 - Cloudflare fixtures pass schema-one and schema-two envelopes
   through the manifest-derived property, legacy property, and exact-empty-primary
   fallback without changing the outer binding shape; whitespace-only and
@@ -4735,6 +4846,8 @@ to preserve `cfg(test)` imports.
   and framed record/hash vectors, regenerate each declared surface byte-for-byte,
   reject an undeclared actual value member or modification/deletion of a
   target-branch published snapshot, and permit only a newly numbered snapshot.
+  They also prove that the version 1 record bytes are the same with and without the
+  alias, and that a new use of its name fails the source guard.
   Preloaded and Testlight-forwarded callbacks drain FIFO
   only after diagnostics setup on successful evaluation and observe Permutive
   context. A throwing immediate IIFE triggers the microtask failure fallback; a
@@ -4801,8 +4914,8 @@ and each is shown to fail on a deliberate violation afterwards:
 Linking the identity kinds makes the Cloudflare and Spin artifacts larger, and
 those adapters refuse identity providers, so the increase buys their users
 nothing. It is the price of one shared composition for every adapter. The review
-of this document measured it for Cloudflare, on release builds before
-`wasm-bindgen` and `wasm-opt`:
+of this document measured it for Cloudflare, on release builds with symbols
+stripped, before `wasm-bindgen` and `wasm-opt`:
 
 | Build               | Raw bytes       | gzip -9 bytes   |
 | ------------------- | --------------- | --------------- |
@@ -4816,12 +4929,45 @@ time, on both plans, and no longer sets a limit on the compressed size. The Work
 stays far below the first.
 
 The limit is an increase of at most 10% in uncompressed size, for the Cloudflare
-and the Spin release artifact, compared with the artifact built at the recorded
-baseline commit. The project owner approved this number on 2026-12-28. The pull
-request that first links the kinds measures both and reports the numbers, together
-with Cloudflare's startup time. Above the limit, it doesn't merge until the linking
+and the Spin release artifact. The project owner approved this number on
+2026-12-28. It limits what linking the kinds adds and nothing else, so the pull
+request that first links them builds each artifact twice, at its own merge base
+and at its head, with the same command:
+
+```bash
+CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --locked --release \
+  --package trusted-server-adapter-cloudflare \
+  --target wasm32-unknown-unknown --features cloudflare
+CARGO_PROFILE_RELEASE_STRIP=symbols cargo build --locked --release \
+  --package trusted-server-adapter-spin \
+  --target wasm32-wasip1 --features spin
+```
+
+The numbers compared are the sizes of the two `.wasm` files that Cargo writes,
+`trusted_server_adapter_cloudflare.wasm` and `trusted_server_adapter_spin.wasm`,
+before `wasm-bindgen`, `wasm-opt`, or any packaging. That is the stage of the
+table above. The pull
+request reports both pairs, together
+with Cloudflare's startup time and the growth since the recorded baseline, which
+has no limit. Above the limit, it doesn't merge until the linking
 decision has been revisited. It must not add a per-adapter vendor list to get under
 the limit.
+
+A second guard covers the retired configuration syntax, because the path guard
+looks only for moved files. It has two parts. A test in the native gate for
+`trusted-server-integrations` runs the new parser on every live fixture and on
+every TOML block with an `[integrations]` or `[auction]` table in live documents
+and skills. A block that shows an integration table without its explicit `enabled`
+fails too, unless it is marked as a fragment. That gate is in `test.yml`, because
+documentation-only pull requests skip the integration-test workflow. A text search
+in `format.yml` rejects `[auction.providers`, `[[ec.identity_providers]]`,
+`profile_config`, and `openrtb-2.6` in every tracked file, inline test sources
+included. `docs/superpowers/` is outside it, because documents like this one
+describe the old format. Its allowlist names each other exception: the migration table in the operator guide, the 2.0.0 and
+older changelog entries, the schema-1 reader and its fixtures, the migration tests,
+and `scripts/test-runtime-stores.mjs` and `scripts/test-native-ec-image.mjs`, which
+build stored schema-1 entries by hand until the schema-1 reader is removed. Both
+parts are shown to fail on a deliberate violation.
 
 A repository path guard rejects active code or tooling that still points to
 `trusted-server-identity-providers`, `trusted-server-js/lib/src/integrations`,
@@ -5016,8 +5162,10 @@ The change is complete when:
     digest. The CLI's three app-config wrapper types are gone. Adapters resolve
     the config location once, and every failed startup follows the shared
     failed-startup table, including `/health` liveness. Fixed application routes
-    and the whole `/_ts` namespace are hard-reserved in the shared claim routers,
-    and actual adapter router tables are proven complete against those claims.
+    and the whole `/_ts` namespace are reserved in the shared claim routers: no
+    configured path there passes validate, diff, or push, a stored entry that has
+    one still starts and is served as it is today, and
+    actual adapter router tables are proven complete against those claims.
 15. OpenRTB request-local state crosses the transport boundary through a
     prepared exchange-or-skip outcome and bound response parser without `Any`
     or vendor enum variants in core; renderer descriptors retain their wire
@@ -5031,9 +5179,11 @@ The change is complete when:
     readable until the later cleanup release, and schema-2 blobs preserve every
     existing secret path except the identity provider token's, which moves with
     its entry. Every row of the destination check passes its test on both of
-    EdgeZero's reads, and `--local` pushes are never gated. The rollback to 1.x,
-    with the archived source and the older `ts`, passes on the Fastly and Axum
-    local stores.
+    EdgeZero's reads. Pushes that write a local file, which include every Axum
+    push, are never gated. A new Fastly service can make its first push before its
+    first managed deploy. The rollback to 1.x, with the archived source and with
+    `ts` and adapters built from the latest 1.x release tag, passes on the Fastly
+    and Axum local stores.
     Cloudflare's outer primary/legacy binding shape is preserved and tested.
 18. Browser assets carry bytes and hashes through composition; the versioned,
     unambiguously framed document fingerprint feeds the unambiguously framed
@@ -5075,9 +5225,13 @@ The change is complete when:
     a cutover with `/ready`, `ts config diff`, that log line, and a response that
     depends on a changed setting. No status endpoint is added.
 26. `ts config validate --target` from a candidate release finds every conflict
-    that its startup would log or reject on an operator's source, without
-    resolved secrets and without printing configured values. The changelog and
-    the upgrade guide tell operators to run it before they deploy.
+    that its startup would log or reject on a source in that release's format,
+    without
+    resolved secrets and without printing configured values. For the 2.0.0 upgrade,
+    `ts config migrate` reports the conflicts in the old source, because the
+    migrated copy no longer has them. A claim that only the newer binary makes
+    never stops it from starting on a stored entry. The changelog and
+    the upgrade guide tell operators to run both before they deploy.
 27. Both browser build scripts share one install lock and never read each other's
     output; neutral and integration owner manifests hash only their
     artifact-affecting inputs.
@@ -5088,8 +5242,15 @@ The change is complete when:
 29. Next.js script handling runs in the capture phase before the ordered chain,
     and pages that use Next.js and Google Tag Manager are byte-identical with
     either one declared first.
-30. The Cloudflare and Spin release artifacts are at most 10% larger, uncompressed,
-    than at the recorded baseline.
+30. The change that first links the identity kinds makes the Cloudflare and Spin
+    release artifacts at most 10% larger, uncompressed, than at its own merge base,
+    measured with the commands in "Repository gates".
+31. The corpus sources and stored bytes that 2.0.0 ships can't be changed or
+    deleted afterwards, and the finished parser and writer reproduce those bytes
+    from those sources.
+32. No live document, skill, script, fixture, or source file shows the retired
+    configuration syntax or an integration without an explicit `enabled`, outside the named
+    exceptions, and a guard keeps it that way.
 
 ## Deferred Work
 
