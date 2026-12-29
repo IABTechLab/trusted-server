@@ -43,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Behavior change (origin-visible):** Requests Fastly forwards to the publisher origin no longer carry `x-ts-tls-protocol` and `x-ts-tls-cipher` (#1843). The Fastly adapter set them from the reader's TLS connection on every HTTPS request, and nothing in Trusted Server read them. The publisher origin request now drops every `x-ts-tls-*` header, client-supplied copies included, on every adapter. An origin that logs or reads these headers stops receiving them.
 - `ts config push` and `ts config diff` now match `--adapter` without regard to letter case, as EdgeZero does (#1908). `--adapter Fastly` used to be validated as an adapter without identity providers or auction mTLS.
 
+### Security
+
+- Signed `/first-party/proxy` and `/first-party/click` URLs now always enforce their `tsexp` expiry (#1852). Moving the expiry into the encoded `tsurl` kept the signature valid but skipped the expiry check, so any URL minted by `/first-party/sign` could be replayed indefinitely. The validator now accepts only the layout the signer emits: `tsurl` first, `tstoken` last, the signed parameters between them in order, and a canonical `tsurl` with no query or fragment; a request with a fragment is rejected too. When several signed parameters are named `tsexp`, the last one is the expiry. URLs that Trusted Server emits validate unchanged. Hand-built URLs with a non-canonical `tsurl`, such as `https://example.com` without its trailing slash or an uppercase host, now fail with `502`. Targets whose own query has a `tsurl` or `tstoken` parameter now validate, and `/first-party/proxy-rebuild` re-signs them. One module now owns signing and validation.
+
 ## [1.1.0] - 2026-12-17
 
 ### Added

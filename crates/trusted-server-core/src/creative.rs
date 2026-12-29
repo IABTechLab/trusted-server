@@ -73,7 +73,6 @@
 //! [`AuctionConfig::rewrites_auction_clicks`]: crate::auction_config_types::AuctionConfig::rewrites_auction_clicks
 //! [`AuctionConfig::rewrites_proxied_clicks`]: crate::auction_config_types::AuctionConfig::rewrites_proxied_clicks
 
-use crate::http_util::compute_encrypted_sha256_token;
 use crate::settings::Settings;
 use crate::streaming_processor::StreamProcessor;
 use crate::tsjs;
@@ -640,27 +639,8 @@ fn build_signed_url_for(
     // Build tsurl from parsed URL without query/fragment (preserves port)
     u.set_query(None);
     u.set_fragment(None);
-    let tsurl = u.to_string();
 
-    let full_for_token = if pairs.is_empty() {
-        tsurl.clone()
-    } else {
-        let mut s = url::form_urlencoded::Serializer::new(String::new());
-        for (k, v) in &pairs {
-            s.append_pair(k, v);
-        }
-        format!("{}?{}", tsurl, s.finish())
-    };
-
-    let token = compute_encrypted_sha256_token(settings, &full_for_token);
-
-    let mut qs = url::form_urlencoded::Serializer::new(String::new());
-    qs.append_pair("tsurl", &tsurl);
-    for (k, v) in &pairs {
-        qs.append_pair(k, v);
-    }
-    qs.append_pair("tstoken", &token);
-    format!("{}?{}", endpoint, qs.finish())
+    crate::signed_url::sign(settings, endpoint, u.as_str(), &pairs)
 }
 
 /// Build an absolute signed first-party proxy URL.

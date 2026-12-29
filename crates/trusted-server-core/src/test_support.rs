@@ -19,6 +19,9 @@ pub mod scripted_client;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod telemetry;
 
+#[cfg(feature = "test-utils")]
+pub use crate::signed_url::sign as sign_first_party_url;
+
 #[cfg(any(test, feature = "test-utils"))]
 use std::io::Write as _;
 

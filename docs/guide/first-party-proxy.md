@@ -74,6 +74,11 @@ GET /first-party/proxy?tsurl=https://example.com/ad.html&tstoken=signature
 | `tsexp`    | No       | Unix timestamp expiration (30s default from signing) |
 | _(others)_ | No       | Original query parameters from target URL            |
 
+`tsurl` must come first and `tstoken` last, with the signed parameters between
+them in their original order. `tsurl` must be the canonical base the signer
+emits, with no query or fragment. Any other layout is rejected. See
+[Proxy Signing](/guide/proxy-signing#signature-validation).
+
 **Behavior**:
 
 1. **Validates** the `tstoken` signature and fetch allowlist
@@ -185,7 +190,7 @@ POST /first-party/sign
 
 ```json
 {
-  "href": "https://ads.publisher.example/first-party/proxy?tsurl=https://example.com/resource.jpg&param=value&tstoken=signature&tsexp=1234567890",
+  "href": "https://ads.publisher.example/first-party/proxy?tsurl=https://example.com/resource.jpg&param=value&tsexp=1234567890&tstoken=signature",
   "base": "https://example.com/resource.jpg"
 }
 ```
@@ -206,8 +211,9 @@ This blocked-assignment behavior applies when the runtime intercepts a `src` set
 **Expiration**:
 
 - Default: 30 seconds from signing
-- `tsexp` parameter included in signed URL
-- Validation fails after expiration
+- `tsexp` parameter included in signed URL, after the target's own parameters
+- Validation fails after expiration; when several signed parameters are named
+  `tsexp`, the last one is the expiry
 
 **Example Usage**:
 
@@ -225,6 +231,8 @@ fetch('/first-party/sign?url=' + encodeURIComponent(imageUrl))
 Re-signs an existing signed click URL after creative script adds or removes
 query parameters. The original `tstoken` is validated before any change is
 applied, and `tsurl`, `tstoken`, and `tsexp` may never be added or deleted.
+The server processes `del` before `add`. To replace an ordinary parameter,
+include its name in `del` and its new value in `add`.
 
 JSON POST, GET navigation, and form-encoded POST navigation are supported,
 differing only in transport and response.
@@ -236,24 +244,24 @@ POST /first-party/proxy-rebuild
 Content-Type: application/json
 
 {
-  "tsclick": "/first-party/click?tsurl=https%3A%2F%2Fexample.com&product=A&tstoken=sig1",
+  "tsclick": "/first-party/click?tsurl=https%3A%2F%2Fexample.com%2F&product=A&tstoken=sig1",
   "add": { "variant": "red" },
   "del": ["product"]
 }
 ```
 
-| Field     | Required | Description                                              |
-| --------- | -------- | -------------------------------------------------------- |
-| `tsclick` | Yes      | The signed click URL, root-relative or absolute          |
-| `add`     | No       | Object of parameters to add; keys must not already exist |
-| `del`     | No       | Array of parameter names to remove                       |
+| Field     | Required | Description                                                  |
+| --------- | -------- | ------------------------------------------------------------ |
+| `tsclick` | Yes      | The signed click URL, root-relative or absolute              |
+| `add`     | No       | Object of parameters to add; keys must be absent after `del` |
+| `del`     | No       | Array of parameter names to remove                           |
 
 Responds `200` with the rebuilt URL and diagnostics:
 
 ```json
 {
-  "href": "https://ads.publisher.example/first-party/click?tsurl=https%3A%2F%2Fexample.com&variant=red&tstoken=sig2",
-  "base": "https://example.com",
+  "href": "https://ads.publisher.example/first-party/click?tsurl=https%3A%2F%2Fexample.com%2F&variant=red&tstoken=sig2",
+  "base": "https://example.com/",
   "added": { "variant": "red" },
   "removed": ["product"]
 }
@@ -696,12 +704,10 @@ asset capability is future work under #982; it is not part of this policy.
 
 ### Common Errors
 
-**Invalid Signature**:
+For the following signing errors, the response body is always
+`An internal error occurred`. Check the server logs for the specific reason.
 
-```
-HTTP 403 Forbidden
-Forbidden: invalid tstoken
-```
+**Invalid Signature (403 Forbidden)**:
 
 **Solutions**:
 
@@ -709,12 +715,7 @@ Forbidden: invalid tstoken
 - Check URL reconstruction includes all parameters in correct order
 - Ensure no URL encoding issues
 
-**Expired URL**:
-
-```
-HTTP 502 Bad Gateway
-tstoken expired
-```
+**Expired URL (502 Bad Gateway)**:
 
 **Solutions**:
 
@@ -722,17 +723,12 @@ tstoken expired
 - Re-sign URL if needed
 - Check client/server clock sync
 
-**Missing Parameters**:
-
-```
-HTTP 400 Bad Request
-Missing required parameter: tsurl
-```
+**Missing or Malformed Parameters (502 Bad Gateway)**:
 
 **Solutions**:
 
-- Ensure `tsurl` parameter is present
-- Include `tstoken` in request
+- Ensure `tsurl` is the first parameter and `tstoken` the last
+- Use the signed URL exactly as issued; do not move parameters into `tsurl`
 - Verify URL encoding is correct
 
 **Endpoint Turned Off**:
@@ -820,10 +816,10 @@ Signed URLs prevent injection attacks:
 
 ```
 Attacker tries:
-  /first-party/proxy?tsurl=https%3A%2F%2Funtrusted.example.com&tstoken=forged
+  /first-party/proxy?tsurl=https%3A%2F%2Funtrusted.example.com%2F&tstoken=forged
 
 Trusted Server:
-  1. Computes expected token for https://untrusted.example.com
+  1. Computes expected token for https://untrusted.example.com/
   2. Compares with provided token
   3. Rejects if mismatch (403 Forbidden)
 ```

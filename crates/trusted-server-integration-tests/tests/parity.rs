@@ -3009,9 +3009,9 @@ async fn operational_probes_bypass_auth_and_response_overrides() {
 mod proxy_disclosure_parity {
     use edgezero_core::outbound::OutboundCachePolicy;
     use http::{StatusCode, header};
-    use trusted_server_core::http_util::compute_encrypted_sha256_token;
     use trusted_server_core::proxy_policy::ProxyIdentityEndpoint;
     use trusted_server_core::test_support::scripted_client::RecordedRequest;
+    use trusted_server_core::test_support::sign_first_party_url;
 
     use super::*;
 
@@ -3096,12 +3096,12 @@ mod proxy_disclosure_parity {
     }
 
     fn signed(settings: &Settings, target: &str) -> String {
-        let token = compute_encrypted_sha256_token(settings, target);
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("tsurl", target)
-            .append_pair("tstoken", &token)
-            .finish();
-        format!("https://test-publisher.example.com/first-party/proxy?{query}")
+        sign_first_party_url(
+            settings,
+            "https://test-publisher.example.com/first-party/proxy",
+            target,
+            &[],
+        )
     }
 
     fn routers(
@@ -3259,13 +3259,60 @@ mod proxy_disclosure_parity {
                     "{adapter} should classify the later hop"
                 );
             }
-            for href in [signed(&settings, "https://cdn.example.com/loop"), "https://test-publisher.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com&token=invalid".to_owned()] {
-                let request = request_builder().uri(href).body(edgezero_core::body::Body::empty()).expect("should build terminal request");
-                let response = RouterService::oneshot(&router, request).await.expect("should finalize proxy error");
-                assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{adapter} should reject terminal redirects and bad signatures");
-                assert!(!response.headers().contains_key(header::LOCATION), "{adapter} should not expose terminal Location");
-                assert_eq!(response.headers().get(header::CACHE_CONTROL).expect("should mark error private"), "no-store, private", "{adapter} should protect error after middleware");
-                assert!(!response.headers().contains_key(header::ETAG), "{adapter} should not restore error validators");
+            let base = "https://test-publisher.example.com/first-party/proxy";
+            let missing = format!("{base}?tsurl=https%3A%2F%2Fcdn.example.com%2F");
+            let expired = sign_first_party_url(
+                &settings,
+                base,
+                "https://cdn.example.com/",
+                &[("tsexp".to_owned(), "1".to_owned())],
+            );
+            for (href, expected) in [
+                (
+                    signed(&settings, "https://cdn.example.com/loop"),
+                    StatusCode::BAD_GATEWAY,
+                ),
+                (format!("{missing}&tstoken=invalid"), StatusCode::FORBIDDEN),
+                (missing, StatusCode::BAD_GATEWAY),
+                (expired, StatusCode::BAD_GATEWAY),
+            ] {
+                let request = request_builder()
+                    .uri(&href)
+                    .body(edgezero_core::body::Body::empty())
+                    .expect("should build terminal request");
+                let response = RouterService::oneshot(&router, request)
+                    .await
+                    .expect("should finalize proxy error");
+                assert_eq!(
+                    response.status(),
+                    expected,
+                    "{adapter} should reject {href}"
+                );
+                assert!(
+                    !response.headers().contains_key(header::LOCATION),
+                    "{adapter} should not expose terminal Location"
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::CACHE_CONTROL)
+                        .expect("should mark error private"),
+                    "no-store, private",
+                    "{adapter} should protect error after middleware"
+                );
+                assert!(
+                    !response.headers().contains_key(header::ETAG),
+                    "{adapter} should not restore error validators"
+                );
+                let body = response
+                    .into_body()
+                    .into_bytes()
+                    .expect("should read proxy error");
+                assert_eq!(
+                    body.as_ref(),
+                    b"An internal error occurred\n",
+                    "{adapter} should not expose internal errors"
+                );
             }
         }
     }
