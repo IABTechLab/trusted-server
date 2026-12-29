@@ -1217,6 +1217,16 @@ command canonicalizes both the Node package root and every integration-owned
 source input and rejects realpaths that do not belong to the same workspace and
 worktree checkout.
 
+`ts prebid server inspect` reads the source with a schema of its own today. It
+gets a `PartialSourceConfigView` that covers the Prebid Server providers and the
+bidder routes that name them. It keeps what it can do now: inspect a file whose
+unrelated settings are incomplete, read only the local file without an
+environment overlay, and withhold configured values from errors. In milestone 2
+it reads nested providers and qualified references, in declared order, and
+reports their new paths. Left as it is, the command would exit 0 and report no
+Prebid Server providers for a migrated file that has one, so a test pins that
+case. A file in the old shape fails with the migration message.
+
 `ts audit generate` may retain detector and edit metadata for concrete
 integrations under this design's audit-reorganization non-goal. That metadata is
 not a second runtime schema: audit candidates and final writes are parsed and
@@ -1329,9 +1339,9 @@ running build.
 Nothing else takes the lock. Vite, Vitest, TypeScript, ESLint, and Prettier only
 read `node_modules`, and a long `dev` or `test:watch` run must not block builds.
 Existing `npm ci` steps in CI, the Dockerfile, and scripts stay as they are,
-because none of them runs at the same time as a Cargo build. A test starts both build
-scripts at once with `node_modules` missing and checks that `npm ci` ran once and
-both builds succeeded.
+because none of them runs at the same time as a Cargo build. A test starts both
+build scripts at once with `node_modules` missing and checks that `npm ci` ran
+once and both builds succeeded.
 
 Owner manifests record a digest of their complete artifact-affecting source
 inputs and reject stale output.
@@ -2267,10 +2277,11 @@ version/spec generation in addition to `toml/preserve_order`; the presence of a
 newer transitive `toml_edit` does not satisfy this requirement.
 
 Every entry point that accepts TOML uses this pre-pass, including local loading,
-CLI validate/diff/push, ad-template diagnostics and candidate validation, and
-`ts prebid client`. The integration-test `generate-viceroy-config` binary also
-uses the same source parser and schema-2 storage serializer rather than
-retaining a direct `toml::from_str`/legacy-envelope path. Its
+CLI validate/diff/push, ad-template diagnostics and candidate validation,
+`ts prebid client`, and `ts prebid server inspect`. The integration-test
+`generate-viceroy-config` binary also uses the same source parser and schema-2
+storage serializer rather than retaining a direct `toml::from_str`/legacy-envelope
+path. Its
 `retarget_generated_config` step has to change, because it reads an envelope's
 data back into the operator type, edits it, and writes it again, and stored
 schema-2 data never goes back into that type. With `--app-config`, the generator
