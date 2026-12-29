@@ -81,16 +81,16 @@ CLI, identity, and cache behavior is preserved.
 This remains one design, but it has two merge milestones. The crate and runtime
 boundary moves first without changing operator configuration. The ordered,
 integration-owned configuration cuts over only after the compatibility-focused
-boundary, including its explicitly listed baseline bug fixes, is running. The
-milestones share one target architecture without
-forcing the packaging move and configuration migration into one deployment.
+boundary, including its explicitly listed baseline bug fixes, has merged. The
+milestones share one target architecture without forcing the packaging move and
+configuration migration into one deployment.
 
-The second milestone ships in two releases. The **reader release** can load the
-new stored configuration but still writes the old one, so it asks nothing of
-operators. The **writer release** comes later, is a major version, and is the
-one that needs `ts config migrate`. Because the reader ships first, rolling a
-binary back from the writer release to the reader release needs no configuration
-change.
+The second milestone ships in one major release, called **2.0.0** in this document.
+Its runtime reads the old and the new stored configuration, and its `ts` writes
+only the new one. An operator deploys the 2.0.0 binary first, with the stored
+configuration unchanged, and migrates the configuration later. After the first
+push in the new format, going back to a 1.x binary needs the old configuration
+restored first.
 
 ## Context
 
@@ -300,10 +300,10 @@ check for other set-valued inputs used by the new fingerprints.
 The remaining items are coordinated without making them architectural authority
 or automatic prerequisites:
 
-| Item          | Coordination contract                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| EdgeZero #466 | The one external gate left. It is open with changes requested and adds the source and command hooks described below for validate, diff, and push, including the event-publishing push Fastly uses. No released EdgeZero version has them, including the pinned v1.1.0. The writer release also needs one hook that #466 does not have, the destination check described in the rollout section. That is a separate request to EdgeZero. |
-| #1002         | Its alternate release catalog, bootstrap transport, and hard cutover do not enter this design. Independently verified renderer tests may be reused; the release lines must otherwise be reconciled explicitly.                                                                                                                                                                                                                         |
+| Item          | Coordination contract                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| EdgeZero #466 | The one external gate left. It is open with changes requested and adds the source and command hooks described below for validate, diff, and push, including the event-publishing push Fastly uses. No released EdgeZero version has them, including the pinned v1.1.0. The 2.0.0 release also needs one hook that #466 does not have, the destination check described in the rollout section. That is a separate request to EdgeZero. |
+| #1002         | Its alternate release catalog, bootstrap transport, and hard cutover do not enter this design. Independently verified renderer tests may be reused; the release lines must otherwise be reconciled explicitly.                                                                                                                                                                                                                        |
 
 PRs #1052, #1121, #1154, #1185, and #1193 were coordinated in earlier revisions
 and have closed without merging. Nothing depends on them. If their work
@@ -422,7 +422,7 @@ implementation cannot quietly reintroduce the rejected mechanism.
   whose keys the operator chooses. **Decision:** entries are an ordered array,
   with an optional `id` that defaults to the integration ID.
 - **Keeping local provider IDs as the permanent global identity.** Stable
-  external values during the dual-reader rollout are required; that concern is
+  external values while the runtime reads both schemas are required; that concern is
   accepted. **Objection:** local IDs can collide across owning integrations and
   cannot safely key one cross-integration plan. **Decision:** the plan always
   uses `QualifiedProviderId`, while an explicit external label preserves local
@@ -502,10 +502,17 @@ implementation cannot quietly reintroduce the rejected mechanism.
   has one fixed config key and its runtime cannot name its physical store, so the
   pairs could not be built or observed as described. The store also holds client
   certificates and sandbox limits that a configuration copy would miss. Spin and
-  AWS had no supported path at all. **Decision:** ship the reader one release
-  before the writer. Every binary an operator normally rolls back to can then read
-  both schemas from the one store. This is the order the operator guide already
-  gives for additive keys: binary first, then `ts config push`.
+  AWS had no supported path at all. **Decision:** keep one store. The binary that
+  brings the new format also reads the old one, and it is deployed first. This is
+  the order the operator guide already gives for additive keys: binary first, then
+  `ts config push`. Going back to a 1.x binary restores the old configuration
+  first.
+- **A separate release that only reads the new format.** An earlier revision
+  shipped the runtime that reads both schemas one minor release before the new
+  `ts`, so that the previous binary could always read the store. The benefit is
+  real: a rollback of one version would need no configuration change. **Decision:**
+  the project owner chose one release. The restore step before a rollback to 1.x
+  is documented and tested instead.
 - **A build lease around every browser tool.** Earlier revisions put `npm ci`,
   every build, and every test behind one runner that held an atomic directory.
   Two crates sharing one Node project must not install into it at the same time;
@@ -1621,7 +1628,9 @@ other configuration errors still fail composition.
 
 Operators find such a conflict before they deploy, not from the log. Each
 operator runs the candidate release's `ts config validate --target <adapter>` on
-their own source, which applies the candidate binary's claims to it. The checks
+their own source, which applies the candidate binary's claims to it. For 2.0.0
+they first run `ts config migrate` on a copy and validate the result, because its
+`ts` doesn't accept the old source. The checks
 need no resolved secret values, because a source-visible claim may not depend on
 one. The project has no central list of deployments, so no release gate can
 promise to check them all. Inside the repository, the schema-1 golden fixtures
@@ -2133,7 +2142,7 @@ different times. The schema-1 compatibility reader constructs a qualified
 internal key but retains the legacy local provider ID for
 mediator wire correlation, public `/auction` provider details, ts-debug, and
 telemetry. Schema 2 uses the qualified value on those external surfaces. Thus
-deploying the dual reader over an unchanged schema-1 blob does not split metrics
+deploying 2.0.0 over an unchanged schema-1 blob does not split metrics
 or mediator correlation; the documented rename occurs only when schema 2 is
 pushed. The rollout updates exact-match dashboards, alerts, Tinybird filters,
 mediator expectations, and the local template-cache harness before that push.
@@ -2452,8 +2461,8 @@ omitted at its default, so configurations that don't use it stay readable by
 older binaries. Readers reject unknown fields, so an operator who sets the new
 field must push a configuration without it before rolling the binary back past
 the release that added it. The field's documentation and the changelog say so.
-Any other incompatible change needs a new application schema, with its own
-reader release before the writer release.
+Any other incompatible change needs a new application schema. The release that
+introduces it must also read the previous one, as 2.0.0 does.
 
 `trusted_server_schema`, `integration_order`, and `provider_order` are reserved
 storage fields. They are generated by serialization and rejected if supplied in
@@ -2801,34 +2810,39 @@ definitions with those IDs. New schema-2 strictness is never applied
 retroactively to an unchanged schema-one blob.
 
 The application-schema marker stays at the data root. Every reader rejects a
-value it does not support. A binary older than the reader release rejects the
-marker itself, because `Settings` denies unknown fields, so it answers 503
-instead of serving with a misread configuration.
+value it does not support. A 1.x binary rejects the marker itself, because
+`Settings` denies unknown fields, so it answers 503 instead of serving with a
+misread configuration.
 
 #### Releases
 
-The change ships in steps, so that every binary an operator might roll back to
-can read what is in the store.
+The new configuration ships in one release, with the runtime that reads it, the
+new `ts`, the migration command, and the destination check.
 
-| Release                | `ts` accepts       | `ts` writes | Runtime reads   | What operators do                                                |
-| ---------------------- | ------------------ | ----------- | --------------- | ---------------------------------------------------------------- |
-| Reader release (minor) | The current source | Schema 1    | Schemas 1 and 2 | Deploy the binary. No configuration change.                      |
-| Writer release (major) | The new source     | Schema 2    | Schemas 1 and 2 | Deploy the binary, run `ts config migrate`, then push.           |
-| A later release        | The new source     | Schema 2    | Schema 2        | Nothing, if they have pushed since they moved to the new source. |
+| Release         | `ts` accepts       | `ts` writes | Runtime reads   | What operators do                                                |
+| --------------- | ------------------ | ----------- | --------------- | ---------------------------------------------------------------- |
+| 1.x, today      | The current source | Schema 1    | Schema 1        | Nothing.                                                         |
+| 2.0.0 (major)   | The new source     | Schema 2    | Schemas 1 and 2 | Deploy the binary, run `ts config migrate`, then push.           |
+| A later release | The new source     | Schema 2    | Schema 2        | Nothing, if they have pushed since they moved to the new source. |
 
-The reader and writer releases must be two different releases. The reader release
-is what makes the writer release safe to roll back. Milestone 1 changes no
-configuration, so it can ship inside the reader release or in an earlier minor
-release of its own.
+The upgrade is still two separate steps for an operator. The 2.0.0 binary starts
+on the stored schema-1 entry, and nothing forces the push that follows. The
+runbook recommends running 2.0.0 on the old configuration until the operator is
+sure that they won't go back to 1.x, because until that push a rollback needs only
+the binary. An operator who must change a setting in that time edits the old
+source and pushes it with the 1.x `ts`, because the 2.0.0 `ts` no longer accepts
+that source.
 
-The project follows Semantic Versioning. The writer release stops accepting every
+Milestone 1 changes no configuration. It can ship in an ordinary 1.x release or
+inside 2.0.0, and nothing requires either.
+
+The project follows Semantic Versioning. This release stops accepting every
 source file that has an auction provider or an identity provider, with no
-deprecation interval, so it is a major release. The proposed number is the next
-major version after the reader release. That is 2.0.0 unless another breaking
-change takes it first; the latest release is 1.2.0, and `[Unreleased]` in
-`CHANGELOG.md` already lists breaking entries. The release owner confirms the
-number. Both releases get changelog entries, and the writer's entry states the
-upgrade order: binary first, then configuration.
+deprecation interval, so it is a major release. It is 2.0.0 unless another
+breaking change takes that number first, and then it takes the next major number.
+The latest release is 1.2.0, and `[Unreleased]` in `CHANGELOG.md` already lists
+breaking entries. The changelog entry states the upgrade order, binary first and
+then configuration, and the restore step before a rollback to 1.x.
 
 #### Why one store is enough
 
@@ -2845,8 +2859,8 @@ version for every edit, and a copy of all the unrelated entries.
 
 #### Destination check
 
-The writer release needs one safeguard: the first schema-2 push must not reach a
-store that a binary older than the reader release still reads. `ts config push`
+The release needs one safeguard: the first schema-2 push must not reach a store
+that a 1.x binary still reads. `ts config push`
 can't see which binaries read a store, so it asks the operator to confirm, once
 for each remote store.
 
@@ -2861,14 +2875,14 @@ This needs a new EdgeZero hook. After each read, it passes the application the
 adapter, the logical store and key, whether the push is `--local`, `--staging`, or
 a dry run, and the state of the stored entry, and it lets the application refuse.
 EdgeZero PR #466 does not provide this. It is a separate request to EdgeZero, and
-the writer release waits for it. Trusted Server does not read the store on its
+2.0.0 waits for it. Trusted Server does not read the store on its
 own to work around the gap, because a third read could see yet another state.
 
 | Stored entry                                                      | Result                                                                                               |
 | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
 | Any, with `--local`                                               | Allowed. Local stores are never checked.                                                             |
 | Schema 2                                                          | Allowed. This is every push after the first.                                                         |
-| Schema 1                                                          | Refused without the confirmation flag. The message says to deploy the reader release or newer first. |
+| Schema 1                                                          | Refused without the confirmation flag. The message says to deploy 2.0.0 or newer first.              |
 | Missing key or missing store                                      | Refused without the flag, because nothing shows which binaries use this store.                       |
 | Corrupt, or its hash doesn't match                                | Refused without the flag, because its schema is unknown.                                             |
 | Unreadable, as on remote Spin, where EdgeZero cannot read entries | Refused without the flag, on every push. This is Spin's supported path, including for a kill switch. |
@@ -2912,7 +2926,7 @@ adapter. After that, only Spin needs it on each push.
 | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Fastly            | Activate the service version with the new binary, push, then wait for the config store to propagate. A reusable sandbox keeps the settings it loaded until it drains.                                                                                                                           |
 | Axum, development | Replace the local file and restart the process.                                                                                                                                                                                                                                                 |
-| Axum on AWS       | Two applies. First roll out the image at the reader release or newer. Then export the schema-2 envelope with `ts config push --adapter axum --local` and publish it to AppConfig with Terraform. Tasks read AppConfig only at startup, so the second apply also needs new tasks.                |
+| Axum on AWS       | Two applies. First roll out the 2.0.0 image or newer. Then export the schema-2 envelope with `ts config push --adapter axum --local` and publish it to AppConfig with Terraform. Tasks read AppConfig only at startup, so the second apply also needs new tasks.                                |
 | Cloudflare        | Deploy one Worker version with the new code and the new `TRUSTED_SERVER_CONFIG` value. The runtime reads only that variable, so a KV push alone changes nothing. The value is built from the pushed envelope as `docs/guide/cloudflare.md` describes, and the nested JSON shape stays the same. |
 | Spin              | Deploy the component, then push to its KV store with the flag.                                                                                                                                                                                                                                  |
 
@@ -2930,46 +2944,53 @@ The operator checks a cutover with what exists already plus one log line:
   contains no store name, key, or configuration value.
 - A route that depends on a changed setting answers as expected.
 
-Before the push, `ts config migrate --dry-run` lists every order change, and `ts
-config validate --target <adapter>` runs the candidate's checks. Dashboards,
+Before deploying 2.0.0, the operator migrates a copy of the source. `ts config
+migrate --dry-run` lists every order change, and `ts config validate --target
+<adapter>` runs the candidate's checks on the migrated copy. Dashboards,
 alerts, and mediator settings that match a provider name need the qualified name
 from the moment of the push. The operator guide lists them.
 
 #### Rolling back
 
-- **To the reader release or anything newer:** roll back the binary only. It
-  reads schema 2, so the configuration stays.
-- **Further back:** restore the configuration first, while the current binary is
-  still running. The operator pushes the archived old source with the `ts` of the
-  release they are going back to. EdgeZero sees a valid stored envelope, shows a
-  diff, asks for consent, and writes schema 1, which the running binary also
-  reads. After it has propagated, the operator activates the old binary.
+No 1.x binary reads schema 2, so what a rollback needs depends on whether the
+first schema-2 push has happened:
+
+- **To 1.x, before that push:** roll back the binary only. The stored entry is
+  still schema 1.
+- **To 1.x, after that push:** restore the configuration first, while the 2.0.0
+  binary is still running. The operator pushes the archived old source with the
+  `ts` of the release they are going back to. EdgeZero sees a valid stored
+  envelope, shows a diff, asks for consent, and writes schema 1, which the running
+  binary also reads. After it has propagated, the operator activates the old
+  binary. Rolling back only the binary fails, on every adapter where the two are
+  separate.
+- **To 2.0.0 or anything newer:** roll back the binary only. It reads schema 2, so
+  the configuration stays.
 - **On Cloudflare:** rolling back the Worker version restores the code and the
   configuration together.
-- **On AWS:** an ECS rollback does not restore AppConfig. Before going back past
-  the reader release, the operator publishes the previous envelope again and
-  waits for it. The AWS example already defers rollback automation, and this
-  design doesn't add any.
+- **On AWS:** an ECS rollback does not restore AppConfig. Before going back to
+  1.x, the operator publishes the previous envelope again and waits for it. The
+  AWS example already defers rollback automation, and this design doesn't add any.
 
 `ts config migrate` edits the source in place, so the runbook starts by saving a
 copy of the old file. Changes made after the cutover aren't in that copy, and the
-operator re-enters them by hand before a rollback past the reader release.
+operator re-enters them by hand before a rollback to 1.x.
 Identity provider IDs are the same in both schemas, so user IDs saved under
 schema 2 stay usable after any rollback.
 
 No tooling blocks a rollback that skips these steps. Fastly's managed rollback
 checks only that the target version's linked configuration is readable. The
-runbook and the changelog say so plainly. A binary older than the reader release
-that meets schema 2 fails startup and answers 503 until the configuration is
-restored.
+runbook and the changelog say so plainly. A 1.x binary that meets schema 2 fails
+startup and answers 503 until the configuration is restored.
 
 #### Removing the schema-1 reader
 
 A later release drops the schema-1 reader. Its conditions are that at least one
-minor release has shipped after the writer release, and that its changelog told
+minor release has shipped after 2.0.0, and that its changelog told
 operators to push once with the new `ts` before upgrading. An operator who skips
 that step gets a startup error that names the fix. Because this release refuses
-input that the previous one accepted, it is also a major release.
+input that the previous one accepted, it is also a major release. It also removes
+the `apsPrebidRenderers` alias described with the browser facade.
 
 ## Required Neutral Lifecycle Boundaries
 
@@ -3352,8 +3373,10 @@ microtask fallback.
 `window.tsjs.apsPrebidRenderers` is the registry that the APS renderer code uses
 today, and a cached or stale asset built before the split still reads and writes
 it. The facade therefore backs that name as an alias over the new renderer
-registry. The alias ships with milestone 1 and is removed in the writer release,
-which is a major release. The changelog names both.
+registry. The alias ships with milestone 1. It stays in 2.0.0, because that can be
+the first release with the split, and pages cached from 1.x still need it then. The
+later major release that drops the schema-1 reader removes it. The changelog names
+both.
 
 Every integration IIFE declares the facade version it requires. A mismatched
 deferred or stale asset fails closed for that integration with a diagnostic
@@ -3903,7 +3926,7 @@ The intentional compatibility breaks are:
   changes with the entry. The Secret Store key that it names does not.
 - External provider labels change at the schema-2 cutover from local values
   such as `pbs-main` to qualified values such as `prebid.pbs-main`; schema 1
-  retains the legacy labels during the dual-reader window.
+  retains the legacy labels for as long as the runtime reads it.
 - The fixed legacy `protocol = "openrtb-2.6"` field is removed from operator
   source rather than copied into each integration-owned provider.
 - Every retained integration parent requires an explicit `enabled` value,
@@ -4001,10 +4024,10 @@ just doesn't deliver the new crate boundary until workstreams 1 through 3 all
 meet the milestone-1 exit criteria. The implementation plan lists the pull
 requests in order.
 
-Milestone 2 is split across the two releases described in the rollout: the
-dual-schema reader goes into the reader release, and the new source, the
-schema-2 writer, and migration go into the writer release. That is the one place
-where a release must come between two pull requests.
+Milestone 2 ships in the one release described in the rollout. It lands in two
+pull requests: first the runtime that reads both schemas, then the new source, the
+schema-2 writer, and migration. They are separate for review, and no release has
+to come between them.
 
 Intermediate revisions keep exactly one active catalog while moving
 integrations incrementally. The catalog may temporarily delegate individual
@@ -4052,14 +4075,12 @@ Milestone exit criteria are independent:
   longer exists, the public-API snapshot's explicitly classified
   transitional-export set is empty, and the full repository gates pass.
 
-- **Milestone 2, reader release:** the runtime reads schemas 1 and 2 and runs a
-  schema-2 blob completely, with qualified identities, order sidecars, and plan
-  ordinals on every normal and recovery path. The CLI still accepts only the old
-  source and writes only schema 1. Nothing changes for an operator, and the
-  schema-1 goldens prove it.
-- **Milestone 2, writer release:** the new operator source is the only accepted
-  shape and schema 2 the only written one. The reader release has already
-  shipped. The EdgeZero destination hook has landed, and every row of the
+- **Milestone 2, ordered configuration:** the runtime reads schemas 1 and 2 and
+  runs a schema-2 blob completely, with qualified identities, order sidecars, and
+  plan ordinals on every normal and recovery path. The schema-1 goldens prove that
+  nothing changes for an operator who deploys the binary over a stored schema-1
+  entry. The new operator source is the only accepted shape and schema 2 the only
+  written one. The EdgeZero destination hook has landed, and every row of the
   destination table has a passing test. CLI output, examples, diagnostics,
   scripts, documentation, the changelog, and the runbook are updated together, and
   the full repository gates pass.
@@ -4143,20 +4164,20 @@ transitional catalog.
    the public-API snapshot's transitional class is empty, and run the complete
    schema-one differential and repository gates. This is cleanup and
    verification of the composition switch made in step 3, not a second switch.
-7. Reader release. Add ordered in-memory maps, application schema 2 with
+7. Add ordered in-memory maps, application schema 2 with
    object-shaped storage and explicit order sidecars, strong qualified provider
    IDs, the integration-owned schemas for auction providers and identity entries,
    and the shared schema-one reader. Let the already-composed hook and provider
    pipelines take their order from a schema-2 blob, with qualified external
    labels and plan-order recovery, and keep the frozen legacy order for a
-   schema-1 blob. The CLI doesn't change. Test fixtures write schema-2 blobs
-   through a test-only writer. Release it.
-8. Writer release. Add the TOML source pre-pass, make the schema-2 writer the
+   schema-1 blob. The CLI doesn't change yet. Test fixtures write schema-2 blobs
+   through a test-only writer.
+8. Add the TOML source pre-pass, make the schema-2 writer the
    CLI's only writer, and add `ts config migrate` and the destination check. Remove
    the legacy source entry point from ordinary config commands; the isolated
    migration parser may read legacy source only to emit a schema-2 candidate.
    This step waits for the EdgeZero destination hook.
-9. In the same release, update operator examples, fixtures, migration
+9. In the same change, update operator examples, fixtures, migration
    diagnostics, guides, the changelog, and the adapter-specific runbook.
    Repository/CI path updates associated with moved code are already complete from
    steps 3 through 6.
@@ -4555,10 +4576,12 @@ to preserve `cfg(test)` imports.
   write, which still fails when the store itself is missing on Fastly. One more
   case is a service on an old binary whose store has no entry: its first push is
   refused.
-- Rollback tests cover both directions on the Fastly and Axum local stores. A
-  schema-2 blob runs on the reader release's code. An archived old source, pushed
-  as schema 1 over a schema-2 entry, runs on the writer release's code and on the
-  baseline's schema-1 types.
+- Upgrade and rollback tests use the Fastly and Axum local stores. The 2.0.0
+  runtime starts on a schema-1 entry that the baseline's code wrote, then on the
+  schema-2 entry that replaces it. For a rollback, an archived old source, pushed
+  as schema 1 over a schema-2 entry, runs on this code and on the baseline's
+  schema-1 types. Without that restore, the baseline's types reject the schema-2
+  entry.
 - Cloudflare fixtures pass schema-one and schema-two envelopes
   through the manifest-derived property, legacy property, and exact-empty-primary
   fallback without changing the outer binding shape; whitespace-only and
@@ -4794,11 +4817,11 @@ stays far below the first.
 
 The limit is an increase of at most 10% in uncompressed size, for the Cloudflare
 and the Spin release artifact, compared with the artifact built at the recorded
-baseline commit. The project owner confirms this number when they approve this
-document. The pull request that first links the kinds measures both and reports
-the numbers, together with Cloudflare's startup time. Above the limit, it doesn't
-merge until the linking decision has been revisited. It must not add a
-per-adapter vendor list to get under the limit.
+baseline commit. The project owner approved this number on 2026-12-28. The pull
+request that first links the kinds measures both and reports the numbers, together
+with Cloudflare's startup time. Above the limit, it doesn't merge until the linking
+decision has been revisited. It must not add a per-adapter vendor list to get under
+the limit.
 
 A repository path guard rejects active code or tooling that still points to
 `trusted-server-identity-providers`, `trusted-server-js/lib/src/integrations`,
@@ -4854,15 +4877,17 @@ only the TOML parser.
 
 ### Binary and stored-config cutover drift
 
-A binary older than the reader release cannot read application schema 2, so it
-fails at startup if a push or a rollback puts the two together.
+A 1.x binary cannot read application schema 2, so it fails at startup if a push or
+a rollback puts the two together. Because the reader and the writer ship in one
+release, no earlier release can read schema 2. After the first schema-2 push,
+every rollback to 1.x needs the old configuration restored first.
 
-Mitigation: ship the dual reader one release before the schema-2 writer, so the
-binary that operators are most likely to roll back to can read both. Refuse the
-first schema-2 push to a store until the operator confirms that every reader is
-new enough, and check again right before the write. Document the order for each
-adapter, and the one rollback that needs the old configuration restored first.
-What remains is an operator who confirms wrongly, publishes to AppConfig out of
+Mitigation: let the 2.0.0 binary run on the stored schema-1 entry, so that an
+operator can prove the binary before they push the new format. Refuse the first
+schema-2 push to a store until the operator confirms that every reader is new
+enough, and check again right before the write. Document the order for each
+adapter, and test the rollback that restores the old configuration first. What
+remains is an operator who confirms wrongly, publishes to AppConfig out of
 order, or skips the restore step, and a push from another machine that lands
 between the second read and the write. The result is a 503 from every request
 until the configuration or the binary is corrected, never a configuration read
@@ -5001,14 +5026,14 @@ The change is complete when:
     matrix, local-ID, and qualified-ID rules have end-to-end tests, including a
     server-only Prebid migration that does not activate browser behavior and
     known-disabled reference pruning that acts as a kill switch.
-17. The reader release has shipped before the writer release. Schema-1 blobs stay
+17. The release that writes schema 2 also reads schema 1, and its binary starts on a
+    schema-1 entry that a 1.x `ts` stored. Schema-1 blobs stay
     readable until the later cleanup release, and schema-2 blobs preserve every
     existing secret path except the identity provider token's, which moves with
     its entry. Every row of the destination check passes its test on both of
-    EdgeZero's reads, `--local` pushes are never gated, and rolling back to the
-    reader release needs no configuration change. The older rollback, with the
-    archived source and the older `ts`, passes on the Fastly and Axum local
-    stores.
+    EdgeZero's reads, and `--local` pushes are never gated. The rollback to 1.x,
+    with the archived source and the older `ts`, passes on the Fastly and Axum
+    local stores.
     Cloudflare's outer primary/legacy binding shape is preserved and tested.
 18. Browser assets carry bytes and hashes through composition; the versioned,
     unambiguously framed document fingerprint feeds the unambiguously framed
