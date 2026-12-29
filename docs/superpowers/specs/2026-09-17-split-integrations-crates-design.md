@@ -3040,10 +3040,8 @@ The check compares inputs and can't look inside an image, so it doesn't stop the
   it needs a clear exception: a rollback to 1.x is planned from the 2.0.0 copy until
   the previous envelope is published.
 
-For all of these, the AWS guide states the two-apply order and the restore step. On
-2026-12-29 the project owner accepted two of them: one apply that changes both, and
-changes made outside this Terraform example. The other two, a wrong confirmation
-and a plan from a 1.x copy, are still open for the owner.
+For all of these, the AWS guide states the two-apply order and the restore step. The
+project owner accepted all four cases on 2026-12-29.
 
 On AWS, a healthy load-balancer target doesn't prove a cutover. The example checks
 `/health`, which answers 200 also when the server has rejected its configuration.
