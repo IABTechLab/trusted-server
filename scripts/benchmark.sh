@@ -6,7 +6,7 @@
 # Run this on main, save the output, then run on your branch and compare.
 #
 # Prerequisites:
-#   - Viceroy running: fastly compute serve
+#   - Viceroy running: fastly compute serve -C crates/trusted-server-adapter-fastly
 #   - hey installed: brew install hey
 #
 # Usage:
@@ -85,7 +85,7 @@ log_error() {
 check_server() {
     if ! curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/" --max-time 2 > /dev/null 2>&1; then
         log_error "Server not responding at $BASE_URL"
-        log_error "Start it first: fastly compute serve"
+        log_error "Start it first: fastly compute serve -C crates/trusted-server-adapter-fastly"
         exit 1
     fi
     log_info "Server responding at $BASE_URL"

@@ -16,7 +16,7 @@ const setup = `
 window.pbjs = {que: [], cmd: [], yield: false};
 window.__tsjs_prebid = { rehostProtocolVersion: ${Number(manifest.rehostProtocolVersion)},
   serverSideBidders: ['example-owned'], clientSideBidders: ['example-native'] };
-window.results = {ready: [], auctions: []};
+window.results = {ready: [], auctions: [], gamRefreshes: []};
 window.__beforePublisherQueue = () => {
   for (const code of ['example-owned', 'example-native']) {
     pbjs.registerBidAdapter(undefined, code, {
@@ -32,7 +32,27 @@ window.startAuction = () => {
     results.auctions.push({timedOut, bidders: (bids['example-slot']?.bids ?? []).map(bid => bid.bidderCode)});
   }});
 };
+// GPT loads after the combined script. It drains the queue the publisher
+// bootstrapped and replaces it with an immediate one, as real GPT does.
+window.loadGpt = () => {
+  const slot = {
+    getSlotElementId: () => 'example-slot', getAdUnitPath: () => '/123/example',
+    getSizes: () => [[300, 250]], getTargeting: () => [],
+    setTargeting() { return slot; }, clearTargeting() { return slot; },
+  };
+  const pubads = {
+    getSlots: () => [slot],
+    refresh(slots) { results.gamRefreshes.push((slots ?? [slot]).map(s => s.getSlotElementId())); },
+  };
+  googletag.pubads = () => pubads;
+  const queued = googletag.cmd;
+  googletag.cmd = {push(fn) { fn(); }};
+  queued.forEach(fn => fn());
+};
 pbjs.que.push(() => {
+  // The installer ran first in this queue, before the publisher's GPT bootstrap.
+  window.googletag = window.googletag || {cmd: []};
+  googletag.cmd = googletag.cmd || [];
   pbjs.setConfig({userSync: {syncEnabled: false, auctionDelay: 143}});
   pbjs.addAdUnits([{code: 'example-slot', mediaTypes: {banner: {sizes: [[300, 250]]}}, bids: [
     {bidder: 'example-owned', params: {placement: 'example-placement'}},
@@ -47,7 +67,7 @@ function html() {
 <script defer src="/combined.js" integrity="${manifest.sri}" onerror="window.bundleBlocked = true"></script>`
 }
 
-test('the packaged script routes the first queued auction and refuses changed bytes', async () => {
+test('the packaged script routes queued and GPT refresh auctions and refuses changed bytes', async () => {
   const browser = await chromium.launch({ headless: true })
   try {
     for (const tampered of [false, true]) {
@@ -117,9 +137,26 @@ test('the packaged script routes the first queued auction and refuses changed by
             timedOut: false,
             bidders: ['example-owned'],
           })),
+          gamRefreshes: [],
         })
-        assert.deepEqual(native, ['example-native', 'example-native'])
-        assert.equal(server.length, 2)
+        // GPT bootstrapped inside the first publisher queue callback still
+        // routes a later publisher refresh through the Trusted Server auction.
+        await page.evaluate(() => {
+          window.loadGpt()
+          window.googletag.pubads().refresh()
+        })
+        await page.waitForFunction(
+          () => window.results.gamRefreshes.length === 1
+        )
+        assert.deepEqual(await page.evaluate(() => window.results.gamRefreshes), [
+          ['example-slot'],
+        ])
+        assert.deepEqual(native, [
+          'example-native',
+          'example-native',
+          'example-native',
+        ])
+        assert.equal(server.length, 3)
         for (const {
           adUnits: [adUnit],
         } of server) {

@@ -95,152 +95,100 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_build_url_with_context_params_appends_array() {
-        let context = HashMap::from([(
-            "permutive_segments".to_owned(),
-            ContextValue::StringList(vec!["10000001".into(), "10000003".into(), "adv".into()]),
-        )]);
-        let mapping = BTreeMap::from([("permutive_segments".to_owned(), "permutive".to_owned())]);
-
-        let url = build_url_with_context_params(
-            "http://localhost:6767/adserver/mediate",
-            &context,
-            &mapping,
-        );
-        assert_eq!(
-            url,
-            "http://localhost:6767/adserver/mediate?permutive=10000001%2C10000003%2Cadv"
-        );
-    }
-
-    #[test]
-    fn test_build_url_with_context_params_preserves_existing_query() {
-        let context = HashMap::from([(
-            "permutive_segments".to_owned(),
-            ContextValue::StringList(vec!["123".into(), "adv".into()]),
-        )]);
-        let mapping = BTreeMap::from([("permutive_segments".to_owned(), "permutive".to_owned())]);
-
-        let url = build_url_with_context_params(
-            "http://localhost:6767/adserver/mediate?debug=true",
-            &context,
-            &mapping,
-        );
-        assert_eq!(
-            url,
-            "http://localhost:6767/adserver/mediate?debug=true&permutive=123%2Cadv"
-        );
-    }
-
-    #[test]
-    fn test_build_url_with_context_params_no_matching_keys() {
-        let context = HashMap::new();
-        let mapping = BTreeMap::from([("permutive_segments".to_owned(), "permutive".to_owned())]);
-
-        let url = build_url_with_context_params(
-            "http://localhost:6767/adserver/mediate",
-            &context,
-            &mapping,
-        );
-        assert_eq!(url, "http://localhost:6767/adserver/mediate");
-    }
-
-    #[test]
-    fn test_build_url_with_context_params_empty_array_skipped() {
-        let context = HashMap::from([(
-            "permutive_segments".to_owned(),
-            ContextValue::StringList(vec![]),
-        )]);
-        let mapping = BTreeMap::from([("permutive_segments".to_owned(), "permutive".to_owned())]);
-
-        let url = build_url_with_context_params(
-            "http://localhost:6767/adserver/mediate",
-            &context,
-            &mapping,
-        );
-        assert!(!url.contains("permutive="));
-    }
-
-    #[test]
-    fn test_build_url_with_context_params_multiple_mappings() {
-        let context = HashMap::from([
-            (
-                "permutive_segments".to_owned(),
-                ContextValue::StringList(vec!["seg1".into()]),
-            ),
-            (
-                "lockr_ids".to_owned(),
-                ContextValue::Text("lockr-abc-123".into()),
-            ),
-        ]);
+    fn mapped_context_is_appended_without_disturbing_the_existing_url() {
+        let base = "http://localhost:6767/adserver/mediate";
+        let list = |values: &[&str]| {
+            ContextValue::StringList(values.iter().map(|&value| value.to_owned()).collect())
+        };
         let mapping = BTreeMap::from([
             ("lockr_ids".to_owned(), "lockr".to_owned()),
             ("permutive_segments".to_owned(), "permutive".to_owned()),
+            ("count".to_owned(), "n".to_owned()),
         ]);
-
-        let url = build_url_with_context_params(
-            "http://localhost:6767/adserver/mediate",
-            &context,
-            &mapping,
-        );
-        assert!(url.contains("permutive=seg1"));
-        assert!(url.contains("lockr=lockr-abc-123"));
+        let list_context =
+            |values: &[&str]| HashMap::from([("permutive_segments".to_owned(), list(values))]);
+        for (label, query, context, expected) in [
+            (
+                "string list",
+                "",
+                list_context(&["10000001", "10000003", "adv"]),
+                "?permutive=10000001%2C10000003%2Cadv",
+            ),
+            (
+                "existing query",
+                "?debug=true",
+                list_context(&["123", "adv"]),
+                "?debug=true&permutive=123%2Cadv",
+            ),
+            ("missing context", "", HashMap::new(), ""),
+            ("empty list", "", list_context(&[]), ""),
+            (
+                "two mapped keys",
+                "",
+                HashMap::from([
+                    ("permutive_segments".to_owned(), list(&["seg1"])),
+                    (
+                        "lockr_ids".to_owned(),
+                        ContextValue::Text("lockr-abc-123".to_owned()),
+                    ),
+                ]),
+                "?lockr=lockr-abc-123&permutive=seg1",
+            ),
+            (
+                "numeric context",
+                "",
+                HashMap::from([("count".to_owned(), ContextValue::Number(42.0))]),
+                "?n=42",
+            ),
+        ] {
+            assert_eq!(
+                build_url_with_context_params(&format!("{base}{query}"), &context, &mapping),
+                format!("{base}{expected}"),
+                "{label}: should use the expected wire encoding"
+            );
+        }
     }
 
     #[test]
-    fn test_build_url_with_context_params_scalar_number() {
-        let context = HashMap::from([("count".to_owned(), ContextValue::Number(42.0))]);
-        let mapping = BTreeMap::from([("count".to_owned(), "n".to_owned())]);
-
-        let url = build_url_with_context_params(
-            "http://localhost:6767/adserver/mediate",
-            &context,
-            &mapping,
-        );
-        assert_eq!(url, "http://localhost:6767/adserver/mediate?n=42");
+    fn context_value_encodes_each_variant_for_the_query() {
+        for (label, input, expected) in [
+            (
+                "list",
+                ContextValue::StringList(vec!["a".into(), "b".into(), "3".into()]),
+                "a,b,3",
+            ),
+            ("text", ContextValue::Text("hello".into()), "hello"),
+            ("number", ContextValue::Number(99.0), "99"),
+        ] {
+            assert_eq!(
+                serialize_context_value(&input),
+                expected,
+                "{label}: should match the expected query value"
+            );
+        }
     }
 
     #[test]
-    fn test_serialize_context_value_string_list() {
-        assert_eq!(
-            serialize_context_value(&ContextValue::StringList(vec![
-                "a".into(),
-                "b".into(),
-                "3".into()
-            ])),
-            "a,b,3"
-        );
-    }
-
-    #[test]
-    fn test_serialize_context_value_text() {
-        assert_eq!(
-            serialize_context_value(&ContextValue::Text("hello".into())),
-            "hello"
-        );
-    }
-
-    #[test]
-    fn test_serialize_context_value_number() {
-        assert_eq!(serialize_context_value(&ContextValue::Number(99.0)), "99");
-    }
-
-    #[test]
-    fn test_context_value_deserialize_array() {
-        let v: ContextValue =
-            serde_json::from_str(r#"["a","b"]"#).expect("should deserialize string list");
-        assert_eq!(v, ContextValue::StringList(vec!["a".into(), "b".into()]));
-    }
-
-    #[test]
-    fn test_context_value_deserialize_string() {
-        let v: ContextValue = serde_json::from_str(r#""hello""#).expect("should deserialize text");
-        assert_eq!(v, ContextValue::Text("hello".into()));
-    }
-
-    #[test]
-    fn test_context_value_deserialize_number() {
-        let v: ContextValue = serde_json::from_str("42").expect("should deserialize number");
-        assert_eq!(v, ContextValue::Number(42.0));
+    fn context_value_deserializes_to_the_expected_variant() {
+        for (label, json, expected) in [
+            (
+                "list",
+                serde_json::json!(["a", "b"]),
+                ContextValue::StringList(vec!["a".into(), "b".into()]),
+            ),
+            (
+                "text",
+                serde_json::json!("hello"),
+                ContextValue::Text("hello".into()),
+            ),
+            ("number", serde_json::json!(42), ContextValue::Number(42.0)),
+        ] {
+            let value: ContextValue =
+                serde_json::from_str(&json.to_string()).expect("should deserialize context value");
+            assert_eq!(
+                value, expected,
+                "{label}: should preserve the type and value"
+            );
+        }
     }
 }

@@ -48,8 +48,13 @@ runs:
       uses: actions/setup-node@v4
       with:
         node-version: ${{ steps.node-version.outputs.node-version }}
-        cache: npm
-        cache-dependency-path: crates/trusted-server-js/lib/package-lock.json
+
+    # The only npm restore in integration jobs, browser jobs included; a second
+    # restore of the same key would download the archive again.
+    - name: Restore npm cache
+      uses: ./.github/actions/npm-cache
+      with:
+        lockfile: crates/trusted-server-js/lib/package-lock.json
 
     - name: Retrieve Viceroy version
       id: viceroy-version
@@ -62,17 +67,19 @@ runs:
       uses: ./.github/actions/setup-rust
       with:
         target: wasm32-wasip1
-        # Restore the axum job's main cache: it builds the same axum debug and
-        # Fastly release WASM artifacts. Restore only: test-axum owns this key,
-        # and rust-cache never replaces an exact-match key, so a partial cache
-        # saved by a workflow_dispatch run on main would stick.
-        cache-key: cargo-axum
+        # Restore the shared rust-native main cache that test-axum saves: it
+        # holds the same axum debug and Fastly release WASM artifacts. Restore
+        # only: rust-cache never replaces an exact-match key, so a partial
+        # cache saved by a workflow_dispatch run on main would stick.
+        cache-key: rust-native
         save-cache: "false"
 
-    - name: Cache Viceroy binary
+    # Restore-only: this action runs on PRs, which must not save caches. The
+    # binary is saved by main-branch runs under the same key.
+    - name: Restore Viceroy binary
       if: ${{ inputs.install-viceroy == 'true' }}
       id: cache-viceroy
-      uses: actions/cache@v4
+      uses: actions/cache/restore@v4
       with:
         path: ~/.cargo/bin/viceroy
         key: viceroy-${{ runner.os }}-v${{ steps.viceroy-version.outputs.viceroy-version }}

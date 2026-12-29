@@ -25,6 +25,8 @@ commands are shown explicitly.
 | `ts auth logout`                 | Linux + macOS | Sign out (`wrangler logout` / `fastly profile delete` / `spin cloud logout`)                     | `ts auth logout --adapter <ADAPTER>`                                                                           |
 | `ts auth status`                 | Linux + macOS | Show the current session (`wrangler whoami` / `fastly profile list` / `spin cloud info`)         | `ts auth status --adapter <ADAPTER>`                                                                           |
 | `ts build`                       | Linux + macOS | Build the project for a target adapter                                                           | `ts build --adapter <ADAPTER> [ADAPTER_ARGS]...`                                                               |
+| `ts cache`                       | Linux + macOS | Shared template cache commands                                                                   | `ts cache <COMMAND>`                                                                                           |
+| `ts cache purge`                 | Linux + macOS | Purge cached templates and tagged origin responses through a deployed service's admin endpoint   | `ts cache purge [OPTIONS] --service <SERVICE>`                                                                 |
 | `ts config`                      | Linux + macOS | Trusted Server app-config commands                                                               | `ts config <COMMAND>`                                                                                          |
 | `ts config ad-templates`         | Linux + macOS | Diagnose server-side ad-template configuration and path matching                                 | `ts config ad-templates <COMMAND>`                                                                             |
 | `ts config ad-templates check`   | Linux + macOS | Assert that a page path or URL matches the expected slot set                                     | `ts config ad-templates check [OPTIONS] <--expected-slot <ID>\|--expect-no-slots> <PATH_OR_URL>`               |
@@ -48,6 +50,9 @@ commands are shown explicitly.
 | `ts ec eids`                     | Linux + macOS | Preview which configured partners would match `ts-eids` and SharedID cookie values               | `ts ec eids [OPTIONS] --service <SERVICE> <--ts-eids <TS_EIDS>\|--shared-id <SHARED_ID>>`                      |
 | `ts ec show`                     | Linux + macOS | Show the identity-graph record stored for an EC ID and its auction EID preview                   | `ts ec show [OPTIONS] --service <SERVICE> <EC_ID>`                                                             |
 | `ts healthcheck`                 | Linux + macOS | Probe a deployed version until it reports healthy                                                | `ts healthcheck [OPTIONS] --adapter <ADAPTER> --domain <DOMAIN> --service-id <SERVICE_ID> --version <VERSION>` |
+| `ts keys`                        | Linux + macOS | Request-signing key rotation through a deployed service's admin routes                           | `ts keys <COMMAND>`                                                                                            |
+| `ts keys deactivate`             | Linux + macOS | Deactivate a request-signing key, optionally deleting it from storage                            | `ts keys deactivate [OPTIONS] --service <SERVICE> --kid <KID>`                                                 |
+| `ts keys rotate`                 | Linux + macOS | Generate a new request-signing key and make it the current key                                   | `ts keys rotate [OPTIONS] --service <SERVICE>`                                                                 |
 | `ts prebid`                      | Linux + macOS | Trusted Server Prebid commands                                                                   | `ts prebid <COMMAND>`                                                                                          |
 | `ts prebid client`               | Linux + macOS | Package a publisher's Prebid script with the TS installer                                        | `ts prebid client [OPTIONS]`                                                                                   |
 | `ts prebid server`               | Linux + macOS | Configure and operate a self-hosted Prebid Server deployment                                     | `ts prebid server [OPTIONS] <COMMAND>`                                                                         |
@@ -374,6 +379,26 @@ present in HTML processed by Trusted Server.
 While `[integrations.prebid]` is enabled, an entry whose URL matches Prebid
 `script_patterns` cannot be `"enabled"`; keep it `"disabled"` so Prebid
 intercepts the script, or set it to `"blocked"`.
+
+The audit also extracts the public lockr app ID from rendered page metadata:
+
+```html
+<meta name="lockr-signin-app_id" content="example-app-id" />
+```
+
+It trims the `content` value and records the first nonempty ID as `lockr_app_id`
+in `js-assets.toml`, alongside the metadata source evidence. If the page contains
+distinct nonempty IDs, the artifact includes a warning but retains the first ID.
+The draft config fills the template's `[integrations.lockr].app_id` but explicitly
+sets `enabled = false`. Missing or empty IDs are not populated; detected lockr
+remains on the manual-review path.
+
+Finding an ID does not verify SDK/API behavior on another serving domain. If
+Trusted Server serves a hostname that is not registered with lockr, set
+`origin_override` to the publisher's authorized, registered origin. Enable lockr
+on a staging service and complete the
+[Lockr verification checks](/guide/integrations/lockr#verification) before enabling
+it in production. The checks require the integration's routes to be enabled.
 
 If a config already exists, avoid overwriting it:
 
