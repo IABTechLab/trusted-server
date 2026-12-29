@@ -34,11 +34,13 @@ pub enum FloorEnforcement {
     /// Providers receive the floor as `imp.bidfloor`, but the orchestrator
     /// keeps winning bids below it.
     ///
-    /// Used for `/auction` ad unit floors. They come from Prebid.js, which
-    /// enforces its own floors on the returned bids using each bid's size,
-    /// deal status and the publisher's enforcement settings. One floor per
-    /// slot can't reproduce those rules, so enforcing it here would drop bids
-    /// Prebid.js accepts.
+    /// Used for `/auction` ad unit floors. When the publisher's Prebid.js build
+    /// includes `priceFloors`, that module enforces its own floors on the
+    /// returned bids using each bid's size, deal status and the publisher's
+    /// enforcement settings. One floor per slot can't reproduce those rules, so
+    /// enforcing it here would drop bids Prebid.js accepts. Any other
+    /// `/auction` floor, such as one from `ortb2Imp.bidfloor`, is only a signal
+    /// to bidders.
     BiddersOnly,
 }
 

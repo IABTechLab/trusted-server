@@ -272,7 +272,8 @@ pub fn convert_tsjs_to_auction_request(
                 id: unit.code.clone(),
                 formats,
                 floor_price: unit.floor_price(),
-                // Prebid.js enforces these floors on the returned bids.
+                // The caller checks returned bids against its own floors. Without
+                // that check, the floor is only a signal to bidders.
                 floor_enforcement: FloorEnforcement::BiddersOnly,
                 targeting: HashMap::new(),
                 bidders,

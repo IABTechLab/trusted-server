@@ -2488,13 +2488,13 @@ routing = "explicit"
                 "should send imp.bidfloorcur to {endpoint}"
             );
         }
-        // Prebid.js enforces `/auction` floors on the bids it gets back, using
-        // each bid's own size, deal status and the publisher's enforcement
-        // settings, so the server only passes the floor to bidders.
+        // The server only passes the floor to bidders. The caller judges the
+        // returned bids: `priceFloors` in Prebid.js does so by each bid's own
+        // size, deal status and the publisher's enforcement settings.
         assert_eq!(
             delivered_prices(&response),
             vec![0.5],
-            "should keep the 0.50 winning bid below the 1.00 floor for Prebid.js to judge: {response}"
+            "should keep the 0.50 winning bid below the 1.00 floor for the caller to judge: {response}"
         );
     }
 

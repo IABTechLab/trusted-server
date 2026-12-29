@@ -918,11 +918,15 @@ unit it posts to `/auction`. For the ad unit's `trustedServer` bid:
 
 The floor travels as the ad unit's `bidfloor` and `bidfloorcur`. The server
 sends it to every provider as `imp.bidfloor` but doesn't drop winning bids
-below it. Prebid.js enforces its floors on the bids that come back to the
-browser, using each bid's own size, the `enforcement` settings
+below it. `priceFloors` enforces the publisher's floors on the bids that come
+back to the browser, using each bid's own size, the `enforcement` settings
 (`enforceJS`, `enforceBidders`, `floorDeals`) and bid adjustments, which a
 single server-side floor can't reproduce. Native browser bidders use the
 publisher's floors directly.
+
+`ortb2Imp.bidfloor` is only a signal to bidders. Prebid.js doesn't enforce it,
+so a lower bid can still win. To have floors enforced, include `priceFloors` in
+the publisher's build and configure them there.
 
 Limits:
 
