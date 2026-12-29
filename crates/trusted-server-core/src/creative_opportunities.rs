@@ -4,7 +4,7 @@
 //! it appears on (via glob patterns), what ad formats it supports, and how it
 //! maps to provider-specific identifiers such as GAM unit paths and APS slot IDs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -258,7 +258,7 @@ pub struct CreativeOpportunitiesConfig {
     /// for `</body>`. 500 ms is the recommended default and the hard upper
     /// bound on DCL slip the publisher is willing to accept.
     ///
-    /// When absent, falls back to `[auction].timeout_ms` from global config.
+    /// Must be greater than zero. When absent, falls back to `[auction].timeout_ms`.
     #[serde(default)]
     pub auction_timeout_ms: Option<u32>,
     /// Price granularity for header-bidding price bucketing. Defaults to `Dense`.
@@ -493,8 +493,9 @@ impl CreativeOpportunitiesConfig {
     /// # Errors
     ///
     /// Returns an error string when [`gam_network_id`](Self::gam_network_id) is
-    /// blank but consumed by a default path or `{network_id}` template; when a
-    /// slot has an invalid identifier, page pattern set, format list, or
+    /// blank but consumed by a default path or `{network_id}` template; when
+    /// `auction_timeout_ms` is zero; when slot IDs repeat; when a slot has
+    /// an invalid identifier, page pattern set, format list, or
     /// dimensions; when cookie policy names are invalid, duplicated, or overlapping,
     /// or when the key list names a Trusted Server identity cookie;
     /// when `template_cache_max_age_seconds` falls outside 1–86,400;
@@ -502,6 +503,10 @@ impl CreativeOpportunitiesConfig {
     /// [`section_root`](Self::section_root); or when configured values make a
     /// dynamic path exceed 100 UTF-8 bytes.
     pub fn validate_runtime(&self) -> Result<(), String> {
+        if self.auction_timeout_ms == Some(0) {
+            return Err("auction_timeout_ms must be greater than zero".to_string());
+        }
+
         crate::cookies::template_cache_policy::validate_cookie_names(
             self.template_cache_key_cookies(),
             self.template_cache_bypass_cookies(),
@@ -547,8 +552,12 @@ impl CreativeOpportunitiesConfig {
             return Err("gam_network_id must not be empty".to_string());
         }
 
+        let mut slot_ids = HashSet::with_capacity(self.slot.len());
         for slot in &self.slot {
             slot.validate_runtime()?;
+            if !slot_ids.insert(slot.id.as_str()) {
+                return Err(format!("duplicate slot id `{}`", slot.id));
+            }
         }
 
         if self

@@ -9,6 +9,8 @@ pub mod ja4;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod logging;
 #[cfg(any(test, feature = "test-utils"))]
+pub mod named_route_inputs;
+#[cfg(any(test, feature = "test-utils"))]
 pub mod publisher_input_cap;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod record_ec;
@@ -983,4 +985,17 @@ pub mod fixtures {
             .expect("should parse auction provider"),
         )
     }
+}
+
+/// Checks a posted snapshot directly for native adapter resource tests.
+///
+/// # Examples
+///
+/// ```ignore
+/// assert!(!valid_posted_gpp_string(""));
+/// ```
+#[cfg(feature = "test-utils")]
+#[must_use]
+pub fn valid_posted_gpp_string(value: &str) -> bool {
+    crate::consent::gpp::valid_posted_gpp_string(value)
 }
