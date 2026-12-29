@@ -13,7 +13,7 @@ use trusted_server_core::constants::TS_GIT_VERSION;
 use trusted_server_js::{PREBID_REHOST_PRELUDE, PREBID_REHOST_PROTOCOL_VERSION, module_bundle};
 
 use crate::error::report_error;
-use crate::fs_util::write_file_atomically;
+use crate::fs_util::{NewFileAccess, write_file_atomically_with_access};
 
 #[derive(Args, Debug)]
 pub(crate) struct PrebidBundleArgs {
@@ -58,7 +58,11 @@ pub(crate) fn run_bundle(args: &PrebidBundleArgs, out: &mut impl Write) -> Resul
             source.display()
         ))
     })?;
-    if publisher.trim().is_empty() || publisher.starts_with("#!") {
+    // Browsers drop a leading byte-order mark only at the start of a script, so a
+    // hashbang behind one is a syntax error once the installer precedes it. The
+    // mark itself is kept: mid-script it is ordinary ECMAScript whitespace.
+    let script = publisher.trim_start_matches('\u{feff}');
+    if script.trim().is_empty() || script.starts_with("#!") {
         return Err(report_error(format!(
             "{} must contain a nonempty classic Prebid script without a hashbang",
             source.display()
@@ -89,13 +93,15 @@ pub(crate) fn run_bundle(args: &PrebidBundleArgs, out: &mut impl Write) -> Resul
     let mut manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|error| report_error(format!("failed to serialize Prebid manifest: {error}")))?;
     manifest_json.push('\n');
+    // Both files are published, often by a web server running as another user,
+    // so new ones must not stay owner-only.
     for (path, contents) in [
         (&script_path, bundle.as_str()),
         (&manifest_path, manifest_json.as_str()),
     ] {
-        write_file_atomically(path, contents).map_err(|error| {
-            report_error(format!("failed to write {}: {error}", path.display()))
-        })?;
+        write_file_atomically_with_access(path, contents, NewFileAccess::Public).map_err(
+            |error| report_error(format!("failed to write {}: {error}", path.display())),
+        )?;
     }
     writeln!(
         out,
@@ -146,7 +152,47 @@ fn sha256(contents: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_new_artifact_and_manifest_world_readable() {
+        let dir = tempfile::tempdir().expect("should make scratch directory");
+        let args = PrebidBundleArgs {
+            from_bundle: dir.path().join("publisher.js"),
+            out: dir.path().join("out"),
+        };
+        fs::write(&args.from_bundle, "window.pbjs.processQueue();\n")
+            .expect("should write publisher fixture");
+
+        run_bundle(&args, &mut Vec::new()).expect("should write package");
+
+        let manifest_path = args.out.join("manifest.json");
+        let manifest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(&manifest_path).expect("should have manifest"),
+        )
+        .expect("should have valid JSON");
+        let script_path = args.out.join(
+            manifest["filename"]
+                .as_str()
+                .expect("should identify script"),
+        );
+        for path in [&script_path, &manifest_path] {
+            let mode = fs::metadata(path)
+                .expect("should stat packaged output")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o644,
+                "should publish {} readable by other users",
+                path.display()
+            );
+        }
+    }
 
     #[test]
     fn packages_exact_suffix_and_reproducible_integrity() {
@@ -225,9 +271,24 @@ mod tests {
     #[test]
     fn refuses_missing_empty_and_non_file_input_without_creating_output() {
         let dir = tempfile::tempdir().expect("should make scratch directory");
-        let empty = dir.path().join("empty.js");
-        fs::write(&empty, "").expect("should create empty file");
-        for from_bundle in [dir.path().join("missing"), dir.path().to_path_buf(), empty] {
+        let mut inputs = vec![dir.path().join("missing"), dir.path().to_path_buf()];
+        for (name, contents) in [
+            ("empty.js", ""),
+            ("bom-only.js", "\u{feff}\n"),
+            (
+                "hashbang.js",
+                "#!/usr/bin/env node\nwindow.pbjs.processQueue();\n",
+            ),
+            (
+                "bom-hashbang.js",
+                "\u{feff}#!/usr/bin/env node\nwindow.pbjs.processQueue();\n",
+            ),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, contents).expect("should create invalid input fixture");
+            inputs.push(path);
+        }
+        for from_bundle in inputs {
             let args = PrebidBundleArgs {
                 from_bundle,
                 out: dir.path().join("out"),
@@ -241,6 +302,35 @@ mod tests {
                 "should not create output on invalid input"
             );
         }
+    }
+
+    #[test]
+    fn keeps_a_leading_byte_order_mark_in_accepted_input() {
+        let dir = tempfile::tempdir().expect("should make scratch directory");
+        let publisher = "\u{feff}window.pbjs.processQueue();\n";
+        let args = PrebidBundleArgs {
+            from_bundle: dir.path().join("publisher.js"),
+            out: dir.path().join("out"),
+        };
+        fs::write(&args.from_bundle, publisher).expect("should write publisher fixture");
+        run_bundle(&args, &mut Vec::new()).expect("should accept a script behind a BOM");
+        let manifest: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(args.out.join("manifest.json")).expect("should have manifest"),
+        )
+        .expect("should have valid JSON");
+        assert_eq!(manifest["publisherSha256"], sha256(publisher));
+        let bundle = fs::read_to_string(
+            args.out.join(
+                manifest["filename"]
+                    .as_str()
+                    .expect("should identify script"),
+            ),
+        )
+        .expect("should have output script");
+        assert!(
+            bundle.ends_with(publisher),
+            "should preserve the publisher bytes, including the BOM"
+        );
     }
 
     #[test]

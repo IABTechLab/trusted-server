@@ -7,15 +7,12 @@ import {
 } from '../../src/integrations/aps/render';
 import envelope from '../fixtures/aps-renderer-v1.json';
 
-async function flushRequestAds(): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, 0));
-}
-
 describe('request.requestAds', () => {
   let originalFetch: typeof globalThis.fetch;
 
-  beforeEach(async () => {
-    await vi.resetModules();
+  beforeEach(() => {
+    vi.resetModules();
+    vi.useFakeTimers();
     document.body.innerHTML = '';
     originalFetch = globalThis.fetch;
   });
@@ -23,11 +20,13 @@ describe('request.requestAds', () => {
   afterEach(() => {
     globalThis.fetch = originalFetch;
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it('sends fetch and renders creatives via iframe from response', async () => {
-    // mock fetch - returns creative HTML inline in adm field
-    const creativeHtml = '<div>Test Creative</div>';
+    const creativeHtml =
+      '<div>Test Creative<img src="/first-party/proxy?tsurl=...">' +
+      '<a href="mailto:test@example.com">Contact</a><img src="https://example.com/ad.png" alt="ad"></div>';
     globalThis.fetch = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
@@ -51,7 +50,7 @@ describe('request.requestAds', () => {
     addAdUnits({ code: 'slot1', mediaTypes: { banner: { sizes: [[300, 250]] } } });
 
     requestAds();
-    await flushRequestAds();
+    await vi.advanceTimersByTimeAsync(0);
 
     expect(globalThis.fetch).toHaveBeenCalled();
 
@@ -59,6 +58,13 @@ describe('request.requestAds', () => {
     const iframe = document.querySelector('#slot1 iframe') as HTMLIFrameElement | null;
     expect(iframe).toBeTruthy();
     expect(iframe!.srcdoc).toContain(creativeHtml);
+    const creative = new DOMParser().parseFromString(iframe!.srcdoc, 'text/html');
+    expect(creative.body.textContent).toContain('Test Creative');
+    expect(creative.querySelector('img')?.getAttribute('src')).toBe('/first-party/proxy?tsurl=...');
+    expect(creative.querySelector('a')?.getAttribute('href')).toBe('mailto:test@example.com');
+    expect(creative.querySelector('img[alt="ad"]')?.getAttribute('src')).toBe(
+      'https://example.com/ad.png'
+    );
 
     const renderCall = infoSpy.mock.calls.find(
       ([message]) => message === 'renderCreativeInline: rendered'
@@ -117,13 +123,22 @@ describe('request.requestAds', () => {
     } satisfies AdUnit);
 
     requestAds();
-    await flushRequestAds();
+    await vi.advanceTimersByTimeAsync(0);
 
     const iframe = document.querySelector('#slot1 iframe') as HTMLIFrameElement | null;
     expect(iframe).not.toBeNull();
-    expect(iframe!.src).toContain('/integrations/aps/renderer#tsaps=');
+    const url = new URL(iframe!.src);
+    expect(url.origin).toBe(location.origin);
+    expect(url.pathname).toBe('/integrations/aps/renderer');
     expect(iframe!.srcdoc).toBe('');
-    expect(iframe!.getAttribute('sandbox')).not.toContain('allow-same-origin');
+    expect(iframe!.getAttribute('sandbox')?.split(' ').sort()).toEqual([
+      'allow-forms',
+      'allow-pointer-lock',
+      'allow-popups',
+      'allow-popups-to-escape-sandbox',
+      'allow-scripts',
+      'allow-top-navigation-by-user-activation',
+    ]);
     expect(document.querySelector('#slot1 span')).not.toBeNull();
 
     const postMessage = vi.spyOn(iframe!.contentWindow!, 'postMessage');
@@ -132,6 +147,8 @@ describe('request.requestAds', () => {
     expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ renderer }), '*');
 
     const message = postMessage.mock.calls[0][0] as { nonce: string };
+    expect(message.nonce).toBeTruthy();
+    expect(url.hash).toBe(`#tsaps=${message.nonce}`);
     window.dispatchEvent(
       new MessageEvent('message', {
         data: { message: 'trusted-server/aps/renderer-ready', nonce: message.nonce },
@@ -181,7 +198,7 @@ describe('request.requestAds', () => {
       addAdUnits({ code: 'slot1', mediaTypes: { banner: { sizes: [[300, 250]] } } });
 
       requestAds();
-      await flushRequestAds();
+      await vi.advanceTimersByTimeAsync(0);
       const frame = document.querySelector<HTMLIFrameElement>('#slot1 iframe')!;
       const runner = frame.contentDocument?.querySelector<HTMLScriptElement>('script');
       expect(runner).not.toBeNull();
@@ -241,161 +258,93 @@ describe('request.requestAds', () => {
     } satisfies AdUnit);
 
     requestAds();
-    await flushRequestAds();
+    await vi.advanceTimersByTimeAsync(0);
 
     expect(document.querySelector('#slot1 iframe')).toBeNull();
     expect(document.querySelector('#slot1 span')).not.toBeNull();
   });
 
-  it('does not render on non-JSON response', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'text/plain' },
-      json: async () => ({}),
-    });
-
+  it('does not render when the auction response is non-JSON or fetch rejects', async () => {
+    const cases = [
+      {
+        name: 'non-JSON',
+        fetch: vi.fn().mockResolvedValue({
+          ok: true,
+          status: 200,
+          headers: { get: () => 'text/plain' },
+          json: async () => ({}),
+        }),
+      },
+      { name: 'network rejection', fetch: vi.fn().mockRejectedValue(new Error('network-error')) },
+    ];
     const { addAdUnits } = await import('../../src/core/registry');
     const { requestAds } = await import('../../src/core/request');
-
     document.body.innerHTML = '<div id="slot1"></div>';
     addAdUnits({ code: 'slot1', mediaTypes: { banner: { sizes: [[300, 250]] } } });
 
-    requestAds();
-    await flushRequestAds();
+    for (const row of cases) {
+      globalThis.fetch = row.fetch;
+      requestAds();
+      await vi.advanceTimersByTimeAsync(0);
 
-    expect(globalThis.fetch).toHaveBeenCalled();
-    expect(document.querySelector('iframe')).toBeNull();
+      expect(row.fetch, row.name).toHaveBeenCalled();
+      expect(document.querySelector('iframe'), row.name).toBeNull();
+    }
   });
 
-  it('ignores fetch rejection gracefully', async () => {
-    globalThis.fetch = vi.fn().mockRejectedValue(new Error('network-error'));
-
-    const { addAdUnits } = await import('../../src/core/registry');
-    const { requestAds } = await import('../../src/core/request');
-
-    document.body.innerHTML = '<div id="slot1"></div>';
-    addAdUnits({ code: 'slot1', mediaTypes: { banner: { sizes: [[300, 250]] } } });
-
-    requestAds();
-    await flushRequestAds();
-
-    expect(globalThis.fetch).toHaveBeenCalled();
-    expect(document.querySelector('iframe')).toBeNull();
-  });
-
-  it('inserts an iframe with creative HTML from unified auction', async () => {
-    // mock fetch for unified auction endpoint - returns inline HTML
-    const creativeHtml = '<img src="/first-party/proxy?tsurl=...">Ad</img>';
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({
-        seatbid: [
-          {
-            seat: 'trusted-server',
-            bid: [{ impid: 'slot1', adm: creativeHtml, crid: 'creative-2' }],
-          },
-        ],
-      }),
-    });
-
-    const { addAdUnits } = await import('../../src/core/registry');
-    const { requestAds } = await import('../../src/core/request');
-
-    // Prepare slot in DOM
-    const div = document.createElement('div');
-    div.id = 'slot1';
-    document.body.appendChild(div);
-
-    // Add an ad unit and request
-    addAdUnits({ code: 'slot1', mediaTypes: { banner: { sizes: [[300, 250]] } } });
-    requestAds();
-
-    await flushRequestAds();
-
-    // Verify iframe was inserted with creative HTML in srcdoc
-    const iframe = document.querySelector('#slot1 iframe') as HTMLIFrameElement | null;
-    expect(iframe).toBeTruthy();
-    expect(iframe!.srcdoc).toContain('<img src="/first-party/proxy?tsurl=...">');
-    expect(iframe!.srcdoc).toContain('Ad');
-  });
-
-  it('renders creatives with safe URI markup', async () => {
-    const creativeHtml =
-      '<a href="mailto:test@example.com">Contact</a><img src="https://example.com/ad.png" alt="ad">';
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({
-        seatbid: [
-          {
-            seat: 'trusted-server',
-            bid: [{ impid: 'slot1', adm: creativeHtml, crid: 'creative-safe-uri' }],
-          },
-        ],
-      }),
-    });
-
-    const { addAdUnits } = await import('../../src/core/registry');
-    const { requestAds } = await import('../../src/core/request');
-
-    document.body.innerHTML = '<div id="slot1"></div>';
-    addAdUnits({ code: 'slot1', mediaTypes: { banner: { sizes: [[300, 250]] } } });
-
-    requestAds();
-    await flushRequestAds();
-
-    const iframe = document.querySelector('#slot1 iframe') as HTMLIFrameElement | null;
-    expect(iframe).toBeTruthy();
-    expect(iframe!.srcdoc).toContain('mailto:test@example.com');
-    expect(iframe!.srcdoc).toContain('https://example.com/ad.png');
-  });
-
-  it('rejects malformed non-string creative HTML without blanking the slot', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({
-        seatbid: [
-          {
-            seat: 'appnexus',
-            bid: [{ impid: 'slot1', adm: { html: '<div>bad</div>' }, crid: 'creative-invalid' }],
-          },
-        ],
-      }),
-    });
-
+  it('rejects malformed or blank creative HTML without blanking the slot', async () => {
+    const cases = [
+      {
+        name: 'non-string HTML',
+        adm: { html: '<div>bad</div>' },
+        creativeId: 'creative-invalid',
+        reason: 'invalid-creative-html',
+      },
+      {
+        name: 'blank HTML',
+        adm: '   ',
+        creativeId: 'creative-empty',
+        reason: 'empty-after-sanitize',
+      },
+    ];
     const { addAdUnits } = await import('../../src/core/registry');
     const { log } = await import('../../src/core/log');
     const { requestAds } = await import('../../src/core/request');
     const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
 
     document.body.innerHTML = '<div id="slot1"><span>existing</span></div>';
+    const original = document.querySelector('#slot1 span');
     addAdUnits({ code: 'slot1', mediaTypes: { banner: { sizes: [[300, 250]] } } });
 
-    requestAds();
-    await flushRequestAds();
+    for (const { name, adm, creativeId, reason } of cases) {
+      warnSpy.mockClear();
+      globalThis.fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({
+          seatbid: [{ seat: 'appnexus', bid: [{ impid: 'slot1', adm, crid: creativeId }] }],
+        }),
+      });
 
-    expect(document.querySelector('#slot1 iframe')).toBeNull();
-    // Invalid-type rejection must not blank existing slot content.
-    expect(document.querySelector('#slot1')?.innerHTML).toBe('<span>existing</span>');
+      requestAds();
+      await vi.advanceTimersByTimeAsync(0);
 
-    const rejectionCall = warnSpy.mock.calls.find(
-      ([message]) => message === 'renderCreativeInline: rejected creative'
-    );
-    expect(rejectionCall?.[1]).toEqual(
-      expect.objectContaining({
+      expect(document.querySelector('#slot1 iframe'), name).toBeNull();
+      expect(document.querySelector('#slot1')?.firstChild, name).toBe(original);
+      expect(document.querySelector('#slot1')?.innerHTML, name).toBe('<span>existing</span>');
+      const rejectionCall = warnSpy.mock.calls.find(
+        ([message]) => message === 'renderCreativeInline: rejected creative'
+      );
+      expect(rejectionCall?.[1], name).toMatchObject({
         slotId: 'slot1',
         seat: 'appnexus',
-        creativeId: 'creative-invalid',
-        rejectionReason: 'invalid-creative-html',
-      })
-    );
-    expect(JSON.stringify(rejectionCall)).not.toContain('[object Object]');
+        creativeId,
+        rejectionReason: reason,
+      });
+      expect(JSON.stringify(rejectionCall), name).not.toContain('[object Object]');
+      expect(JSON.stringify(rejectionCall), name).not.toContain('<div>bad</div>');
+    }
   });
 
   it('does not blank the slot when a later bid for the same slot is rejected', async () => {
@@ -428,53 +377,12 @@ describe('request.requestAds', () => {
     addAdUnits({ code: 'slot1', mediaTypes: { banner: { sizes: [[300, 250]] } } });
 
     requestAds();
-    await flushRequestAds();
+    await vi.advanceTimersByTimeAsync(0);
 
     // The good creative should have rendered; the bad one should not have blanked it.
     const iframe = document.querySelector('#slot1 iframe') as HTMLIFrameElement | null;
     expect(iframe).toBeTruthy();
     expect(iframe!.srcdoc).toContain(goodCreative);
-  });
-
-  it('rejects creatives that sanitize to empty markup', async () => {
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      headers: { get: () => 'application/json' },
-      json: async () => ({
-        seatbid: [
-          {
-            seat: 'appnexus',
-            bid: [{ impid: 'slot1', adm: '   ', crid: 'creative-empty' }],
-          },
-        ],
-      }),
-    });
-
-    const { addAdUnits } = await import('../../src/core/registry');
-    const { log } = await import('../../src/core/log');
-    const { requestAds } = await import('../../src/core/request');
-    const warnSpy = vi.spyOn(log, 'warn').mockImplementation(() => undefined);
-
-    document.body.innerHTML = '<div id="slot1"></div>';
-    addAdUnits({ code: 'slot1', mediaTypes: { banner: { sizes: [[300, 250]] } } });
-
-    requestAds();
-    await flushRequestAds();
-
-    expect(document.querySelector('#slot1 iframe')).toBeNull();
-
-    const rejectionCall = warnSpy.mock.calls.find(
-      ([message]) => message === 'renderCreativeInline: rejected creative'
-    );
-    expect(rejectionCall?.[1]).toEqual(
-      expect.objectContaining({
-        slotId: 'slot1',
-        seat: 'appnexus',
-        creativeId: 'creative-empty',
-        rejectionReason: 'empty-after-sanitize',
-      })
-    );
   });
 
   it('skips iframe insertion when slot is missing', async () => {
@@ -498,7 +406,7 @@ describe('request.requestAds', () => {
     addAdUnits({ code: 'missing-slot', mediaTypes: { banner: { sizes: [[300, 250]] } } });
     requestAds();
 
-    await flushRequestAds();
+    await vi.advanceTimersByTimeAsync(0);
 
     // No iframe should be inserted because the slot isn't present in DOM
     const iframe = document.querySelector('iframe');

@@ -49,6 +49,7 @@ mod tests {
             "should not open the store until the first EC operation"
         );
 
+        // Drive the lazy SDK store lookup without Tokio, as Fastly does.
         let error = futures::executor::block_on(store.lookup("example-key"))
             .expect_err("should fail the EC operation for an unlinked store");
 
@@ -75,6 +76,7 @@ mod tests {
             .expect("should open the linked record store on first use")
             .clone();
 
+        // Exercise the linked SDK record store under Fastly's runtime-free executor.
         futures::executor::block_on(
             trusted_server_core::test_support::record_ec::assert_record_ec_lifecycle(&opened),
         );

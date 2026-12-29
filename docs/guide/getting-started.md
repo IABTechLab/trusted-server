@@ -50,7 +50,7 @@ Simulates the full Fastly production environment locally.
 Install and configure the Fastly CLI using the [Fastly setup guide](/guide/fastly), then install Viceroy:
 
 ```bash
-cargo install viceroy --version 0.22.0 --locked --force
+cargo install viceroy --version 0.23.0 --locked --force
 ```
 
 Create and push the starter config, then start the local Fastly simulator:
@@ -60,7 +60,7 @@ cp trusted-server.example.toml trusted-server.toml
 set -a && source .env.dev && set +a
 
 ts config push --adapter fastly --local --yes --no-diff
-fastly compute serve
+fastly compute serve -C crates/trusted-server-adapter-fastly
 ```
 
 The local manifest provides public development-only values for the starter

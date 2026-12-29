@@ -11,6 +11,40 @@ export const ready = (gppString = 'synthetic-gpp-allow', applicableSections = [7
   applicableSections,
 });
 
+/** US National core with no refusals unless overridden. */
+export function usnatCore(overrides: Record<string, unknown> = {}) {
+  return {
+    Version: 2,
+    SharingNotice: 1,
+    SaleOptOutNotice: 1,
+    SharingOptOutNotice: 1,
+    TargetedAdvertisingOptOutNotice: 1,
+    SaleOptOut: 2,
+    SharingOptOut: 2,
+    TargetedAdvertisingOptOut: 2,
+    KnownChildSensitiveDataConsents: [0, 0, 0],
+    ...overrides,
+  };
+}
+
+/** US National core and GPC subsections as returned by a CMP. */
+export function usnat(overrides: Record<string, unknown> = {}) {
+  return [usnatCore(overrides), { SubsectionType: 1, Gpc: false }];
+}
+
+/** A ready CMP that changes its reading during listener registration. */
+export function startupCmp(
+  first: Record<string, unknown>,
+  second: Record<string, unknown>
+): GppApi {
+  const vendor = cmp(first);
+  return (command, callback, parameter) => {
+    const result = vendor.api(command, callback, parameter);
+    if (command === 'addEventListener') vendor.change(second);
+    return result;
+  };
+}
+
 export function cmp(initial: Record<string, unknown> = ready()) {
   let state = initial;
   let nextId = 1;

@@ -239,6 +239,7 @@ impl AxumAdapter {
                 captured_ja4(ja4, Ja4Source::TrustedProxyHeader),
             );
         }
+        // Contract fixtures expose a synchronous adapter API.
         let response = block_on(router.oneshot(request)).expect("should dispatch the real router");
         let cache_control = response
             .headers()
@@ -377,17 +378,23 @@ impl ProviderFixture {
         collect: &str,
         geo: Geo,
     ) -> Self {
-        HELD_TASKS.with_borrow_mut(Vec::clear);
-        let clock = TestClock::new();
-        let client = ScriptedHttpClient::new(&clock);
-        client.respond_to(
-            Method::GET,
-            ORIGIN,
+        Self::with_origin(
             ScriptedReply::status(origin_status)
                 .header("content-type", "text/html")
                 .body(DOCUMENT)
                 .after(origin_delay),
-        );
+            id5_delay,
+            collect,
+            geo,
+        )
+    }
+
+    /// Like [`Self::new`], with the publisher origin answering `origin`.
+    fn with_origin(origin: ScriptedReply, id5_delay: Duration, collect: &str, geo: Geo) -> Self {
+        HELD_TASKS.with_borrow_mut(Vec::clear);
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        client.respond_to(Method::GET, ORIGIN, origin);
         client.respond_to(
             Method::POST,
             ID5_LOOKUP,
@@ -472,6 +479,7 @@ impl ProviderFixture {
     }
 
     fn record(&self, identity: &str) -> trusted_server_core::ec::kv_types::KvEntry {
+        // Read the record without adding a Tokio runtime to TestClock fixtures.
         block_on(KvIdentityGraph::new(self.store.clone()).get(&normalize_ec_id_for_kv(identity)))
             .expect("should read the identity record")
             .expect("should retain the identity record")
@@ -758,6 +766,100 @@ fn held_follow_up_for_a_returning_reader(withdraw: bool) -> (ProviderFixture, St
     (fixture, identity)
 }
 
+/// Sends a returning, consented reader's navigation to a publisher origin
+/// answering `origin`, then runs the navigation's held follow-up.
+///
+/// Returns the fixture, the navigation's response and the reader's EC.
+fn returning_navigation_behind(
+    origin: ScriptedReply,
+) -> (ProviderFixture, edgezero_core::http::Response, String) {
+    let fixture = ProviderFixture::with_origin(origin, Duration::ZERO, "after_response", Geo::Gdpr);
+    let granted = tcf_consent_cookie(true);
+    let (grant, _) = fixture.send(ec_post(&granted, ""));
+    let identity = set_value(&grant, "ts-ec").expect("should mint an EC for the grant");
+    let sharedid = set_value(&grant, "_pubcid").expect("should set SharedID for the grant");
+    fixture.run_held_tasks();
+    let cookies = format!("ts-ec={identity}; _pubcid={sharedid}");
+
+    let (page, _) = fixture.send(navigation_with(&format!("{granted}; {cookies}")));
+    fixture.run_held_tasks();
+    (fixture, page, identity)
+}
+
+/// An after-response provider sends no lookup behind the `502` that Trusted
+/// Server generates when the publisher origin is unreachable: that plain-text
+/// error is not an eligible document, so finalize issues no follow-up permit.
+#[test]
+fn held_follow_up_calls_no_provider_behind_a_generated_502() {
+    let (fixture, page, identity) = returning_navigation_behind(ScriptedReply::error(
+        EdgeError::bad_gateway("example connection failure"),
+    ));
+
+    assert_eq!(
+        page.status(),
+        StatusCode::BAD_GATEWAY,
+        "should answer the unreachable origin with a generated 502"
+    );
+    assert_eq!(
+        page.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/plain; charset=utf-8"),
+        "should generate the 502 as plain text"
+    );
+    assert_eq!(
+        fixture.id5_lookups(),
+        0,
+        "should call no provider behind a generated 502"
+    );
+    assert!(
+        !fixture
+            .record(&identity)
+            .ids
+            .contains_key("id5.example.com"),
+        "should store no follow-up UID"
+    );
+}
+
+/// Control for [`held_follow_up_calls_no_provider_behind_a_generated_502`]: an
+/// HTML `502` page that the origin sends is an eligible document, so the held
+/// follow-up still calls ID5 and stores its UID.
+#[test]
+fn held_follow_up_calls_the_provider_behind_an_origin_html_502() {
+    let (fixture, page, identity) = returning_navigation_behind(
+        ScriptedReply::status(StatusCode::BAD_GATEWAY)
+            .header("content-type", "text/html")
+            .body(DOCUMENT),
+    );
+
+    assert_eq!(
+        page.status(),
+        StatusCode::BAD_GATEWAY,
+        "should pass the origin's 502 through"
+    );
+    assert_eq!(
+        page.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/html"),
+        "should keep the origin's HTML error document"
+    );
+    assert_eq!(
+        fixture.id5_lookups(),
+        1,
+        "should call ID5 behind an origin-sent 502"
+    );
+    assert_eq!(
+        fixture
+            .record(&identity)
+            .ids
+            .get("id5.example.com")
+            .map(|id| id.uid.as_str()),
+        Some(ID5_UID),
+        "should store the follow-up's UID"
+    );
+}
+
 /// Control for [`held_follow_up_for_a_returning_reader_calls_no_provider_after_a_withdrawal`]:
 /// without the withdrawal, the same held lookup calls ID5 and stores its UID.
 #[test]
@@ -940,8 +1042,8 @@ fn redirect_cancels_delayed_hashed_email_status_without_waiting() {
     );
 }
 
-#[test]
-fn operator_cookie_provenance_survives_the_routed_finalize_pass() {
+#[tokio::test]
+async fn operator_cookie_provenance_survives_the_routed_finalize_pass() {
     for (cookie, retained) in [
         ("ts-ec=operator; Path=/", false),
         ("ordinary=operator; Path=/", true),
@@ -990,7 +1092,9 @@ fn operator_cookie_provenance_survives_the_routed_finalize_pass() {
                 .expect("should establish the trusted public origin"),
         ));
 
-        let response = block_on(router.oneshot(request))
+        let response = router
+            .oneshot(request)
+            .await
             .expect("should run identity and adapter response finalization");
 
         assert_eq!(
@@ -1036,8 +1140,8 @@ fn operator_cookie_provenance_survives_the_routed_finalize_pass() {
     }
 }
 
-#[test]
-fn ec_route_claims_every_unsupported_standard_method_locally() {
+#[tokio::test]
+async fn ec_route_claims_every_unsupported_standard_method_locally() {
     let clock = TestClock::new();
     let origin = ScriptedHttpClient::new(&clock);
     let configured = settings();
@@ -1068,8 +1172,10 @@ fn ec_route_claims_every_unsupported_standard_method_locally() {
             .uri("https://publisher.example.com/_ts/api/v1/ec")
             .body(Body::empty())
             .expect("should build an unsupported EC method request");
-        let response =
-            block_on(router.oneshot(request)).expect("should dispatch through the actual router");
+        let response = router
+            .oneshot(request)
+            .await
+            .expect("should dispatch through the actual router");
         assert_eq!(
             response.status(),
             StatusCode::METHOD_NOT_ALLOWED,

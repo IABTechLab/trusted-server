@@ -142,49 +142,39 @@ mod tests {
     }
 
     #[test]
-    fn stores_the_decoded_bid_id() {
-        let eids = provider()
-            .read_request_cookies(RequestCookies::new("cto_bidid=bidid-example%3D%3D"))
-            .into_found()
-            .expect("should read the bid ID");
-
-        assert_eq!(
-            eids[0].source, "criteo.example.com",
-            "should use the source"
-        );
-        let uid = &eids[0].uids[0];
-        assert_eq!(
-            uid.id, "bidid-example==",
-            "should store the decoded value Prebid sends"
-        );
-        assert_eq!(uid.atype, Some(1), "should be device-based");
-    }
-
-    #[test]
-    fn unwraps_a_criteo_id_object() {
-        let eids = provider()
-            .read_request_cookies(RequestCookies::new(
+    fn reads_bid_cookies_as_device_ids() {
+        let provider = provider();
+        for (header, expected) in [
+            ("cto_bidid=bidid-example%3D%3D", Some("bidid-example==")),
+            (
                 "cto_bidid=%7B%22criteoId%22%3A%22bidid-example%22%7D",
-            ))
-            .into_found()
-            .expect("should read the bid ID");
-
-        assert_eq!(
-            eids[0].uids[0].id, "bidid-example",
-            "should store the wrapped bid ID"
-        );
-    }
-
-    #[test]
-    fn ignores_missing_and_blank_cookies() {
-        for header in ["cto_bidid=", "cto_bidid=0", "cto_bundle=bundle-example"] {
-            assert!(
-                provider()
-                    .read_request_cookies(RequestCookies::new(header))
-                    .into_found()
-                    .is_none(),
-                "should ignore {header}"
-            );
+                Some("bidid-example"),
+            ),
+            ("cto_bidid=", None),
+            ("cto_bidid=0", None),
+            ("cto_bundle=bundle-example", None),
+        ] {
+            let eids = provider
+                .read_request_cookies(RequestCookies::new(header))
+                .into_found();
+            if let Some(expected) = expected {
+                let eids = eids.unwrap_or_else(|| panic!("{header}: should read a bid ID"));
+                assert_eq!(
+                    eids[0].source, "criteo.example.com",
+                    "{header}: should use configured source"
+                );
+                assert_eq!(
+                    eids[0].uids[0].id, expected,
+                    "{header}: should decode the ID"
+                );
+                assert_eq!(
+                    eids[0].uids[0].atype,
+                    Some(1),
+                    "{header}: should be device-based"
+                );
+            } else {
+                assert!(eids.is_none(), "{header}: should not read a bid ID");
+            }
         }
     }
 }
