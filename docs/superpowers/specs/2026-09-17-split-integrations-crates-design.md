@@ -2876,8 +2876,9 @@ own to work around the gap, because a third read could see yet another state.
 The working name of the flag is `--confirm-schema-2-cutover`. It answers only this
 question and skips no validation. `--yes` does not imply it. A staging push
 follows the same table against the staging store. A dry run reports that the flag
-would be needed and exits 0. Each row has a test that also checks that a refused
-push left the entry unchanged.
+would be needed and exits 0. Remote Spin is the exception: EdgeZero already refuses
+a dry run there, because it can't read the entry. Each row has a test that also
+checks that a refused push left the entry unchanged.
 
 A missing entry doesn't prove that a store is unused. A service on an old binary
 can already point at it, for example before its first push or after its entry was
