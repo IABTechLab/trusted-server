@@ -55,7 +55,7 @@ authority, scheme, and client-address headers in the innermost middleware.
 | normal  | `/_ts/clear-tester`                    | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | —                     | —                     | —                     |
 | normal  | `/_ts/consent`                         | `POST`                                                     | literal        | `always`                                     | real                  | real                  | unsupported (`503`)   | unsupported (`503`)   |
 | normal  | `/_ts/consent`                         | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`         | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
-| normal  | `/_ts/debug/ja4`                       | `GET`                                                      | conditional    | `settings.debug.ja4_endpoint_enabled`        | real                  | —                     | —                     | —                     |
+| normal  | `/_ts/debug/ja4`                       | `GET`                                                      | literal        | `settings.debug.ja4_endpoint_enabled`        | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/page-bids`                       | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/page-bids`                       | `OPTIONS`                                                  | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/_ts/set-tester`                      | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | —                     | —                     | —                     |
@@ -447,6 +447,10 @@ the CMP stub value, which behaves like an absent `__gpp_sid`. The browser
 client must match this cap.
 Malformed snapshots return `400`, oversized bodies `413`, and missing or
 cross-site `Origin` returns `403` before record or provider work.
+A `POST` with a `Cookie` field that is not valid UTF-8 also returns `400`,
+after the `Origin` check. Cookie values in UTF-8, such as `city=Zürich`, are
+accepted. `GET` does not validate a snapshot and still drops malformed
+`Cookie` fields during diagnostics preparation.
 
 The shared request/response fixture is
 `crates/trusted-server-js/lib/test/fixtures/ec-route-contract.json`; Axum and
@@ -1149,12 +1153,12 @@ Fastly and Axum implement this lookup through the shared record service when ide
 **Response fields:**
 
 - `ec_id`, `store`, and `generation` identify the raw KV lookup.
-- `entry` preserves the stored JSON shape, including unknown and legacy fields. Derived `created_iso` and `consent.updated_iso` fields are added only when absent.
+- `entry` preserves the stored JSON shape, including unknown and legacy fields, except where provider IDs could not be checked: an `ids` member that does not decode as a partner ID is left out, an `ids` that is not an object is removed, and a body that is not a JSON object is shown as `null`. An accepted `ids` member's `uid` and `eids` show as this build decodes them, so fields it does not know inside an EID or a UID are not shown; the member's other fields are kept. Derived `created_iso` and `consent.updated_iso` fields are added only when absent.
 - `metadata` preserves the stored metadata JSON shape.
 - Provider refresh state is private: every `refresh.state` in `entry` is shown as `"[redacted]"`, while `refresh.from` stays visible.
 - `tombstone` reports whether consent has been withdrawn. It is absent when the entry body cannot be parsed as JSON or deserialized as the typed EC schema.
 - `auction.eids` previews the partner EIDs the stored record can contribute; `auction.skipped` explains filtered IDs.
-- `entry_error`, `metadata_error`, and `raw_body` keep malformed or schema-incompatible records inspectable.
+- `entry_error` and `metadata_error` describe malformed or schema-incompatible records. A body that is not valid JSON is withheld, because its provider IDs cannot be checked. Provider IDs in `entry` and `auction` follow the same owner and lifetime policy as the live read, and refresh state is redacted. A provider UID an older build stored without an expiry shows the `exp` that policy derives, even before the row stores it.
 
 The auction preview validates the stored record and partner configuration, but cannot reproduce live per-request consent checks. It must not be treated as proof that a specific auction request will receive those EIDs.
 
@@ -1341,13 +1345,34 @@ expect `503`. Keep a separate publisher request in deployment verification.
 
 ### GET /\_ts/debug/ja4
 
-**Contract:** Fastly-only; gated by `[debug].ja4_endpoint_enabled`. Auth: none
-unless wrapped by a handler. The request has no body. Enabled requests return
-`200 text/plain` with JA4, HTTP/2 fingerprint, cipher, TLS version, user-agent,
-and client-hint values. Disabled requests return `404`. The response is
-`no-store, private` and varies on the user-agent/client-hint fields. It defines
-no CORS policy or rate limiter. Example: `curl -i
-https://edge.example.com/_ts/debug/ja4`.
+**Contract:** All four adapters reserve this GET. Matching Basic auth rules
+run before the flag check, including on Fastly, which previously bypassed
+authentication and app startup. With `[debug].ja4_endpoint_enabled = false`
+(the default), the route returns a local `404` with `This endpoint is turned off`
+after authentication. Enable it only for debugging: it reveals the caller's
+full JA4 when available.
+
+The request needs no body. A successful response is `200 text/plain` with
+`Cache-Control: no-store, private` and
+`Vary: User-Agent, Sec-CH-UA-Mobile, Sec-CH-UA-Platform`. `[response_headers]`
+entries cannot change its `Content-Type`, `Cache-Control` or `Vary`; other
+entries still apply. The route has no dedicated CORS policy or rate limiter.
+Example: `curl -i https://edge.example.com/_ts/debug/ja4`.
+
+| Adapter    | `ja4`                | `h2_fp` | `cipher` and `tls_version` |
+| ---------- | -------------------- | ------- | -------------------------- |
+| Fastly     | Client TLS           | Runtime | Client TLS                 |
+| Axum       | Trusted proxy header | —       | —                          |
+| Cloudflare | —                    | —       | —                          |
+| Spin       | —                    | —       | —                          |
+
+The route prints `unavailable` for fields marked — and for missing or rejected
+captures. Axum requires both `EDGEZERO__ADAPTER__JA4_HEADER` and
+`EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS`. Trusted Server does not opt
+into EdgeZero's protected CloudFront JA4 source or Cloudflare direct ingress,
+so Bot Management alone does not populate this route. The handler never
+substitutes unverified TLS headers. All adapters also report `user-agent`
+(default `none`) and the `ch-mobile` and `ch-platform` hints (default `not sent`).
 
 ### GET or HEAD `<proxy.asset_routes[].prefix>{path}`
 

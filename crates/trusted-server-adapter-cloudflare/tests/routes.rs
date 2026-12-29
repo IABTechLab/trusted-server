@@ -77,6 +77,21 @@ fn test_settings() -> Settings {
     .expect("should parse route test settings")
 }
 
+#[tokio::test]
+async fn ja4_debug_route() {
+    trusted_server_core::test_support::ja4::assert_debug_route(|enabled| {
+        let mut settings = test_settings();
+        settings.debug.ja4_endpoint_enabled = enabled;
+        settings.response_headers = [
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("vary".to_owned(), "Accept-Encoding".to_owned()),
+        ]
+        .into();
+        TrustedServerApp::routes_with_settings(settings).expect("should build adapter routes")
+    })
+    .await;
+}
+
 /// Cloudflare has no request-time config store, so request signing cannot read
 /// its metadata. This pins the documented results. The host and wasm builds
 /// both use the no-op config store, so this exercises the Worker's config
@@ -1506,4 +1521,14 @@ async fn consent_update_answers_locally_without_record_store() {
         );
     }
     origin.assert_no_requests();
+}
+
+#[test]
+fn named_sign_route_buffers_guarded_streamed_json_under_its_existing_cap() {
+    let settings = trusted_server_core::test_support::named_route_inputs::sign_settings();
+    let router = TrustedServerApp::routes_with_settings(settings)
+        .expect("should build streamed-input routes");
+    futures::executor::block_on(
+        trusted_server_core::test_support::named_route_inputs::assert_sign_inputs(&router),
+    );
 }
