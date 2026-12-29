@@ -371,7 +371,9 @@ export function getPermutiveBidderOrtb2(
   maxBytes: number = MAX_PERMUTIVE_BIDDER_ORTB2_BYTES
 ): Record<string, PermutiveBidderOrtb2> | undefined {
   const moduleConfig = getPermutiveModuleConfig(win);
-  const configuredMaxSegs = (moduleConfig.params as JsonRecord).maxSegs;
+  const configuredMaxSegs = isPlainObject(moduleConfig.params)
+    ? moduleConfig.params.maxSegs
+    : undefined;
   let fragments = fragmentsAtMaxSegs(moduleConfig, configuredMaxSegs);
   if (!hasCohorts(fragments)) return undefined;
   let bytes = jsonBytes(fragments);

@@ -62,8 +62,15 @@ The server drops both keys unless `auction.allowed_context_keys` lists them:
 
 ```toml
 [auction]
-allowed_context_keys = ["permutive_bidder_ortb2"]
+allowed_context_keys = ["permutive_segments", "permutive_bidder_ortb2"]
 ```
+
+`permutive_segments` is sent whether or not the server keeps it. The browser
+sends `permutive_bidder_ortb2` only when the list includes that key: the server
+then adds `window.__tsjs_permutive={"sendBidderOrtb2":true}` to the page head,
+and without it the integration neither builds nor sends the per-bidder data.
+Open tabs and cached pages keep the setting they were served with until they
+are reloaded or the cache expires.
 
 ### Per-bidder data
 
@@ -136,7 +143,10 @@ The server keeps only the paths listed above: `user.data` entries with a
 ```mermaid
 flowchart TB
     A["Permutive localStorage and pbjs realTimeData config"] --> B["Permutive context provider"]
-    B --> C["POST /auction config: permutive_segments, permutive_bidder_ortb2"]
+    B -- permutive_segments --> C["POST /auction config"]
+    B -- permutive_bidder_ortb2 --> J{"Server keeps the key, and no GPP US refusal in the CMP?"}
+    J -- no --> Y["Not sent"]
+    J -- yes --> C
     C --> D{"Key in auction.allowed_context_keys?"}
     D -- no --> X["Dropped"]
     D -- yes --> E["Typed per-bidder value, unlisted paths dropped"]
@@ -168,6 +178,13 @@ Purpose 4 with its TCF control module and no opt-out with its US consent
 modules. Permutive's
 `enforceVendorConsent` param isn't applied to data sent through Trusted
 Server, which needs Purposes 1 and 4 whether or not it is set.
+
+The browser also withholds `permutive_bidder_ortb2` from the request when the
+CMP's latest ready GPP reading holds a US refusal, by the same rule Prebid EIDs
+follow; see [GPP US opt-out](/guide/integrations/prebid#gpp-us-opt-out). It
+asks the CMP before each auction. With no GPP CMP, or before its first ready
+reading, it sends the data and the server's checks above decide. This browser
+check doesn't cover `permutive_segments`, which never reaches a bidder.
 
 ### Size
 
