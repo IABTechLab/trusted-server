@@ -1850,6 +1850,8 @@ mod tests {
             [integrations.prebid]
             enabled = true
             external_bundle_url = "https://assets.example/prebid/trusted-prebid.js"
+            external_bundle_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            external_bundle_sri = "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
             [auction]
             enabled = true
@@ -5480,7 +5482,8 @@ mod tests {
                 &serde_json::json!({
                     "enabled": true,
                     "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
-                    "bundle": { "modules": { "bidder": ["exampleBidderBidAdapter"] } },
+                    "external_bundle_sha256": "a".repeat(64),
+                    "external_bundle_sri": format!("sha384-{}", "A".repeat(64)),
                     "managed_user_ids": [
                         { "name": "sharedId", "storage": { "type": "cookie", "name": "_pubcid" } }
                     ],
