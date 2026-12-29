@@ -1648,7 +1648,7 @@ configuration.
 | `openrtb`            | Zero or more provider instances                  | One standard OpenRTB provider plan per instance; zero instances is a valid staged no-op.                                                        |
 | `adserver_mock`      | Enabled parent                                   | The existing mediator capability, independently of provider count.                                                                              |
 | Identity integration | No identity entries                              | No runtime contribution. Validation warns, because an enabled identity integration without an entry does nothing.                               |
-| Identity integration | One or more identity entries                     | One identity provider per entry whose own `enabled` is not `false`, on Fastly and Axum. Cloudflare and Spin refuse the configuration.           |
+| Identity integration | One or more identity entries                     | One identity provider per entry whose own `enabled` is not `false`, on Fastly and Axum. Cloudflare and Spin refuse such an entry.               |
 
 Thus a current server-only Prebid provider migrates beneath an enabled Prebid
 parent without activating Prebid's page/browser behavior. Browser-only Prebid
@@ -2130,9 +2130,11 @@ sidecar of its own; `integration_order` supplies the order between integrations.
 Identity entries are also the second exception to omitting default values. The
 stored array holds each entry with its vendor defaults filled in, and the
 generated partners stay in `ec.partners`, as they do today. A release that
-changes a vendor's default sources or TCF vendor ID therefore cannot change
-which saved user IDs a publisher keeps or sends until that publisher pushes
-configuration again.
+changes a vendor's default endpoint or sources therefore does not change a
+publisher's entries until that publisher pushes configuration again. The
+built-in consent gates are separate and also stay as they are today. They come
+from the running release's own table, so a new default TCF vendor ID gates that
+vendor's default sources as soon as the release starts.
 
 For each candidate release R, the same-schema release-compatibility gate uses
 R's writer to serialize its checked-in schema-2 compatibility corpus. Those
@@ -3857,8 +3859,9 @@ to preserve `cfg(test)` imports.
 - A record written under schema 1 is readable and refreshable under schema 2, and
   the reverse, for a default `id` and a custom one. This is the rollback case.
 - Schema-2 storage keeps identity entries in array order with vendor defaults
-  filled in. A candidate binary with a changed vendor default does not alter a
-  deployed publisher's sources or gates until the next push.
+  filled in. A candidate binary with a changed default endpoint or source does
+  not alter a deployed publisher's entries until the next push. A changed default
+  TCF vendor ID adds its built-in gate at startup, as today.
 - Qualified IDs that alias under Axum's legacy normalization receive distinct
   correlation names or fail target validation before deployment.
 - `ts config migrate --dry-run` preserves comments and permissions, emits
