@@ -324,7 +324,9 @@ real programs, because version manager shims such as asdf's replace the fixed
 toolchain and Cargo paths. With asdf, first run
 `PATH="$(dirname "$(asdf which rustup)"):$PATH"` in a Trusted Server checkout.
 
-Set `COMMIT` to the release commit you verified and `TARGET` to the asset name
+Save the commands to a file and run it with `/bin/bash`. Don't paste them into
+a terminal: zsh, the macOS default shell, misreads them. In the file, set
+`COMMIT` to the release commit you verified and `TARGET` to the asset name
 without `ts-`. `/private/tmp/ts-release` must not exist yet.
 
 ```bash
@@ -336,6 +338,11 @@ export DEVELOPER_DIR="${DEVELOPER_DIR:-$(xcode-select -p)}"
 xcodebuild -version
 ld -v 2>&1 | sed -n '1p'
 echo "SDK $(xcrun --show-sdk-version)"
+# Any local user can write to /private/tmp, and Cargo reads parent directories.
+if [[ -e /private/tmp/.cargo ]]; then
+  echo "Cargo would read /private/tmp/.cargo. Inspect and remove it first." >&2
+  exit 1
+fi
 mkdir -m 700 "$ROOT"
 mkdir "$ROOT/cargo-home" "$ROOT/rustup" "$ROOT/temp"
 if [[ "$(RUSTUP_HOME="$ROOT/rustup" rustup show home)" != "$ROOT/rustup" ]]; then
@@ -363,8 +370,8 @@ shasum -a 256 "release-assets/ts-$TARGET"
 Compare the printed hash with the verified release asset's entry in
 `SHA256SUMS`. A match shows that the published binary is the output of that
 source with these tools. If the hashes differ, check the tool versions and
-treat reproduction as unconfirmed. Before rebuilding another target, leave the checkout and
-remove only the `/private/tmp/ts-release` directory you created.
+treat reproduction as unconfirmed. Before rebuilding another target, remove
+only the `/private/tmp/ts-release` directory you created.
 
 ## Download from GitHub Packages
 

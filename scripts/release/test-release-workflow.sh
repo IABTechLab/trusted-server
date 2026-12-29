@@ -450,10 +450,17 @@ printf '#!/usr/bin/env bash\necho /example/Developer\n' > "$root/root-bin/xcode-
 chmod +x "$root/root-bin/xcode-select"
 rm -rf "$root/ts-release"
 rebuild=$(< "$root/rebuild.sh")
-if env -i PATH="$root/root-bin:$PATH" HOME=/home/example RUNNER_TEMP="$root" \
-  bash -c "${rebuild//"$macos_root"/$root/ts-release}" > "$root/rebuild.log" 2>&1; then
-  fail 'The rebuild guide accepted a rustup that ignores RUSTUP_HOME'
-fi
+run_rebuild() {
+  env -i PATH="$root/root-bin:$PATH" HOME=/home/example RUNNER_TEMP="$root" \
+    bash -c "${rebuild//\/private\/tmp/$root}" > "$root/rebuild.log" 2>&1
+}
+# Cargo merges configuration from every parent directory of the checkout.
+mkdir "$root/.cargo"
+if run_rebuild; then fail 'The rebuild guide accepted a Cargo configuration beside the build root'; fi
+grep -Fq "Cargo would read $root/.cargo" "$root/rebuild.log" || fail "Rebuild guide failed early: $(cat "$root/rebuild.log")"
+[[ ! -e "$root/ts-release" ]] || fail 'The rebuild guide continued with a Cargo configuration beside the build root'
+rmdir "$root/.cargo"
+if run_rebuild; then fail 'The rebuild guide accepted a rustup that ignores RUSTUP_HOME'; fi
 grep -Fq 'This rustup ignores RUSTUP_HOME' "$root/rebuild.log" || fail "Rebuild guide failed early: $(cat "$root/rebuild.log")"
 [[ ! -e "$root/rustup-changed" && ! -e "$root/ts-release/source" ]] ||
   fail 'The rebuild guide continued with a rustup that ignores RUSTUP_HOME'
