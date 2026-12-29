@@ -17,6 +17,7 @@
 use std::borrow::Cow;
 
 use edgezero_core::app_config::{AppConfigMeta, SecretField};
+use edgezero_core::config_diagnostics::ApprovedDiagnostic;
 use error_stack::{AttachmentKind, FrameKind, Report};
 use serde::{Deserialize, Serialize};
 use trusted_server_core::auction::compile_auction_plan;
@@ -65,6 +66,10 @@ impl Validate for CheckedAppConfig {
 }
 
 impl AppConfigMeta for CheckedAppConfig {
+    fn validation_diagnostics() -> &'static [ApprovedDiagnostic] {
+        TrustedServerAppConfig::validation_diagnostics()
+    }
+
     fn secret_fields() -> Vec<SecretField> {
         TrustedServerAppConfig::secret_fields()
     }
@@ -92,9 +97,11 @@ pub(crate) enum AdapterSupport {
 /// refuse to start with an enabled identity provider or with an `mtls`
 /// auction provider.
 pub(crate) fn adapter_support(adapter: &str) -> AdapterSupport {
+    // Match EdgeZero's case-insensitive adapter lookup. A mixed-case Fastly
+    // target must not bypass the Fastly publication checks.
     match adapter {
-        "fastly" => AdapterSupport::ProvidersAndMtls,
-        "axum" => AdapterSupport::ProvidersOnly,
+        name if name.eq_ignore_ascii_case("fastly") => AdapterSupport::ProvidersAndMtls,
+        name if name.eq_ignore_ascii_case("axum") => AdapterSupport::ProvidersOnly,
         _ => AdapterSupport::Neither,
     }
 }
@@ -133,6 +140,10 @@ impl Validate for NoMtlsAppConfig {
 }
 
 impl AppConfigMeta for NoMtlsAppConfig {
+    fn validation_diagnostics() -> &'static [ApprovedDiagnostic] {
+        TrustedServerAppConfig::validation_diagnostics()
+    }
+
     fn secret_fields() -> Vec<SecretField> {
         CheckedAppConfig::secret_fields()
     }
@@ -162,6 +173,10 @@ impl Validate for ProviderlessAppConfig {
 }
 
 impl AppConfigMeta for ProviderlessAppConfig {
+    fn validation_diagnostics() -> &'static [ApprovedDiagnostic] {
+        TrustedServerAppConfig::validation_diagnostics()
+    }
+
     fn secret_fields() -> Vec<SecretField> {
         NoMtlsAppConfig::secret_fields()
     }
@@ -300,6 +315,7 @@ mod tests {
 
         for (adapter, expected) in [
             ("fastly", AdapterSupport::ProvidersAndMtls),
+            ("Fastly", AdapterSupport::ProvidersAndMtls),
             ("axum", AdapterSupport::ProvidersOnly),
             ("cloudflare", AdapterSupport::Neither),
             ("spin", AdapterSupport::Neither),

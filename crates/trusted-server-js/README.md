@@ -13,6 +13,9 @@ explicitly through `TSJS_PREBUILT_DIR`. The Prebid installer bundle is not
 served on its own: `ts prebid client --from-bundle` packages it in front of the
 publisher's Prebid.js, and the page loads that combined artifact.
 
+Attested release builds run npm and embed fresh private output.
+`TSJS_PREBUILT_DIR` is available for development builds.
+
 Run the JavaScript checks from `crates/trusted-server-js/lib`:
 
 ```bash
