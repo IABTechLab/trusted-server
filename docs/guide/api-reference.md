@@ -307,9 +307,8 @@ no integration returns data. The server keeps only the keys listed in
 which defaults to none, and silently drops the rest and any value of an
 unsupported type. A value may be a string list, a string or a number; only
 `permutive_bidder_ortb2` holds an object. Only the `adserver_mock` mediator
-reads the context, except
-`permutive_bidder_ortb2`, which Prebid Server providers send to the bidders
-they route as `ext.prebid.bidderconfig`. See
+reads the context, except `permutive_bidder_ortb2`, which Prebid Server
+providers send to the bidders they route as `ext.prebid.bidderconfig`. See
 [Permutive data reaching bidders](/guide/integrations/prebid#permutive-data-reaching-bidders).
 
 **Example:**

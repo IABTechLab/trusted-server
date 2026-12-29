@@ -1287,6 +1287,11 @@ The downstream Prebid Server request includes:
 - only allowlisted consent cookies in `both` and `cookies_only`; no Cookie header in `openrtb_only`
 - `ext.prebid.bidderconfig` entries with each routed bidder's Permutive first-party data, when `auction.allowed_context_keys` lists `permutive_bidder_ortb2` (see [Permutive data reaching bidders](#permutive-data-reaching-bidders))
 
+In practice, this gives operators both:
+
+- **same-request identity transparency** for Prebid User ID Module output, and
+- **future-request continuity** through cookie ingestion and KV-backed partner resolution.
+
 ### Permutive data reaching bidders
 
 On a page without Trusted Server, Permutive's Prebid RTD provider writes each
@@ -1308,11 +1313,6 @@ unchanged. The entries are written only when consent would also let the
 request's EIDs reach bidders: TCF Purposes 1 and 4 where GDPR applies, no GPC
 or US opt-out, and a known jurisdiction (see
 [Consent](/guide/integrations/permutive#consent)).
-
-In practice, this gives operators both:
-
-- **same-request identity transparency** for Prebid User ID Module output, and
-- **future-request continuity** through cookie ingestion and KV-backed partner resolution.
 
 ## Endpoints
 

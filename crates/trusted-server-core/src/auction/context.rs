@@ -43,6 +43,10 @@ pub enum ContextValue {
     /// [`ContextValue::from_keyed_value`] builds it, and only for
     /// [`PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY`]. An object under any other key
     /// is rejected rather than read as Permutive data.
+    ///
+    /// It serializes to that object but can't be read back, so an
+    /// [`AuctionRequest`](super::types::AuctionRequest) whose context holds this
+    /// variant doesn't survive a serialize and deserialize round trip.
     #[serde(skip_deserializing)]
     BidderOrtb2(BidderOrtb2Fragments),
 }
