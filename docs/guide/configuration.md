@@ -3692,6 +3692,11 @@ for compatibility with existing configurations. Set it to `false` to stop
 publisher HTML and SPA page-bids template delivery while retaining the slot
 configuration and direct `POST /auction` endpoint.
 
+Each slot `id` must be unique across all creative opportunities, even when the
+page patterns do not overlap. If set, `auction_timeout_ms` must be greater than
+zero. Omit it to use `[auction].timeout_ms` for page and page-bids auctions.
+Direct `POST /auction` requests always use the global timeout.
+
 #### Publisher document cache policy
 
 For a successful GET publisher document, Trusted Server applies the
@@ -4139,7 +4144,7 @@ auction, TLS, or creative data and are for controlled non-production use only.
 
 | Field                                                     | Type          | Default                                | Contract                                                         |
 | --------------------------------------------------------- | ------------- | -------------------------------------- | ---------------------------------------------------------------- |
-| `ja4_endpoint_enabled`                                    | Boolean       | `false`                                | Expose `GET /_ts/debug/ja4` on Fastly                            |
+| `ja4_endpoint_enabled`                                    | Boolean       | `false`                                | Expose `GET /_ts/debug/ja4` on all adapters                      |
 | `auction_html_comment`                                    | Boolean       | `false`                                | Insert an auction diagnostic comment before `</body>`            |
 | `inject_adm_for_testing`                                  | Boolean       | `false`                                | Enable the direct GAM-replace test path and raw `debug_bid` data |
 | `auction_html_comment_options.include_provider_responses` | Boolean       | `true`                                 | Include provider response summaries                              |
