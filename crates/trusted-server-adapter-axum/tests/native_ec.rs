@@ -1576,3 +1576,7 @@ async fn final_operator_representation_controls_identity_cookie_eligibility() {
         );
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "support/posted_gpp.rs"]
+mod posted_gpp;
