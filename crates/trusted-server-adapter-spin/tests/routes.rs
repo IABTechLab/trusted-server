@@ -21,17 +21,17 @@ use edgezero_core::response_egress_framing::ResponseEgressFramingMode;
 use edgezero_core::router::RouterService;
 use trusted_server_adapter_spin::app::TrustedServerApp;
 use trusted_server_core::constants::TS_GIT_VERSION;
-use trusted_server_core::http_util::{ENDPOINT_TURNED_OFF_BODY, compute_encrypted_sha256_token};
+use trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY;
 use trusted_server_core::platform::HttpClient;
 use trusted_server_core::response_privacy::CREATIVE_DOCUMENT_SANDBOX;
 use trusted_server_core::settings::Settings;
 use trusted_server_core::test_support::insert_outbound_client;
 use trusted_server_core::test_support::logging::LogCapture;
-use trusted_server_core::test_support::nextjs_auction;
 use trusted_server_core::test_support::publisher_input_cap::{self, Served};
 use trusted_server_core::test_support::scripted_client::{
     RecordedRequest, ScriptedHttpClient, ScriptedReply, TestClock,
 };
+use trusted_server_core::test_support::{FirstPartyEndpoint, nextjs_auction, sign_first_party_url};
 
 /// Build the full application router from explicit test settings.
 ///
@@ -1208,7 +1208,7 @@ async fn first_party_proxy_keeps_document_isolation_after_operator_headers() {
     ]
     .into();
     let target = "https://cdn.example.com/creative.html";
-    let token = compute_encrypted_sha256_token(&settings, target);
+    let path = sign_first_party_url(&settings, FirstPartyEndpoint::Proxy, "", target, &[]);
     let clock = TestClock::new();
     let origin = ScriptedHttpClient::new(&clock);
     origin.respond_to(
@@ -1225,9 +1225,7 @@ async fn first_party_proxy_keeps_document_isolation_after_operator_headers() {
         nextjs_auction::services_with_outbound_client(&origin, &clock),
     )
     .expect("should build router with scripted services");
-    let request = publisher_get(&format!(
-        "/first-party/proxy?tsurl={target}&tstoken={token}"
-    ));
+    let request = publisher_get(&path);
 
     let response = route_to_origin(router, request, &origin).await;
 
