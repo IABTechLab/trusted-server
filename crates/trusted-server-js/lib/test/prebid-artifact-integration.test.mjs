@@ -30,6 +30,7 @@ let analyticsArtifact;
 let noAnalyticsArtifact;
 let managedUserIdArtifact;
 let serverArtifact;
+let floorsArtifact;
 let shimCode;
 let coreCode;
 
@@ -41,6 +42,10 @@ beforeAll(async () => {
     'atsAnalyticsAdapter',
   ]);
   noAnalyticsArtifact = await buildPublisherPrebid(outputDirectory, 'basic', modules);
+  floorsArtifact = await buildPublisherPrebid(outputDirectory, 'floors', [
+    ...modules,
+    'priceFloors',
+  ]);
   managedUserIdArtifact = await buildPublisherPrebid(outputDirectory, 'managed', [
     ...modules,
     'identityLinkIdSystem',
@@ -638,10 +643,10 @@ describe('tsjs-prebid production artifacts', () => {
     expect(analyticsArtifact).toContain('_pbjsGlobals');
     expect(shimCode).not.toContain(prebidVersion);
     expect(shimCode).not.toContain('_pbjsGlobals');
-    // The minified rehost + identity shim, with Relay consent handling and the
-    // GPP US refusal rule, measures 74,905 bytes. Leave about 1 KB for small
-    // changes without letting Prebid itself slip into the shim.
-    expect(Buffer.byteLength(shimCode)).toBeLessThan(76_000);
+    // The minified rehost + identity shim, with Relay consent handling, the GPP
+    // US refusal rule and auction floors, measures 75,745 bytes. Leave about
+    // 1 KB for small changes without letting Prebid itself slip into the shim.
+    expect(Buffer.byteLength(shimCode)).toBeLessThan(77_000);
     expect(shimCode).toContain('markWinningBidAsUsed');
   });
 
@@ -894,6 +899,93 @@ describe('tsjs-prebid production artifacts', () => {
     },
     60_000
   );
+
+  it('sends the publisher priceFloors floor on the folded trustedServer unit', async () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow);
+
+      loadSynchronousBundle(pageWindow, floorsArtifact);
+      expect(pageWindow.pbjs.installedModules).toContain('priceFloors');
+      pageWindow.pbjs.setConfig({
+        floors: {
+          data: {
+            currency: 'USD',
+            schema: { fields: ['mediaType'] },
+            values: { banner: 0.1, video: 0.25 },
+          },
+        },
+      });
+      await requestBidsAndWait(pageWindow, {
+        adUnits: [
+          {
+            code: 'ad-slot-1',
+            mediaTypes: { banner: { sizes: [[300, 250]] } },
+            bids: [{ bidder: 'appnexus', params: { placementId: 1 } }],
+          },
+        ],
+      });
+
+      const [request] = auctionRequests(stubs);
+      const text = request.init?.body ?? request.body ?? (await request.resource.text());
+      const [unit] = JSON.parse(text).adUnits;
+      expect(unit.code).toBe('ad-slot-1');
+      expect(unit.bids.map((bid) => bid.bidder)).toEqual(['trustedServer']);
+      expect(unit).toMatchObject({ bidfloor: 0.1, bidfloorcur: 'USD' });
+      expectNoUnexpectedNetworkActivity(stubs);
+    } finally {
+      dom.window.close();
+    }
+  }, 60_000);
+
+  it('sends the lowest per-size priceFloors floor, not a higher default', async () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow);
+
+      loadSynchronousBundle(pageWindow, floorsArtifact);
+      // priceFloors stores `default` as the `*|*` rule, which a wildcard-size
+      // getFloor query matches before any per-size rule.
+      pageWindow.pbjs.setConfig({
+        floors: {
+          data: {
+            currency: 'USD',
+            schema: { fields: ['mediaType', 'size'] },
+            values: { 'banner|300x250': 0.5, 'banner|728x90': 0.8 },
+            default: 1.0,
+          },
+        },
+      });
+      await requestBidsAndWait(pageWindow, {
+        adUnits: [
+          {
+            code: 'ad-slot-1',
+            mediaTypes: {
+              banner: {
+                sizes: [
+                  [300, 250],
+                  [728, 90],
+                ],
+              },
+            },
+            bids: [{ bidder: 'appnexus', params: { placementId: 1 } }],
+          },
+        ],
+      });
+
+      const [request] = auctionRequests(stubs);
+      const text = request.init?.body ?? request.body ?? (await request.resource.text());
+      const [unit] = JSON.parse(text).adUnits;
+      expect(unit).toMatchObject({ bidfloor: 0.5, bidfloorcur: 'USD' });
+      expectNoUnexpectedNetworkActivity(stubs);
+    } finally {
+      dom.window.close();
+    }
+  }, 60_000);
 
   it('narrows explicit adUnits by adUnitCodes as Prebid does', async () => {
     const dom = createPage();

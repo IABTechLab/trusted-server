@@ -3805,7 +3805,8 @@ mod tests {
         create_test_auction_context as shared_test_auction_context, user_eids,
     };
     use crate::auction::types::{
-        AdFormat, AdSlot, AuctionContext, AuctionRequest, DeviceInfo, PublisherInfo, UserInfo,
+        AdFormat, AdSlot, AuctionContext, AuctionRequest, DeviceInfo, FloorEnforcement,
+        PublisherInfo, UserInfo,
     };
 
     use crate::consent::{ConsentContext, ConsentSource};
@@ -4007,6 +4008,7 @@ mod tests {
                     height: 250,
                 }],
                 floor_price: None,
+                floor_enforcement: FloorEnforcement::Enforced,
                 targeting: HashMap::new(),
                 bidders: HashMap::new(),
             }],
@@ -6859,6 +6861,7 @@ external_bundle_url = "{url}"
                 height: 250,
             }],
             floor_price: None,
+            floor_enforcement: FloorEnforcement::Enforced,
             targeting: HashMap::new(),
             bidders: HashMap::new(),
         }];
@@ -7668,6 +7671,7 @@ external_bundle_url = "{url}"
                 height: 250,
             }],
             floor_price: None,
+            floor_enforcement: FloorEnforcement::Enforced,
             targeting: HashMap::new(),
             bidders,
         }
