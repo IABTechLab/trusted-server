@@ -13,10 +13,12 @@ export SOURCE_COMMIT=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 export PACKAGE_PUBLICATION_ENABLED=true
 
 fastly=trusted-server-fastly.wasm
-package=trusted-server-fastly.tar.gz
-assets=("$fastly" ts-aarch64-apple-darwin ts-x86_64-apple-darwin ts-x86_64-unknown-linux-gnu)
+assets=(trusted-server-cli-aarch64-apple-darwin trusted-server-cli-x86_64-apple-darwin trusted-server-cli-x86_64-unknown-linux-gnu)
+# Release files that are never packaged.
+release_only=("$fastly" "$fastly.spdx.json" trusted-server-fastly.tar.gz
+  "$fastly.provenance.sigstore.json" "$fastly.sbom.sigstore.json" "$fastly.rebuild-check.json")
 owner=example-org
-fastly_reference="ghcr.io/$owner/trusted-server-fastly:$RELEASE_TAG"
+first_reference="ghcr.io/$owner/trusted-server-cli:$RELEASE_TAG-aarch64-apple-darwin"
 signature_type=application/vnd.dev.sigstore.bundle.v0.3+json
 mkdir "$scratch/bin" "$scratch/release" "$scratch/planned"
 
@@ -25,21 +27,11 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 # The expected OCI plans come from an independent, fixed fixture. The mock
 # computes manifest digests from the files actually passed to ORAS.
 for asset in "${assets[@]}"; do
-  if [[ $asset == "$fastly" ]]; then
-    reference=$fastly_reference
-    artifact_type=application/vnd.trusted-server.fastly.wasm.v1
-    files=("$asset:application/wasm" "$package:application/gzip")
-  else
-    reference="ghcr.io/$owner/trusted-server-cli:$RELEASE_TAG-${asset#ts-}"
-    artifact_type=application/vnd.trusted-server.cli.v1
-    files=("$asset:application/octet-stream")
-  fi
-  files+=("$asset.spdx.json:application/spdx+json"
+  reference="ghcr.io/$owner/trusted-server-cli:$RELEASE_TAG-${asset#trusted-server-cli-}"
+  artifact_type=application/vnd.trusted-server.cli.v1
+  files=("$asset:application/octet-stream" "$asset.spdx.json:application/spdx+json"
     "$asset.provenance.sigstore.json:$signature_type"
     "$asset.sbom.sigstore.json:$signature_type")
-  if [[ $asset == "$fastly" ]]; then
-    files+=("$asset.rebuild-check.json:application/json")
-  fi
   printf '%s\n' "$reference" >> "$scratch/references"
   layers="$scratch/layers.jsonl"
   : > "$layers"
@@ -65,7 +57,13 @@ for asset in "${assets[@]}"; do
           + ", with its SPDX SBOM and Sigstore attestation bundles")}}
   ' > "$scratch/planned/${reference##*:}"
 done
+for name in "${release_only[@]}"; do
+  printf 'fictional %s\n' "$name" > "$scratch/release/$name"
+  (cd "$scratch/release" && sha256sum "$name") >> "$scratch/release/SHA256SUMS"
+done
 test "$(wc -l < "$scratch/release/SHA256SUMS")" -eq 18
+test "$(wc -l < "$scratch/references")" -eq 3
+test "$(head -n 1 "$scratch/references")" = "$first_reference"
 
 cat > "$scratch/bin/mock" <<'MOCK'
 #!/usr/bin/env bash
@@ -129,7 +127,7 @@ case "${0##*/}:$1" in
         "$reference" "$reference" >&2
       exit 1
     fi
-    if [[ "$MODE" == corrupt-readback && "$reference" == *trusted-server-fastly* ]]; then
+    if [[ "$MODE" == corrupt-readback && "$reference" == *-aarch64-apple-darwin ]]; then
       jq '.layers[0].digest = "sha256:wrong"' "$CASE_ROOT/registry/${reference##*:}"
     else
       cat "$CASE_ROOT/registry/${reference##*:}"
@@ -225,12 +223,17 @@ expect_success
 sed -n '1,3p' "$CASE_ROOT/calls" > "$scratch/preflight"
 printf '%s\n' release-view release-download release-verify > "$scratch/expected-preflight"
 diff -u "$scratch/expected-preflight" "$scratch/preflight"
-sed -n '4,7s/^fetch //p' "$CASE_ROOT/calls" > "$scratch/probes"
+sed -n '4,6s/^fetch //p' "$CASE_ROOT/calls" > "$scratch/probes"
 diff -u "$scratch/references" "$scratch/probes"
 sed -n 's/^push //p' "$CASE_ROOT/calls" > "$scratch/pushes"
 diff -u "$scratch/references" "$scratch/pushes"
 
-# Match all package references on a re-run, then reuse just the Fastly tag in a
+# The Fastly files stay release-only: no Fastly reference is checked or pushed.
+if grep -Fq trusted-server-fastly "$CASE_ROOT/calls"; then
+  fail 'The Fastly wasm must not be published as a package.'
+fi
+
+# Match all package references on a re-run, then reuse just the first tag in a
 # separate partial publish. Do not write the already-correct OCI manifests.
 : > "$CASE_ROOT/calls"
 rm "$CASE_ROOT/authenticated"
@@ -238,7 +241,7 @@ expect_success
 no_pushes
 
 fixture partial
-cp "$scratch/planned/${fastly_reference##*:}" "$CASE_ROOT/registry/"
+cp "$scratch/planned/${first_reference##*:}" "$CASE_ROOT/registry/"
 expect_success
 sed '1d' "$scratch/references" > "$scratch/remaining"
 sed -n 's/^push //p' "$CASE_ROOT/calls" > "$scratch/pushes"
@@ -274,16 +277,17 @@ fixture invalid-commit
 SOURCE_COMMIT=HEAD expect_failure
 test ! -s "$CASE_ROOT/calls"
 
-for mode in changed extra hidden-extra missing unplanned duplicate malformed symlink; do
+for mode in changed extra hidden-extra missing missing-release-only changed-release-only unplanned duplicate malformed symlink; do
   fixture "$mode"
   directory="$CASE_ROOT/input"
-  asset=ts-x86_64-apple-darwin.spdx.json
+  asset=trusted-server-cli-x86_64-apple-darwin.spdx.json
+  [[ $mode != *-release-only ]] || asset=trusted-server-fastly.tar.gz
   sums="$directory/SHA256SUMS"
   case $mode in
-    changed) printf 'tampered\n' >> "$directory/$asset" ;;
+    changed|changed-release-only) printf 'tampered\n' >> "$directory/$asset" ;;
     extra) touch "$directory/unlisted.txt" ;;
     hidden-extra) touch "$directory/.unlisted" ;;
-    missing)
+    missing|missing-release-only)
       grep -vF "  $asset" "$sums" > "$CASE_ROOT/receipt"
       mv "$CASE_ROOT/receipt" "$sums"
       rm "$directory/$asset"
@@ -339,9 +343,9 @@ done
 fixture corrupt-readback
 expect_failure
 sed -n 's/^push //p' "$CASE_ROOT/calls" > "$scratch/pushes"
-printf '%s\n' "$fastly_reference" > "$scratch/readback-push"
+printf '%s\n' "$first_reference" > "$scratch/readback-push"
 diff -u "$scratch/readback-push" "$scratch/pushes"
-test "$(grep -Fxc "fetch $fastly_reference" "$CASE_ROOT/calls")" -eq 2
+test "$(grep -Fxc "fetch $first_reference" "$CASE_ROOT/calls")" -eq 2
 
 dockerfile="$repo_root/Dockerfile"
 node=$(awk '$1 == "nodejs" {print $2}' "$repo_root/.tool-versions")

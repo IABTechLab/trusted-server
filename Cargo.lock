@@ -7161,7 +7161,7 @@ dependencies = [
 
 [[package]]
 name = "trusted-server-adapter-axum"
-version = "0.1.0"
+version = "1.3.0"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -7194,7 +7194,7 @@ dependencies = [
 
 [[package]]
 name = "trusted-server-adapter-cloudflare"
-version = "0.1.0"
+version = "1.3.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7214,7 +7214,7 @@ dependencies = [
 
 [[package]]
 name = "trusted-server-adapter-fastly"
-version = "0.1.0"
+version = "1.3.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -7238,7 +7238,7 @@ dependencies = [
 
 [[package]]
 name = "trusted-server-adapter-spin"
-version = "0.1.0"
+version = "1.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7257,7 +7257,7 @@ dependencies = [
 
 [[package]]
 name = "trusted-server-cli"
-version = "0.1.0"
+version = "1.3.0"
 dependencies = [
  "assert_cmd",
  "base64 0.22.1",
@@ -7313,7 +7313,7 @@ dependencies = [
 
 [[package]]
 name = "trusted-server-core"
-version = "0.1.0"
+version = "1.3.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -7367,7 +7367,7 @@ dependencies = [
 
 [[package]]
 name = "trusted-server-identity-providers"
-version = "0.1.0"
+version = "1.3.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -7388,7 +7388,7 @@ dependencies = [
 
 [[package]]
 name = "trusted-server-integration-tests"
-version = "0.1.0"
+version = "1.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -7425,7 +7425,7 @@ dependencies = [
 
 [[package]]
 name = "trusted-server-js"
-version = "0.1.0"
+version = "1.3.0"
 dependencies = [
  "build-print",
  "hex",
@@ -7437,7 +7437,7 @@ dependencies = [
 
 [[package]]
 name = "trusted-server-openrtb"
-version = "0.1.0"
+version = "1.3.0"
 dependencies = [
  "log",
  "serde",
@@ -7446,14 +7446,14 @@ dependencies = [
 
 [[package]]
 name = "trusted-server-openrtb-codegen"
-version = "0.1.0"
+version = "1.3.0"
 dependencies = [
  "prost-build",
 ]
 
 [[package]]
 name = "trusted-server-release"
-version = "0.1.0"
+version = "1.3.0"
 dependencies = [
  "clap",
  "derive_more",

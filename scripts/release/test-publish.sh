@@ -250,7 +250,7 @@ done
 fastly=trusted-server-fastly.wasm
 package=trusted-server-fastly.tar.gz
 companion=$fastly.rebuild-check.json
-assets=("$fastly" ts-aarch64-apple-darwin ts-x86_64-apple-darwin ts-x86_64-unknown-linux-gnu)
+assets=("$fastly" trusted-server-cli-aarch64-apple-darwin trusted-server-cli-x86_64-apple-darwin trusted-server-cli-x86_64-unknown-linux-gnu)
 printf -v commit '%040d' 1
 mkdir "$root/fixture"
 for asset in "${assets[@]}"; do

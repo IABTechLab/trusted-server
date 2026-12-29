@@ -25,7 +25,7 @@ fi
 
 fastly=trusted-server-fastly.wasm
 package=trusted-server-fastly.tar.gz
-release_assets=("$fastly" ts-aarch64-apple-darwin ts-x86_64-apple-darwin ts-x86_64-unknown-linux-gnu)
+release_assets=("$fastly" trusted-server-cli-aarch64-apple-darwin trusted-server-cli-x86_64-apple-darwin trusted-server-cli-x86_64-unknown-linux-gnu)
 prerelease=false
 make_latest=legacy
 if [[ $tag == *-* ]]; then

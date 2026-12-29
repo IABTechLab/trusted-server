@@ -18,12 +18,12 @@ GitHub release API and a checksum-verified GitHub CLI 2.102.0.
 
 ## Platforms and coverage
 
-| Asset                         | Phase 1 baseline and qualification limit                                                                                                                    |
-| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `trusted-server-fastly.wasm`  | Fastly Compute, `wasm32-wasip1`, default features; ordinary A/B byte equality required, controlled reproducibility and hosted runtime qualification pending |
-| `ts-x86_64-unknown-linux-gnu` | GNU x86-64; UBI 9 builder; maximum required glibc 2.34; Debian 12, Ubuntu 22.04 and UBI 9 startup smokes                                                    |
-| `ts-aarch64-apple-darwin`     | macOS 15 Apple Silicon runner, deployment target 13.0; runtime compatibility qualification remains pending                                                  |
-| `ts-x86_64-apple-darwin`      | macOS 15 Intel runner, deployment target 13.0; runtime compatibility qualification remains pending                                                          |
+| Asset                                         | Phase 1 baseline and qualification limit                                                                                                                    |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `trusted-server-fastly.wasm`                  | Fastly Compute, `wasm32-wasip1`, default features; ordinary A/B byte equality required, controlled reproducibility and hosted runtime qualification pending |
+| `trusted-server-cli-x86_64-unknown-linux-gnu` | GNU x86-64; UBI 9 builder; maximum required glibc 2.34; Debian 12, Ubuntu 22.04 and UBI 9 startup smokes                                                    |
+| `trusted-server-cli-aarch64-apple-darwin`     | macOS 15 Apple Silicon runner, deployment target 13.0; runtime compatibility qualification remains pending                                                  |
+| `trusted-server-cli-x86_64-apple-darwin`      | macOS 15 Intel runner, deployment target 13.0; runtime compatibility qualification remains pending                                                          |
 
 The build checks 64-bit Mach-O magic, target CPU and minimum macOS 13.0 load
 commands. Actual execution on macOS 13 remains later qualification. The
@@ -79,7 +79,7 @@ REPO=IABTechLab/trusted-server
 TAG=v1.2.3
 COMMIT=0123456789abcdef0123456789abcdef01234567
 [[ -n "$REPO" && -n "$TAG" && "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || exit 1
-ASSETS=(trusted-server-fastly.wasm ts-aarch64-apple-darwin ts-x86_64-apple-darwin ts-x86_64-unknown-linux-gnu)
+ASSETS=(trusted-server-fastly.wasm trusted-server-cli-aarch64-apple-darwin trusted-server-cli-x86_64-apple-darwin trusted-server-cli-x86_64-unknown-linux-gnu)
 WORKFLOW="$REPO/.github/workflows/release-build.yml"
 gh release download "$TAG" --repo "$REPO" --dir .
 test "$(gh api "repos/$REPO/releases/tags/$TAG" --jq .immutable)" = true
@@ -296,7 +296,7 @@ checksums alone cannot replace it.
 
 `cargo install-cli` builds `ts` from source. The resulting local binary is not
 covered by the release attestation. Operators who need an attested CLI should
-download the `ts-<target>` release asset matching their platform, verify it with
+download the `trusted-server-cli-<target>` release asset matching their platform, verify it with
 the `gh attestation verify` and `gh release verify-asset` commands above, then
 copy that verified file into a directory on their `PATH` as `ts` and make it
 executable. Verify before first execution. Individual commands may still require
@@ -308,15 +308,18 @@ When a maintainer enables package publication, each release also appears in
 the repository's **Packages** list. These packages copy the release; they add no
 new trust. Verify the files you pull exactly as you verify release downloads.
 
-| Package                 | Tag              | Contents                                                           |
-| ----------------------- | ---------------- | ------------------------------------------------------------------ |
-| `trusted-server-cli`    | `<tag>-<target>` | `ts-<target>`, its SPDX SBOM and both Sigstore bundles             |
-| `trusted-server-fastly` | `<tag>`          | the wasm, its `.tar.gz` package, SBOM, both bundles, rebuild check |
-| `trusted-server-axum`   | `<tag>`          | Axum server container image for `linux/amd64` (development status) |
+| Package                     | Tag              | Contents                                                                             |
+| --------------------------- | ---------------- | ------------------------------------------------------------------------------------ |
+| `trusted-server-cli`        | `<tag>-<target>` | `trusted-server-cli-<target>`, its SPDX SBOM and both Sigstore bundles               |
+| `trusted-server-axum-image` | `<tag>`          | Axum server container image for `linux/amd64` and `linux/arm64` (development status) |
 
-Pulling the CLI and Fastly packages needs ORAS 1.2 or
+The Fastly wasm and its deployable `trusted-server-fastly.tar.gz` are not
+packages: download them from the release, as in
+[Download and verify](#download-and-verify).
+
+Pulling the CLI packages needs ORAS 1.2 or
 later; the image needs Docker with Buildx. Neither tool is trusted: the
-commands below verify what they fetched. The CLI and Fastly packages are OCI
+commands below verify what they fetched. The CLI packages are OCI
 artifacts, not runnable images. Each file
 is one layer, and each layer's digest is that file's SHA-256 from the release's
 `SHA256SUMS`. The packages job downloads the published release, authenticates
@@ -353,23 +356,17 @@ check the SBOM too, run the `for asset in "${ASSETS[@]}"` loop from
 succeeds, so keep the assignment above. `oras pull` needs no login for a public
 package.
 
-The Fastly package carries `trusted-server-fastly.tar.gz`, the archive that
-[Deploy the verified Fastly package](#deploy-the-verified-fastly-package)
-deploys. The wasm's provenance and SBOM bundles cover it. Pull
-`trusted-server-fastly:$TAG` into its own directory and set
-`ASSETS=(trusted-server-fastly.wasm)`. Before deployment, run the same loop and
-the rebuild-check and package commands that follow it. The packages do not carry
-`SHA256SUMS`, so skip the two commands that use it: `gh release verify-asset`
-already checks each pulled file against the release.
-
 The Axum image is an ordinary build of the tagged source, and Axum itself is
 still development status. The image is outside the reproducible release cohort:
 no rebuild check, SBOM or release asset covers it, only GitHub build provenance
-attached to the image digest. Resolve the digest once, verify it, then run that
-digest, so a tag moved in between cannot swap the image:
+attached to the image digest. Each platform is built on a native GitHub runner,
+and the tag names one multi-platform image whose digest the provenance covers;
+Docker pulls the platform that matches the host. Resolve that digest once,
+verify it, then run that digest, so a tag moved in between cannot swap the
+image:
 
 ```bash
-image="ghcr.io/$OWNER/trusted-server-axum"
+image="ghcr.io/$OWNER/trusted-server-axum-image"
 digest=$(docker buildx imagetools inspect "$image:$TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
 gh attestation verify "oci://$image@$digest" --repo "$REPO" \
@@ -606,7 +603,8 @@ and are refused before building, and again before release creation.
 Before the first production release, rehearse the reviewed commit in a separate
 public repository with Actions and immutable releases enabled and the
 `RELEASE_PUBLICATION_ENABLED=true` variable set. Push the commit to a branch
-there first. Use a fresh, lightweight `v0.0.0-rehearsal.N` tag for each attempt
+there first. Use a fresh, lightweight `v<version>-rehearsal.N` tag for each attempt,
+where `<version>` is the `Cargo.toml` workspace version, such as `v1.3.0-rehearsal.1`,
 and retain verification outputs in the release PR. Keep rehearsal tags and releases out of the upstream
 repository. For production, confirm the required settings and checks, then
 follow the maintainer release authorization process before tagging or deploying.
@@ -640,18 +638,25 @@ commands below only inspect settings; this workflow applies none of them.
 - **Settings → Secrets and variables → Actions → Variables:** set
   `PACKAGE_PUBLICATION_ENABLED` to `true` to mirror releases into GitHub
   Packages. First rehearse the exact commit in a separate repository with the
-  variable set there, and confirm the `packages` and `axum-image` jobs pass on
-  packages that did not exist before. Without it, the `packages` and `axum-image` jobs are skipped and the
+  variable set there, and confirm the `packages`, `axum-image-build` and
+  `axum-image` jobs pass on packages that did not exist before. Without it,
+  those jobs are skipped and the
   release is unaffected. After the first package publish, check each package's
   visibility under the organization's **Packages** settings; make it public
   only when the release is public. If the `packages` job fails partway, re-run
   it: tags that already hold exactly the release files are kept and the rest
-  are pushed, and any tag with other content stops the job. If `axum-image`
-  fails after its push (for example in attestation), delete that package
-  version under **Packages** before re-running, because the job refuses an
-  existing tag. Both jobs need the `release` job to succeed. If that job fails
-  after it has published the release, both stay skipped and that release gets no
-  packages.
+  are pushed, and any tag with other content stops the job. If
+  `axum-image-build` fails, re-run it: it pushes platform images by digest
+  only, without a tag. If `axum-image` fails after it tags the image (for
+  example in attestation), delete that package version under **Packages**
+  before re-running, because the job refuses an existing tag. The package jobs
+  need the `release` job to succeed. If that job fails after it has published
+  the release, they stay skipped and that release gets no packages.
+- Set `version` under `[workspace.package]` in `Cargo.toml` to the release
+  version in a merged pull request before tagging. Every crate takes its
+  version from there. The build `checks` job refuses a tag whose
+  `MAJOR.MINOR.PATCH` differs, before anything is built or signed, so
+  `v1.3.0` and `v1.3.0-rc.1` need version `1.3.0`.
 - Push the commit to a branch, normally `main`, before pushing its lightweight
   tag. The build `checks` job refuses a tagged commit that is on no branch,
   before anything is built or signed: in fork rehearsals, draft creation

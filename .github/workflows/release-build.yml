@@ -23,6 +23,25 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: bash scripts/release/release-tag.sh "$RELEASE_TAG"
+      # Keep the crates' version, which `ts --version` and partner requests
+      # report, in step with the release tag. A pre-release tag, such as an rc
+      # or a rehearsal, needs the same MAJOR.MINOR.PATCH.
+      - name: Refuse tags that differ from the Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="$(awk '/^\[/ { section = $0; next } section == "[workspace.package]" && /^version = "/ { gsub(/^version = "|"$/, ""); print; exit }' Cargo.toml)"
+          if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Cargo.toml has no plain [workspace.package] version"
+            exit 1
+          fi
+          core="${RELEASE_TAG#v}"
+          core="${core%%-*}"
+          if [ "$core" != "$version" ]; then
+            echo "::error::Release tag $RELEASE_TAG does not match the Cargo.toml version $version; tag v$version or v$version-<pre-release>"
+            exit 1
+          fi
       # The publisher requires a lightweight tag at the built commit. Refuse an
       # annotated tag here, before signing writes public attestations for it.
       - name: Refuse annotated release tags
@@ -218,15 +237,15 @@ jobs:
           - os: ubuntu-24.04
             package: trusted-server-cli
             target: x86_64-unknown-linux-gnu
-            asset: ts-x86_64-unknown-linux-gnu
+            asset: trusted-server-cli-x86_64-unknown-linux-gnu
           - os: macos-15
             package: trusted-server-cli
             target: aarch64-apple-darwin
-            asset: ts-aarch64-apple-darwin
+            asset: trusted-server-cli-aarch64-apple-darwin
           - os: macos-15-intel
             package: trusted-server-cli
             target: x86_64-apple-darwin
-            asset: ts-x86_64-apple-darwin
+            asset: trusted-server-cli-x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v5
         with:
@@ -418,9 +437,9 @@ jobs:
         asset:
           [
             trusted-server-fastly.wasm,
-            ts-aarch64-apple-darwin,
-            ts-x86_64-apple-darwin,
-            ts-x86_64-unknown-linux-gnu,
+            trusted-server-cli-aarch64-apple-darwin,
+            trusted-server-cli-x86_64-apple-darwin,
+            trusted-server-cli-x86_64-unknown-linux-gnu,
           ]
     steps:
       # Only fixed inline checks execute here. The job does not check out or
@@ -445,7 +464,7 @@ jobs:
           fastly=trusted-server-fastly.wasm
           package=trusted-server-fastly.tar.gz
           case "$ASSET" in
-            "$fastly" | ts-aarch64-apple-darwin | ts-x86_64-apple-darwin | ts-x86_64-unknown-linux-gnu) ;;
+            "$fastly" | trusted-server-cli-aarch64-apple-darwin | trusted-server-cli-x86_64-apple-darwin | trusted-server-cli-x86_64-unknown-linux-gnu) ;;
             *) fail 'Invalid signing identity' ;;
           esac
           [[ "$SOURCE_COMMIT" =~ ^[a-f0-9]{40}$ && "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]] || fail 'Invalid signing identity'
