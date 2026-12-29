@@ -2971,13 +2971,13 @@ pushes never need it.
 
 This table is for upgrading a service whose store already has an entry:
 
-| Adapter           | Order                                                                                                                                                                                                                                                                                           |
-| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Fastly            | Activate the service version with the new binary, push, then wait for the config store to propagate. A reusable sandbox keeps the settings it loaded until it drains.                                                                                                                           |
-| Axum, development | Replace the local file and restart the process.                                                                                                                                                                                                                                                 |
-| Axum on AWS       | Two applies. First roll out the 2.0.0 image or newer. Then export the schema-2 envelope with `ts config push --adapter axum --local` and publish it to AppConfig with Terraform. Tasks read AppConfig only at startup, so the second apply also needs new tasks.                                |
-| Cloudflare        | Deploy one Worker version with the new code and the new `TRUSTED_SERVER_CONFIG` value. The runtime reads only that variable, so a KV push alone changes nothing. The value is built from the pushed envelope as `docs/guide/cloudflare.md` describes, and the nested JSON shape stays the same. |
-| Spin              | Deploy the component, then push to its KV store with the flag.                                                                                                                                                                                                                                  |
+| Adapter           | Order                                                                                                                                                                                                                                                                                                                                |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Fastly            | Activate the service version with the new binary, push, then wait for the config store to propagate. A reusable sandbox keeps the settings it loaded until it drains.                                                                                                                                                                |
+| Axum, development | Replace the local file and restart the process.                                                                                                                                                                                                                                                                                      |
+| Axum on AWS       | Two applies. First roll out the 2.0.0 image or newer. Then export the schema-2 envelope with `ts config push --adapter axum --local` and publish it to AppConfig with Terraform, naming the running image in the confirmation input described below. Tasks read AppConfig only at startup, so the second apply also needs new tasks. |
+| Cloudflare        | Deploy one Worker version with the new code and the new `TRUSTED_SERVER_CONFIG` value. The runtime reads only that variable, so a KV push alone changes nothing. The value is built from the pushed envelope as `docs/guide/cloudflare.md` describes, and the nested JSON shape stays the same.                                      |
+| Spin              | Deploy the component, then push to its KV store with the flag.                                                                                                                                                                                                                                                                       |
 
 A Fastly store with no entry yet needs the opposite order, for a new service and
 for a new staging store. A managed deploy reads the linked entry before it
@@ -2998,9 +2998,63 @@ Either way the deploy reads only the `events` and `telemetry` sections of the
 stored entry. Both schemas keep them in the same place, so the 2.0.0 `ts` can
 deploy over a schema-1 entry.
 
-No check covers the AWS path. `--local` writes only the export file, EdgeZero's
-own push refuses AWS-bound stores, and Terraform checks the envelope's shape and
-not its application schema. The AWS guide states the two-apply order instead.
+#### The check on AWS
+
+The destination check can't cover AWS. `--local` writes only the export file, and
+EdgeZero's own push refuses AWS-bound stores. So the Terraform example,
+`deploy/examples/native-aws-workload`, gets its own check when it plans.
+
+The example takes one new input, working name `schema_2_confirmed_image`. It holds
+the digest-pinned application image that the operator confirms can read schema 2,
+and it is unset by default. When the supplied envelope carries the
+`trusted_server_schema` marker, the plan fails unless this input equals
+`application_image`. An envelope without the marker needs no confirmation. A new
+deployment that starts on 2.0.0 sets the input in its first apply. The example's
+existing envelope check stays as it is, because schema 2 doesn't move
+`publisher.domain` or `ec.storage`.
+
+Terraform evaluates the condition in every plan, also when the envelope hasn't
+changed. A small model with stand-in resources confirmed that on Terraform 1.16.2.
+So the check stops two mistakes before anything changes:
+
+- **Publishing schema 2 too early,** while `application_image` is still an image
+  that the operator hasn't confirmed.
+- **Going back to a 1.x image** while the supplied envelope is still schema 2.
+
+The check also refuses a newer image that the operator hasn't confirmed yet, so each
+new image needs one more value updated. Terraform can't tell these cases apart
+reliably, so one message covers them: confirm the image if it reads schema 2, roll
+out 2.0.0 or newer on the current envelope before publishing schema 2, and publish
+the previous envelope before going back to 1.x.
+
+The check compares inputs and can't look inside an image, so it doesn't stop these cases:
+
+- The operator confirms an image that can't read schema 2.
+- One apply changes both the image and the envelope. If the new image then fails,
+  ECS goes back to the old one by itself, and that one can't read the new
+  document.
+- Somebody rolls the service back in ECS, or changes the service or AppConfig in
+  any other way outside this Terraform example.
+- Somebody plans from a 1.x copy of the example, which doesn't have the check. The
+  guide tells operators to use the Terraform files of the release they deploy, so
+  it needs a clear exception: a rollback to 1.x is planned from the 2.0.0 copy until
+  the previous envelope is published.
+
+For all of these, the AWS guide states the two-apply order and the restore step. On
+2026-12-29 the project owner accepted two of them: one apply that changes both, and
+changes made outside this Terraform example. The other two, a wrong confirmation
+and a plan from a 1.x copy, are still open for the owner.
+
+On AWS, a healthy load-balancer target doesn't prove a cutover. The example checks
+`/health`, which answers 200 also when the server has rejected its configuration.
+[Issue #1946](https://github.com/IABTechLab/trusted-server/issues/1946) moves that
+check to `/ready`. It is a separate fix for any rejected configuration, and 2.0.0
+doesn't wait for it.
+
+The later release that removes the schema-1 reader removes this check too, because
+the versions just before it all read schema 2.
+
+#### Checking a cutover
 
 The operator checks a cutover with what exists already plus one log line:
 
@@ -3040,8 +3094,10 @@ first schema-2 push has happened:
 - **On Cloudflare:** rolling back the Worker version restores the code and the
   configuration together.
 - **On AWS:** an ECS rollback does not restore AppConfig. Before going back to
-  1.x, the operator publishes the previous envelope again and waits for it. The
-  AWS example already defers rollback automation, and this design doesn't add any.
+  1.x, the operator publishes the previous envelope again, from the 2.0.0 copy of
+  the Terraform example, and waits for it. That copy refuses a plan that changes
+  only the image. It can't stop a rollback made in ECS. The example already defers
+  rollback automation, and this design doesn't add any.
 
 `ts config migrate` edits the source in place, so the runbook starts by saving a
 copy of the old file. Changes made after the cutover aren't in that copy, and the
@@ -3049,10 +3105,11 @@ operator re-enters them by hand before a rollback to 1.x.
 Identity provider IDs are the same in both schemas, so user IDs saved under
 schema 2 stay usable after any rollback.
 
-No tooling blocks a rollback that skips these steps. Fastly's managed rollback
-checks only that the target version's linked configuration is readable. The
-runbook and the changelog say so plainly. A 1.x binary that meets schema 2 fails
-startup and answers 503 until the configuration is restored.
+Apart from the AWS example's plan check, no tooling blocks a rollback that skips
+these steps. Fastly's managed rollback checks only that the target version's linked
+configuration is readable. The runbook and the changelog say so plainly. A 1.x
+binary that meets schema 2 fails startup and answers 503 until the configuration is
+restored.
 
 #### Removing the schema-1 reader
 
@@ -4697,8 +4754,12 @@ to preserve `cfg(test)` imports.
   through the manifest-derived property, legacy property, and exact-empty-primary
   fallback without changing the outer binding shape; whitespace-only and
   non-string primary values fail without consulting the legacy property.
-- The AWS example's offline checks accept a schema-2 envelope exported with
-  `--local` and publish its text unchanged.
+- The AWS example's offline checks run against mocked providers. A schema-2
+  envelope exported with `--local` is published with its text unchanged when the
+  confirmed image equals the application image. The plan fails when the confirmation
+  is missing and when it names another image. The second case has the same inputs as
+  a rollback that changes only the image. These checks only plan, as they do today.
+  A schema-1 envelope passes with no confirmation, on two different images.
 - Startup writes the log line with the application schema and the envelope's
   SHA-256 for both schemas, on every adapter, with no store name, key, or
   configuration value in it.
@@ -5031,13 +5092,14 @@ every rollback to 1.x needs the old configuration restored first.
 Mitigation: let the 2.0.0 binary run on the stored schema-1 entry, so that an
 operator can prove the binary before they push the new format. Refuse the first
 schema-2 push to a store until the operator confirms that every reader is new
-enough, and check again right before the write. Document the order for each
-adapter, and test the rollback that restores the old configuration first. What
-remains is an operator who confirms wrongly, publishes to AppConfig out of
-order, or skips the restore step, and a push from another machine that lands
-between the second read and the write. The result is a 503 from every request
-until the configuration or the binary is corrected, never a configuration read
-wrongly.
+enough, and check again right before the write. On AWS, the Terraform example
+refuses to plan schema 2 for an image that the operator hasn't confirmed. Document
+the order for each adapter, and test the rollback that restores the old
+configuration first. What remains is an operator who confirms wrongly or skips the
+restore step, the AWS cases that the plan check can't see, and a push from another
+machine that lands between the second read and the write. The result is a 503 from
+every request until the configuration or the binary is corrected, never a
+configuration read wrongly.
 
 ### Configuration order silently changes auction priority
 
@@ -5251,6 +5313,9 @@ The change is complete when:
 32. No live document, skill, script, fixture, or source file shows the retired
     configuration syntax or an integration without an explicit `enabled`, outside the named
     exceptions, and a guard keeps it that way.
+33. The AWS Terraform example fails every plan in which the envelope is schema 2 and
+    the application image isn't the one that the operator confirmed. A schema-1
+    envelope needs no confirmation.
 
 ## Deferred Work
 
@@ -5265,6 +5330,6 @@ The following require separate designs and real consumers:
 - Non-OpenRTB auction provider factories.
 - Upstream EdgeZero composition and host-service changes beyond the typed-config
   source and command extension and the push destination hook required above.
-- Blocking a rollback that skips the configuration restore, and automating the
-  AWS rollback.
+- Blocking a rollback that skips the configuration restore, beyond the AWS
+  example's plan check, and automating the AWS rollback.
 - Moving CLI audit detection metadata into integration directories.
