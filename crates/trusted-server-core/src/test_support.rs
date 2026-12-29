@@ -20,7 +20,7 @@ pub mod scripted_client;
 pub mod telemetry;
 
 #[cfg(feature = "test-utils")]
-pub use crate::signed_url::sign as sign_first_party_url;
+pub use crate::signed_url::{FirstPartyEndpoint, sign as sign_first_party_url};
 
 #[cfg(any(test, feature = "test-utils"))]
 use std::io::Write as _;

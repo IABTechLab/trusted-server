@@ -24,11 +24,11 @@ use trusted_server_core::config_payload::{CONFIG_BLOB_KEY, DEFAULT_CONFIG_STORE_
 use trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY;
 use trusted_server_core::platform::HttpClient;
 use trusted_server_core::settings::Settings;
-use trusted_server_core::test_support::nextjs_auction;
 use trusted_server_core::test_support::publisher_input_cap::{self, Served};
 use trusted_server_core::test_support::scripted_client::{
     RecordedRequest, ScriptedHttpClient, ScriptedReply, TestClock,
 };
+use trusted_server_core::test_support::{FirstPartyEndpoint, nextjs_auction, sign_first_party_url};
 
 const LEGACY_ADMIN_DENY_METHODS: &[&str] =
     &["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"];
@@ -1467,7 +1467,7 @@ async fn first_party_proxy_keeps_document_isolation_after_operator_headers() {
     ]);
     settings.auction.rewrite_creatives = true;
     let target = "https://cdn.example.com/creative.html";
-    let token = trusted_server_core::http_util::compute_encrypted_sha256_token(&settings, target);
+    let path = sign_first_party_url(&settings, FirstPartyEndpoint::Proxy, "", target, &[]);
     let clock = TestClock::new();
     let origin = ScriptedHttpClient::new(&clock);
     origin.respond_to(
@@ -1486,12 +1486,7 @@ async fn first_party_proxy_keeps_document_isolation_after_operator_headers() {
     .expect("should build router with scripted services");
     let server = TestServer::serve(router).await;
 
-    let response = send(
-        server
-            .request("GET", "/first-party/proxy")
-            .query(&[("tsurl", target), ("tstoken", token.as_str())]),
-    )
-    .await;
+    let response = send(server.request("GET", &path)).await;
 
     assert_eq!(
         response.status().as_u16(),

@@ -2279,12 +2279,12 @@ Controls first-party proxy security settings and path-based asset routes.
 
 ### `[proxy]`
 
-| Field                | Type          | Required             | Description                                                           |
-| -------------------- | ------------- | -------------------- | --------------------------------------------------------------------- |
-| `allowed_domains`    | Array[String] | No (default: `[]`)   | Hosts permitted for signing, initial fetches, and redirects           |
-| `certificate_check`  | Boolean       | No (default: `true`) | Legacy setting; verification follows adapter/platform policy          |
-| `identity_endpoints` | Array[Table]  | No (default: `[]`)   | Explicit creative-proxy HTTPS origin/path EC grants; empty denies all |
-| `asset_routes`       | Array[Table]  | No (default: `[]`)   | Path prefixes proxied directly to configured origins                  |
+| Field                | Type          | Required             | Description                                                                                     |
+| -------------------- | ------------- | -------------------- | ----------------------------------------------------------------------------------------------- |
+| `allowed_domains`    | Array[String] | No (default: `[]`)   | Hosts permitted for signing, initial fetches, and redirects                                     |
+| `certificate_check`  | Boolean       | No (default: `true`) | Legacy setting; verification follows adapter/platform policy                                    |
+| `identity_endpoints` | Array[Table]  | No (default: `[]`)   | Explicit HTTPS origin/path EC grants for creative fetches and click redirects; empty denies all |
+| `asset_routes`       | Array[Table]  | No (default: `[]`)   | Path prefixes proxied directly to configured origins                                            |
 
 **Example**:
 
@@ -2364,10 +2364,21 @@ policy. For local development, plain-HTTP origins remain supported.
 
 ### `[[proxy.identity_endpoints]]`
 
-Explicitly authorize creative-proxy EC disclosure to selected HTTPS origin/path
-pairs. The default is empty and denies identity everywhere. This is independent
-of `allowed_domains`, whose empty list permits valid hosts: a grant never widens
-fetch permission, enables CORS, or enables identity on managed integration assets.
+Explicitly authorize EC disclosure to selected HTTPS origin/path pairs, both on
+creative fetches through `/first-party/proxy` and on `/first-party/click`
+redirects. The default is empty and denies identity everywhere, so a default
+deployment sends no EC on clicks either. This is independent of
+`allowed_domains`, whose empty list permits valid hosts: a grant never widens
+fetch permission, constrains click redirects, enables CORS, or enables identity
+on managed integration assets.
+
+::: warning One grant covers fetches and clicks
+Each grant applies to both creative fetches and click redirects. An EC in
+the 302 `Location` URL can appear in browser history, in `Referer` when
+referrer policy permits, or in redirects that copy the query string.
+`ts config proxy explain` applies `allowed_domains` and so reports no rule
+for a grant whose host is outside it, even though clicks still use that grant.
+:::
 
 ```toml
 # DEFAULT OFF: leave absent until destinations are reviewed and approved.
@@ -2427,7 +2438,9 @@ referrer, or client IP. Terminal 3xx responses carrying a retained normalized
 Location fail with 502. The pinned SDK can remove Location without preserving its
 original presence in the finished response; that case can return a headerless
 3xx instead. See the [original-evidence limitation](/guide/first-party-proxy#redirect-handling).
-Click behavior is unchanged. See [First-Party Proxy](/guide/first-party-proxy)
+Click redirects apply the same grant, cookie and consent checks. When they
+withhold the EC, they keep the signed target's query unchanged, including any
+`ts-ec` already in it. See [First-Party Proxy](/guide/first-party-proxy)
 for execution, response protections, and the separate future #982 capability.
 
 Inspect inventory samples without fetching or changing config:

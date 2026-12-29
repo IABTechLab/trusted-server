@@ -597,7 +597,7 @@ Unified proxy for resources referenced by creatives (images, scripts, CSS, etc.)
 | Parameter | Type    | Required | Description                                                                 |
 | --------- | ------- | -------- | --------------------------------------------------------------------------- |
 | `tsurl`   | string  | Yes      | Target URL without query parameters (base URL)                              |
-| `tstoken` | string  | Yes      | Base64url SHA-256 token derived from the encrypted reconstructed target URL |
+| `tstoken` | string  | Yes      | Base64url SHA-256 token derived from the encrypted `proxy` label and target |
 | `tsexp`   | integer | No       | Unix expiry carried by newly minted URLs and covered by `tstoken`           |
 | `*`       | any     | No       | Original target URL query parameters (preserved as-is)                      |
 
@@ -606,6 +606,10 @@ between them is signed in order. `tsurl` must be exactly the base the signer
 emits (an absolute `http`/`https` URL in canonical form, with no query or
 fragment), and the request URL must not carry a fragment. When several signed
 parameters are named `tsexp`, the last one is the expiry.
+
+The signature is bound to the endpoint: `tstoken` covers the label `proxy`
+followed by the reconstructed target. A `/first-party/click` URL whose path is
+rewritten to `/first-party/proxy` returns `403`.
 
 **Response:**
 
@@ -621,9 +625,11 @@ parameters are named `tsexp`, the last one is the expiry.
 
 **Behavior:**
 
-- Validates `tstoken` against reconstructed URL
+- Validates `tstoken` against the proxy label and the reconstructed URL
 - Follows redirects (301/302/303/307/308, max 4 hops)
-- Injects EC ID as `ts-ec` query parameter
+- Injects `ts-ec` only when the request has a canonical `ts-ec` cookie,
+  current-request consent permits disclosure, and the destination matches a
+  `[[proxy.identity_endpoints]]` grant; every other fetch has `ts-ec` removed
 - Logs 1×1 pixel impressions
 - Enforces `proxy.allowed_domains` on the initial fetch and every redirect;
   an empty list is open mode
@@ -670,23 +676,36 @@ Click tracking redirect endpoint.
 | Parameter | Type    | Required | Description                                                                 |
 | --------- | ------- | -------- | --------------------------------------------------------------------------- |
 | `tsurl`   | string  | Yes      | Target redirect URL without query parameters                                |
-| `tstoken` | string  | Yes      | Base64url SHA-256 token derived from the encrypted reconstructed target URL |
+| `tstoken` | string  | Yes      | Base64url SHA-256 token derived from the encrypted `click` label and target |
 | `tsexp`   | integer | No       | Optional Unix expiry covered by `tstoken`                                   |
 | `*`       | any     | No       | Original target URL query parameters                                        |
+
+The layout rules are the same as for `/first-party/proxy`. The signature is
+bound to the click endpoint (label `click`), so a `/first-party/proxy` or
+`/first-party/sign` URL whose path is rewritten to `/first-party/click`
+returns `403`.
 
 **Response:**
 
 - **Status:** `302 Found`
-- **Location:** Reconstructed target URL, with an available EC ID injected only
-  when current-request consent permits disclosure
+- **Location:** Reconstructed target URL, with the request's EC ID injected
+  only when the target matches a `[[proxy.identity_endpoints]]` grant and
+  current-request consent permits disclosure
 
 **Behavior:**
 
-- Validates `tstoken` against reconstructed URL
-- Injects `ts-ec` only when current-request consent permits both EC use and EID
-  disclosure; denial preserves the validated target and its existing query
-- Logs parameter presence and a redacted EC ID, omitting target URLs, referer
-  and user agent
+- Validates `tstoken` against the click label and the reconstructed URL
+- Injects `ts-ec` only when the request has a canonical `ts-ec` cookie,
+  current-request consent permits both EC use and EID disclosure, and the
+  target matches an identity endpoint grant (HTTPS, no userinfo, no
+  percent-escaped path). The injected value replaces any existing `ts-ec`.
+  Otherwise the validated target and its existing query are preserved. The
+  `x-ts-ec` request header is never forwarded.
+- Logs `redirect params_present=… rule=… disclosure=<reason> ec_id=…`.
+  `rule` reports the matched grant ID or `(none)` even when nothing is disclosed.
+  `disclosure` is `Eligible`, `ConsentWithheld` or `NoCanonicalCookie`, and
+  `ec_id` is a redacted EC ID only when `ts-ec` was appended; it omits target
+  URLs, referer and user agent
 - Does not proxy content (redirect only)
 
 **Contract:** Auth: signed query token. A valid request returns `302` with
@@ -704,8 +723,9 @@ wrapping is off when `[auction].rewrite_clicks = false`, or when
 **Example:**
 
 ```bash
-curl -I "https://edge.example.com/first-party/click?tsurl=https://advertiser.com/landing&campaign=123&tstoken=xyz..."
-# → 302 Location: https://advertiser.com/landing?campaign=123&ts-ec=abc123
+curl -I "https://edge.example.com/first-party/click?tsurl=https://advertiser.example.com/landing&campaign=123&tstoken=xyz..."
+# → 302 Location: https://advertiser.example.com/landing?campaign=123&ts-ec=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.abc123
+#   (ts-ec only when a grant matches the landing page and consent allows it)
 ```
 
 ---
@@ -778,7 +798,7 @@ warning. `base` is the normalized target without its query or fragment.
 
 ### POST /first-party/proxy-rebuild
 
-URL mutation recovery endpoint. Re-signs a click URL after creative JavaScript modifies its query parameters. The original `tstoken` is validated first, and `tsurl`, `tstoken`, and `tsexp` can never be added or removed.
+URL mutation recovery endpoint. Re-signs a click URL after creative JavaScript modifies its query parameters. The original `tstoken` is validated first, and `tsurl`, `tstoken`, and `tsexp` can never be added or removed. `tsclick` must carry a click signature: a proxy or `/first-party/sign` URL whose path is rewritten to `/first-party/click` returns `403`. The rebuilt URL is signed for the click endpoint.
 
 **Contract:** Auth: the original signed click URL. JSON and form POST bodies
 are limited to 64 KiB. A JSON POST returns `200` with the response below; GET

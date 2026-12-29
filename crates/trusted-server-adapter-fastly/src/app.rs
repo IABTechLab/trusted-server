@@ -1643,7 +1643,7 @@ mod tests {
         RecordedRequest, ScriptedHttpClient, ScriptedReply, TestClock,
     };
     use trusted_server_core::test_support::{
-        insert_outbound_client, nextjs_auction, sign_first_party_url,
+        FirstPartyEndpoint, insert_outbound_client, nextjs_auction, sign_first_party_url,
     };
 
     use crate::events::tests::select_destinations;
@@ -5755,7 +5755,7 @@ mod tests {
             .insert("etag".to_owned(), "operator-validator".to_owned());
         let identity = format!("{}.Pd1234", "9".repeat(64));
         let target = "https://measurement.example.com/events/impression.gif";
-        let path = sign_first_party_url(&settings, "/first-party/proxy", target, &[]);
+        let path = sign_first_party_url(&settings, FirstPartyEndpoint::Proxy, "", target, &[]);
         let expected = format!("{target}?ts-ec={identity}");
         let clock = TestClock::new();
         let origin = ScriptedHttpClient::new(&clock);
@@ -5898,12 +5898,7 @@ mod tests {
             .response_headers
             .insert("x-content-type-options".to_owned(), "sniff".to_owned());
         let target = "https://cdn.example.com/creative.html";
-        let token =
-            trusted_server_core::http_util::compute_encrypted_sha256_token(&settings, target);
-        let path = format!(
-            "/first-party/proxy?tsurl={}&tstoken={token}",
-            urlencoding::encode(target)
-        );
+        let path = sign_first_party_url(&settings, FirstPartyEndpoint::Proxy, "", target, &[]);
         let clock = TestClock::new();
         let origin = ScriptedHttpClient::new(&clock);
         origin.respond_to(
