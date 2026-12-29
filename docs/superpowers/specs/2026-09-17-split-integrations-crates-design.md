@@ -58,13 +58,12 @@ other attribute rewriters, and the diagnostics post-unified position are
 named phases, not hidden integration priorities. The config push and
 config-store representation will preserve order explicitly; filesystem
 discovery order will never affect execution. For auction providers, that order
-is also operational priority: it controls launch and response order, mediator
-input order, and local equal-price tie-breaking.
+is also operational priority: it controls request build and response order,
+mediator input order, and local equal-price tie-breaking.
 
-Repository discovery started from `origin/main` at `a4e01eb55`, not either
-prior pull request discussed below. That historical discovery commit contains
-the known P1 output defects listed as prerequisites here and is not an
-acceptable compatibility golden. The 2026-12-28 review checkpoint is
+Repository discovery started from `origin/main` at `a4e01eb55`. That historical
+discovery commit contains the known P1 output defects listed as prerequisites
+here and is not an acceptable compatibility golden. The 2026-12-28 review checkpoint is
 `1b263de46`. It replaces the 2026-10-01 checkpoint `cb9452545`. Every
 prerequisite fix listed below has now landed on `main`, and the checkpoint also
 includes the 1.0.0 identity work, the request trace console, the shared
@@ -85,6 +84,13 @@ integration-owned configuration cuts over only after the compatibility-focused
 boundary, including its explicitly listed baseline bug fixes, is running. The
 milestones share one target architecture without
 forcing the packaging move and configuration migration into one deployment.
+
+The second milestone ships in two releases. The **reader release** can load the
+new stored configuration but still writes the old one, so it asks nothing of
+operators. The **writer release** comes later, is a major version, and is the
+one that needs `ts config migrate`. Because the reader ships first, rolling a
+binary back from the writer release to the reader release needs no configuration
+change.
 
 ## Context
 
@@ -210,9 +216,10 @@ following properties are now baseline repository behavior and are preserved
 because current consumers depend on them, not because the PR is authoritative:
 
 - Multiple configured instances may use one integration implementation.
-- One validated provider identity remains shared by bidder routing, backend
-  correlation, diagnostics, and telemetry; this design changes its serialized
-  value from a local ID to a qualified ID.
+- One validated provider identity remains shared by bidder routing, diagnostics,
+  and telemetry; this design changes its serialized value from a local ID to a
+  qualified ID. Fastly backend names are not built from it: EdgeZero hashes the
+  connection settings.
 - One validated plan remains authoritative across every adapter and runtime
   consumer.
 - The generic OpenRTB transport remains shared.
@@ -225,23 +232,11 @@ instances move below their owning integration, and cross-integration references
 use a qualified `<integration>.<instance>` identifier. It also intentionally
 changes deterministic provider priority from lexical provider-ID order to
 operator declaration order. The pricing algorithm is unchanged, but the first
-configured provider retains an equal-price tie and later providers receive the
-remaining shared auction budget after earlier providers launch.
+configured provider wins an equal-price tie. Requests are built in that order
+and then leave together in one batch, so a later provider's logical budget is
+smaller only by the time spent building the requests before it.
 
-### PR #1084
-
-PR #1084 explores a broader external-provider and plugin ecosystem. That scope
-and its alternate configuration convention are not inputs to this design. This
-specification independently chooses static workspace crates, typed capabilities
-needed by current implementations, one ordered `[integrations]` inventory,
-explicit `enabled`, and APS as an integration. No `[integration]`, `[demand]`,
-or `[adserver]` selector convention is carried forward.
-
-PRs #1043 through #1047 and #1094 implemented parts of that alternate
-convention. All of them, and #1084, are now closed without merging. Their
-inventory, discriminator, provider-naming, and crate-layout decisions are not
-carried into this specification. That disposition is coordination, not evidence
-for the architecture chosen here.
+### PR #1135
 
 PR #1135 is part of the review checkpoint. The parser-aware streaming Next.js
 implementation and integration-owned fixtures move with their owner. Its
@@ -268,7 +263,7 @@ not a development gate.
 | #1197        | Prerequisite behavior, landed for the context allowlist. The final baseline gate still proves deterministic serialization for every set-valued configuration input before EdgeZero or template hashes depend on it.                                                                                                                                                             |
 | #1198        | Prerequisite, landed. Core's `build.rs` emits `TEMPLATE_BUILD_DIGEST` into the template key and `tests/template_build_digest.rs` pins its inputs, including `integrations/gpt.rs` and `gpt_bootstrap.js`. The split reuses that generator for component digests and updates those paths when GPT moves.                                                                         |
 | #1199        | Prerequisite, landed (PR #1405). Browser guards and Rust script-source matchers use canonical parsed URL ownership from `integrations/sdk_url.rs`. Both languages read one positive/negative corpus, `lib/test/fixtures/sdk-url-ownership.json`. The helper and corpus move with the integrations.                                                                              |
-| #1200        | Prerequisite, landed (PR #1214). The Cargo build writes to a private `OUT_DIR/tsjs-dist`, validates the set, and never reads the shared `dist`. Milestone one gives each browser crate its own such directory and adds the lock contract below.                                                                                                                                 |
+| #1200        | Prerequisite, landed (PR #1214). The Cargo build writes to a private `OUT_DIR/tsjs-dist`, validates the set, and never reads the shared `dist`. Milestone one gives each browser crate its own such directory. Both crates share the existing `npm ci` file lock.                                                                                                               |
 | #1201        | Landed ahead of this design (PR #1455). Deploy validation already rejects unknown integration IDs and fields, even in a disabled block. Runtime warns and ignores an unknown ID, so an older stored blob still starts. Milestone one preserves both halves through the catalog. The schema-1 reader keeps the runtime half, and schema 2 also rejects an unknown ID at runtime. |
 | #1202        | Prerequisite, landed (PR #1291). The Prebid build command, since renamed to `ts prebid client`, uses the permission-preserving atomic writer and non-disclosing parse errors. The rewired command retains that behavior.                                                                                                                                                        |
 | #1203        | Prerequisite and adopted decision, landed. A parsed non-2xx mediator response is a mediation failure and falls back to local ranking as specified below.                                                                                                                                                                                                                        |
@@ -276,27 +271,27 @@ not a development gate.
 | #1205        | Landed (PR #1501) and adopted. `js_asset_proxy` decides each script URL first and its replacement is terminal. An `enabled` asset that Prebid would remove is rejected. Earlier revisions of this specification rejected that remedy; the rejected-alternatives section records the reversal. Schema 2 keeps it as a named fixed phase.                                         |
 | #1206, #1207 | Prerequisites, landed with #1208. Their output regressions are not accepted as differential-harness goldens.                                                                                                                                                                                                                                                                    |
 | #1208        | Prerequisite, landed (PR #1222). Script-text rewriters compose, with Next.js/GTM output goldens.                                                                                                                                                                                                                                                                                |
-| #1098        | Prerequisite, landed (PR #1745). Cookie parsing keeps valid UTF-8 cookies, including non-ASCII values. Lines that are not UTF-8 are dropped with a warning, but by GPT diagnostics' request preparation, so the split moves that drop into core.                                                                                                                                |
+| PR #1745     | Prerequisite, landed. Cookie parsing keeps valid UTF-8 cookies, including non-ASCII values. Lines that are not UTF-8 are dropped with a warning, but by GPT diagnostics' request preparation, so the split moves that drop into core.                                                                                                                                           |
 | #791         | Still open, covered by extraction step 4. The current `migration_guards.rs` list does not name every integration file. The Fastly-SDK guard follows the complete moved source set and dependency graph; this design does not add a second migration guard.                                                                                                                      |
 
 The review checkpoint already contains changes that landed after discovery.
 They are baseline behavior, not optional input from their former pull requests:
 
-| Item             | Landed baseline contract                                                                                                                                                                                                                                                                                                                |
-| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| #879             | Preserve manifest-derived logical config-store defaults, service-scoped runtime store-name/root-key selection, Cloudflare's primary/legacy outer-binding fallback, and the rule that a runtime key override does not change the CLI push destination without an explicit `--key`.                                                       |
-| #900–#903, #1157 | Preserve request-scoped EC snapshots and generation binding, conditional EID writes and conflict follow-up, snapshot-gated pull sync, idempotent withdrawal tombstones, grouped batch-sync ordering/accounting, and removal of the legacy consent-store input. These remain neutral core behavior rather than integration capabilities. |
-| #1159            | Preserve `Disabled`/`Explicit`/legacy-inferred stored-request intent, post-override usable-impression admission, zero-impression no-transport `Skip` metadata, and response parsing bound to the exact impressions actually sent. The extraction carries the complete existing regression matrix across the prepared-exchange seam.     |
-| #1169            | Preserve the separate origin-readthrough/shareability gate, method-complete authenticated cache-purge route, and origin diagnostics. Integration requirements may only veto the baseline cache decisions.                                                                                                                               |
-| #1191            | Preserve first-impression ownership, including pending-render behavior, retained denial tokens, one fallback reservation, and no timer-based release of a Trusted Server claim before render. Its bootstrap and browser test harness move with their owners.                                                                            |
-| #1209            | Preserve deterministic serialized context allowlists and canonical hashing of config envelopes and template fingerprints.                                                                                                                                                                                                               |
-| #1107            | Preserve the request trace console (`core/src/trace`, `/_ts/trace*`, and its browser assets). It is a core operator tool, not an integration. GPT diagnostics owns its on/off switch and session cookie today; core receives both as neutral values.                                                                                    |
-| #1175            | Preserve logical store links and the environment-selected config key in managed deploys. The configuration commands build on the EdgeZero selector it adopted.                                                                                                                                                                          |
-| #1179            | Preserve reusable Fastly sandboxes and per-document parser budgets. Composition stays immutable, so a reused sandbox may keep it.                                                                                                                                                                                                       |
-| #1188            | Preserve body-EID ingestion and its consent checks as neutral core behavior. It creates no integration definition.                                                                                                                                                                                                                      |
-| #1608            | Preserve the identity coordinator, provider contracts, partner registry, record stores, lookup budgets, and provider defaults. Only the vendor implementations and their default table change crates. The same merge added the shared `/health` and `/ready` contract, which composition failures must keep honoring on every adapter.  |
-| #1614            | Preserve local answers for identify and batch sync on every adapter. An adapter without a record store answers 501 instead of forwarding those paths to the publisher origin.                                                                                                                                                           |
-| #1449            | Preserve the ordinary release producer and its input inventory. It finds browser sources and embedded output by crate name, so it must learn the second browser crate.                                                                                                                                                                  |
+| Item             | Landed baseline contract                                                                                                                                                                                                                                                                                                                              |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| #879             | Preserve manifest-derived logical config-store defaults, Fastly's one fixed config key (the logical store ID) for every target with the physical store linked per service version, Cloudflare's primary/legacy outer-binding fallback, and the rule that a runtime key override does not change the CLI push destination without an explicit `--key`. |
+| #900–#903, #1157 | Preserve request-scoped EC snapshots and generation binding, conditional EID writes and conflict follow-up, snapshot-gated pull sync, idempotent withdrawal tombstones, grouped batch-sync ordering/accounting, and removal of the legacy consent-store input. These remain neutral core behavior rather than integration capabilities.               |
+| #1159            | Preserve `Disabled`/`Explicit`/legacy-inferred stored-request intent, post-override usable-impression admission, zero-impression no-transport `Skip` metadata, and response parsing bound to the exact impressions actually sent. The extraction carries the complete existing regression matrix across the prepared-exchange seam.                   |
+| #1169            | Preserve the separate origin-readthrough/shareability gate, method-complete authenticated cache-purge route, and origin diagnostics. Integration requirements may only veto the baseline cache decisions.                                                                                                                                             |
+| #1191            | Preserve first-impression ownership, including pending-render behavior, retained denial tokens, one fallback reservation, and no timer-based release of a Trusted Server claim before render. Its bootstrap and browser test harness move with their owners.                                                                                          |
+| #1209            | Preserve deterministic serialized context allowlists and canonical hashing of config envelopes and template fingerprints.                                                                                                                                                                                                                             |
+| #1107            | Preserve the request trace console (`core/src/trace`, `/_ts/trace*`, and its browser assets). It is a core operator tool, not an integration. GPT diagnostics owns its on/off switch and session cookie today; core receives both as neutral values.                                                                                                  |
+| #1175            | Preserve logical store links and the environment-selected config key in managed deploys. The configuration commands build on the EdgeZero selector it adopted.                                                                                                                                                                                        |
+| #1179            | Preserve reusable Fastly sandboxes and per-document parser budgets. Composition stays immutable, so a reused sandbox may keep it.                                                                                                                                                                                                                     |
+| #1188            | Preserve body-EID ingestion and its consent checks as neutral core behavior. It creates no integration definition.                                                                                                                                                                                                                                    |
+| #1608            | Preserve the identity coordinator, provider contracts, partner registry, record stores, lookup budgets, and provider defaults. Only the vendor implementations and their default table change crates. The same merge added the shared `/health` and `/ready` contract, which composition failures must keep honoring on every adapter.                |
+| #1614            | Preserve local answers for identify and batch sync on every adapter. An adapter without a record store answers 501 instead of forwarding those paths to the publisher origin.                                                                                                                                                                         |
+| #1449            | Preserve the ordinary release producer and its input inventory. It finds browser sources and embedded output by crate name, so it must learn the second browser crate.                                                                                                                                                                                |
 
 The landed #1209 change fixes the context allowlist and its canonical hashing
 path. Closing #1197 does not waive the broader deterministic-serialization
@@ -305,10 +300,10 @@ check for other set-valued inputs used by the new fingerprints.
 The remaining items are coordinated without making them architectural authority
 or automatic prerequisites:
 
-| Item          | Coordination contract                                                                                                                                                                                          |
-| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| EdgeZero #466 | The one external gate left. It is open with changes requested, adds the typed-config hooks described below, and tracks this design. No released EdgeZero version has them, including the pinned v1.1.0.        |
-| #1002         | Its alternate release catalog, bootstrap transport, and hard cutover do not enter this design. Independently verified renderer tests may be reused; the release lines must otherwise be reconciled explicitly. |
+| Item          | Coordination contract                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| EdgeZero #466 | The one external gate left. It is open with changes requested and adds the source and command hooks described below for validate, diff, and push, including the event-publishing push Fastly uses. No released EdgeZero version has them, including the pinned v1.1.0. The writer release also needs one hook that #466 does not have, the destination check described in the rollout section. That is a separate request to EdgeZero. |
+| #1002         | Its alternate release catalog, bootstrap transport, and hard cutover do not enter this design. Independently verified renderer tests may be reused; the release lines must otherwise be reconciled explicitly.                                                                                                                                                                                                                         |
 
 PRs #1052, #1121, #1154, #1185, and #1193 were coordinated in earlier revisions
 and have closed without merging. Nothing depends on them. If their work
@@ -317,8 +312,8 @@ with GPT, APS-named browser members do not enter core, template caching uses the
 one composition and its fingerprint, and external Prebid source selection stays
 separate.
 
-PR #1175 and EdgeZero PR #381, the environment-selector work that the Fastly
-store procedure builds on, have both merged and are part of the checkpoint.
+PR #1175 and EdgeZero PR #381, the environment-selector work that Fastly config
+publication builds on, have both merged and are part of the checkpoint.
 
 This specification partially supersedes the following earlier design documents
 only where they conflict with the new ownership, configuration, or fingerprint
@@ -398,9 +393,11 @@ implementation cannot quietly reintroduce the rejected mechanism.
   contracts and the coordinator. The old crate is deleted without a re-export
   shim. Every adapter then links the kinds, including Cloudflare and Spin,
   which do not run them; a probe build shows they compile for the Worker target
-  and pass its clock lint. Their effect on artifact size has not been measured,
-  so the change that first links them reports it. No Cargo feature hides the
-  kinds, because a feature would bring back a per-adapter vendor list.
+  and pass its clock lint. A review measurement at `1fe672b55` found that linking
+  them adds 8.5% to the Cloudflare release artifact (11,655,067 to 12,640,298
+  bytes uncompressed). The repository gates below set the size limit. No Cargo
+  feature hides the kinds, because a feature would bring back a per-adapter vendor
+  list.
 - **Leaving `[[ec.identity_providers]]` outside `[integrations]`.** An earlier
   draft of this revision kept the list where it is, to spare operators who
   configured 1.x identity providers a migration; that concern is accepted.
@@ -472,14 +469,14 @@ implementation cannot quietly reintroduce the rejected mechanism.
   ordered attribute rewriters, in both schemas. CLI order output shows it as a
   phase, so it is not hidden. Declaration order still controls every other
   `js_asset_proxy` capability and every other rewriter.
-- **Treating PR #1016, PR #1084, or earlier review statements as design
-  authority.** Their code and tests can reveal compatibility constraints, and
-  conflicting in-flight work needs an explicit disposition. **Objection:**
-  review or merge status does not make a prior proposal correct for this design,
-  and importing its architecture would silently expand this spec's scope.
-  **Decision:** current behavior is evidence and prior proposals are context.
-  This specification records its own ownership, ordering, activation, and
-  rollout decisions and records the disposition of incompatible work above.
+- **Treating PR #1016 or earlier review statements as design authority.** Their
+  code and tests can reveal compatibility constraints, and conflicting in-flight
+  work needs an explicit disposition. **Objection:** review or merge status does
+  not make a prior proposal correct for this design, and importing its
+  architecture would silently expand this spec's scope. **Decision:** current
+  behavior is evidence and prior proposals are context. This specification
+  records its own ownership, ordering, activation, and rollout decisions and
+  records the disposition of incompatible work above.
 - **Requiring the Node package and lockfile to move to a common ancestor.** One
   Node project must reliably resolve, type-check, lint, format, test, and build
   both source roots; that concern is accepted. **Objection:** moving the package
@@ -493,9 +490,31 @@ implementation cannot quietly reintroduce the rejected mechanism.
   concern is accepted. **Objection:** even an authenticated endpoint would add
   a new route, authorization contract, and public support surface unrelated to
   the crate split.
-  **Decision:** use adapter-native version/binding inspection, startup
-  schema-and-digest logging, and an existing authenticated or
-  settings-dependent probe.
+  **Decision:** use the existing `/ready` probe, `ts config diff`, one startup log
+  line with the stored schema and envelope hash, and an existing
+  settings-dependent response.
+- **Separate schema-1 and schema-2 stores with a copy command.** Earlier
+  revisions shipped the reader and the schema-2 writer together. A rolled-back
+  binary could then not read the new configuration, so the design kept one store
+  per schema, copied configuration between them, recorded accepted pairs of
+  versions and stores, and froze or paired every edit during the rollback window.
+  The concern, a rollback that cannot start, is accepted. **Objection:** Fastly
+  has one fixed config key and its runtime cannot name its physical store, so the
+  pairs could not be built or observed as described. The store also holds client
+  certificates and sandbox limits that a configuration copy would miss. Spin and
+  AWS had no supported path at all. **Decision:** ship the reader one release
+  before the writer. Every binary an operator normally rolls back to can then read
+  both schemas from the one store. This is the order the operator guide already
+  gives for additive keys: binary first, then `ts config push`.
+- **A build lease around every browser tool.** Earlier revisions put `npm ci`,
+  every build, and every test behind one runner that held an atomic directory.
+  Two crates sharing one Node project must not install into it at the same time;
+  that concern is accepted. **Objection:** each build already writes to its own
+  `$OUT_DIR`, so installation is the only shared write. Jobs that inherited one
+  lease were not exclusive with each other, process identity does not compare
+  across a container boundary, and the Docker build context does not contain the
+  runner. **Decision:** keep the operating-system file lock that the build script
+  already takes, and have both browser crates take the same one.
 - **Filesystem snapshots around EdgeZero config commands.** Config commands must
   validate and serialize the same app-config bytes; that concern is accepted.
   **Objection:** same-directory manifest copies add write
@@ -575,8 +594,9 @@ This design does not introduce:
 - Client-cycle EC resolution or provider-code allocation.
 - Upstream EdgeZero lifecycle, host-evidence, store, or adapter changes. One
   narrow typed-config validation extension is allowed: a source-bytes check and
-  a post-parse command-validation callback over the same loaded value. It does
-  not change target selection, deployment, storage, or adapter behavior.
+  a post-parse command-validation callback over the same loaded value, plus a
+  read-only check of the destination before a push writes it. It does not change
+  target selection, deployment, storage, or adapter behavior.
 - New auction protocols, pricing algorithms, notification policies, or
   telemetry schemas. Configuration order intentionally replaces lexical
   provider-ID order wherever deterministic provider priority is observable.
@@ -833,38 +853,67 @@ composition root supplies the vendor half:
    must run it, or a provider would reach validation without its endpoint.
    Stored data, `[[ec.partners]]` generation, and the consent gates for unlisted
    kinds do not change.
-2. **Settings from Prebid.** Composition reads the SharedID storage choice and
+2. **Per-kind source rules.** Two facts about a kind are code in the identity
+   crate today, not entries in the defaults table. They become static data in the
+   vendor's definition, next to its default values:
+
+   | Definition data               | Value today                                                           | Applied to                                  |
+   | ----------------------------- | --------------------------------------------------------------------- | ------------------------------------------- |
+   | `excludes_where_gdpr_applies` | The sources `uid2` and `liveintent` name; no source of any other kind | Every configured entry, enabled or disabled |
+   | `writes_stable_uids`          | True for `sharedid`; false for every other kind                       | Enabled entries only                        |
+
+   The first rule must cover disabled entries. It is what withholds a UID saved
+   earlier from a reader where GDPR applies, after the operator turns the provider
+   off.
+
+3. **Settings from Prebid.** Composition reads the SharedID storage choice and
    the consent-hash format from Prebid's own configuration and passes them to the
    identity code as neutral values. Core's EC engine and settings stop importing
    Prebid types.
-3. **Construction.** For an adapter that runs identity providers, composition
+4. **Construction.** For an adapter that runs identity providers, composition
    returns core's `IdentityProviders` value: the partner registry plus the page
-   and after-response coordinators. The adapter combines it with its own record
-   store and rate limiter and calls `IdentityApp::build`, as it does now. Stores
-   stay an adapter concern and do not enter composition.
-4. **Unsupported adapters.** Each adapter's target descriptor says whether it
+   and after-response coordinators, as the identity crate's `identity_providers`
+   function returns today. The adapter combines it with its own record store and
+   rate limiter and calls `IdentityApp::build`, as it does now. Stores stay an
+   adapter concern and do not enter composition.
+5. **Unsupported adapters.** Each adapter's target descriptor says whether it
    runs identity providers. Cloudflare and Spin say no. Composition for them
-   builds no coordinator and rejects an enabled provider with the message those
-   adapters give today.
-5. **Validation.** Building every enabled provider with placeholder secrets, and
+   returns the partner registry with no coordinators and rejects an enabled
+   provider with the message those adapters give today. The registry comes from
+   the same builder as on Fastly and Axum. Today these two adapters build it
+   without the per-kind source rules, so the GDPR exclusions start to apply there.
+   The result changes only for a configuration with a disabled `uid2` or
+   `liveintent` entry, and it only withholds more. It is a listed milestone-one
+   change.
+6. **Validation.** Building every enabled provider with placeholder secrets, and
    the warning for a partner without a TCF vendor ID, become part of
    `ValidatedSourceConfig`. Whether the selected adapter runs providers becomes
    part of `validate_for_targets`, as does the existing per-adapter auction mTLS
    check. The CLI's `CheckedAppConfig`, `NoMtlsAppConfig`, and
    `ProviderlessAppConfig` wrappers then have no job left and are deleted.
 
-There is no second list of kinds. A definition registers its kind and its default
-values together, and the catalog covers both. A test checks that every
-registered kind equals its integration ID and has default values. `pull-sync` is
+There is no second list of kinds. A definition registers its kind, its default
+values, and its source rules together, and the catalog covers all three. A test
+checks that every registered kind equals its integration ID and has default
+values. Another saves UIDs, disables `uid2` and `liveintent`, and checks that the
+saved UIDs stay withheld where GDPR applies. `pull-sync` is
 the only kind outside the catalog. Composition adds it directly, as today,
 because its entries are generated from `[[ec.partners]]`.
 
 Core keeps one neutral, ordered list of identity provider settings, and
 composition fills it. Schema 1 fills it from `[[ec.identity_providers]]`, mapping
-each `kind` to a definition the way it maps an auction `profile`. Schema 2 fills
-it from the integration tables. The coordinator, the partner registry, and the
-source and consent rules read that list and cannot tell which schema it came
-from.
+each `kind` to a definition the way it maps an auction `profile`. A disabled
+schema-1 entry with an unknown `kind` is accepted today and stays accepted: it
+keeps its place in the list, has no definition, and builds nothing. Schema 2
+fills the list from the integration tables. The coordinator, the partner
+registry, and the source and consent rules read that list and behave the same for
+both schemas.
+
+Each entry in the list carries one more value, `source_path`: the path the
+operator wrote, such as `ec.identity_providers[2]` or
+`integrations.id5.identity.providers[0]`. Only error and warning text uses it.
+Core's rules print it instead of the `ec.identity_providers` text they hard-code
+today.
 
 The public-API snapshot classifies exports as stable neutral contract,
 integration-owned facade, or milestone-one transitional delegation. A
@@ -927,7 +976,9 @@ The public API has four explicit levels:
    including provider routing, browser/server bidder ownership, mediator
    capability and enablement, and duplicate routes, then discards the
    validation-only plan. A separate pure `validate_for_targets` operation runs
-   the resulting plan against the command's resolved target set. Neither path
+   the resulting plan against the command's resolved target set. For Fastly that
+   includes core's `validate_fastly_backend_bound`, which allows at most 160
+   distinct backends and today runs only at Fastly startup. Neither path
    creates executable capabilities or attempts to use unresolved secret values.
 4. Runtime composition begins after envelope verification, inactive-secret
    preprocessing, and secret resolution. It repeats the shared pure validation
@@ -939,12 +990,29 @@ any currently push-time, secret-independent plan failure to startup. Diff and
 push have one selected adapter and fail when its target validation fails. The
 existing EdgeZero `config validate --strict` meaning is unchanged: it enforces
 the manifest-completeness and handler-path checks already owned by EdgeZero.
-Trusted Server target-plan validation is exposed separately as a repeatable
-`ts config validate --adapter <adapter>` option. With no `--adapter`, the
+
+Trusted Server target-plan validation is exposed separately, as a repeatable
+`ts config validate --target <adapter>` option. It needs its own name.
+EdgeZero's validate command already has a single `--adapter`, which switches to
+checking native store bindings and skips the application configuration
+altogether. A second `--adapter` would be a duplicate option, and reusing the
+first would skip the checks this option exists to run. With no `--target`, the
 command runs target-neutral Trusted Server checks plus existing EdgeZero
-validation; with one or more adapters, every selected target is checked and any
-target failure makes the command fail. Auction-testing documentation and smoke
-commands use this same adapter spelling. A fixture rejected by runtime
+validation; with one or more, every selected target is checked and any
+target failure makes the command fail. `--target` cannot be combined with
+`--adapter` or `--store-bindings`, whose bindings-only mode is unchanged.
+Diff and push keep EdgeZero's required `--adapter`. Auction-testing documentation
+and smoke commands use the spelling of the command they run.
+
+Operators see these failures through the hooks described below. A failure raised
+by the typed value's `Validate` implementation reaches them only as a registered,
+fixed text, and most of these failures have none, so today the CLI prints a
+generic "failed validation" line. Catalog, identity, plan, and target checks
+therefore run in the command hook, whose returned text EdgeZero prints. That text
+names the operator's path, the integration or provider ID, and the rule. It never
+includes a secret reference, a URL, or another configured value.
+
+A fixture rejected by runtime
 composition for a secret-independent reason must produce the same
 target-neutral error or the same named target result in the CLI.
 
@@ -981,11 +1049,13 @@ adapter answers a failed startup with a fixed response that reads no settings,
 and the JA4 diagnostic is an ordinary route.
 
 Adapter configuration resolution produces one `ResolvedConfigLocation` and one
-verified byte source before composition. It identifies the adapter, logical
-selector, platform store/binding name, physical store identity when the platform
-exposes one, and exact root key. Defaults and service-scoped overrides are
-resolved once by the adapter/EdgeZero boundary; core chunk reconstruction never
-re-derives them, and the integrations crate never reads process configuration.
+verified byte source before composition. It identifies the adapter, the logical
+store, the config key, and the platform store or binding name when the runtime
+knows it. Fastly's does not: EdgeZero links the physical store to a service
+version under the logical ID, and the key is always that logical ID. Defaults and
+overrides are resolved once by the adapter/EdgeZero boundary; core chunk
+reconstruction never re-derives them, and the integrations crate never reads
+process configuration.
 Root/chunk absence or an unavailable platform read becomes a redacted
 `ConfigurationUnavailable` error category. Envelope, pointer, chunk hash,
 length, schema, or parse failures remain configuration corruption. The category
@@ -1000,9 +1070,17 @@ same way, and composition keeps it:
 | Any path, publisher-fallback method        | The same fixed 503, whatever category or status the error has. |
 | Any path, other method                     | The adapter's existing routing or assembly error.              |
 
-Fastly retries startup on the next request that reaches the same sandbox, so a
-config root or chunk that has not propagated yet recovers without a deploy. The
-other adapters keep their current retry behavior.
+The table covers failures to load configuration, resolve secrets, or build the
+composition. On Axum those are the failures that happen inside its startup
+initializer. An earlier or later Axum failure, such as a native store that cannot
+be prepared, an invalid Geo profile, or a port that cannot be bound, still ends
+the process with a non-zero exit before any request is served.
+
+Fastly recovers without a deploy when a config root or chunk has not propagated
+yet. In a default build each request gets a new sandbox, which loads the
+configuration again. With the `reusable-sandbox` feature, the next request in the
+same sandbox retries startup. The other adapters keep their current retry
+behavior.
 
 No error includes configuration bytes, store contents, or secret values.
 
@@ -1010,8 +1088,10 @@ Core retains neutral config-store access, Fastly chunk reconstruction, blob
 envelope verification, preprocessing for inactive neutral/global secret
 references, secret-resolution primitives, global settings types, and
 auction-plan compilation. Today the neutral preprocessor removes inactive
-Tinybird token references and disabled EC-partner pull-token references; that
-behavior remains in core. These helpers accept or return neutral data and never
+Tinybird token references, disabled EC-partner pull-token references, and the
+`secrets.token` reference of a disabled identity provider entry. All three stay
+in core. For schema 2, core receives the entries' new location from the catalog,
+so it still names no vendor. These helpers accept or return neutral data and never
 call the concrete catalog. Adapter-specific readers consume the resolved
 location and produce one verified envelope/data value; Fastly chunk
 reconstruction remains a core loader helper, while Cloudflare and Spin adapt
@@ -1025,7 +1105,9 @@ config-store bytes
   → schema-2 sidecar/map bijection or schema-1 normalization
   → core-owned neutral/global inactive-secret preprocessing
   → catalog-owned integration inactive-secret preprocessing
-  → aggregated core + integration secret resolution
+  → collected core + integration secret references
+  ═ first call returns; the adapter reads each secret
+  → second call: supplied secret values
   → catalog-aware resolved-value validation
   → core AuctionPlan compilation
   → catalog-aware plan-dependent and core EC-partner validation
@@ -1038,6 +1120,17 @@ config-store bytes
   → TrustedServerComposition
 ```
 
+Composition is two calls because the adapters read secrets differently. The first
+call returns the structurally checked settings and the list of secret references
+they need. The second takes the resolved values and finishes. Axum awaits each
+bounded read between the two; the other adapters resolve them directly. Neither
+call reads a secret store.
+
+The second call also takes the facts that only the adapter knows. One is whether
+the adapter has an identity record store, which every adapter today passes to the
+registry through `with_identity_graph_available` after building it. The deployment
+target is the other.
+
 The CLI imports `TrustedServerAppConfig`, the complete, partial, and validated
 source views, and pure validation APIs from `trusted-server-integrations`. The
 host-only CLI continues to own command dispatch and the direct `edgezero-cli`
@@ -1047,16 +1140,16 @@ adapter, never depends on `edgezero-cli`.
 The pinned EdgeZero v1.1.0 does not expose enough context for this contract.
 EdgeZero therefore gains narrow `run_*_typed_with_hooks` entry points with
 source and command hook objects supplied by the downstream caller; their
-defaults are no-op. EdgeZero PR #466 proposes them and is still open. Fastly
-pushes now go through `run_config_push_with_events`, which that PR does not
-cover, so the accepted version must offer the same hooks on the
-event-publishing push. Trusted Server owns a wrapper argument type that flattens
-EdgeZero's non-exhaustive `ConfigValidateArgs` and adds repeatable `--adapter`;
-it does not add fields to EdgeZero's public argument type. Each command resolves
-its adapter set before either hook: zero or more for validate and the existing
-one for diff/push. One exact source read supplies both the raw/source-aware parse
-and the typed overlay view, secret checks, command callback, diff, envelope, and
-serialization; neither EdgeZero nor a callback may reopen the path. Hook context
+defaults are no-op. EdgeZero PR #466 proposes them and is still open. At its head
+`14b5dc037` the push entry point also takes the event projection that Fastly
+pushes need. The accepted version must keep that. Trusted Server owns the argument
+type for `config validate`. It has EdgeZero's own arguments and the repeatable
+`--target`, and it passes the targets to the hooks separately. A bindings-only
+call goes to EdgeZero unchanged. Each command resolves its adapter set before
+either hook: zero or more for validate and the existing one for diff/push. One
+exact source read supplies both the raw/source-aware parse and the typed overlay
+view, secret checks, command callback, diff, envelope, and serialization; neither
+EdgeZero nor a callback may reopen the path. Hook context
 contains the command kind, resolved adapter set, app environment-variable
 prefix, `--no-env`, EdgeZero's existing `strict` flag, raw path and bytes, and a
 borrow of the overlay-applied typed value. EdgeZero invokes command validation
@@ -1076,7 +1169,7 @@ revision, milestone 1 is blocked rather than restoring the snapshot design.
 Diff and push already check two target facts for the selected adapter: whether
 it runs identity providers and whether it presents auction client certificates.
 Milestone one moves those checks behind the composition root and adds the
-remaining target checks, such as reserved routes and backend names. That is an
+remaining target checks: reserved routes and Fastly's backend limit. That is an
 explicit milestone-one CLI delta; it does not enable schema 2 or
 configuration-order semantics.
 
@@ -1168,11 +1261,13 @@ shared configuration does more than include that sibling source root:
   build does not depend on bundler deduplication of stateful entry points.
 - TypeScript includes both source roots and supplies exact package paths where
   Node's ancestor walk cannot reach the canonical `node_modules`. Milestone 1
-  first adds ambient `?inline`/`?raw` module declarations, a production
-  two-root `tsconfig` with `vite/client`, `DOM.Iterable`, and the current target,
-  and fixes the existing duplicate `w`/`h` production errors. It then enables a
-  no-emit typecheck of production sources; legacy Vitest typing is not hidden
-  behind that production gate.
+  first adds ambient `?inline`/`?raw` module declarations and a separate
+  production config, `tsconfig.production.json`, with both roots, `vite/client`,
+  `DOM.Iterable`, and the current target. It leaves `tsconfig.json` alone, because
+  that file is an input to the committed trace-console digest. It fixes the
+  existing production errors listed below, then enables a no-emit typecheck of
+  production sources; legacy Vitest typing is not hidden behind that production
+  gate.
 - Vitest names the sibling test directory and includes its runtime tests. A
   separate isolated canary command intentionally typechecks a fixture with one
   expected error and asserts that exact diagnostic, so an empty glob or disabled
@@ -1185,9 +1280,20 @@ shared configuration does more than include that sibling source root:
   explicit resolver that preserves the `prebid.js` package `exports` map; a
   directory alias that bypasses package exports is forbidden.
 - Because the current `gpt_bootstrap.js` fails the canonical formatter and
-  legacy browser lint rules, its move preserves output behind one exact-path
-  Prettier ignore and one documented, exact-path ESLint legacy override. The
-  shared rules are not weakened; modernizing that file is separate work.
+  legacy browser lint rules, it moves unchanged behind one exact-path Prettier
+  ignore and one documented, exact-path ESLint legacy override. The shared rules
+  are not weakened; modernizing the rest of that file is separate work.
+
+The production typecheck reports eight errors at the review checkpoint. All of
+them are type errors only, and their fixes must not change the emitted code's
+behavior:
+
+| Where                                           | Error           | Fix                                                                                                                   |
+| ----------------------------------------------- | --------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `core/types.ts`, duplicate `w` and `h` (four)   | Duplicates      | Remove the second declaration of each                                                                                 |
+| `integrations/creative/first_party.ts`, line 17 | TS2339          | Narrow `document.currentScript` to an HTML script element for `src`; an SVG script has no `src` and still yields none |
+| `integrations/osano/index.ts`, line 282         | TS2345          | Narrow the already-checked `applicableSections` value to a number array                                               |
+| `integrations/prebid/index.ts`, line 2363 (two) | TS18048, TS2339 | Give the seed object a type with a required `userSync` that has an optional `autoRefresh`                             |
 
 Separate build targets emit neutral and integration artifacts directly into
 private owner-specific directories below their Cargo `$OUT_DIR` and validate
@@ -1198,35 +1304,37 @@ declared and allowlisted in the cross-root import gate; it is not a general
 permission to import stateful core facilities. The integration manifest hashes
 that neutral entry point and its generated ABI record, so a service change
 invalidates GPT output without making unrelated integration source part of the
-neutral manifest. No build script reads a sibling Cargo `$OUT_DIR`, and GPT
-does not maintain a second claim algorithm. The targets never clean, discover, or copy from one shared `dist`
-directory. A checked-in, dependency-free Node runner
-outside `node_modules` acquires one atomic-directory lease at the canonical
-project root and records holder PID, process-start identity, nonce, start time,
-and child process-group/session identity. One public command acquires the outer
-lease. It passes an unguessable inherited nonce to nested npm scripts or helper
-runners; a nested runner verifies that nonce against the live lease and joins
-the ownership scope without acquiring or releasing it. A missing, mismatched,
-or externally supplied token fails rather than granting re-entrancy. This makes
-the concrete Cargo-build-script → runner → `npm run` → nested runner → Node
-chain non-deadlocking while keeping build, manifest validation, and output copy
-under one lease.
+neutral manifest. No build script reads a sibling Cargo `$OUT_DIR`. The targets
+never clean, discover, or copy from one shared `dist` directory.
 
-The outer runner starts the requested command in a dedicated process group or
-the host's equivalent job/session and does not release the lease until that
-ownership scope is gone. Stale recovery requires the recorded holder and the
-complete recorded child scope to be absent for the grace interval; if the host
-cannot prove that condition, recovery refuses with a diagnostic instead of
-replacing `node_modules` beneath a possible orphan. PID reuse is rejected using
-the recorded process-start identity. `npm ci`, Vite, Vitest, TypeScript, ESLint,
-Prettier, both Cargo embed builds, and the CLI Prebid builder all use this outer
-or authenticated nested path. Owner manifests record a digest of their complete
-artifact-affecting source inputs and reject stale output. Browser npm scripts,
-build scripts, and workflows use the same runner and lock path; a repository
-guard rejects bare `npx` or unwrapped production-browser-tool invocations.
-Per-crate locks are invalid. Independent docs and Playwright projects retain
-their own dependency trees and commands and are outside this production-browser
-lease unless they invoke the canonical browser project.
+GPT's bootstrap has its own copy of the claim functions today. Replacing them
+with the neutral entry point changes the file's bytes, so it is a second change
+after the move. First the file moves with its bytes unchanged. Then a test runs
+the old and new versions through the same sequences of claims, renders,
+releases, and navigations and compares the resulting state. Only when they match
+does the shared code replace the copy, and GPT no longer has a second claim
+algorithm.
+
+Installing dependencies is the only write the two browser builds share. The
+existing build script already handles it. It takes an operating-system file lock
+on `.tsjs-npm-ci.lock` in the canonical project, checks under the lock whether
+`node_modules` exists, and runs `npm ci` only if it does not. Both browser build
+scripts call the same helper with the same lock path before they read
+`node_modules`. So one of them installs, the other waits, and neither can read a
+partial install. The lock is released when the file closes, including when the
+process dies. The existing freshness check still fails a build whose
+`node_modules` is older than the lockfile, instead of reinstalling under a
+running build.
+
+Nothing else takes the lock. Vite, Vitest, TypeScript, ESLint, and Prettier only
+read `node_modules`, and a long `dev` or `test:watch` run must not block builds.
+Existing `npm ci` steps in CI, the Dockerfile, and scripts stay as they are,
+because none of them runs at the same time as a Cargo build. A test starts both build
+scripts at once with `node_modules` missing and checks that `npm ci` ran once and
+both builds succeeded.
+
+Owner manifests record a digest of their complete artifact-affecting source
+inputs and reject stale output.
 
 Out-of-Cargo browser tests do not find the newest Cargo `$OUT_DIR` or read a
 shared `dist`. A host-only integration-test artifact exporter links the
@@ -1239,8 +1347,7 @@ and standalone assets selected by the fixture. The exporter refuses a
 pre-existing output directory and verifies every written hash against the
 embedded value. Playwright and initial-render harnesses receive that manifest
 path explicitly, verify hashes before evaluation, and fail on a missing or
-unexpected asset. CI builds the exporter and runs any canonical Node project
-work through the shared lease; it never stages a second authoritative bundle
+unexpected asset. CI never stages a second authoritative bundle
 set or guesses an output by modification time. The exporter is test tooling,
 not a runtime endpoint or operator CLI command.
 
@@ -1285,12 +1392,20 @@ one selected runtime repository/worktree root, canonicalizes them, and rejects
 any realpath that escapes or crosses that checkout. A two-worktree test proves
 it cannot fall back to a compile-time `CARGO_MANIFEST_DIR` in the other checkout.
 
+`ts audit` is different: it runs outside a checkout. Today the CLI embeds the
+Prebid User ID registry, `user_id_modules.json`, at compile time through a path
+into the browser sources. After the move the integrations facade exports those
+embedded bytes, and the CLI reads them from there. A test runs the installed `ts
+audit` in an empty directory and checks that it still maps User ID names to
+modules.
+
 When a browser build is required, a missing `npm` or failed dependency setup is
-a hard error. `TSJS_SKIP_BUILD=1` is a local-development escape hatch only when
-every expected owner manifest and artifact exists and its recorded input digest
-matches; CI never sets it. Build scripts emit `rerun-if-env-changed` for
-`TSJS_SKIP_BUILD`, `TSJS_TEST`, and every tool environment variable that changes
-output, in addition to complete `rerun-if-changed` input coverage. Every Rust CI
+a hard error. There is no option to skip the build and embed old output:
+`TSJS_SKIP_BUILD` was removed on purpose, and a build script that finds it set to
+`1` still stops with an error. Build scripts emit `rerun-if-env-changed` for
+`TSJS_PREBUILT_DIR`, `TSJS_SKIP_BUILD`, `TSJS_TEST`, and every tool environment
+variable that changes output, in addition to complete `rerun-if-changed` input
+coverage. Every Rust CI
 job that can build either browser crate installs the repository-pinned Node
 version and dependencies, as the landed #1204 guard already requires.
 
@@ -1302,10 +1417,21 @@ the `trusted-server-js` package, its `OUT_DIR/tsjs-dist`, and
 the source directories. With two browser crates it verifies both packages, both
 source roots, and both output sets, and it fails if either is missing or comes
 from another checkout. Release builds keep refusing `TSJS_PREBUILT_DIR`,
-`TSJS_SKIP_BUILD`, and `TSJS_TEST` for both crates. Outside releases, CI may
-still pass prebuilt bundles to a check build, and each build script accepts only
-its own owner's set. The producer and the release fixtures change in the same
-commit that creates the second browser crate.
+`TSJS_SKIP_BUILD`, and `TSJS_TEST` for both crates.
+
+Outside releases, CI may still pass prebuilt bundles to a check build.
+`TSJS_PREBUILT_DIR` stays one variable and gains one subdirectory per crate,
+`trusted-server-js/` and `trusted-server-integrations-js/`. `build-all.mjs
+--out-dir` writes that layout, and each build script reads only its own
+subdirectory and requires exactly its own set. The producer checks today that the
+browser build script sets no Cargo environment values, and it keeps that check for
+both crates. Owner digests therefore travel in a generated Rust file, as core's
+template digest does, and not through `cargo:rustc-env`.
+
+The producer, the release fixtures, and three places in `test.yml` change in the
+same commit that creates the second browser crate. Those are the prebuilt digest
+check, the `release_prebuilt` test selection, and the check on the Fastly build's
+output directory.
 
 The generated Rust API exposes typed module identifiers rather than accepting
 unchecked strings. A Rust registration referencing a missing browser module
@@ -1386,6 +1512,36 @@ its first-party `path` and a `blocked` asset is always removed, for both policy
 subjects: script source and script preload. No other integration can change
 that, whatever its position.
 
+The script-text phase gets the same two parts, and here the first part is new.
+Today both Next.js script stages, the `__NEXT_DATA__` rewriter and Flight
+capture, are ordinary entries in the script-rewriter chain, and a comment in the
+builder table keeps Next.js ahead of Google Tag Manager. Google Tag Manager
+(GTM) must see the snapshot that Next.js records for the same text fragment. If
+it runs first, it changes Flight text before Next.js can recalculate the record
+lengths, and the page breaks. Schema 2 lets an operator declare the two in
+either order, so table order can no longer carry this rule. The design is:
+
+- Core runs a **script capture phase** before the ordered script chain for every
+  text fragment. A definition registers its capture stages with a separate
+  builder method, in a fixed order within that definition. At most one definition
+  may register them.
+- Next.js registers both of its stages there: `__NEXT_DATA__` first and Flight
+  capture second, as today. The first stage sets the marker that stops the
+  second from treating JSON as executable source. Next.js registers nothing in
+  the ordered chain.
+- The chain receives the capture phase's output. A rewriter in it, today only
+  GTM's, keeps its own check of the current fragment's protection snapshot. Both
+  integrations live in the new crate, so
+  `protects_current_flight_fragment` stays a private function shared by the two.
+- GTM still supplies the transform for URLs inside captured Flight data
+  (`rewrite_gtm_rsc_span`). Composition passes it to the Next.js constructor when
+  GTM is enabled, after every configuration has been parsed, so it doesn't
+  depend on declaration order either.
+
+Milestone 1 adds the phase, and its output must equal the baseline's. The
+Next.js and GTM test suites then run with GTM declared first and with it
+declared last, and expect identical bytes.
+
 One conflict remains, and validation must reject it. If another enabled
 integration would remove an `enabled` asset's URL, the operator has asked for
 both. Today only Prebid does this: its `script_patterns` remove publisher copies
@@ -1397,7 +1553,7 @@ Startup is covered below. The error identifies the asset index, the element
 kind, the participating integration IDs, and the action, and it keeps today's
 advice on how to resolve the conflict.
 
-CLI validation, stored-catalog checks, and runtime conflict diagnostics never
+CLI validation and runtime conflict diagnostics never
 emit raw original or replacement URLs or configured route paths to stdout,
 stderr, or structured logs. Credentials may appear in userinfo, paths, or query
 strings, so removing only userinfo or query parameters is insufficient. Full
@@ -1423,35 +1579,15 @@ the asset route is kept and that integration route is dropped with the same
 diagnostic. Fixed application routes are never droppable. Native/native and
 other configuration errors still fail composition.
 
-The release gate is a checked-in `ts config validate-stored-catalog` workflow
-linked to the candidate catalog, invoked with
-`--inventory <deployment-inventory> --exports <ephemeral-directory>`. The
-deployment control plane supplies the authoritative environment inventory and
-exports each environment's exact verified envelope plus adapter and resolved
-location metadata into a restricted ephemeral workspace; values and envelope
-bytes never enter logs or build artifacts. The command proves inventory/export
-bijection, verifies each envelope, runs application-schema dispatch and the
-pure unresolved-secret declaration/route/script-policy checks, and reports only
-environment identity, hashes, build ID, and redacted diagnostics. These checks
-need no resolved secret values because source-visible claims are forbidden from
-depending on them. A missing environment/export, verification failure, or any
-degraded conflict blocks promotion. The pipeline deletes the exports after the
-gate. `--exports` is a read-only input to the command; the command never deletes
-or rewrites a caller-supplied path. The release pipeline creates the export
-directory beneath its controlled temporary root, records a nonce-bearing
-ownership marker, and in its unconditional cleanup validates the directory's
-non-symlink real path and marker before removing only that directory. Runtime
-repetition remains disaster containment rather than accepted steady state.
-
-For every candidate release while schema-one readers remain deployed, this
-same inventory also runs each live schema-one export through the deployed reader
-and candidate reader under identical secret resolution in a restricted
-environment. It compares normalized settings, activation, hook/browser/route
-and provider order, external labels, and error classifications, modulo only
-explicitly reviewed behavior changes. Missing exports or a difference block
-promotion. The archived fixture used at initial cutover supplements rather
-than replaces this per-release, per-environment differential gate; no secret
-value or decoded envelope is logged.
+Operators find such a conflict before they deploy, not from the log. Each
+operator runs the candidate release's `ts config validate --target <adapter>` on
+their own source, which applies the candidate binary's claims to it. The checks
+need no resolved secret values, because a source-visible claim may not depend on
+one. The project has no central list of deployments, so no release gate can
+promise to check them all. Inside the repository, the schema-1 golden fixtures
+compare this release's reader with the baseline's results for normalized
+settings, activation, hook, browser, route and provider order, external labels,
+and error types.
 
 `ts config migrate` runs the same overlap check. Reordering cannot resolve a
 conflict, so it comments out a conflicting asset table with a preservation and
@@ -1469,25 +1605,40 @@ operator-asset drift fallback above. A future integration whose route shape
 depends on a resolved secret needs a separate contract; it may not defer an
 otherwise source-visible route collision to startup.
 
-The same router begins with fixed `ReservedRouteClaim` values. Core owns the
-common application-route inventory:
+The same router begins with fixed `ReservedRouteClaim` values. A claim reserves
+either a namespace or a single path. Two namespaces are reserved whole, for
+every method, in any spelling that `reaches_trusted_server_namespace` and its
+admin counterpart recognize:
 
-- discovery, auction, page-bids and its legacy alias, first-party routes, and
-  `POST /verify-signature`;
-- the method-complete identity paths `/_ts/api/v1/identify` and
-  `/_ts/api/v1/batch-sync`, which every adapter answers itself, with a 501 where
-  it has no record store;
-- the identity consent route `/_ts/consent`;
-- the EC and EID admin routes, the method-complete
-  `/_ts/admin/cache/purge` claim, and the denied legacy `/admin/keys/*` paths;
-- the request trace console under `/_ts/trace`, and the JA4 diagnostic
+- `/_ts` and everything beneath it. No integration or operator asset may claim a
+  route there, whether or not an adapter serves that path today. This matters
+  because Fastly matches integration routes before it answers an unrouted
+  `/_ts/` path with its local 404, so an unreserved path would go to the
+  integration.
+- the denied legacy `/admin/keys` paths.
+
+Core also claims these fixed paths outside the namespaces: discovery, auction,
+the legacy page-bids alias, the first-party routes, `POST /verify-signature`,
+and `GET` and `HEAD` for `/health` and `/ready`, which a pre-dispatch hook
+answers before routing on every adapter.
+
+The route parity gate still needs the full list of what each adapter serves
+inside `/_ts`:
+
+- on every adapter: `/_ts/api/v1/ec`, with the nine methods in
+  `EC_ROUTE_METHODS`; `/_ts/api/v1/identify` and `/_ts/api/v1/batch-sync`, which
+  answer 501 where there is no record store; `/_ts/consent`; page-bids; the EC
+  and EID admin routes; `/_ts/admin/keys/rotate` and
+  `/_ts/admin/keys/deactivate`; `/_ts/admin/cache/purge` with every method; the
+  request trace console under `/_ts/trace`; and the JA4 diagnostic
   `/_ts/debug/ja4`;
-- `GET` and `HEAD` for `/health` and `/ready`, which a pre-dispatch hook answers
-  before routing on every adapter.
+- on Fastly only: the tester-cookie routes `/_ts/set-tester` and
+  `/_ts/clear-tester`.
 
-Each adapter adds its target-specific fixed routes and dynamic namespaces.
-Today those are `/_ts/api/v1/ec` on Fastly and Axum, and the tester-cookie
-routes `/_ts/set-tester` and `/_ts/clear-tester` on Fastly.
+Two dispatch details are part of that list, because router registrations alone
+don't show them. Cloudflare and Spin match `/_ts/consent` inside their fallback
+handler. Fastly checks the operator asset routes (`asset_route_for_path`) after
+integration routes and before the publisher fallback.
 
 Claims come from the same typed route declarations that register
 fixed handlers; an adapter that cannot use those declarations directly must
@@ -1504,6 +1655,11 @@ configured asset or integration claim colliding with a
 reserved route is always a hard source/startup error, including under catalog
 drift. The asset-wins exception applies only to a newly added
 integration-owned route competing with an already stored operator asset.
+Reserving all of `/_ts` is stricter than today, where only `//` paths are
+refused and an asset may sit at an unused `/_ts/` path. Validate, diff, and push
+reject such a path from milestone 1. A stored schema-1 blob that has one still
+starts and serves it, with a warning, unless it hits a route the adapter itself
+serves.
 
 The OpenRTB profile boundary has three stages:
 
@@ -1516,10 +1672,17 @@ The OpenRTB profile boundary has three stages:
 3. Preparing a provider returns `Exchange(PreparedOpenRtbExchange)` or
    `Skip { metadata }`. `Skip` preserves the current no-impressions/no-transport
    outcome and any profile-specific diagnostic metadata. An exchange contains
-   the finalized outbound request plus a boxed, object-safe response parser
-   bound to that exact provider and request. The parser owns any request-local
-   APS, Prebid, or standard parsing state and consumes itself when parsing the
-   response.
+   the finalized outbound request, the response size limit, and a boxed,
+   object-safe response parser bound to that exact provider and request. The
+   parser owns any request-local APS, Prebid, or standard parsing state and
+   consumes itself when parsing the response.
+
+The size limit moves out of core's `response_cap`, which picks it by profile
+today. The profile sets it and core's transport enforces it: 1 MiB for standard
+OpenRTB, and `UPSTREAM_RTB_MAX_RESPONSE_BYTES` (2 MiB) for Prebid Server and
+APS. A profile may lower the limit but may not go over 2 MiB, so a new profile
+cannot remove the bound. Tests cover a response one byte under and one byte over
+each limit.
 
 The prepared exchange lets the core engine retain shared backend registration,
 transport, deadlines, notification policy, normalized response handling, and
@@ -1527,12 +1690,19 @@ telemetry. The profile owns request specialization, profile-specific headers,
 debug capture, response parsing, diagnostics, and renderer descriptors.
 
 The neutral preparation input explicitly carries the current request facts:
-DNT, raw Cookie, User-Agent, Referer, Accept-Language, attested client IP,
-zone, consent-filtered identity/EIDs, routed demand, logical budget, transport
-budget, and optional signer. Core constructs that snapshot, stamps the
+DNT, the consent cookies, User-Agent, Referer, Accept-Language, attested client
+IP, zone, consent-filtered identity/EIDs, routed demand, logical budget,
+transport budget, and optional signer. Core constructs that snapshot, stamps the
 `QualifiedProviderId`, and owns the generic request/response envelope. A
 profile owns only its current branch points and bound parser state; moving code
 does not duplicate the shared OpenRTB engine inside each integration.
+
+A profile never receives the raw `Cookie` header. Core reduces it to the
+allowlisted consent cookies when it takes the snapshot, as
+`PrebidTransportHeaders` does today with `PrebidConsentCookies`, so publisher
+session and identity cookies never reach an integration. The extraction tests
+send a header with a session cookie, an EC cookie, and consent cookies through
+every profile, and assert that only the consent cookies are visible to it.
 
 Renderer-bearing bids use a neutral, versioned descriptor with
 `renderer_type`, opaque payload, and the handler-supplied targeting bid ID. Its
@@ -1569,10 +1739,10 @@ neutral boundary has three parts:
 
 Core retains mediator transport, deadline enforcement, telemetry, and the
 outcome policy that landed with #1203. Dispatch, transport, deadline,
-parse, and non-2xx failures warn and fall back to local ranking. Non-2xx uses
-the existing response metadata `error_type = "http_status"`, which maps to the
-existing telemetry row status `http_status_error`; numeric status and fallback
-use structured logs or existing metadata rather than new datasource columns.
+parse, and non-2xx failures are logged and fall back to local ranking. A failed
+mediator leaves no telemetry row, because the telemetry adds a mediator row only
+when there is a mediator response. This design keeps that; the numeric status
+appears only in the log.
 It never fabricates a mediator winner, and the original ordered provider
 outcomes and locally selected winner remain attributed to their providers. The
 current mediator endpoint policy, including
@@ -1627,9 +1797,16 @@ this way.
 A disabled identity integration still has one effect. Turning it off stops its
 lookups, but user IDs it already saved must stay behind the same consent checks.
 So its entries stay in core's identity list as disabled entries, exactly as an
-`enabled = false` entry does today: their sources go back to browser ingest,
-saved IDs keep a known owner, and TCF vendor gates and GDPR exclusions still
-apply. Removing the integration is different from disabling it. The owner is
+`enabled = false` entry does today: saved IDs keep a known owner, and TCF vendor
+gates and GDPR exclusions still apply. The parent and entry switches are
+combined into one value per entry first, before vendor defaults are applied and
+before partners are generated. A disabled parent therefore gives the same result
+as disabling each of its entries: `apply_provider_defaults` generates partners
+only for enabled entries with default sources. The sources of a disabled entry
+go back to browser ingest only where the operator has declared a partner for
+them. Otherwise nothing ingests them, as today.
+
+Removing the integration is different from disabling it. The owner is
 then unknown, and its saved IDs are withheld. Operator documentation keeps
 today's advice to disable a provider rather than delete it while its saved IDs
 may still be live.
@@ -1654,7 +1831,8 @@ Thus a current server-only Prebid provider migrates beneath an enabled Prebid
 parent without activating Prebid's page/browser behavior. Browser-only Prebid
 continues to be selected by the same required external-bundle URL that current
 startup validation already uses. The closed browser-only source-field set is
-`account_id`, `debug`, `timeout_ms`, `script_patterns`, `client_side_bidders`,
+`account_id`, `debug`, `timeout_ms`, `mode`, `relay_soft_vendor_exception`,
+`consent_hash_format`, `script_patterns`, `client_side_bidders`,
 `excluded_gam_ad_unit_path_suffixes`, and `managed_user_ids`. Any field in that
 set whose normalized value differs from its current declared default requires
 `external_bundle_url`; merely spelling the current default remains inert and is
@@ -1663,6 +1841,20 @@ presence because stored default-valued leaves have already been omitted. This
 prevents a partial browser path while allowing a later binary's defaults to
 apply without a repush. An implicit or explicitly equivalent default
 script-pattern set alone does not activate or fail.
+
+`consent_hash_format` is in the set although the server reads it. `IdentityApp`
+uses it to compute the consent hash stored beside a SharedID, and today it takes
+the value from Prebid only when Prebid is enabled, which also means a bundle URL
+is present. That condition stays, stated directly: the value counts only while
+browser Prebid is active, and SharedID uses the default format otherwise. So
+when migration enables a disabled Prebid parent to keep a server-side provider,
+a staged non-default value cannot start changing stored consent hashes. The
+disabled-Prebid migration golden includes this case.
+
+Every field of the Prebid source type is classified as browser-only, shared, or
+CLI-only. A test destructures the type without `..`, so a new field fails to
+compile until someone classifies it.
+
 CLI-only `bundle.modules`, `external_bundle_sha256`, and
 `external_bundle_sri` may be staged without a URL and never activate runtime
 browser behavior. For APS, a configured provider necessarily activates its
@@ -1686,6 +1878,15 @@ value resolution, so disabled behavior does not leak into the runtime plan. For
 a disabled identity entry, `id`, `sources`, and `tcf_vendor_id` are structural
 fields: they are parsed and defaulted as usual, because the retained consent
 checks above use them.
+
+Most of this is what `main` does. `validate_disabled_schema` already
+deserializes a disabled integration block and forgives only a missing field, so
+a wrong type there already fails. Disabled identity entries are the exception:
+today an entry with an invalid `settings` value, or with an unknown `kind`, is
+accepted and stored. Schema 2 has no `kind`, and it checks the types in a
+disabled entry's `settings` like any other disabled block. That is a new rule,
+listed with the compatibility breaks. Schema-1 source and blobs keep today's
+tolerance.
 
 Each definition implements that split with an owner-provided structural DTO or
 parser and a separate enabled semantic compiler. The structural phase names the
@@ -1741,8 +1942,29 @@ allow_script_creatives = false
 The parent integration determines the implementation. Integration-owned
 providers therefore do not accept `profile`, `implementation`, or
 `profile_config`. Common provider fields and integration-specific profile
-fields form one typed provider schema owned by that integration. Common
-notification settings may remain in the nested `notifications` table.
+fields form one typed provider schema owned by that integration.
+
+The common fields are all the ones `ProviderConfig` has today, apart from the
+retired `protocol`, `profile`, and `profile_config`. They keep their names,
+defaults, and rules, and sit directly on the provider table:
+
+| Field                 | Default               | Note                                                                                         |
+| --------------------- | --------------------- | -------------------------------------------------------------------------------------------- |
+| `endpoint`            | required              |                                                                                              |
+| `timeout_ms`          | the profile's default |                                                                                              |
+| `routing`             | `RoutingMode` default |                                                                                              |
+| `notifications`       | `NotificationConfig`  | Stays a nested table.                                                                        |
+| `allow_insecure_http` | `false`               | Applies to this provider only. Loopback addresses don't need it.                             |
+| `mtls`                | `false`               | Needs an `https` endpoint and the Fastly adapter. The certificate slot stays in `[auction]`. |
+
+`[auction] mtls_slot` stays a global setting, because every provider with
+`mtls = true` presents the same active slot.
+
+`ProviderConfig` rejects unknown fields today, and the new schema must too. Serde
+documents `deny_unknown_fields` as unsupported together with `flatten`, so an
+implementation that joins common and profile fields that way could accept a
+misspelled field silently. Each provider type has a test with an unknown field
+at the provider level and in every nested table.
 
 The legacy `protocol = "openrtb-2.6"` field is also retired and rejected with
 migration guidance. Every provider capability in this design uses the existing
@@ -1792,10 +2014,12 @@ partner_id = 1234
   Names, value rules, and vendor defaults do not change. The integration ID
   replaces `kind`, and a written `kind` is rejected with that explanation.
 - `id` is optional and defaults to the integration ID, which equals today's
-  default. It is saved with every user ID the entry writes, so it is stored and
-  compared exactly as written and never gains an integration prefix. Two enabled
+  default. It is saved with every user ID the entry writes, so it is stored
+  exactly as written and never gains an integration prefix. Two enabled
   entries may not share an `id`, even in different integrations, because they
-  would then read and clear each other's saved IDs.
+  would then read and clear each other's saved IDs. That uniqueness check trims
+  surrounding spaces before comparing, as today, so `"shared"` and `" shared "`
+  are duplicates.
 - The entry's own `enabled` stays optional and defaults to `true`. An entry runs
   only when both it and its parent integration are enabled. The two switches do
   different jobs: the parent turns the vendor off, and the entry keeps one of
@@ -1826,7 +2050,7 @@ provider = "prebid.pbs-main"
 
 Provider references use the canonical `<integration>.<local-provider>` form.
 The qualified value is the provider identity used by the compiled plan,
-backend correlation, diagnostics, and telemetry. The local provider name may
+diagnostics, and telemetry. The local provider name may
 repeat under different integrations without collision.
 
 Provider identity uses three strong types rather than broadening the existing
@@ -1845,7 +2069,7 @@ local identifier:
 `QualifiedProviderId` is the internal identity used by bidder routes, provider
 plans, and lookup indexes. Its canonical `Display` and serde representation is
 `<integration>.<local>`. `ExternalProviderLabel` is the separate validated
-string used on backend discriminators, auction responses, diagnostics,
+string used in auction responses, diagnostics,
 telemetry, mediator correlation, and other externally keyed maps: it contains
 the legacy local ID for schema 1 and the qualified ID for schema 2. Every such
 map is built from an explicit `ExternalProviderLabel -> plan ordinal` index;
@@ -1853,18 +2077,20 @@ label collisions fail validation and no lookup uses `unwrap_or(usize::MAX)` or
 map iteration as a fallback ordering rule.
 
 No consumer reconstructs either type with ad hoc string concatenation,
-truncates it, or treats a local provider ID as globally unique. Adapter target
-validation predicts and rejects backend-name collisions using the complete
-qualified identity. A platform backend name is not itself the provider
-identity. Where an adapter's normalization is lossy, as with Axum mapping dots,
-hyphens, and underscores to the same character, its correlation name includes
-a stable digest of the full qualified ID. Target validation rejects any
-remaining final name collision. Tests cover aliases such as `a_b.c` and
-`a.b-c`.
+truncates it, or treats a local provider ID as globally unique.
+
+Platform backend names don't involve provider identity. EdgeZero builds a Fastly
+backend name from the scheme, host, authority, port, TLS settings, timers, and
+client identity, so renaming a provider changes no backend, and two providers
+with the same endpoint settings share one, as today. What a target can refuse is
+the number of distinct backends. `validate_fastly_backend_bound` allows at most
+160, and today only Fastly startup calls it, so the CLI accepts a config that
+Fastly then refuses to start. `validate_for_targets` runs that check for
+Fastly from milestone 1.
 
 Internal qualified identity and externally serialized identity cut over at
 different times. The schema-1 compatibility reader constructs a qualified
-internal key but retains the legacy local provider ID for backend names,
+internal key but retains the legacy local provider ID for
 mediator wire correlation, public `/auction` provider details, ts-debug, and
 telemetry. Schema 2 uses the qualified value on those external surfaces. Thus
 deploying the dual reader over an unchanged schema-1 blob does not split metrics
@@ -1914,15 +2140,16 @@ The contract is:
 8. Browser output is neutral browser core first, the existing fixed
    JavaScript-only `creative` prelude second, and configured integration modules
    afterward.
-9. Auction provider launch, response, and mediator-input order follows the
-   flattened plan. With the existing strict-greater-than price comparison, the
-   first configured provider retains an equal-price tie during local winner
-   selection. Dispatch checks the remaining shared deadline immediately before
-   each back-to-back launch. A later provider receives
-   `min(remaining_deadline, provider_timeout)`; elapsed time reduces the shared
-   remainder but may not change the logical budget when the provider's own
-   shorter timeout still caps it. Order remains launch-, response-, mediator-,
-   and tie-visible even when budget values happen to match.
+9. The flattened plan sets three things for auction providers: the order in
+   which their requests are built and signed, their index in the outbound batch,
+   and the order of responses, mediator input, and equal-price ties. With the
+   existing strict-greater-than price comparison, the first configured provider
+   keeps a tie. The order doesn't stagger the launches: every request leaves
+   together in one `start_batch_until` call after all of them are built. Each
+   provider's budget, `min(remaining_deadline, provider_timeout)`, is computed
+   while its own request is built. A provider later in the order can therefore
+   get a slightly smaller budget, but only by the time spent building the
+   requests ahead of it, and only when its own timeout isn't the shorter value.
 10. Shared browser dispatchers execute immediate handlers by IIFE registration
     sequence and then definition-local registration order. Because immediate
     IIFEs are concatenated in configuration order and must register
@@ -1963,11 +2190,20 @@ The landed #1208 work already makes script-text rewriters receive
 the current text produced by the preceding rewriter rather than having
 independent `lol_html` handlers repeatedly replace the original chunk. That
 composition applies to schema-1 and schema-2 blobs; milestone two changes only
-which integration order supplies the already-composed chain. Next.js
-App-Router/RSC flight capture is a fixed parser phase before that chain. Its
-serialized flight payload is not treated as executable script text and URLs
-inside it are not rewritten; actual executable script text and URL attributes
-outside the captured payload still traverse the composed chain. The landed #1199
+which integration order supplies the already-composed chain. Both Next.js script
+stages leave that chain in milestone 1 and run in the script capture phase
+defined above, so their place before Google Tag Manager no longer depends on
+table order.
+
+URLs inside captured Next.js Flight payloads are rewritten, as they are today:
+the origin host becomes the first-party host, and GTM's transform applies when
+GTM is enabled. Next.js then recalculates the length of every changed record.
+The original payload is kept, for the whole group or the rest of the document,
+when that can't be done safely. Examples are a push call that Next.js doesn't
+recognize, a malformed record, a record split across payloads where it can't be
+rewritten, and a payload over `max_combined_payload_bytes` or the queue limit.
+Text and attributes outside the captured payload still go through the composed
+chain. The landed #1199
 work similarly makes DOM-insertion guards claim canonical parsed host/path
 ownership, not substring coincidences in a query string. Built-in ownership sets
 are disjoint and tested with exactly one claimant for every canonical URL;
@@ -1984,10 +2220,11 @@ IIFE must register the handler synchronously before returning. Diagnostics
 display each module's derived requirement and fixed load mode so this phase
 boundary is visible rather than inferred from timing.
 
-All recovery paths obey the same provider ordinals. Existing stable plan-index
-sorts remain. The abandon/failure path that can emit providers from `HashMap`
-iteration is changed to plan-order recovery before the new ordering contract is
-enabled; no no-op lexical-sort change is claimed as a compatibility break.
+All recovery paths obey the same provider ordinals, and existing stable
+plan-index sorts remain. `DispatchedAuction::abandon` already lists the
+providers still in flight in batch order, from a `Vec`. The responses completed
+before it ran are the one list returned without plan order. Core sorts those by
+plan ordinal before the new ordering contract is enabled.
 
 Inline-table and dotted-key shorthand may not define an integration parent or
 provider parent. Requiring ordinary table headers makes activation, ownership,
@@ -2033,7 +2270,13 @@ Every entry point that accepts TOML uses this pre-pass, including local loading,
 CLI validate/diff/push, ad-template diagnostics and candidate validation, and
 `ts prebid client`. The integration-test `generate-viceroy-config` binary also
 uses the same source parser and schema-2 storage serializer rather than
-retaining a direct `toml::from_str`/legacy-envelope path. Recovery mutators
+retaining a direct `toml::from_str`/legacy-envelope path. Its
+`retarget_generated_config` step has to change, because it reads an envelope's
+data back into the operator type, edits it, and writes it again, and stored
+schema-2 data never goes back into that type. With `--app-config`, the generator
+edits the source document first and builds the envelope once. Without it, the
+generator changes the named leaves in the envelope's JSON and recomputes the
+hash, and never builds the operator type. Recovery mutators
 may request the structural-only mode described above. Ad-template generation
 applies the comparative candidate/baseline rule, and the Prebid builder
 validates only its owned partial view; neither recovery path is silently
@@ -2044,7 +2287,7 @@ construction, consent, and store writes after the pre-pass succeeds.
 The EdgeZero extension uses EdgeZero's existing path and target resolution: an
 explicit `--app-config` wins; otherwise the path is
 `<manifest-dir>/<app.name>.toml`; diff/push provide their resolved adapter; and
-the Trusted Server validate hook receives only the repeatable `--adapter`
+the Trusted Server validate hook receives only the repeatable `--target`
 selections, possibly empty. EdgeZero separately retains the manifest-declared
 target set for its existing validation and `--strict` checks. Parity
 tests cover exact-byte validation and serialization, command/target context,
@@ -2098,9 +2341,15 @@ three boundaries.
 This is an explicit asymmetric serde boundary. EdgeZero's typed CLI
 deserializes and validates `TrustedServerAppConfig`, then its manual `Serialize`
 implementation emits the schema-2 storage DTO. Runtime reads that DTO rather
-than deserializing it back into the operator type. The DTO omits absent leaves
+than deserializing it back into the operator type.
+
+Under `integrations`, the DTO omits absent leaves
 and every leaf semantically equal to its declared default, even when the source
 spelled it explicitly; defaults are applied only by the reading binary. The
+rule stops there. `[ec]`, `[auction]`, and every other global section keep the
+serialization they have today, field by field. For example,
+`pull_sync_concurrency`, `cluster_trust_threshold`, and `cluster_recheck_secs`
+have no `skip_serializing_if`, so they are always stored and stay that way. The
 mandatory integration `enabled` field is an exception: every stored schema-2
 integration object emits its explicit boolean, including `false`, and the
 schema-2 reader rejects an object without it. There is no implicit stored
@@ -2116,8 +2365,8 @@ integration blocks remain known-field/type/schema-validated source-shaped
 objects, so fields required only when active need not be invented or defaulted
 into storage. This extends the repository's existing `skip_serializing_if`
 rollback policy: a later binary's new or changed defaults take effect without a
-repush, while any newly stored non-default field still requires the
-release-compatibility gate below or an application-schema bump. The retained
+repush, while a newly stored non-default field follows the compatibility rules
+below. The retained
 `toml_edit` view preserves comments and editing intent for source edits; it is
 not serialized into the blob. `integration_order` is always present.
 `provider_order` is required whenever the corresponding `providers` object is
@@ -2129,44 +2378,41 @@ Identity entries are stored as a JSON array at
 sidecar of its own; `integration_order` supplies the order between integrations.
 Identity entries are also the second exception to omitting default values. The
 stored array holds each entry with its vendor defaults filled in, and the
-generated partners stay in `ec.partners`, as they do today. A release that
+generated partners stay in `ec.partners`, as they do today. This rule also wins
+over the source-shaped rule for disabled blocks: a disabled identity entry, or
+an entry under a disabled parent, is stored with its defaults too, because the
+retained consent checks need its sources and vendor ID. The settings a disabled
+entry leaves out stay out. A release that
 changes a vendor's default endpoint or sources therefore does not change a
 publisher's entries until that publisher pushes configuration again. The
 built-in consent gates are separate and also stay as they are today. They come
 from the running release's own table, so a new default TCF vendor ID gates that
 vendor's default sources as soon as the release starts.
 
-For each candidate release R, the same-schema release-compatibility gate uses
-R's writer to serialize its checked-in schema-2 compatibility corpus. Those
-exact bytes must decode with R's reader and every deployed or retained rollback
-reader permitted to select schema-2 data under the rollout's version/store/binding
-selection rules. This includes the oldest such rollback reader and deployed N
-when N is permitted to select schema 2. A reader that can select schema-2 data
-cannot be excluded because it fails decoding. Schema-1-only rollback binaries
-remain isolated on their schema-one generation; they decode that generation's
-schema-one corpus and reject schema-2 input. The candidate dual reader also
-decodes that schema-one corpus with the documented parity. The candidate
-schema-2 corpus includes minimal, explicit-default, disabled-retention, and
-maximal non-default candidates for every integration
-and provider shape. A generated coverage assertion maps every serializable
-schema-2 leaf and variant in R to at least one candidate that emits it, so a new
-key cannot hide outside a “representative” fixture. Because schema 2 rejects
-unknown fields, a new non-default stored key cannot be emitted while an older
-reader that rejects it is permitted to select that schema-2 generation. The
-release must omit the key, wait until that rollback generation closes, or
-introduce a new application schema with the
-full version/store cutover; merely retaining the numeric schema value does not
-make the change compatible.
+Later releases may change what schema 2 stores, so each release checks that it
+stays compatible with the one before it. The repository keeps a schema-2 corpus:
+source files plus the exact bytes the writer produced for them. It holds
+minimal, explicit-default, disabled, and full non-default cases for every
+integration and provider shape. A generated check maps every stored field and
+variant to at least one case, so a new field can't be missed. Three tests run in
+a normal checkout, with no older binary:
 
-The gate is bidirectional within schema 2. In addition to candidate-writer bytes
-passing the required schema-2 readers, R must decode the frozen exact bytes
-emitted by the deployed N writer for N's complete schema-2 compatibility corpus,
-when N writes schema 2, and every exported live schema-2 envelope in the release
-inventory. Normalized results must match N modulo only documented default
-changes. Removing or changing an N field, variant, sidecar, or wire
-representation therefore fails even when R no longer emits it. At initial
-cutover, N may write only schema 1 and have no schema-2 corpus; the separate
-schema-one corpus and live-envelope differential gates still apply.
+- The current reader decodes every frozen byte string, with the same normalized
+  result, apart from documented default changes. Removing or changing a stored
+  field fails here.
+- The current writer produces the same bytes for the frozen sources. The
+  previous release's reader can therefore still decode anything that doesn't use
+  a new field.
+- The current reader decodes the frozen schema-1 corpus, for as long as the
+  schema-1 reader exists.
+
+A new stored field follows the policy `ProviderConfig` already documents. It is
+omitted at its default, so configurations that don't use it stay readable by
+older binaries. Readers reject unknown fields, so an operator who sets the new
+field must push a configuration without it before rolling the binary back past
+the release that added it. The field's documentation and the changelog say so.
+Any other incompatible change needs a new application schema, with its own
+reader release before the writer release.
 
 `trusted_server_schema`, `integration_order`, and `provider_order` are reserved
 storage fields. They are generated by serialization and rejected if supplied in
@@ -2238,13 +2484,16 @@ validation, secret metadata, pre-resolution handling for conditionally active
 secrets, and capability construction to both runtime startup and the CLI. Core
 exposes its non-integration secret metadata through a neutral helper; the
 composition root combines it with catalog metadata. Core also retains its
-neutral/global inactive-secret preprocessor for Tinybird and EC partners; the
-composition root runs both core and catalog preprocessors before one shared
-resolution pass. Partner secrets are neutral array paths
-(`ec.partners[*].api_token` and `ec.partners[*].ts_pull_token`), so their metadata
-stays in core. The identity provider path, `ec.identity_providers[*].secrets.token`,
-stays in core through milestone 1 and for the schema-1 reader. Schema 2 replaces
-it with the per-integration paths above, which come from the catalog.
+neutral/global inactive-secret preprocessor for Tinybird, EC partners, and the
+schema-1 `ec.identity_providers` tokens, which it already strips from disabled
+entries; the composition root runs both core and catalog preprocessors before one
+shared resolution pass. For schema 2 the catalog preprocessor strips the token
+from an identity entry when the entry or its parent is disabled. Partner secrets
+are neutral array paths (`ec.partners[*].api_token` and
+`ec.partners[*].ts_pull_token`), so their metadata stays in core. The identity
+provider path, `ec.identity_providers[*].secrets.token`, stays in core through
+milestone 1 and for the schema-1 reader. Schema 2 replaces it with the
+per-integration paths above, which come from the catalog.
 
 For example, DataDome's inactive secret references are filtered by its
 definition before the shared secret resolver runs; core's config-payload code
@@ -2337,6 +2586,8 @@ Representative mappings are:
 | A standard profile provider named `example-direct`                       | `[integrations.openrtb.auction.providers.example-direct]`                                                          |
 | `[auction.providers.<id>.profile_config]`                                | Flattened into the owning integration's provider table                                                             |
 | `protocol = "openrtb-2.6"`                                               | Remove it; the registered provider capability fixes the protocol                                                   |
+| A provider's `allow_insecure_http` and `mtls`                            | Unchanged names and values, on the provider's new table                                                            |
+| `[auction] mtls_slot`                                                    | Unchanged                                                                                                          |
 | Bidder route `provider = "pbs-main"`                                     | `provider = "prebid.pbs-main"`                                                                                     |
 | `[[ec.identity_providers]]` with `kind = "id5"`                          | `[integrations.id5]` with `enabled = true`, and one `[[integrations.id5.identity.providers]]` entry without `kind` |
 | `[ec.identity_providers.settings]` and `[ec.identity_providers.secrets]` | The same tables under the entry's new path                                                                         |
@@ -2360,7 +2611,10 @@ comment-preserving `toml_edit` transformation, never a push. It:
   the fixed protocol, qualifies cross-integration references, and creates each
   required parent before its descendants;
 - first derives the complete legacy flat provider sequence in lexical local-ID
-  order. Provider-owning parents with active providers are promoted to a prefix
+  order. Every table under `[auction.providers]` counts, also while `[auction]`
+  itself has `enabled = false`, as in the shipped example. Schema 1 has no switch
+  on a single provider, so all of them run once the auction is on.
+  Parents that own at least one provider are promoted to a prefix
   before `js_asset_proxy`, ordered by the first occurrence of one of their
   providers in that sequence; each parent's provider tables retain their legacy
   local order. If each owner's entries were contiguous, this exactly preserves
@@ -2387,8 +2641,13 @@ gpt_diagnostics, openrtb, adserver_mock`, excluding promoted entries and
   `enabled = false` otherwise, and keeps each entry's own `enabled`. New identity
   parents follow every other parent, in the order their kinds first appear, so no
   existing phase is reordered. If entries of one kind were not next to each
-  other, grouping changes the lookup order, and the report lists each reordered
-  pair for acceptance like any other reorder. A disabled entry with an unknown
+  other, grouping changes the lookup order and the order of the generated
+  partners. For example, `custom-id5` (kind `id5`), `criteo`, `id5` becomes
+  `custom-id5`, `id5`, `criteo`. The report lists each reordered pair, of entries
+  and of partners, for acceptance like any other reorder. Partner order matters
+  for one more reason, which the report names: the mirror cookie takes user IDs
+  in partner order until it reaches its size limit, so a new order can change
+  which IDs fit. A disabled entry with an unknown
   kind is accepted today but has no integration to move to, so it is a manual
   edit;
 - writes explicit `enabled` using a frozen table of the baseline defaults rather
@@ -2444,13 +2703,25 @@ Missing-`enabled` diagnostics name the exact old default even when operators
 migrate by hand. An exact golden test migrates the shipped example and proves
 that its current-default Prebid browser values remain inert, non-default values
 and any staged URL stay commented, bundle staging metadata is preserved, and
-the result validates. A second golden covers a disabled Prebid block with a
-staged URL plus an active legacy Prebid Server provider. A third covers identity
-entries: a custom `id`, a disabled entry, two entries of one kind, and a pull-sync
-partner. It proves that the migrated file produces the same core identity list,
-partner registry, and consent gates as the original. The shipped example,
+the result passes the check described below. A second golden covers a disabled
+Prebid block with a staged URL and a non-default `consent_hash_format`, plus an
+active legacy Prebid Server provider that sets `allow_insecure_http` and `mtls`,
+with `[auction] mtls_slot = "green"`. A third covers identity entries: a custom
+`id`, a disabled entry, two entries of one kind, and a pull-sync partner. With
+the entries of each kind next to each other, the migrated file must produce the
+same core identity list, partner registry, and consent gates as the original, in
+the same order. A fourth separates two entries of one kind. It compares the
+entries, partners, and gates as sets and checks that the report names exactly the
+pairs that changed order. The shipped example,
 `config init`, audit drafts, operator guides, and environment-overlay examples
 contain a complete migrated shape.
+
+Migration checks its own candidate before writing, but not with everything that
+`ts config validate` runs. It checks structure, the types and rules of every
+active setting, activation, references, and script-policy overlaps. It skips the
+deploy checks, such as the one that rejects template values. The shipped example
+fails that check on purpose (`deploy_placeholder`), before and after migration.
+The report tells the operator to run `ts config validate` next.
 
 Old `[auction.providers]`, `profile`, `profile_config`, and `protocol` fields
 fail with an actionable message naming the new integration-owned location or
@@ -2486,126 +2757,149 @@ callers decide which integration IDs are known from a frozen list of schema-1
 IDs, not from the catalog. `[integrations.id5]` and `[integrations.openrtb]` are
 new in schema 2, so in schema 1 they stay unknown even though the catalog has
 definitions with those IDs. New schema-2 strictness is never applied
-retroactively to an unchanged schema-one blob. The application-schema marker remains at the data
-root. Every reader rejects application-schema values it does not support;
-schema-1-only rollback binaries specifically reject the schema-2 root marker
-and remain bound to their isolated schema-one generation.
-New CLI writes schema 2 only. `config push` resolves the selected adapter and
-deployment destination before any write and checks a schema-2 activation
-capability for that exact destination. Fastly requires the verified new
-service-version/store/root-key tuple described below. Cloudflare KV push is
-rejected because the Worker reads a version-bound binding, not that KV entry;
-schema 2 reaches Cloudflare only through the verified Worker-version binding
-cutover. Remote Spin push is rejected while its export/restore and versioned
-selection drill is blocked; the gate opens only for a deployment proven to
-select and restore the named versioned key/store atomically with its component.
-The gate cannot be bypassed by a generic force flag. Validate, diff, and local
-Axum migration remain available without a remote write. Tests assert that
-rejected pushes leave the selected store or binding unchanged.
+retroactively to an unchanged schema-one blob.
 
-The CLI also stops delegating `ts config gc` without a rollout check. Fastly
-cutover tooling records the accepted active and rollback service-version,
-physical-store, and root-key tuples in an operator-controlled rollout record;
-each paired edit replaces that accepted pair only after both candidates are
-verified. During that pair's rollback window, `config gc` refuses either
-physical store before invoking EdgeZero's sweeping command. It also refuses
-when the record is missing, stale, or inconsistent with control-plane bindings
-for a schema-2-capable service; no generic force flag bypasses this check.
-After explicit rollback-window closure, GC may resume only after the control
-plane proves that no selectable active or rollback version references the
-protected roots. Tests prove rejected GC leaves both generations untouched.
+The application-schema marker stays at the data root. Every reader rejects a
+value it does not support. A binary older than the reader release rejects the
+marker itself, because `Settings` denies unknown fields, so it answers 503
+instead of serving with a misread configuration.
 
-Rollout is adapter-specific:
+#### Releases
 
-| Adapter    | Forward cutover                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Rollback isolation and evidence                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Fastly     | The checked-in `ts config copy-store-generation` command resolves separate source and destination tuples: service ID, service version, service-scoped selector/store link, selected platform name, linked physical store ID, and selected root key. It rejects ambiguity, a selector/link mismatch, equal old/new physical IDs, or a root key not selected by that service version. It prints only those identities and natively wraps `fastly config-store-entry list --store-id ... --json` plus `update --store-id ... --key ... --upsert --stdin`; it never reserializes through `ts`. It copies referenced chunks first and pointer/root bytes last. Readback verifies the selected destination root key, pointer bytes, every chunk length/hash, pointer `envelope_len`/`envelope_sha256`, then reconstructed `BlobEnvelope.sha256` over canonical data. Production and staging resolve independently after PR #1175/EdgeZero #381. The schema-2 push and archived schema-1 writer must consume the verified destination tuple explicitly; a runtime root-key override never changes a push destination without its corresponding explicit key. Before push, the control plane proves the dual-reader version selects only the new tuple and the prior version only the old tuple. The activation observation and representative POP probes prove the same store/root-key tuple, expected schema, and a settings-dependent route. Missing/unpropagated root or chunk is `ConfigurationUnavailable`/503; hash mismatch is corruption, and partial decode is forbidden. | Rollback is only reactivation of the prior service version linked to the old schema-one tuple. Never redeploy an old release or bind it to the new store. Config GC is forbidden for either generation until the rollback window closes; control-plane linkage is necessary but POP-visible probes are the evidence. During the window, each accepted operator-semantic edit is translated and validated independently as schema 1 under frozen legacy semantics for the old generation and as schema 2 under new semantics for the new generation. An intent not representable in both is deferred or explicitly closes and reseeds the rollback generation before activation. |
-| Cloudflare | Create a new Worker version while preserving the outer `TRUSTED_SERVER_CONFIG` JSON binding shape. Its manifest-derived `trusted_server_config` property—or the legacy `app_config` fallback only when the primary property is absent or exactly the empty string—contains the string `BlobEnvelope`; application schema 2 lives inside that envelope's `data`. Whitespace-only strings and non-string primary values are malformed and never fall back. `ts config push` to KV is not treated as a runtime cutover. The primary/legacy/exact-empty-primary selection remains until a separately reviewed retirement.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | Worker rollback restores the previous code and schema-one binding together. Verify schema-one and schema-two envelopes through both accepted outer properties, the bound version, startup schema/digest log, and a settings-dependent route.                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| Spin       | Use a named versioned KV key/store only when the deployment platform can export, restore, and select it atomically with the component version.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | The default remote Spin path is blocked from schema-2 rollout until a concrete control-plane export/restore drill exists; liveness alone is not evidence because the startup-error router stays healthy.                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| Axum       | Use the migrated local file/environment as a development-only cutover.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Retain the archived schema-one file and restart the matching binary/config pair.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+The change ships in steps, so that every binary an operator might roll back to
+can read what is in the store.
 
-The Cloudflare deployment producer is a checked-in
-`ts config export-binding --adapter cloudflare --output <protected-file>`
-command. It uses the same validated source, environment overlay, schema-two
-serializer, and canonical `BlobEnvelope` writer as `config push`, then writes
-the exact JSON value for `TRUSTED_SERVER_CONFIG` with the manifest-selected
-`trusted_server_config` outer property and the envelope as its string value.
-It emits no binding bytes to stdout or logs and uses a restrictive, atomic
-output file; a pre-existing output is not overwritten. The deployment control
-plane binds those exact bytes to a new Worker version, compares the bound
-version and envelope hash with the protected export, and requires a
-settings-dependent route plus authenticated schema/digest observation before
-activation. An unavailable version-bound readback or mismatch blocks cutover.
-The reader still accepts the existing `app_config` legacy and exact-empty-
-primary fallback; the new producer does not create new legacy-property writes.
-KV push alone never counts as a Cloudflare cutover.
+| Release                | `ts` accepts       | `ts` writes | Runtime reads   | What operators do                                                |
+| ---------------------- | ------------------ | ----------- | --------------- | ---------------------------------------------------------------- |
+| Reader release (minor) | The current source | Schema 1    | Schemas 1 and 2 | Deploy the binary. No configuration change.                      |
+| Writer release (major) | The new source     | Schema 2    | Schemas 1 and 2 | Deploy the binary, run `ts config migrate`, then push.           |
+| A later release        | The new source     | Schema 2    | Schema 2        | Nothing, if they have pushed since they moved to the new source. |
 
-Before rollout, inventory and export the exact verified schema-one envelope
-from every live environment. Under the same secret-resolution context, the
-old and candidate readers compare normalized settings, activation, compiled
-plan, hook/browser/route and provider order, every `ExternalProviderLabel`,
-and error classification. A missing export or unexplained difference blocks
-dual-reader promotion. An archived production envelope remains an additional
-regression fixture.
-The common release order is: freeze writes; archive and verify schema one;
-deploy the dual-reader code against schema one; verify a settings-dependent
-route and explicitly enabled rollout observation reporting application schema,
-artifact ID, and non-secret composition digest; run
-`ts config migrate --dry-run`; cut over through the adapter-specific mechanism;
-then verify registry order, provider order, browser asset hashes, external
-provider IDs, and auction behavior. Fastly retains the freeze unless the
-version-bound paired-edit protocol below is available. Cloudflare retains the write freeze
-for its entire rollback window: if an operator-semantic edit is needed, the
-control plane creates and behavior-compares new schema-one and schema-two
-Worker versions with their respective bindings, verifies both, and only then
-activates the pair or explicitly ends the old rollback generation. It never
-rolls back to a binding older than the latest accepted edit. Blocked Spin
-remains frozen from schema-2 writes. Existing
-authenticated diagnostics may expose the same evidence, but no new public
-status route is introduced.
+The reader and writer releases must be two different releases. The reader release
+is what makes the writer release safe to roll back. Milestone 1 changes no
+configuration, so it can ship inside the reader release or in an earlier minor
+release of its own.
 
-For Fastly, the initial freeze remains the default throughout the rollback
-window. The table's paired-generation write policy is permitted only through
-fresh, immutable version-bound roots in separate old/new stores; it never
-updates either root selected by the currently accepted active/rollback pair in
-place. The archived legacy source and schema-one writer remain available solely
-for this runbook. For an operator-semantic edit, the control plane holds one
-edit/rollback lock, stages and verifies schema-one and schema-two roots, creates
-the matching old-reader rollback and dual-reader active service versions, and
-decodes and behavior-compares both candidates, including kill switches. It
-verifies each candidate's service-version/store/root-key linkage and
-representative POP-visible settings response and authenticated observation
-before allowing the new active version or its matched rollback version to be
-selected. If the platform cannot probe both candidates before selection, it
-keeps semantic writes frozen rather than claiming paired activation. For an
-edit, the newly verified old-reader version becomes the only permitted
-rollback target; the previously accepted rollback version is stale and cannot
-be selected. The control plane then selects only the matched new active version, waits for
-representative POP convergence, and marks the pair accepted together. During
-staging or partial propagation it prohibits rollback to either unverified or
-older-intent version; a failure leaves or restores the last accepted pair,
-reconciles any staged orphan, and keeps writes frozen until verification. No
-schema-one-only or schema-two-only edit is accepted. Comparison is modulo the documented schema
-differences: schema 1 retains local external labels and frozen lexical provider
-priority, while schema 2 uses qualified labels and configuration order. Identity
-provider IDs are not one of those differences. Both generations read and write
-the same user ID records, so the IDs must match exactly, or a rollback would
-withhold what the new version saved. Shared
-intent such as enablement, provider membership, endpoints, timeouts, and
-admission policy must agree; each schema's expected identity and ordering are
-asserted separately. Ending the dual-write policy is the explicit end of that
-rollback generation, never an incidental result of an unrepresentable edit.
+The project follows Semantic Versioning. The writer release stops accepting every
+source file that has an auction provider or an identity provider, with no
+deprecation interval, so it is a major release. The proposed number is the next
+major version after the reader release. That is 2.0.0 unless another breaking
+change takes it first; the latest release is 1.2.0, and `[Unreleased]` in
+`CHANGELOG.md` already lists breaking entries. The release owner confirms the
+number. Both releases get changelog entries, and the writer's entry states the
+upgrade order: binary first, then configuration.
 
-Store/version isolation makes downgrade structurally safe where the platform
-supports it. Normal old CLI writers remain fenced; the explicit Fastly paired-
-generation runbook is the only authorized schema-one writer during its rollback
-window. That fence is defense in depth, not a credential guarantee or the only
-protection. The dual reader still accepts a schema-one write on the new
-generation but records one structured
-schema-regression/rollback event. Schema-one reappearance after cutover is an
-explicit rollback event. The compatibility reader is removed only in a later
-release after every production adapter, including Spin, has completed and
-drilled its rollback window; a blocked Spin cutover blocks reader cleanup.
+#### Why one store is enough
+
+A push replaces the stored entry in place, as every push does today. No store is
+copied, no service version gets its own copy of the configuration, and no edit
+has to be written twice. Everything else in a config store stays where it is,
+such as Fastly's mTLS certificates and host lists and the sandbox limits. `ts
+config gc` doesn't change.
+
+EdgeZero also leaves little choice. Its Fastly push accepts one logical key for
+every target, and the Fastly runtime isn't told which physical store it reads.
+Two parallel generations would need a second physical store, a second service
+version for every edit, and a copy of all the unrelated entries.
+
+#### Destination check
+
+The writer release needs one safeguard: the first schema-2 push must not reach a
+store that a binary older than the reader release still reads. `ts config push`
+can't see which binaries read a store, so it asks the operator to confirm, once.
+
+EdgeZero reads the stored entry before it shows a diff, asks for consent, and
+writes. The check runs right after that read. It needs a new EdgeZero hook that
+passes the application the adapter, the logical store and key, whether the push
+is `--local`, `--staging`, or a dry run, and the state of the stored entry.
+EdgeZero PR #466 does not provide this. It is a separate request to EdgeZero, and
+the writer release waits for it. Trusted Server does not read the store on its
+own to work around the gap.
+
+| Stored entry                                                      | Result                                                                                               |
+| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Any, with `--local`                                               | Allowed. Local stores are never checked.                                                             |
+| Schema 2                                                          | Allowed. This is every push after the first.                                                         |
+| Missing key or missing store                                      | Allowed. Nothing has read this store yet.                                                            |
+| Schema 1                                                          | Refused without the confirmation flag. The message says to deploy the reader release or newer first. |
+| Corrupt, or its hash doesn't match                                | Refused without the flag, because its schema is unknown.                                             |
+| Unreadable, as on remote Spin, where EdgeZero cannot read entries | Refused without the flag, on every push. This is Spin's supported path, including for a kill switch. |
+
+The working name of the flag is `--confirm-schema-2-cutover`. It answers only this
+question and skips no validation. `--yes` does not imply it. A staging push
+follows the same table against the staging store. A dry run reports that the flag
+would be needed and exits 0. Each row has a test that also checks that a refused
+push left the entry unchanged.
+
+An older `ts` can still write schema 1 after the cutover. That does no harm while
+the runtime reads both schemas, so nothing blocks it and no special event reports
+it. The next push from the new `ts` is a schema-1 replacement, and it asks for the
+flag again.
+
+#### Order on each adapter
+
+| Adapter           | Order                                                                                                                                                                                                                                                                                           |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Fastly            | Activate the service version with the new binary, push, then wait for the config store to propagate. A reusable sandbox keeps the settings it loaded until it drains.                                                                                                                           |
+| Axum, development | Replace the local file and restart the process.                                                                                                                                                                                                                                                 |
+| Axum on AWS       | Two applies. First roll out the image at the reader release or newer. Then export the schema-2 envelope with `ts config push --adapter axum --local` and publish it to AppConfig with Terraform. Tasks read AppConfig only at startup, so the second apply also needs new tasks.                |
+| Cloudflare        | Deploy one Worker version with the new code and the new `TRUSTED_SERVER_CONFIG` value. The runtime reads only that variable, so a KV push alone changes nothing. The value is built from the pushed envelope as `docs/guide/cloudflare.md` describes, and the nested JSON shape stays the same. |
+| Spin              | Deploy the component, then push to its KV store with the flag.                                                                                                                                                                                                                                  |
+
+No check covers the AWS path. `--local` writes only the export file, EdgeZero's
+own push refuses AWS-bound stores, and Terraform checks the envelope's shape and
+not its application schema. The AWS guide states the two-apply order instead.
+
+The operator checks a cutover with what exists already plus one log line:
+
+- `/ready` answers 200. Startup has then read and composed the configuration.
+- `ts config diff` shows no change, on the adapters where EdgeZero can read the
+  store.
+- Startup logs one `info` line with the application schema and the envelope's
+  SHA-256, next to the integration registration lines it already logs. It
+  contains no store name, key, or configuration value.
+- A route that depends on a changed setting answers as expected.
+
+Before the push, `ts config migrate --dry-run` lists every order change, and `ts
+config validate --target <adapter>` runs the candidate's checks. Dashboards,
+alerts, and mediator settings that match a provider name need the qualified name
+from the moment of the push. The operator guide lists them.
+
+#### Rolling back
+
+- **To the reader release or anything newer:** roll back the binary only. It
+  reads schema 2, so the configuration stays.
+- **Further back:** restore the configuration first, while the current binary is
+  still running. The operator pushes the archived old source with the `ts` of the
+  release they are going back to. EdgeZero sees a valid stored envelope, shows a
+  diff, asks for consent, and writes schema 1, which the running binary also
+  reads. After it has propagated, the operator activates the old binary.
+- **On Cloudflare:** rolling back the Worker version restores the code and the
+  configuration together.
+- **On AWS:** an ECS rollback does not restore AppConfig. Before going back past
+  the reader release, the operator publishes the previous envelope again and
+  waits for it. The AWS example already defers rollback automation, and this
+  design doesn't add any.
+
+`ts config migrate` edits the source in place, so the runbook starts by saving a
+copy of the old file. Changes made after the cutover aren't in that copy, and the
+operator re-enters them by hand before a rollback past the reader release.
+Identity provider IDs are the same in both schemas, so user IDs saved under
+schema 2 stay usable after any rollback.
+
+No tooling blocks a rollback that skips these steps. Fastly's managed rollback
+checks only that the target version's linked configuration is readable. The
+runbook and the changelog say so plainly. A binary older than the reader release
+that meets schema 2 fails startup and answers 503 until the configuration is
+restored.
+
+#### Removing the schema-1 reader
+
+A later release drops the schema-1 reader. Its conditions are that at least one
+minor release has shipped after the writer release, and that its changelog told
+operators to push once with the new `ts` before upgrading. An operator who skips
+that step gets a startup error that names the fix. Because this release refuses
+input that the previous one accepted, it is also a major release.
 
 ## Required Neutral Lifecycle Boundaries
 
@@ -2639,9 +2933,12 @@ processing contract, not a general policy, permission, or vendor-state system.
 
 Registry requirements are an additional monotonic veto, never an alternate
 cache authorization path. The request-side shared-template/readthrough gate
-remains the conjunction of the current method, request-cache, diagnostics,
-key-cookie, bypass-cookie, unlisted-cookie, cookie-independent-origin, and
-assembly-mode checks plus the registry requirement. It governs warm lookup
+keeps every check it has today and adds the registry requirement.
+`SharedRequestInputs` and the two functions that read it,
+`origin_response_is_shareable` and its template counterpart, are the authority
+for that list. This document doesn't repeat it, because a copy could miss a
+check, such as the resolved request host or a disqualifying `Authorization`
+value. The gate governs warm lookup
 and is retained for cold-store authorization. On a miss, origin-response
 status, headers, and cacheability additionally gate storage; after processing,
 the completed transformation, seam, and nonce requirements can veto storage
@@ -2692,8 +2989,8 @@ No general tracing framework is added.
 Separately, the static catalog exposes reserved-input normalizers for every
 compiled definition whether that integration is absent, disabled, or enabled.
 
-Since #1098, core reads each Cookie field as UTF-8, so a non-ASCII value no
-longer hides the other cookies in its field, and it skips a malformed pair. A
+Core reads each Cookie field as UTF-8, so a non-ASCII value doesn't
+hide the other cookies in its field, and it skips a malformed pair. A
 field that is not valid UTF-8 is dropped with a warning that never contains its
 value. That drop is a side effect of GPT diagnostics today:
 `sanitize_console_cookie` removes such fields on every prepared request, even
@@ -2701,10 +2998,17 @@ when the integration is disabled. Without it, `handle_request_cookies` returns
 an error for the whole request.
 
 The split therefore separates the two jobs. Core gains a neutral Cookie
-sanitation step that drops and logs non-UTF-8 fields. It runs before any
-integration normalizer on every path that prepares requests today. One bad
+sanitation step that drops and logs non-UTF-8 fields. It replaces the drop at
+exactly the places that call `prepare_request` today, before any integration
+normalizer, so no route gains or loses it. On those paths one bad
 field still never fails the request or discards pairs from another field. Direct
 core tests cover this step without a concrete integration.
+
+Two POST endpoints refuse such a field on purpose. `POST /_ts/api/v1/ec` and
+`POST /_ts/consent` read the original Cookie fields first and answer 400 when one
+isn't UTF-8, because accepting the request would silently lose identity or
+consent cookies. Their check stays ahead of the sanitation step, and their
+existing tests stay as they are.
 
 After neutral sanitation, the GPT-diagnostics reserved-input normalizer
 captures console activation from the exact `ts_console` query and
@@ -2744,15 +3048,27 @@ becomes a neutral value that passes through composition or document state:
 - **Consent sync.** The HTML processor sets a Sourcepoint marker when the adapter
   has an identity graph. The registry already knows
   `identity_graph_available`. It exposes that as a neutral document fact, and
-  Sourcepoint reads it when it builds its own script.
+  Sourcepoint reads it when it builds its own script. The registry also names
+  Sourcepoint itself: `head_inserts` tells the other head injectors to report
+  consent only when `integration_enabled("sourcepoint")` is false. That becomes a
+  neutral capability, `reports_consent`, which a definition declares and
+  Sourcepoint is the first to declare. The registry checks whether any enabled
+  definition has it.
 - **SharedID storage.** Core derives where Prebid keeps the SharedID (a cookie,
   local storage, or neither) from Prebid's managed User ID settings. That
   derivation moves to the Prebid owner and returns core's existing
-  `SharedIdStorage` value. The `sharedid` provider kind and core's cookie
-  writeback both use that value.
+  `SharedIdStorage` value. It has three readers: the `sharedid` provider kind,
+  core's cookie writeback, and `Settings::prepare_runtime`, which passes the
+  cookie name to `validate_sharedid_key_cookie`. The third runs while settings are
+  prepared, before composition has a value to give it. So the call moves out of
+  `prepare_runtime` and into composition, right after the Prebid owner has
+  produced the value. The check itself stays in core. Startup and deploy
+  validation both go through composition, so both still run it, with the same
+  message.
 - **Consent hash format.** Prebid records which consent-hash format its stored
   IDs use. Core's EC engine receives that as a neutral enum and stops reading
-  `PrebidIntegrationConfig`.
+  `PrebidIntegrationConfig`. The Prebid owner supplies it only while browser
+  Prebid is active, and core uses the default otherwise.
 - **Prebid consent cookies.** Auction routing reduces the inbound Cookie header
   with a Prebid-named type. The same reduction becomes a neutral
   consent-cookie value in the provider preparation input.
@@ -2766,8 +3082,8 @@ sends.
 bootstrap-safe first-impression source entry point declared as a GPT build
 input; it does not emit a second standalone bootstrap tag. Before extraction, the
 implementation audits every production value import from an integration or the
-fixed `creative` prelude into today's `core/` and `shared/` trees. Each import
-is classified rather than copied blindly:
+fixed `creative` prelude into today's `core/`, `shared/`, and `trace/` trees. Each
+import is classified rather than copied blindly:
 
 - Stateful facilities use one versioned `TrustedServerBrowserRuntime` facade.
   Browser core owns its API and adoption rules, while bootstrap code that must
@@ -2776,8 +3092,12 @@ is classified rather than copied blindly:
   includes logging, context-provider registration and context collection,
   auction request construction and normalized response parsing, queue
   installation, slot lookup and rendering helpers, an opaque first-impression
-  service, DOM insertion-handler registration, and renderer
-  registration/dispatch/lifecycle operations.
+  service, DOM insertion-handler registration, renderer
+  registration/dispatch/lifecycle operations, and the trace accessors. GPT,
+  Prebid, and GPT diagnostics import those today from `trace/runtime`,
+  `trace/pending`, and `trace/handoff`. They read or change state on
+  `window.tsjs`, such as `traceEvidence` and `traceGpt`. The two checks imported
+  from `trace/validation` hold no state, so they follow the next rule.
 - Pure stateless helpers may move to an integration-owned shared source module
   and be bundled into the consuming IIFE. They must not close over or initialize
   browser-core state.
@@ -2939,14 +3259,31 @@ throws, the later finalizer still runs. If document injection aborts before the
 finalizer, the queue remains buffered and fails closed rather than draining
 before required synchronous setup.
 
+The unified bundle also loads without the page pipeline, and there no finalizer
+follows it. `creative_runtime_script_tag` puts only the unified script into a
+creative, Testlight's `default_shim_src` points at the same bundle, and a
+publisher can place the URL by hand. Today core drains the queue while it
+evaluates, so those pages must not lose their callbacks. The page pipeline is the
+only code that emits the finalizer, so it marks its own unified tag with a fixed
+`data-ts-finalizer` attribute. The completion marker reads the attribute from
+`document.currentScript`. When the attribute is there, the finalizer drains the
+queue as described above. When it isn't, the marker drains the queue itself, after
+the last immediate integration has registered. A production-artifact test loads the
+bundle through each of the three paths with a preloaded callback and expects it to
+run exactly once.
+
 Deferring every preloaded callback until synchronous setup finishes is an
 explicit milestone-one browser behavior change, not a claim that only
 `requestAds()` is delayed. Production artifact tests cover a preloaded call
 with GPT diagnostics active, a Testlight-forwarded call, a callback that
 enqueues another callback, throwing unified and diagnostics IIFEs, and the
-microtask fallback. For one deprecation window, the facade also backs the
-compatibility alias `window.tsjs.apsPrebidRenderers` used by bundles predating
-#967.
+microtask fallback.
+
+`window.tsjs.apsPrebidRenderers` is the registry that the APS renderer code uses
+today, and a cached or stale asset built before the split still reads and writes
+it. The facade therefore backs that name as an alias over the new renderer
+registry. The alias ships with milestone 1 and is removed in the writer release,
+which is a major release. The changelog names both.
 
 Every integration IIFE declares the facade version it requires. A mismatched
 deferred or stale asset fails closed for that integration with a diagnostic
@@ -3106,7 +3443,9 @@ adapter, including that `trusted-server-adapter-*` crate,
 External registry/git dependency source is represented by `Cargo.lock`; local
 workspace dependency source receives its own component. Each output-affecting
 workspace crate's build script invokes the canonical generator in its own build
-context and emits a public raw 32-byte component constant plus its stable label.
+context and writes a public raw 32-byte component constant plus its stable label
+to a generated Rust file in its `OUT_DIR`. It doesn't use `cargo:rustc-env`,
+which would also set the value in the environment of that crate's tests.
 Core build support emits the root-workspace component. Each runtime workspace
 crate exposes a small component-record traversal that includes its own record
 and forwards its direct runtime workspace dependencies' records. The adapter
@@ -3128,79 +3467,58 @@ as output-affecting. One labeled workspace component covers root `Cargo.toml`,
 component. The generator and each build script derive hash inputs and matching
 `rerun-if-changed`/`rerun-if-env-changed` directives from the same checked-in
 inventory helper; adding an output-affecting `rerun-if-changed` input without
-hashing it fails a gate. Each crate's own build context records `TARGET`,
-`HOST`, `PROFILE`, `OPT_LEVEL`, `DEBUG`, and sorted relevant `CARGO_CFG_*` and
+hashing it fails a gate, with one named exception. Core's build script also
+watches the inputs of the git version: `HEAD`, the current branch's ref, the
+tags, and `packed-refs`. They stay watched and are not hashed. The version they
+produce reaches only the `x-ts-version` response header, never template bytes,
+and hashing them would empty the template cache on every commit.
+
+Each crate's own build context records `TARGET` and its sorted
 `CARGO_FEATURE_*` values; no crate infers another crate's effective features.
-It also records the actual `RUSTC` compiler identity (`rustc -vV` plus binary
-identity), effective `CARGO_ENCODED_RUSTFLAGS` including target features and
-codegen flags, and any effective profile or target-specific override not
-already represented by the recorded values. Release builds with a nonempty
-`RUSTC_WRAPPER` or `RUSTC_WORKSPACE_WRAPPER` must fingerprint the wrapper
-executable and version as an explicit component input or fail; unknown
-output-affecting compiler inputs fail closed. The checked-in toolchain file
-alone is not a substitute for the compiler and invocation actually used.
-`.git`, `node_modules`, `dist`, `target`, every Cargo `$OUT_DIR`, and generated
+Compiler and profile settings come from checked-in files, because a build script
+can't see all of them. Cargo doesn't tell it about `lto`, `codegen-units`, or
+`strip`, for example. So the workspace component also covers `.cargo/config.toml`
+and `rust-toolchain.toml`, and the root `Cargo.toml` it already covers holds the
+profiles.
+
+The ID deliberately leaves out the compiler's own identity and
+`CARGO_ENCODED_RUSTFLAGS`. The release producer passes `--remap-path-prefix` flags
+that contain the checkout path, so hashing the flags would give two builds of one
+commit different IDs. The cost is that the ID can't tell apart two builds that
+differ only in something set outside the repository, such as a `RUSTFLAGS`
+environment variable that adds a `--cfg` or a target feature, or a compiler
+wrapper. Release builds don't do that. An operator who does must purge the
+template cache after deploying such a build.
+
+`node_modules`, `dist`, `target`, every Cargo `$OUT_DIR`, and generated
 manifests/digests are excluded. Exact built browser bytes remain covered by
 `BrowserDocumentAssets`, so generated artifacts do not enter this source digest
 recursively.
 
-Checked-in `.gitattributes` enforces LF for hashed text and `-text` for binary
-inputs; CI rejects CRLF in the hashed text inventory. Build-ID output is
-canonical lowercase hexadecimal. Target, profile, optimization, debug, or
-effective-feature changes may intentionally produce different IDs for different
-adapter artifacts; rollout records the expected ID per deployed artifact rather
-than expecting one workspace-wide value. Any ID change forces a cold template
-namespace.
+The repository has no `.gitattributes` file today. This work adds one that
+enforces LF for hashed text and `-text` for binary inputs, and CI rejects CRLF in
+the hashed text inventory. Build-ID output is canonical lowercase hexadecimal.
+A different target or feature set intentionally produces a different ID, so each
+adapter artifact has its own. Any ID change forces a cold template namespace.
 
 The composition digest is computed lazily and memoized so non-document routes
 and ineligible template-cache requests pay no repeated full-config hash cost.
-Normal request execution never forces it merely for logging. An adapter that
-retains compositions may keep a process-local `CompositionObservationCache`,
-keyed only by application schema, envelope hash, and build ID, with at most 32
-LRU entries; this is an opportunistic deduplicator, not a global once guarantee.
-During rollout, the control plane supplies an adapter-specific, version-scoped
-`RolloutObservationKey` and a bounded expiry outside operator TOML. For each
-settings-dependent probe it sends a fresh 128-bit hexadecimal probe ID and
-`HMAC-SHA256(key, probe_id)` in a dedicated observation request header. The
-adapter validates the tag in constant time, consumes the header before any
-origin forwarding or cache-key construction, and only then forces and emits
-the observation without sampling or instance-level deduplication. An absent,
-expired, or invalid tag does not trigger observation; the header is still
-stripped. The event includes the non-secret probe ID, adapter/version, platform
-location, selected outer binding property where applicable, verified envelope
-SHA-256, application schema, build ID, composition digest, ordered active
-integration IDs, and ordered browser asset IDs/hashes; Fastly also records the
-resolved platform store and root key. It contains no key, tag, config bytes, or
-secret values. For every generation/version, the control plane preselects a
-settings-dependent request and expected response predicate derived from that
-generation's intended configuration. When old and new configurations are
-deliberately behavior-equivalent, the authenticated version/binding/envelope
-evidence distinguishes them; the HTTP response need not differ artificially.
-For a paired semantic edit, the predicate must exercise the edited behavior.
-The gate matches each unique probe ID and location to
-both the expected HTTP response and at least one expected
-binding/envelope/artifact/schema/digest event from that request, rejects
-conflicting responses or events, and fails if any representative probe/POP has
-none. A generic 2xx or `/health` is never sufficient. The rollback version is
-probed before it is declared usable. A platform unable to supply a version-scoped key and
-expiry cannot activate schema 2 until an equivalent private control exists.
-Outside authenticated rollout probes, optional debug or sampled observations
-may reuse the event schema, but ordinary requests do not force the digest. A
-fresh instance may emit again for a new probe; the opportunistic
-`CompositionObservationCache` applies only outside this mode. Runtime provider-order
-evidence comes from existing ordered `/auction`
-`ext.orchestrator.provider_details`. This makes rollout verification executable
-without a new endpoint. The composition digest remains distinct from the exact
+Normal request execution never forces it merely for logging. The startup log line
+described under the rollout therefore carries the application schema and the
+envelope's SHA-256, which are already known, and not this digest. Provider order
+is visible in the existing ordered `/auction` field
+`ext.orchestrator.provider_details`. The composition digest remains distinct from
+the exact
 concatenated unified-bundle hash, whose byte-content semantics are unchanged.
 
 Core uses that configuration digest directly as the template fingerprint's
 configuration-and-document contribution; it does not append
 `BrowserDocumentAssets.document_fingerprint` a second time because the digest
 already covers it. This replaces only the old complete-`Settings` plus
-global-bundle digest; it does not replace any other `TemplateCacheKey`
-dimension. Full URL, request host and scheme, origin identity, assembly mode,
-ordered `Vary` values, selected cookie values, and `TEMPLATE_SCHEMA_VERSION`
-remain independent key inputs. `TEMPLATE_SCHEMA_VERSION` changes only when the
+global-bundle digest. It fills the `template_fingerprint` field of
+`TemplateCacheKey`, and every other field of that type stays an independent key
+input, including `request_path`, the path and query as the reader sent them. The
+type is the authority for the list. `TEMPLATE_SCHEMA_VERSION` changes only when the
 cache-entry serialization or interpretation format changes; transform/output
 code changes are already covered by `build_id`. Tests prove neutral settings, non-head integration
 rewriter settings, external and inline assets, and cookie policy changes
@@ -3244,10 +3562,19 @@ type-keyed handler registry and neutral calls into it:
   metadata. The APS handler applies its existing exact descriptor validation
   and owns renderer dimensions, creative ID, source, version, URL, and payload.
   Separately, the generic-`adm` path preserves its current bid/default dimension
-  and creative-ID fallback rules. A malformed renderer descriptor is treated as
-  absent and an otherwise valid `adm` follows that generic path. Only after the
-  handler validates a descriptor and renderer dispatch is selected does a
-  missing or rejecting handler suppress the bid without generic fallback.
+  and creative-ID fallback rules. As today, there are three outcomes, and only
+  the first one can use `adm`:
+  1. The value doesn't have the structure of a renderer descriptor
+     (`parseApsRendererDescriptor` rejects it). It is treated as absent, and an
+     otherwise valid `adm` follows the generic path.
+  2. The structure is right, but full validation fails (`validateApsRenderer`
+     rejects it), for example with `aaxResponse: "not-base64"`. The bid is
+     suppressed, even if it also has a valid `adm`.
+  3. The descriptor is valid, but its handler is missing or rejects the dispatch.
+     The bid is suppressed.
+
+  The handler therefore registers both checks, a structural one and the full
+  one, and core calls them in that order.
   Provider admission/drop classification remains unchanged and failures expose
   stable neutral reason codes.
   Renderer failure reasons cross the neutral boundary as stable reason codes
@@ -3276,15 +3603,16 @@ evaluation time. Moving source ownership must not silently make GPT deferred or
 move that attribute to a later tag.
 
 Renderer failure is scoped to the owning valid renderer-bearing bid or message.
-A missing or rejecting renderer suppresses that bid with no generic-creative
-or native-Prebid fallback; malformed direct-auction descriptors retain the
-ordinary `adm` behavior above, and unrelated bids and the page continue. A duplicate type
-fails Rust composition, while a defensive browser-side duplicate poisons that
-type rather than using last-registration-wins. No renderer route, DOM, message,
-response, or beacon side effect is newly created before the selected handler
-accepts the payload. This rule does not remove the baseline APS supersession
-bookkeeping or GPT's fail-closed event propagation, which may occur while
-deciding whether a payload is admissible.
+A descriptor that fails full validation, and a missing or rejecting renderer,
+suppress that bid with no generic-creative or native-Prebid fallback. Only a
+value without a descriptor's structure keeps the ordinary `adm` behavior above.
+Unrelated bids and the page continue. A duplicate type fails Rust composition,
+while a defensive browser-side duplicate poisons that type rather than using
+last-registration-wins. No renderer route, DOM, message, response, or beacon side
+effect is newly created before the selected handler accepts the payload. This
+rule does not remove the baseline APS supersession bookkeeping or GPT's
+fail-closed event propagation, which may occur while deciding whether a payload
+is admissible.
 Carrier scrubbing, failed admission, bounded capacity and TTL, source binding,
 atomic consumption, replay rejection, and `markWinningBidAsUsed` are part of
 the compatibility contract rather than APS-private implementation details that
@@ -3316,9 +3644,12 @@ initializers, Sourcepoint `_sp_` property trap, and GPT-diagnostics
 activation/history bootstrap move with their owners. Sourcepoint response
 patches are Rust regex rewriting behavior rather than standalone browser
 programs, so that patch logic stays with the Rust Sourcepoint integration while
-only executable fragments/assets move. Core-owned `build_bids_script`,
-`build_seam_script`, and `build_ad_slots_script` remain core-owned neutral
-document programs.
+only executable fragments/assets move. These core programs are neutral and stay
+in core, and the source guard lists each one: `build_bids_script`,
+`build_empty_bids_script`, `build_seam_script`, `build_ad_slots_script`,
+`trace_document_context_script`, `trace_transport_script`, and
+`build_trace_only_script` in `publisher.rs`, and `GPC_HONORED_SCRIPT` in
+`html_processor.rs`.
 
 This split does not introduce a general template language. Integration-owned
 program bodies live in `trusted-server-integrations-js`; integration Rust may
@@ -3356,8 +3687,8 @@ recoverable.
 Runtime hooks retain their current `Report<TrustedServerError>` context and HTTP
 behavior. Request filters and HTML hooks preserve their existing propagation;
 provider failures remain materialized provider outcomes; mediator dispatch,
-transport, deadline, parse, and non-2xx failures warn and fall back to local
-ranking using the existing telemetry representation; renderer failure follows
+transport, deadline, parse, and non-2xx failures are logged and fall back to local
+ranking without a telemetry row; renderer failure follows
 the per-bid rule above. Moving a concrete call behind a registry must not change
 that hook's policy or introduce a panic.
 
@@ -3390,20 +3721,28 @@ Some names remain in core because they are established wire/configuration
 contracts rather than implementation ownership. The reviewed retained-name
 allowlist includes `creative_opportunities.slot.providers.{aps,prebid}`, the
 browser `tsjs.scheduleInitialAdInit` and `trustedServer` namespace, the GAM
-`hb_*` handshake and slot fields, `nextjs-static`, `TrustedServerError::Gam`,
+`hb_*` handshake and slot fields, `nextjs-static`,
 `rsc_flight`, APS/Prebid slot parameter types, and the historical `prebid_eids`
 neutral identity module. It also includes the names that the identity contracts
 publish: the SharedID sources and cookie names in `ec/sharedid.rs`, the
 `__Host-ts-tcf` consent cookie that the Sourcepoint script writes and core
-reads, and the generated `pull-sync` provider kind. Their current serialized
+reads, the generated `pull-sync` provider kind, the request headers
+`x-ts-prebid-tcf` and `x-ts-prebid-hash` that the browser sends to
+`/_ts/api/v1/ec`, the `PrebidTcf` type that parses the first one, and the
+`prebid_user_ids_opted_out` consent check. Their current serialized
 forms and CLI editing behavior remain. Conversely,
 `TrustedServerError::Prebid`, concrete Prebid request extensions,
 the JS-asset-proxy header constant, the `"adserver_mock"` plan literal,
-DataDome-only staging input, the per-kind identity vendor defaults, vendor
-benches, and the concrete core test fixture move outward or become a named
-neutral contract. A mechanical guard scans production Rust/JS beneath core,
-excluding tests, fixtures, generated output, and exact allowlisted paths/tokens.
-It rejects any additional concrete vendor token unless added with a
+DataDome-only staging input, the per-kind identity vendor defaults, and the
+concrete core test fixture move outward or become a named
+neutral contract. Core's two benches, `html_processor_bench` and
+`consent_decode`, are neutral and stay.
+
+This list was read from the code at the baseline, and the code will change before
+implementation starts. So the first step is to run the guard over core and
+compare what it finds with the list. A mechanical guard scans production Rust/JS
+beneath core, excluding tests, fixtures, generated output, and exact allowlisted
+paths/tokens. It rejects any additional concrete vendor token unless added with a
 wire-compatibility reason; it is not a raw substring ban across the repository.
 
 ## Compatibility Contract
@@ -3422,8 +3761,9 @@ provider-ID order to qualified configuration order. It preserves:
 - OpenRTB request, response, routing, timeout, notification, and response
   admission behavior.
 - Auction price comparison, mediation protocol, renderer descriptors, and
-  provider telemetry schema. #1203 uses the existing mediator error metadata
-  and row-status mapping. Provider response order and a locally selected
+  provider telemetry schema. A failed mediator is logged, falls back to local
+  ranking, and leaves no telemetry row, as landed with #1203. Provider response
+  order and a locally selected
   equal-price winner may change when configuration order differs from the old
   lexical order.
 - Managed Prebid User ID aliases, collision checks, consent gating, opaque
@@ -3458,18 +3798,19 @@ The intentional compatibility breaks are:
 - External provider labels change at the schema-2 cutover from local values
   such as `pbs-main` to qualified values such as `prebid.pbs-main`; schema 1
   retains the legacy labels during the dual-reader window.
-- The corrected #1203 policy classifies non-2xx with existing
-  `error_type = "http_status"`/`http_status_error` telemetry and falls back to
-  local ranking. Numeric status and fallback appear only in structured logs or
-  existing metadata; no datasource column is added.
 - The fixed legacy `protocol = "openrtb-2.6"` field is removed from operator
   source rather than copied into each integration-owned provider.
 - Every retained integration parent requires an explicit `enabled` value,
   including parents whose current schema supplies a default.
 - Disabled retained blocks must deserialize against the new structural schema.
-  Deploy already rejects unknown fields in them; wrong types, malformed IDs, and
-  invalid retained secret references now fail too, even though active-only value
-  checks remain deferred.
+  Deploy already rejects unknown fields and wrong types in a disabled integration
+  block. Malformed IDs and invalid retained secret references now fail too, even
+  though active-only value checks remain deferred. For disabled identity entries
+  the type check itself is new in schema 2: `main` stores one with an invalid
+  `settings` value, or with an unknown `kind`, without complaint.
+- No integration or operator asset may use a path beneath `/_ts`. Until now only
+  paths starting with `//` were refused. Validate, diff, and push apply this from
+  milestone 1; a stored schema-1 blob keeps working with a warning.
 - An unknown integration ID in a schema-2 blob fails startup. In a schema-1 blob
   it still only logs a warning.
 - Integration and provider parents must use ordinary table headers in
@@ -3489,7 +3830,8 @@ The intentional compatibility breaks are:
   the complete legacy sequence. The migration tool shows this order. The
   operator asset policy is not part of it: `js_asset_proxy` decides script URLs
   first and finally in both schemas.
-- The unordered abandon/failure provider path begins using plan order.
+- Responses completed before an auction is abandoned are returned in plan order.
+  Until now that one list had no defined order.
 - Conflicting trusted attributes for the unified script tag fail composition
   instead of warning and keeping the first value; identical duplicates still
   collapse.
@@ -3500,12 +3842,9 @@ The intentional compatibility breaks are:
 - Every opaque preloaded browser-queue callback waits until immediate
   registrations and fixed synchronous post-unified setup finish; successful
   evaluation drains in the separate finalizer, an aborted immediate IIFE uses
-  the microtask failure fallback, and a missing finalizer remains buffered.
-- Serialized Next.js Flight/RSC payload bytes are intentionally outside URL
-  rewriting, as landed with #1208: an origin or GTM-looking URL inside Flight
-  remains upstream while an executable URL outside that payload is still
-  rewritten. The captured corrected-baseline golden, not the historical
-  discovery output, is the compatibility authority.
+  the microtask failure fallback, and a missing finalizer remains buffered. Where
+  the bundle loads without the page pipeline, the queue drains at the end of the
+  bundle instead of during core's evaluation.
 - Browser state that is accidentally duplicated across self-contained IIFEs is
   unified behind the runtime facade: Permutive context reaches core collection,
   integration logging follows `tsjs.setConfig`, and APS renderer/frame state is
@@ -3547,10 +3886,19 @@ current operator schema and provider activation semantics through a temporary
 normalization adapter. It delivers the crate boundary without an operator
 cutover. The second milestone contains workstream 4, introduces stored schema
 2 and the rollout decoder, and replaces the temporary source normalizer with
-the new source parser. Neutral contracts from workstream 1 may land as
-behavior-inert preparatory commits, but milestone 1 is not complete or
-deployable as the new architecture until workstreams 1 through 3 all meet its
-exit criteria.
+the new source parser.
+
+Work lands as a series of pull requests, and `main` stays releasable after each
+one. Every merged step has one working catalog and unchanged behavior, apart
+from the listed corrections, so a release may be cut between any two of them. It
+just doesn't deliver the new crate boundary until workstreams 1 through 3 all
+meet the milestone-1 exit criteria. The implementation plan lists the pull
+requests in order.
+
+Milestone 2 is split across the two releases described in the rollout: the
+dual-schema reader goes into the reader release, and the new source, the
+schema-2 writer, and migration go into the writer release. That is the one place
+where a release must come between two pull requests.
 
 Intermediate revisions keep exactly one active catalog while moving
 integrations incrementally. The catalog may temporarily delegate individual
@@ -3576,25 +3924,41 @@ Milestone exit criteria are independent:
   are accepted; fixed integration-builder order, lexical provider priority,
   implicit APS activation, operator source semantics, cache policy, adapter
   behavior, identity behavior, and the shared failed-startup answers remain
-  unchanged. The EdgeZero typed hook, `config validate --adapter`, and
-  selected-target validation through the shared descriptor are the explicit
-  milestone-one CLI deltas. The browser-state corrections listed in the
-  compatibility contract and one-time artifact/hash invalidation, queue
-  deferral, script-preload policy, and release-mode trusted-attribute validation
-  are explicit milestone deltas. Script chaining and disjoint parsed DOM
+  unchanged, apart from this list:
+  - CLI: the EdgeZero typed hook, `config validate --target`, and
+    selected-target validation through the shared descriptor.
+  - Rejections that move from startup to `config validate`, `diff`, and `push`:
+    a selected mediator that is missing or disabled, which today only
+    `build_orchestrator_with_plan` catches; and more than 160 distinct Fastly
+    backends. These configurations already fail to start. The changelog lists
+    them, because a push that used to succeed now fails.
+  - The reserved `/_ts` namespace, as described with the route claims.
+  - The GDPR exclusions that Cloudflare and Spin start to apply, because they now
+    get the identity registry from the shared builder.
+  - The browser-state corrections in the compatibility contract, one-time
+    artifact/hash invalidation, queue deferral, the script-preload policy, and
+    release-mode trusted-attribute validation.
+
+  Script chaining and disjoint parsed DOM
   ownership already landed and apply to schema 1 as well as schema 2; only their
   ordering source changes later. Every live consumer uses the new composition
   root, every concrete source has moved, `trusted-server-identity-providers` no
   longer exists, the public-API snapshot's explicitly classified
   transitional-export set is empty, and the full repository gates pass.
-- **Milestone 2 — ordered configuration cutover:** the new operator source is
-  the only writable shape; the dual stored-schema reader is deployed; qualified
-  identities and order sidecars are used end to end; every normal and recovery
-  path uses plan ordinals; activation rules, CLI output, examples, diagnostics,
-  scripts, documentation, and the rollout runbook are updated together; and the
-  full repository and rollout tests pass before schema 2 is pushed.
-- **Later release — cleanup:** the schema-1 reader is removed only after the
-  rollback and support conditions in the rollout contract are satisfied.
+
+- **Milestone 2, reader release:** the runtime reads schemas 1 and 2 and runs a
+  schema-2 blob completely, with qualified identities, order sidecars, and plan
+  ordinals on every normal and recovery path. The CLI still accepts only the old
+  source and writes only schema 1. Nothing changes for an operator, and the
+  schema-1 goldens prove it.
+- **Milestone 2, writer release:** the new operator source is the only accepted
+  shape and schema 2 the only written one. The reader release has already
+  shipped. The EdgeZero destination hook has landed, and every row of the
+  destination table has a passing test. CLI output, examples, diagnostics,
+  scripts, documentation, the changelog, and the runbook are updated together, and
+  the full repository gates pass.
+- **Later release, cleanup:** the schema-1 reader is removed under the conditions
+  in the rollout section.
 
 ## Migration Sequence
 
@@ -3609,7 +3973,8 @@ transitional catalog.
 2. Replace the closed APS and Prebid profile variants and the mediator's legacy
    `AuctionProvider` use while implementations are still in core. Convert the GPT
    diagnostics (including the trace console and `IdentityApp`), DataDome, and
-   operator-asset-policy call sites to neutral contracts, move the non-UTF-8
+   operator-asset-policy call sites to neutral contracts, add the script capture
+   phase and move both Next.js script stages into it, move the non-UTF-8
    Cookie drop into core, and replace the four identity facts listed above. Pass
    the identity vendor defaults into core instead of reading `KIND_DEFAULTS`.
 3. Create both new crates and update Cargo aliases, native/WASM checks, JS
@@ -3664,29 +4029,29 @@ transitional catalog.
    the public-API snapshot's transitional class is empty, and run the complete
    schema-one differential and repository gates. This is cleanup and
    verification of the composition switch made in step 3, not a second switch.
-7. Add the TOML source pre-pass, ordered in-memory maps, application schema 2,
-   object-shaped storage with explicit order sidecars, strong qualified
-   provider IDs, the shared schema-one reader, `ts config migrate`, and the
-   integration-owned schemas for auction providers and identity entries. Replace
-   and remove only the legacy source
-   entry point from ordinary config commands; the isolated migration parser may
-   read legacy source only to emit a schema-2 candidate.
-8. Switch the already-composed hook and provider pipelines from frozen legacy
-   order to schema-2 configuration order, and activate schema-2 external
-   qualified labels and plan-order recovery only after focused baseline and
-   failure-path tests pass. Script chaining, disjoint DOM ownership, and trusted
-   attribute validation do not wait for this step.
-9. Update operator examples, fixtures, migration diagnostics, guides, and the
-   adapter-specific rollout runbook. Repository/CI path updates associated with
-   moved code are already complete from steps 3 through 6. Deploy the dual
-   reader, then cut over schema 2 according to the rollout section.
+7. Reader release. Add ordered in-memory maps, application schema 2 with
+   object-shaped storage and explicit order sidecars, strong qualified provider
+   IDs, the integration-owned schemas for auction providers and identity entries,
+   and the shared schema-one reader. Let the already-composed hook and provider
+   pipelines take their order from a schema-2 blob, with qualified external
+   labels and plan-order recovery, and keep the frozen legacy order for a
+   schema-1 blob. The CLI doesn't change. Test fixtures write schema-2 blobs
+   through a test-only writer. Release it.
+8. Writer release. Add the TOML source pre-pass, make the schema-2 writer the
+   CLI's only writer, and add `ts config migrate` and the destination check. Remove
+   the legacy source entry point from ordinary config commands; the isolated
+   migration parser may read legacy source only to emit a schema-2 candidate.
+   This step waits for the EdgeZero destination hook.
+9. In the same release, update operator examples, fixtures, migration
+   diagnostics, guides, the changelog, and the adapter-specific runbook.
+   Repository/CI path updates associated with moved code are already complete from
+   steps 3 through 6.
 10. Remove the read-only schema-1 blob decoder only in the later release defined
     by the rollout contract.
 
-Steps 7 through 9 are one deployable milestone-two cutover. They may be
-implemented as separately reviewed commits, but schema 2 must not merge or
-deploy while lexical recovery ordering, CLI consumers, or operator guidance
-still implement the old contract.
+Script chaining, disjoint DOM ownership, and trusted attribute validation don't
+wait for milestone 2. Steps 8 and 9 merge together. The new source must not reach
+`main` while CLI consumers or operator guidance still implement the old one.
 
 When files leave core, the Fastly-SDK migration guard is not weakened. Its
 integration `include_str!` entries move to an equivalent guard owned by
@@ -3701,6 +4066,13 @@ to preserve `cfg(test)` imports.
 
 - The static Rust catalog contains exactly the twenty-four expected definitions,
   and every valid `src/integrations/<id>/mod.rs` directory appears exactly once.
+  Test registrations don't count. Today `builders()` adds
+  `test_support::async_html_finalization` under `test-utils`, which the Cloudflare
+  and Spin runtime fixtures use. It moves to the integrations crate's test
+  support, outside `src/integrations/`. Under `test-utils`, composition accepts a
+  separate list of extra definitions and adds them after the catalog, in the
+  order given, so the static catalog itself is the same in every build. A
+  production build has no such parameter.
 - Exactly eight definitions register an identity provider kind. Each kind equals
   its integration ID and has vendor default values. Composition adds `pull-sync`
   and no other kind outside the catalog.
@@ -3749,28 +4121,23 @@ to preserve `cfg(test)` imports.
 - Every stored schema-2 integration object emits `enabled`; a missing value is
   rejected, and a disabled block remains disabled after push and reload.
 - Schema-1 stored blobs normalize through the transition reader; schema N+1 and
-  every other unknown schema value fail before secrets are resolved. Golden
-  rollback tests prove schema-1-only rollback binaries reject a schema-2 root
-  marker and cannot mistake it for schema 1. Those binaries and the candidate
-  dual reader decode the isolated rollback generation's schema-one corpus with
-  the documented parity; version/store/binding tests prove those legacy binaries
-  cannot select schema-2 data.
-- Each candidate schema-2 compatibility corpus has generated leaf/variant
-  coverage and is serialized by the candidate writer, then decoded by the
-  candidate reader and every deployed or retained rollback reader permitted to
-  select schema-2 data, including the oldest such rollback reader and deployed N
-  when eligible. Its minimal, explicit-default, disabled, and maximal candidates
-  prove absent and
-  semantically default-valued leaves stay omitted, later defaults apply without
-  repush, non-default new fields are release-gated, and disabled source-shaped
-  blocks decode without synthesizing enabled-only required fields. Prebid
+  every other unknown schema value fail before secrets are resolved. A blob with
+  the schema-2 marker fails against the baseline's `Settings` type, which is what
+  makes an older binary stop instead of misreading it. The marker sits inside the
+  envelope's data, and the outer `BlobEnvelope` version stays 1, because EdgeZero
+  treats an unknown envelope version as an error.
+- The schema-2 corpus has generated leaf/variant coverage. The current writer
+  reproduces its frozen bytes, and the current reader decodes them with the same
+  normalized result, apart from documented default changes. Its minimal,
+  explicit-default, disabled, and maximal cases prove absent and
+  semantically default-valued leaves under `integrations` stay omitted, later
+  defaults apply without a repush, and disabled source-shaped
+  blocks decode without synthesizing enabled-only required fields. They also prove
+  that `[ec]`, `[auction]`, and the other global sections are stored as today,
+  including the fields that are always written. Prebid
   script-pattern fixtures prove exact case/order comparison after route
   normalization, duplicate rejection, and identical CLI/runtime route claims
-  after round trip. The candidate reader also decodes frozen exact bytes from
-  deployed N's complete schema-2 corpus when N writes schema 2, and every live
-  schema-2 release export, with normalized parity except for documented default
-  changes. Initial cutover from a schema-one-only N still runs the separate
-  schema-one corpus and live-envelope differential gates.
+  after round trip. The reader also decodes the frozen schema-1 corpus.
 - The shared schema-one converter preserves omitted integration defaults, retains
   local external IDs, and reproduces globally interleaved lexical provider
   priority before qualification. For an unknown integration ID, the source
@@ -3783,10 +4150,13 @@ to preserve `cfg(test)` imports.
 - CLI validation compiles and discards the complete secret-independent plan,
   including routes, bidder ownership, mediator capability, and duplicate
   claims, without constructing runtime capabilities from unresolved secret key
-  names. Diff/push fail selected-target validation. Validate with no `--adapter`
+  names. Diff/push fail selected-target validation. Validate with no `--target`
   runs target-neutral Trusted Server checks plus unchanged EdgeZero validation;
-  each explicit repeatable `--adapter` is reported and any selected-target
-  rejection fails. EdgeZero `--strict` retains its existing manifest meaning.
+  each explicit repeatable `--target` is reported and any selected-target
+  rejection fails. Argument-parsing tests prove that `--target` can be repeated,
+  that it reaches the application hook with EdgeZero's own `--adapter` unset, and
+  that `--adapter axum --store-bindings` still runs EdgeZero's bindings-only
+  validation. EdgeZero `--strict` retains its existing manifest meaning.
   Every secret-independent runtime rejection has a matching target-neutral
   error or named-target CLI fixture.
 - Read-only CLI consumers see the effective overlay through
@@ -3835,12 +4205,14 @@ to preserve `cfg(test)` imports.
 - Local and qualified provider IDs enforce their separate grammars and bounds.
 - Multiple provider instances under APS, Prebid, and standard OpenRTB compile
   with stable qualified identities.
-- Provider launch, response, mediator-input, and local equal-price tie order
-  follows integration then local-provider declaration order.
-- Every later launch receives its actual remaining logical budget, and tests
+- Provider request build, batch index, response, mediator-input, and local
+  equal-price tie order follows integration then local-provider declaration order.
+- Each request carries the budget computed when it was built, and all requests
+  leave in one batch after the last is built. Tests
   cover adapter timeout bucket boundaries even without deadline expiration.
 - Transport-failure recovery paths retain plan order and never fall back to
-  lexical provider sorting.
+  lexical provider sorting. An abandoned auction returns its completed responses
+  in plan order.
 - APS, Prebid, and `openrtb` fixtures cover enabled parents, disabled-parent
   retention, missing-enabled rejection, and the nested provider migration.
 - Activation-matrix tests cover APS and Prebid with zero and multiple
@@ -3849,12 +4221,16 @@ to preserve `cfg(test)` imports.
   zero, one, and two entries.
 - Identity entries: an omitted `id` equals the integration ID, and a written one
   reaches the stored record byte for byte, with no integration prefix. The same
-  `id` in two enabled entries fails, also across integrations. `kind` is rejected.
+  `id` in two enabled entries fails, also across integrations and when the two
+  differ only by surrounding spaces. `kind` is rejected.
   An omitted entry `enabled` runs, unless the parent is disabled.
 - Disabling the parent and disabling the entry give the same result as
-  `enabled = false` does today. No lookup runs and no token is resolved, but
-  saved IDs are kept behind the same TCF vendor and GDPR checks and the entry's
-  sources return to browser ingest. Removing the integration withholds its saved
+  `enabled = false` does today. No lookup runs, no partner is generated, and no
+  token is resolved, but
+  saved IDs are kept behind the same TCF vendor and GDPR checks. The entry's
+  sources return to browser ingest where the operator declared a partner, and have
+  none otherwise. The stored entry still holds its vendor defaults. Removing the
+  integration withholds its saved
   IDs, as removing the entry does today.
 - A record written under schema 1 is readable and refreshable under schema 2, and
   the reverse, for a default `id` and a custom one. This is the rollback case.
@@ -3862,8 +4238,9 @@ to preserve `cfg(test)` imports.
   filled in. A candidate binary with a changed default endpoint or source does
   not alter a deployed publisher's entries until the next push. A changed default
   TCF vendor ID adds its built-in gate at startup, as today.
-- Qualified IDs that alias under Axum's legacy normalization receive distinct
-  correlation names or fail target validation before deployment.
+- A plan that needs 161 distinct Fastly backends fails `validate --target fastly`,
+  diff, and push with the message that Fastly startup gives, and passes for the
+  other adapters. One with 160 passes. Renaming a provider changes no backend.
 - `ts config migrate --dry-run` preserves comments and permissions, emits
   frozen explicit defaults and environment-variable path mappings, handles
   server-only Prebid and implicit APS, moves identity entries without changing
@@ -3879,8 +4256,8 @@ to preserve `cfg(test)` imports.
   changes hook order without changing provider order, and disabled Prebid with
   a staged URL and active legacy Prebid Server provider.
 - Ordering diagnostics cover provider details, ts-debug, telemetry `is_win`,
-  mediator `ext.bidder_responses`, backend names, and CLI provider listings in
-  addition to launch and response order.
+  mediator `ext.bidder_responses`, and CLI provider listings in
+  addition to request build and response order.
 
 ### Capability and behavior parity tests
 
@@ -3903,14 +4280,17 @@ to preserve `cfg(test)` imports.
   integration claims. Asset and integration collisions with discovery, admin,
   auction, page-bids, `POST /verify-signature`, first-party, dynamic TSJS,
   `/health`, `/ready`, and adapter-only routes fail source validation and startup
-  on every affected adapter. The common claims include canonical admin routes,
-  denied legacy `/admin/keys/*` aliases, identify and batch-sync, the consent
-  route, the trace console, and the JA4 diagnostic. `/_ts/api/v1/ec` is claimed
-  on Fastly and Axum, and the tester routes on Fastly. A route-manifest parity
+  on every affected adapter. So does an asset or integration path anywhere
+  beneath `/_ts` or the denied legacy `/admin/keys`, including a path that no
+  adapter serves. A stored schema-1 blob with an asset at an unused `/_ts/` path
+  starts with a warning and serves it. A route-manifest parity
   gate proves actual fixed registrations and reserved claims have the same
   method, canonical pattern, precedence, and fallthrough behavior, including
-  prefix-dispatched TSJS and
-  root/catch-all behavior; all seven methods that can reach publisher fallback
+  prefix-dispatched TSJS and root/catch-all behavior. It covers all nine
+  `/_ts/api/v1/ec` methods on every adapter, key rotation and deactivation,
+  the `/_ts/consent` match inside the Cloudflare and Spin fallback handlers, and
+  Fastly's operator asset routes between the integration routes and the publisher
+  fallback. All seven methods that can reach publisher fallback
   at the authenticated cache-purge path remain intercepted. Adapters without a
   record store still answer identify and batch-sync with 501. The asset-wins
   route exception is tested only against a newly added integration route.
@@ -3920,11 +4300,11 @@ to preserve `cfg(test)` imports.
   only the colliding integration-owned route, and emits sampled diagnostics
   identifying source fields or asset indexes, participating integration IDs,
   element kind, transition and final actions, and build ID without raw URLs or
-  configured route paths; the candidate-versus-live-config promotion gate
-  rejects that release.
+  configured route paths. `ts config validate --target` from candidate N+1 reports
+  the same conflict on the source file before anyone deploys.
 - Conflict-diagnostic sentinel tests put credentials in original and replacement
   URL userinfo, paths, and query strings, and in colliding configured route paths.
-  CLI validate/diff/push errors, stored-catalog reports, and runtime structured
+  CLI validate/diff/push errors and runtime structured
   logs expose none of those values in stdout, stderr, or logs. Exact matching
   and rewrite outcomes remain unchanged.
 - Operator asset policy tests cover both script sources and preloads. An enabled
@@ -3939,30 +4319,26 @@ to preserve `cfg(test)` imports.
   integration would remove, using Prebid's `script_patterns` as the real case. It
   fails validate, diff, push, and schema-1 startup. On schema-2 startup it logs
   and continues.
-- The checked-in stored-catalog gate proves deployment-inventory/export
-  bijection, accepts verified schema-one and schema-two envelopes without
-  resolving secret values, rejects missing/tampered exports and degraded
-  conflicts, and emits only redacted identities/hashes. The command never
-  deletes its `--exports` input. Release-pipeline tests create a marked directory
-  under a controlled temporary root, clean it on success or failure, and refuse
-  cleanup for a mismatched marker, outside-root path, or symlink substitution.
-  Every candidate release also differentially decodes every live schema-one
-  export with the deployed and candidate readers under identical secret
-  resolution and rejects unexplained activation, ordering, label, or error
-  changes; one archived fixture is not a substitute for the live inventory.
 - DataDome preserves unconditional HTML origin-representation handling without
   selecting buffering, and scopes privacy to body-carrying synthesized HTML.
 - GPT diagnostics preparation, bootstrap injection, finalization, and caching
   remain unchanged on every adapter path.
 - With Next.js and Google Tag Manager enabled together, an exact RSC golden
-  proves a GTM URL inside serialized flight data remains upstream, an executable
-  URL outside the flight payload is rewritten, and streaming completes with the
-  expected successful response.
+  proves that a GTM URL inside captured Flight data becomes the first-party path
+  with a recalculated record length, that a URL outside the payload is rewritten
+  too, and that streaming completes with the
+  expected successful response. The existing
+  `mixed_flight_first_party_urls_preserve_t_lengths` and
+  `mixed_flight_batch_rewrites_every_payload` tests move unchanged. The whole
+  Next.js suite runs twice, with GTM declared before and after Next.js, and
+  expects identical bytes. A payload over the size limit comes out unchanged in
+  both orders.
 - GPT-diagnostics reserved query/cookie normalization runs and remains
   idempotent when the integration is absent, disabled, or enabled. All four
   adapters cover multiple Cookie fields, non-ASCII UTF-8 values, which survive,
   and fields that are not UTF-8, which core drops with one warning and no value
-  in the log. Activation-dependent preparation/finalization stays gated,
+  in the log. `POST /_ts/api/v1/ec` and `POST /_ts/consent` still answer 400 for
+  such a field. Activation-dependent preparation/finalization stays gated,
   while auction correlation uses deployment capability rather than request
   activation.
 - APS and Prebid request construction, transport, parsing, response admission,
@@ -3979,14 +4355,16 @@ to preserve `cfg(test)` imports.
   admission; zero-impression no-transport `Skip` with
   `routing.skipped_no_usable_demand`; and parser rejection of bids for
   impressions absent from the sent request.
-- Bidder routing, backend naming, notification suppression, telemetry identity,
+- Bidder routing, notification suppression, telemetry identity,
   and mediator behavior remain equivalent apart from documented ordering and
   schema-2 qualified-identity changes.
 - Active DataDome secrets are presence-checked and resolved through unchanged
   object paths; inactive protection and bypass secrets are removed before the
   shared resolver.
-- Core-owned preprocessing continues to remove inactive Tinybird token and
-  disabled EC-partner pull-token references before the shared resolver.
+- Core-owned preprocessing continues to remove inactive Tinybird token,
+  disabled EC-partner pull-token, and disabled schema-1 identity-entry token
+  references before the shared resolver. The catalog preprocessor does the same
+  for schema-2 identity entries.
 - Neutral `ts-eids` ingestion retains managed User ID aliases and collision
   checks, opaque LiveRamp envelopes, consent gating, OpenRTB EID production, EC
   partner ingestion, and admin diagnostics whether or not the `liveramp`
@@ -3998,11 +4376,14 @@ to preserve `cfg(test)` imports.
   passed into core produce the same partner registry, TCF vendor gates, and
   warnings as today, including the gates kept for a vendor the operator did not
   list. They prove that composition builds the same providers, in the same order
-  and with the same secrets, as `build_coordinator` does today.
+  and with the same secrets, as `identity_providers` does today, for both the page
+  coordinator and the after-response one. That is the function the Fastly and Axum
+  adapters call.
 - Cloudflare and Spin still refuse a configuration with an enabled identity
   provider at diff, push, and startup, with the same message, and now also at
-  `config validate --adapter`. A disabled entry stays valid there. Fastly and
-  Axum accept both.
+  `config validate --target`. A disabled entry stays valid there. Fastly and
+  Axum accept both. On Cloudflare and Spin, a source with a built-in GDPR
+  exclusion is now withheld where GDPR applies, as on the other two.
 - The adapter identity guard still fails when an adapter builds a partner
   registry outside the shared path, after its watched function path changes to
   the integrations crate. A deliberate violation proves it.
@@ -4033,54 +4414,39 @@ to preserve `cfg(test)` imports.
   can only restrict the existing cookie/cache decision.
 - The dedicated mediator capability preserves request construction, ordered
   response input, bounded transport, parsing, and dispatch/transport/deadline/
-  parse/non-2xx fallback without exposing the legacy `AuctionProvider` trait. A
-  parsed non-2xx response maps existing `http_status` metadata to
-  `http_status_error` and falls back to local ranking without a fabricated
-  mediator winner, as landed with #1203.
-- Every adapter answers a failed startup exactly as the table above says,
+  parse/non-2xx fallback without exposing the legacy `AuctionProvider` trait. Each
+  of those failures falls back to local ranking with no fabricated mediator winner
+  and no mediator telemetry row, as `main` does.
+- Every adapter answers a failed composition exactly as the table above says,
   whether a loader, target, mediator, route, capability, or identity provider
-  stage failed. Tests cover `/health`, `/ready`, a publisher-fallback method, and
+  stage failed. On Axum this covers failures after its initializer starts. A
+  hosting, ingress, or bind failure before that still exits the process with a
+  non-zero code. Fastly runs these tests in the default build, where each request
+  gets a new sandbox, and with `reusable-sandbox`.
+  Tests cover `/health`, `/ready`, a publisher-fallback method, and
   another method, and check that no answer names the failed stage. The existing
   health and startup smoke scripts pass unchanged. Logs distinguish an
   unavailable root or chunk from corruption, and neither is partially decoded.
   Reusable capability objects are immutable and request-stateless, with document
   buffers created per HTML processor.
-- Fastly copy-tool tests exercise the pinned CLI JSON shape and exact stdin
-  bytes, verify per-chunk length/hash and pointer
-  `envelope_len`/`envelope_sha256` before inner `BlobEnvelope.sha256`, reject an
-  ambiguous store name, wrong service-version selector/link, wrong root key, or
-  equal old/new physical IDs. An end-to-end fixture uses distinct non-default
-  source/destination physical names and root keys and proves both schema writers
-  consume their verified tuples. A runbook test keeps writes frozen through POP
-  probes. During the rollback window it either retains the freeze or stages
-  immutable schema-one/schema-two roots and matching service versions, verifies
-  both before selection, blocks rollback during partial propagation, and
-  accepts the pair only after the new active version converges. Failure leaves
-  the last accepted pair selectable, never a half-updated pair. Cloudflare
-  fixtures pass schema-one and schema-two envelopes
+- The destination check has one test for each row of its table, in the CLI, with a
+  fake EdgeZero hook input: every kind of stored entry, with `--local`, with
+  `--staging`, and in a dry run. A refused push writes nothing and names the flag,
+  and `--yes` alone doesn't replace it. The smoke scripts and guides that use
+  `config push --local` need no new flag.
+- Rollback tests cover both directions on the Fastly and Axum local stores. A
+  schema-2 blob runs on the reader release's code. An archived old source, pushed
+  as schema 1 over a schema-2 entry, runs on the writer release's code and on the
+  baseline's schema-1 types.
+- Cloudflare fixtures pass schema-one and schema-two envelopes
   through the manifest-derived property, legacy property, and exact-empty-primary
   fallback without changing the outer binding shape; whitespace-only and
   non-string primary values fail without consulting the legacy property.
-- Fastly `ts config gc` refuses both physical stores in the accepted
-  active/rollback pair, refuses a missing or stale rollout record before an
-  EdgeZero sweep, and leaves bytes unchanged. It resumes only after explicit
-  closure and verified absence of protected version bindings.
-- `config push` refuses a schema-2 write to the uncutover Spin destination and
-  to Cloudflare KV, leaves remote bytes untouched, and accepts only a verified
-  Fastly new-generation tuple. Cloudflare's protected export command produces
-  the exact validated outer JSON binding without logging bytes; deployment
-  tests compare its envelope hash and selected property with the bound Worker
-  version before activation and reject mismatches. Cloudflare rollback tests apply a post-cutover
-  kill-switch edit and prove the activated rollback binding reflects it through
-  paired version/binding verification, or prove writes stayed frozen. Rollout
-  probes deterministically emit a redacted event with each authenticated unique
-  probe ID and representative POP; a missing event fails the gate. Missing,
-  expired, or invalid tags never force a digest or appear in telemetry, and the
-  observation header never reaches an origin or cache key. Each probe also
-  asserts a preselected settings-dependent response predicate; when the two
-  generations are behavior-equivalent, authenticated binding/envelope evidence
-  distinguishes them, and paired edits additionally probe the changed
-  behavior. `/health`, `/ready`, or a generic 2xx cannot pass.
+- The AWS example's offline checks accept a schema-2 envelope exported with
+  `--local` and publish its text unchanged.
+- Startup writes the log line with the application schema and the envelope's
+  SHA-256 for both schemas, on every adapter, with no store name, key, or
+  configuration value in it.
 - Interactive migration detects a changed, replaced, or disappeared source
   during a reordering prompt and leaves the operator's newer file untouched;
   the command states the narrow external-editor race after its final comparison.
@@ -4126,10 +4492,13 @@ to preserve `cfg(test)` imports.
   baseline supersession and fail-closed event handling remain, and duplicate
   registration poisons the type or fails composition.
 - Direct-auction tests separately pin generic-`adm` bid/default metadata
-  precedence and malformed-descriptor fallback. Valid APS descriptors use the
-  handler's exact-key, decoded-payload, equality, and price validation and its
-  descriptor-owned dimensions/creative ID even when bid-level values differ;
-  valid-descriptor dispatch remains fail-closed.
+  precedence and all three descriptor outcomes, each with a bid that also carries
+  a valid `adm`: a value without a descriptor's structure renders the `adm`; a
+  descriptor with `aaxResponse: "not-base64"` suppresses the bid; and a valid
+  descriptor with a missing or rejecting handler suppresses it too. Valid APS
+  descriptors use the handler's exact-key, decoded-payload, equality, and price
+  validation and its descriptor-owned dimensions/creative ID even when bid-level
+  values differ; valid-descriptor dispatch remains fail-closed.
 - Both server-bid and Prebid-`adId` renderer paths cover carrier scrubbing,
   failed admission/registration, bounded TTL and capacity, authenticated source
   and slot binding, atomic consume, replay rejection, renderer-owned Universal
@@ -4141,6 +4510,9 @@ to preserve `cfg(test)` imports.
   trusted tag attributes. A real-browser test enforces `script-src 'self'` and
   proves the unified asset and finalizer run in order and queued callbacks
   drain. A blocked or missing finalizer leaves the success-path queue buffered.
+  Where the unified tag has no `data-ts-finalizer` attribute, as in a creative,
+  through Testlight's default shim, or placed by hand, the queue drains once at
+  the end of the bundle.
 - Independent document-fingerprint vectors cover every asset discriminant,
   emission order, canonical attribute order, empty fields, duplicate normalized
   attributes, exact inline bytes, raw external hashes, managed-external Prebid
@@ -4150,25 +4522,22 @@ to preserve `cfg(test)` imports.
   document-assets fingerprint, schema, and build ID using the specified raw-byte
   and length framing; reject hex-text or ambiguous concatenation variants;
   change when configured integration/provider order changes; never include
-  resolved secret values; and are lazily memoized. Authenticated rollout probes
-  force and log the digest for each unique probe ID without sampling;
-  optional debug/sampled observations may reuse that event schema. Retained
-  compositions deduplicate opportunistically, fresh instances may emit again,
-  and requests outside rollout/debug mode do not force it. Set-valued source
-  fields serialize deterministically.
+  resolved secret values; and are lazily memoized. A request that doesn't need the
+  template cache never computes it. Set-valued source fields serialize
+  deterministically.
 - Build-ID generator vectors are deterministic across repeated builds and
   independently perturb core, integrations, OpenRTB, selected-adapter Rust,
-  browser source, `edgezero.toml`, `Cargo.lock`, target, host, profile,
-  optimization, debug, configuration, and authoritative feature inputs; each
-  relevant change alters that deployed artifact's lowercase ID while record
-  ordering does not. Tests prove every output-affecting build-script watch input
-  is hashed and every selected workspace dependency contributes exactly one
-  component. Exclusion, LF/CRLF rejection, label/value-width, and per-deployment
-  expected-ID vectors are pinned. The adapter traversal is checked against
-  target-matched Cargo metadata, deduplicates identical transitive records,
-  rejects conflicting labels, and changes ID when the actual compiler binary,
-  encoded rustflags, target features, codegen flags, or a permitted wrapper
-  changes; untracked release wrappers fail.
+  browser source, `edgezero.toml`, `Cargo.toml`, `Cargo.lock`,
+  `rust-toolchain.toml`, `.cargo/config.toml`, target, and feature inputs; each
+  change alters that artifact's lowercase ID while record ordering does not. Two
+  builds of one commit in different checkout directories, with the release
+  producer's `--remap-path-prefix` flags, give the same ID. A new commit that
+  changes no hashed file also gives the same ID, although the git version changes.
+  Tests prove every build-script watch input is hashed, except the named git
+  version inputs, and every selected workspace dependency contributes exactly one
+  component. Exclusion, LF/CRLF rejection, and label/value-width vectors are
+  pinned. The adapter traversal is checked against target-matched Cargo metadata,
+  deduplicates identical transitive records, and rejects conflicting labels.
 - Changing any integration setting that affects generated head output changes
   the document fingerprint; request-dependent head variation bypasses shared
   template reuse through processing requirements.
@@ -4184,15 +4553,11 @@ to preserve `cfg(test)` imports.
   checks, `identityLinkIdSystem` requirements, consent behavior, and runtime
   codes after registry and shim paths move.
 - Owner-specific private `$OUT_DIR` directories and manifests reject stale or
-  partial output; the atomic-directory runner serializes installation and every
-  Vite, Vitest, TypeScript, ESLint, Prettier, Cargo browser build, and CLI
-  Prebid command for its entire process. Tests cover direct invocation and the
-  nested Cargo → outer runner → npm script → authenticated nested runner → Node
-  chain, token mismatch, PID reuse, normal cleanup, a dead holder, and a dead
-  holder with a surviving child. Recovery never proceeds while any recorded
-  ownership scope may be alive. The scoped repository guard rejects bare
-  `npx`/unwrapped production-browser tools without treating independent docs or
-  Playwright dependency trees as this project's lease members.
+  partial output. The two browser build scripts share the existing
+  `.tsjs-npm-ci.lock` file lock, so only one of them runs `npm ci` at a time. A
+  test starts both at once in a clean checkout and expects one install and two
+  complete builds. Other commands, such as Vitest and the CLI's Prebid builder,
+  need no change.
 - Clean and incremental Cargo builds prove that changing a sibling integration
   source reruns the integration embed build and changes its manifest/hash while
   leaving an unrelated neutral artifact unchanged.
@@ -4242,11 +4607,13 @@ to preserve `cfg(test)` imports.
 
 ### Repository gates
 
-Before handoff, run every gate required by `AGENTS.md`, including Rust format,
-all target-matched clippy aliases, Fastly/Axum/Cloudflare/Spin tests, CLI and
-cross-adapter parity tests, required native and WASM builds, JavaScript builds
-and Vitest suites for both browser source roots, JavaScript formatting, and
-documentation formatting. The explicit package lists in every Fastly
+Before handoff, run every gate in the numbered list under "CI Gates" in
+`AGENTS.md`, as that list stands at the recorded baseline commit. It is the
+authority, and this document doesn't repeat it. The split adds only these: the
+dedicated native test and clippy gate for `trusted-server-integrations`, the
+browser gates for the second source root, the two-root typecheck, the release
+fixtures for the second browser crate, and the guards below. The same change adds
+them to the numbered list. The explicit package lists in every Fastly
 build/check/clippy/test alias include both new Rust crates where applicable.
 `clippy-fastly` and `test-fastly` name `trusted-server-identity-providers` today
 and name `trusted-server-integrations` instead. The CLI and codegen host lint
@@ -4272,23 +4639,45 @@ Several source guards read fixed paths, so a move can turn one off without a
 failure. Each of these is updated in the change that moves the code it covers,
 and each is shown to fail on a deliberate violation afterwards:
 
-| Guard or input                                 | What the split changes                                                                                                                                    |
-| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `scripts/lint-runtime-env.sh`                  | Its source and manifest lists name the identity crate. They name both new Rust crates.                                                                    |
-| `scripts/lint-wasm-clock.sh`                   | It covers crates that the Cloudflare Worker links. The integrations crate now links there, so the identity kinds come under this lint for the first time. |
-| `scripts/lint-core-block-on.sh`                | It checks core only. It checks `trusted-server-integrations` too, or code that leaves core would leave the rule.                                          |
-| `adapter_identity_guard`                       | It searches adapters for a function path in the identity crate. The path changes with the move.                                                           |
-| Fastly-SDK migration guard                     | It lists files by name. It walks the moved directory instead.                                                                                             |
-| `native-container.yml` path filter             | It triggers on the identity crate's directory. It triggers on both new crates.                                                                            |
-| CLI domain lint allowlist and its explanations | A comment points to the identity defaults file, and fixtures are listed by path. Both follow the files.                                                   |
-| Release producer                               | It verifies one browser crate's embedded bundles. It verifies both.                                                                                       |
-| CI Node pin and concurrency guards             | They check every workflow. Jobs added for the new crates follow the same rules.                                                                           |
+| Guard or input                                 | What the split changes                                                                                                                                                                                                                                        |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `scripts/lint-runtime-env.sh`                  | Its source and manifest lists name the identity crate. They name both new Rust crates.                                                                                                                                                                        |
+| `scripts/lint-wasm-clock.sh`                   | It covers crates that the Cloudflare Worker links. The integrations crate now links there, so the identity kinds come under this lint for the first time.                                                                                                     |
+| `scripts/lint-core-block-on.sh`                | It checks core only. It checks `trusted-server-integrations` too, or code that leaves core would leave the rule.                                                                                                                                              |
+| `adapter_identity_guard`                       | It searches adapters for a function path in the identity crate. The path changes with the move.                                                                                                                                                               |
+| Fastly-SDK migration guard                     | It lists files by name. It walks the moved directory instead.                                                                                                                                                                                                 |
+| `native-container.yml` path filter             | It triggers on the identity crate's directory. It triggers on both new crates.                                                                                                                                                                                |
+| CLI domain lint allowlist and its explanations | A comment points to the identity defaults file, and fixtures are listed by path. Both follow the files. It also exempts HTML captures under the fixed path `crates/trusted-server-core/src/integrations/` (`domains.rs`), which becomes the new crate's path. |
+| `template_build_digest` test                   | It loads core's `../build.rs` by path, and CI and the AWS example's `test-workflow.mjs` name the test. It follows the generator into shared build support, and both names stay valid.                                                                         |
+| `admin_endpoints_match_fastly_router` test     | It searches the Fastly `app.rs` source for `path: "/_ts/admin/`. Once the routes come from typed declarations, that search finds nothing and passes. It reads the declarations instead, and fails if it finds none.                                           |
+| Shared JSON fixtures read by core tests        | `aps-renderer-v1.json` and `ec-route-contract.json` are read by path. The APS one moves with its owner, and the core test that needs it moves or gets a neutral fixture. The EC one stays.                                                                    |
+| Release producer                               | It verifies one browser crate's embedded bundles. It verifies both.                                                                                                                                                                                           |
+| CI Node pin and concurrency guards             | They check every workflow. Jobs added for the new crates follow the same rules.                                                                                                                                                                               |
 
-The Cloudflare and Spin release artifacts are measured before and after the
-identity kinds are linked in, and the pull request that first links them reports
-both sizes. Those adapters refuse identity providers, so an increase buys their
-users nothing. A large one is a reason to revisit the linking decision above
-before that change merges, not to add a per-adapter vendor list quietly.
+Linking the identity kinds makes the Cloudflare and Spin artifacts larger, and
+those adapters refuse identity providers, so the increase buys their users
+nothing. It is the price of one shared composition for every adapter. The review
+of this document measured it for Cloudflare, on release builds before
+`wasm-bindgen` and `wasm-opt`:
+
+| Build               | Raw bytes       | gzip -9 bytes   |
+| ------------------- | --------------- | --------------- |
+| Baseline            | 11,655,067      | 3,737,485       |
+| With identity kinds | 12,640,298      | 4,007,414       |
+| Increase            | 985,231 (+8.5%) | 269,929 (+7.2%) |
+
+That measurement also pulled in coordinator construction, so the kinds alone cost
+less. Cloudflare limits a Worker to 64 MiB uncompressed and 1 second of startup
+time, on both plans, and no longer sets a limit on the compressed size. The Worker
+stays far below the first.
+
+The limit is an increase of at most 10% in uncompressed size, for the Cloudflare
+and the Spin release artifact, compared with the artifact built at the recorded
+baseline commit. The project owner confirms this number when they approve this
+document. The pull request that first links the kinds measures both and reports
+the numbers, together with Cloudflare's startup time. Above the limit, it doesn't
+merge until the linking decision has been revisited. It must not add a
+per-adapter vendor list to get under the limit.
 
 A repository path guard rejects active code or tooling that still points to
 `trusted-server-identity-providers`, `trusted-server-js/lib/src/integrations`,
@@ -4344,18 +4733,23 @@ only the TOML parser.
 
 ### Binary and stored-config cutover drift
 
-An old binary cannot consume application schema 2, and a binary rollback after
-config cutover would otherwise fail at startup.
+A binary older than the reader release cannot read application schema 2, so it
+fails at startup if a push or a rollback puts the two together.
 
-Mitigation: use the adapter-specific version/store isolation table, archive a
-complete schema-one generation, deploy the dual reader before schema 2, fence
-old writers, prove the active binding and settings-dependent behavior, and
-remove the legacy reader only after every platform's rollback drill passes.
+Mitigation: ship the dual reader one release before the schema-2 writer, so the
+binary that operators are most likely to roll back to can read both. Refuse the
+first schema-2 push to a store until the operator confirms that every reader is
+new enough. Document the order for each adapter, and the one rollback that needs
+the old configuration restored first. What remains is an operator who confirms
+wrongly, publishes to AppConfig out of order, or skips the restore step. The
+result is a 503 from every request until the configuration or the binary is
+corrected, never a configuration read wrongly.
 
 ### Configuration order silently changes auction priority
 
-Provider order affects launch budget, mediator input, response order, and equal
-price ties. Treating it as cosmetic would make operator edits surprising.
+Provider order affects request build order, and through it a small part of the
+budget, as well as mediator input, response order, and equal price ties. Treating
+it as cosmetic would make operator edits surprising.
 
 Mitigation: define configuration order as operational priority, document the
 change from the baseline's lexical order, and test each observable consequence.
@@ -4367,7 +4761,7 @@ different provider ID, its saved IDs would lose their owner and stop being used,
 and nothing would fail visibly. A rollback has the same risk in reverse.
 
 Mitigation: provider IDs are never qualified, the migration never adds or edits
-one, and both generations are tested against records written by the other.
+one, and each schema is tested against records written under the other.
 
 ### Hidden reverse dependencies
 
@@ -4404,9 +4798,9 @@ than reconstructing them.
 Splitting Rust ownership while sharing one Node workspace can embed previous
 output, race build scripts, or load APS too late.
 
-Mitigation: write each build directly into a private owner `$OUT_DIR`, serialize
-every installer and reader through the checked-in atomic-directory lease runner,
-configure every sibling-root resolver/tool explicitly, retain stale-output
+Mitigation: write each build directly into a private owner `$OUT_DIR`, share the
+existing install lock between both build scripts, configure every sibling-root
+resolver/tool explicitly, retain stale-output
 refusal, hash built bytes, load core and the creative prelude first, reject
 deferred APS composition, and run artifact-level renderer, fingerprint,
 version-skew, and ordering tests.
@@ -4474,8 +4868,8 @@ The change is complete when:
     digest. The CLI's three app-config wrapper types are gone. Adapters resolve
     the config location once, and every failed startup follows the shared
     failed-startup table, including `/health` liveness. Fixed application routes
-    are hard-reserved in the shared claim routers, and actual adapter router
-    tables are proven complete against those claims.
+    and the whole `/_ts` namespace are hard-reserved in the shared claim routers,
+    and actual adapter router tables are proven complete against those claims.
 15. OpenRTB request-local state crosses the transport boundary through a
     prepared exchange-or-skip outcome and bound response parser without `Any`
     or vendor enum variants in core; renderer descriptors retain their wire
@@ -4484,27 +4878,24 @@ The change is complete when:
     matrix, local-ID, and qualified-ID rules have end-to-end tests, including a
     server-only Prebid migration that does not activate browser behavior and
     known-disabled reference pruning that acts as a kill switch.
-17. Schema-1 blobs remain readable for the documented rollout release, schema-2
-    blobs preserve every existing secret path except the identity provider
-    token's, which moves with its entry, and binary rollback uses drill-tested
-    adapter-specific version/store isolation or verified restoration where
-    isolation is unavailable; Fastly verifies the exact old/new
-    service-version/store/root-key tuples and permits paired schema-one/schema-two
-    edits during its rollback window only through verified immutable roots and
-    matched service versions, otherwise keeping writes frozen; Cloudflare preserves and tests its outer
-    primary/legacy binding shape and keeps the rollback binding current or
-    writes frozen throughout the window; unsafe schema-2 pushes and old
-    schema-1 CLI writers are fenced, rollout observation is deterministic, and
-    stored-schema regression is monitored as a rollback event.
+17. The reader release has shipped before the writer release. Schema-1 blobs stay
+    readable until the later cleanup release, and schema-2 blobs preserve every
+    existing secret path except the identity provider token's, which moves with
+    its entry. Every row of the destination check passes its test, `--local`
+    pushes are never gated, and rolling back to the reader release needs no
+    configuration change. The older rollback, with the archived
+    source and the older `ts`, passes on the Fastly and Axum local stores.
+    Cloudflare's outer primary/legacy binding shape is preserved and tested.
 18. Browser assets carry bytes and hashes through composition; the versioned,
     unambiguously framed document fingerprint feeds the unambiguously framed
     composition digest and is included once in publisher template fingerprints;
     the artifact-specific build ID covers every reachable runtime workspace
-    crate, the selected adapter, OpenRTB, build-script inputs, and
-    `edgezero.toml` plus the actual compiler and effective flags; all existing
-    URL, host, scheme, origin, assembly, Vary,
-    cookie, and schema-version key dimensions remain; and request-dependent
-    variants bypass shared reuse.
+    crate, the selected adapter, OpenRTB, the build-script inputs apart from the
+    named git version inputs, the workspace manifest and lock file,
+    `edgezero.toml`, the toolchain and Cargo configuration files, the target, and
+    the features, and doesn't depend on the checkout path; every existing
+    `TemplateCacheKey` field remains; and request-dependent variants bypass
+    shared reuse.
 19. Core test support, the Fastly-SDK migration guard, Cargo aliases, CI,
     Dependabot, repository automation, browser and cache smoke scripts,
     documentation and snippet tests, and the CLI Prebid builder cover the new
@@ -4521,31 +4912,35 @@ The change is complete when:
     checks on the IDs it saved.
 22. Both milestone exit criteria and the full repository verification gates
     pass.
-23. `ts config migrate --dry-run` produces a validated schema-2 candidate,
-    reports default normalization, environment-overlay renames, priority
-    changes across every comparable capability phase, unknown legacy tables,
-    and required manual decisions with stable exit semantics; discarding unknown
+23. `ts config migrate --dry-run` produces a schema-2 candidate that passes every
+    check except the deploy checks, reports default normalization,
+    environment-overlay renames, priority changes across every comparable
+    capability phase, unknown legacy tables, and required manual decisions with
+    stable exit semantics; discarding unknown
     data requires an explicit per-ID option; interactive writes reject
     intervening local edits, and migration never writes remotely.
 24. Reserved GPT-diagnostics inputs and malformed Cookie fields are normalized
-    on baseline routes even when diagnostics is absent or disabled.
-25. The adapter-specific rollout proves schema, physical binding, artifact, and
-    digest state through authenticated, unsampled unique-probe observation and
-    a configuration-dependent response predicate, with version/binding/envelope
-    evidence distinguishing behavior-equivalent generations, without adding
-    any new status endpoint; optional sampled/debug logs are not acceptance
-    evidence.
-26. The candidate release gate proves an authoritative live-environment
-    inventory/export bijection and runs the candidate catalog's pure claim
-    validation over each verified envelope without persisting or logging source
-    values; any missing environment or degraded result blocks promotion.
-27. The one browser lease has a non-deadlocking authenticated nested path and
-    cannot be reclaimed while a recorded child scope may survive; neutral and
-    integration owner manifests hash only their artifact-affecting inputs.
+    on baseline routes even when diagnostics is absent or disabled, and the two
+    POST endpoints that answer 400 for such a field still do.
+25. Startup logs the application schema and envelope hash, and the runbook checks
+    a cutover with `/ready`, `ts config diff`, that log line, and a response that
+    depends on a changed setting. No status endpoint is added.
+26. `ts config validate --target` from a candidate release finds every conflict
+    that its startup would log or reject on an operator's source, without
+    resolved secrets and without printing configured values. The changelog and
+    the upgrade guide tell operators to run it before they deploy.
+27. Both browser build scripts share one install lock and never read each other's
+    output; neutral and integration owner manifests hash only their
+    artifact-affecting inputs.
 28. Before extraction, the review checkpoint is replaced by a recorded
     `origin/main` commit, plus any separate fix for a regressed prerequisite.
     Current-main delta contracts and output goldens are captured, and every
     baseline-dependent inventory is rechecked.
+29. Next.js script handling runs in the capture phase before the ordered chain,
+    and pages that use Next.js and Google Tag Manager are byte-identical with
+    either one declared first.
+30. The Cloudflare and Spin release artifacts are at most 10% larger, uncompressed,
+    than at the recorded baseline.
 
 ## Deferred Work
 
@@ -4558,6 +4953,8 @@ The following require separate designs and real consumers:
 - New EC, geo, device, and permission-signal provider systems.
 - Permission and jurisdiction policy changes.
 - Non-OpenRTB auction provider factories.
-- Upstream EdgeZero composition and host-service changes beyond the narrow
-  typed-config source/command extension required above.
+- Upstream EdgeZero composition and host-service changes beyond the typed-config
+  source and command extension and the push destination hook required above.
+- Blocking a rollback that skips the configuration restore, and automating the
+  AWS rollback.
 - Moving CLI audit detection metadata into integration directories.
