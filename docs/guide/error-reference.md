@@ -549,9 +549,14 @@ ts keys rotate --service https://edge.example.com
 }
 ```
 
-**Cause:** No active keys in system
+**Cause:** The `active-kids` entry exists but lists no keys
 
 **Solution:**
+
+Rotation refuses to run while `active-kids` is empty or disagrees with
+`current-kid`. Follow
+[interrupted Fastly writes](./key-rotation#interrupted-fastly-writes) to
+reconcile them. Only when both entries are confirmed absent:
 
 1. Initialize keys using rotation endpoint:
 
@@ -595,7 +600,8 @@ curl https://edge.example.com/.well-known/trusted-server.json | jq '.jwks.keys[]
 **Signature from wrong key:**
 
 - Verify you're using the current signing key
-- Check key hasn't been rotated/deactivated
+- Check the key ID is still in discovery. Signatures from a retired key fail even
+  if its public key remains in the Config Store
 
 ---
 

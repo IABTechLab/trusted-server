@@ -1940,7 +1940,8 @@ Configuration for Ed25519 request signing and JWKS management.
 | `secret_store_id` | String  | If enabled          | Fastly Secret Store ID or `signing_keys` in keyring mode |
 
 Selecting an [operator-managed keyring](./key-rotation#operator-managed-keyring) requires
-`enabled = true` and is invalid on Fastly. The secret name
+`enabled = true` and is invalid on Fastly, where `ts config push` and
+`ts config diff` reject it. The secret name
 `request_signing_keys` is reserved regardless of case or signing mode.
 
 **Fastly example**:

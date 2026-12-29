@@ -290,7 +290,7 @@ fn join_kids(kids: &[String]) -> String {
 ///
 /// A failure is a non-2xx status, or a 2xx whose body says `success: false` or does not
 /// parse. The server's `error` field is surfaced so its refusals (an invalid kid,
-/// deactivating the current kid, deactivating the last active key) reach the operator.
+/// deactivating the current kid, inconsistent signing metadata) reach the operator.
 fn parse_success<T>(response: &AdminResponse, operation: &str) -> CliResult<T>
 where
     T: for<'de> Deserialize<'de>,

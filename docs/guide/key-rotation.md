@@ -544,8 +544,8 @@ redirected to a log) must pass `--yes` alongside `--delete`, or the command
 refuses. The command prints the deactivated kid,
 whether it was deleted and the active IDs accepted by the management API.
 Confirm edge propagation separately through discovery. The server's refusals —
-an invalid kid, deactivating the current kid, deactivating the last active key
-— exit non-zero with the server's `error` message.
+an invalid kid, deactivating the current kid, unreadable or inconsistent signing
+metadata — exit non-zero with the server's `error` message.
 
 ### Deactivation Endpoint with curl
 
@@ -617,8 +617,10 @@ manager.delete_key(services, "ts-2024-01-15").await?;
 
 The system prevents:
 
-- **Deleting the last active key** - At least one key must remain active
-- **Invalid key IDs** - Returns error for non-existent keys
+- **Retiring the current key** - Rotate first, so one key always remains active
+- **Invalid key IDs** - Rejects malformed and reserved IDs
+- **Writes on uncertain state** - Refuses when `current-kid` or `active-kids` is
+  unreadable, or when they disagree. See [interrupted writes](#interrupted-fastly-writes)
 
 ## Key Naming Conventions
 

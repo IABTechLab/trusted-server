@@ -217,7 +217,8 @@ impl KeyRotationManager {
     ///
     /// # Errors
     ///
-    /// Returns an error if this would deactivate the last active key, or if the update fails.
+    /// Returns an error if `kid` is the current key, if the signing metadata is
+    /// unreadable or inconsistent, or if the update fails.
     pub async fn deactivate_key(
         &self,
         services: &RuntimeServices,
