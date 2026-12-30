@@ -34,6 +34,7 @@
 )]
 
 pub(crate) mod asset_image_optimizer;
+mod asset_path;
 pub mod auction;
 pub mod auction_config_types;
 pub mod auth;
@@ -61,6 +62,7 @@ pub(crate) mod host_rewrite;
 pub mod html_processor;
 pub mod http_util;
 pub mod integrations;
+pub mod ja4_debug;
 pub mod openrtb;
 pub mod outbound;
 pub mod platform;
@@ -80,6 +82,7 @@ pub(crate) mod s3_sigv4;
 pub mod secret_resolution;
 pub mod settings;
 pub mod settings_data;
+mod signed_url;
 pub mod streaming_processor;
 pub mod streaming_replacer;
 pub mod test_support;
