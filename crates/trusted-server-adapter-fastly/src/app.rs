@@ -1631,7 +1631,7 @@ mod tests {
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::response_privacy::TerminalPrivateResponse;
     use trusted_server_core::settings::{
-        EcPartner, IdentityProviderConfig, Settings, TrustedForwarderConfig,
+        EcPartner, IdentityProviderConfig, ProxyAssetRoute, Settings, TrustedForwarderConfig,
     };
     use trusted_server_core::test_support::identity_conformance::RecordingStore;
     use trusted_server_core::test_support::ja4::{
@@ -1642,7 +1642,9 @@ mod tests {
     use trusted_server_core::test_support::scripted_client::{
         RecordedRequest, ScriptedHttpClient, ScriptedReply, TestClock,
     };
-    use trusted_server_core::test_support::{insert_outbound_client, nextjs_auction};
+    use trusted_server_core::test_support::{
+        FirstPartyEndpoint, insert_outbound_client, nextjs_auction, sign_first_party_url,
+    };
 
     use crate::events::tests::select_destinations;
     use crate::platform::RequestGeo;
@@ -5756,12 +5758,7 @@ mod tests {
             .insert("etag".to_owned(), "operator-validator".to_owned());
         let identity = format!("{}.Pd1234", "9".repeat(64));
         let target = "https://measurement.example.com/events/impression.gif";
-        let token =
-            trusted_server_core::http_util::compute_encrypted_sha256_token(&settings, target);
-        let path = format!(
-            "/first-party/proxy?tsurl={}&tstoken={token}",
-            urlencoding::encode(target)
-        );
+        let path = sign_first_party_url(&settings, FirstPartyEndpoint::Proxy, "", target, &[]);
         let expected = format!("{target}?ts-ec={identity}");
         let clock = TestClock::new();
         let origin = ScriptedHttpClient::new(&clock);
@@ -5802,29 +5799,7 @@ mod tests {
         request.extensions_mut().insert(ClientInfo::default());
         // Admission must use the scripted client's clock: its deliberate
         // process-clock offset rejects deadlines from unadmitted oneshot calls.
-        let mut app = edgezero_core::app::App::new(router.clone());
-        app.set_monotonic_clock(clock.monotonic_clock());
-        let resolved = router.resolve(request.method(), request.uri().path());
-        let head = edgezero_core::IngressHead::from_request(
-            &request,
-            app.monotonic_now(),
-            resolved.resolution().clone(),
-            edgezero_core::IngressHeadAccounting::HostManaged,
-            edgezero_core::IngressFraming::HostManaged,
-        );
-        let edgezero_core::IngressAdmissionOutcome::Admitted {
-            completion: _completion,
-            ingress,
-        } = app
-            .admit_ingress(&head)
-            .expect("should admit the signed creative request")
-        else {
-            panic!("should admit the signed creative request");
-        };
-        let mut response = router
-            .dispatch_resolved(resolved, request, ingress)
-            .await
-            .expect("should route signed creative request on the scripted clock");
+        let mut response = dispatch_on_scripted_clock(&router, &clock, request).await;
         assert_eq!(
             response.status(),
             StatusCode::OK,
@@ -5879,6 +5854,127 @@ mod tests {
                 "should remove shared-cache directives and validators"
             );
         }
+    }
+
+    /// Dispatches `request` through `router` using `clock` for ingress admission.
+    async fn dispatch_on_scripted_clock(
+        router: &RouterService,
+        clock: &TestClock,
+        request: Request,
+    ) -> Response {
+        let mut app = edgezero_core::app::App::new(router.clone());
+        app.set_monotonic_clock(clock.monotonic_clock());
+        let resolved = router.resolve(request.method(), request.uri().path());
+        let head = edgezero_core::IngressHead::from_request(
+            &request,
+            app.monotonic_now(),
+            resolved.resolution().clone(),
+            edgezero_core::IngressHeadAccounting::HostManaged,
+            edgezero_core::IngressFraming::HostManaged,
+        );
+        let edgezero_core::IngressAdmissionOutcome::Admitted {
+            completion: _completion,
+            ingress,
+        } = app
+            .admit_ingress(&head)
+            .expect("should admit the signed creative request")
+        else {
+            panic!("should admit the signed creative request");
+        };
+        router
+            .dispatch_resolved(resolved, request, ingress)
+            .await
+            .expect("should route signed creative request on the scripted clock")
+    }
+
+    #[tokio::test]
+    async fn first_party_proxy_keeps_document_isolation_after_operator_headers_and_filters() {
+        let operator_policy = "default-src 'self'";
+        let filter_policy = "default-src *";
+        let sandbox = trusted_server_core::response_privacy::CREATIVE_DOCUMENT_SANDBOX;
+        let mut settings = test_settings();
+        settings.response_headers.insert(
+            "content-security-policy".to_owned(),
+            operator_policy.to_owned(),
+        );
+        settings
+            .response_headers
+            .insert("x-content-type-options".to_owned(), "sniff".to_owned());
+        let target = "https://cdn.example.com/creative.html";
+        let path = sign_first_party_url(&settings, FirstPartyEndpoint::Proxy, "", target, &[]);
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        origin.respond_to(
+            Method::GET,
+            target,
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "text/html")
+                .body("<html><body><p>creative</p></body></html>"),
+        );
+        let state = app_state_for_settings(settings);
+        let router = TrustedServerApp::routes_for_state(&state);
+        let mut request = empty_request(Method::GET, &path);
+        insert_outbound_client(&mut request, HttpClient::with_client(origin.clone()));
+        request.extensions_mut().insert(RequestGeo::new(None, None));
+        request.extensions_mut().insert(ClientInfo::default());
+        let mut response = dispatch_on_scripted_clock(&router, &clock, request).await;
+
+        fn header_values(resp: &Response, name: header::HeaderName) -> Vec<&str> {
+            resp.headers()
+                .get_all(name)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .collect()
+        }
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "should proxy the creative"
+        );
+        assert_eq!(origin.requests().len(), 1, "should fetch the creative once");
+        assert_eq!(
+            header_values(&response, header::CONTENT_SECURITY_POLICY),
+            [operator_policy, sandbox],
+            "should keep the sandbox beside the operator policy"
+        );
+        assert_eq!(
+            header_values(&response, header::X_CONTENT_TYPE_OPTIONS),
+            ["nosniff"],
+            "should not let the operator weaken nosniff"
+        );
+
+        response.extensions_mut().insert(RequestFilterEffects {
+            request_headers: Vec::new(),
+            response_headers: vec![
+                HeaderMutation::set("content-security-policy", filter_policy),
+                HeaderMutation::set("x-content-type-options", "sniff"),
+            ],
+        });
+        let counters = crate::sandbox::SandboxCounters {
+            ordinal: 1,
+            builds: 1,
+            request_id: "request-example".to_owned(),
+        };
+        crate::finalize_response(
+            &mut response,
+            &crate::FinalizeInputs {
+                state: &state,
+                geo: None,
+                counters: &counters,
+            },
+        );
+
+        assert_eq!(
+            header_values(&response, header::CONTENT_SECURITY_POLICY),
+            [filter_policy, sandbox],
+            "should restore the sandbox beside late request-filter policies"
+        );
+        assert_eq!(
+            header_values(&response, header::X_CONTENT_TYPE_OPTIONS),
+            ["nosniff"],
+            "should restore nosniff after late request-filter effects"
+        );
     }
 
     #[tokio::test]
@@ -6859,6 +6955,53 @@ mod tests {
             response.body().is_stream(),
             "EdgeZero asset dispatch must stream the origin body, not buffer it"
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_fallback_refuses_non_canonical_asset_paths_without_outbound_requests() {
+        let mut settings = test_settings();
+        settings.proxy.asset_routes = vec![ProxyAssetRoute::new(
+            "/.images/",
+            "https://assets.example.com",
+        )];
+        let state = build_state_from_settings(settings).expect("should build state");
+
+        for method in [Method::GET, Method::HEAD] {
+            for path in [
+                // The Fastly SDK leaves these spellings in the URL it hands over.
+                "/.images/..%2Fprivate/logo.png",
+                "/.images/..%5Cprivate/logo.png",
+                "/.images/..;/private/logo.png",
+                "/.images/%252e%252e/private/logo.png",
+                // The SDK resolves these before dispatch, so a deployed service
+                // routes the resolved path. Dispatch still refuses them as sent.
+                "/.images/../private/logo.png",
+                "/.images/%2e%2e/private/logo.png",
+                r"/.images/..\private\logo.png",
+                "/x/../.images/logo.png",
+            ] {
+                let clock = TestClock::new();
+                let upstream = ScriptedHttpClient::new(&clock);
+                let services = runtime_services_with_upstream(&upstream, &clock);
+
+                let response = super::dispatch_fallback(
+                    &state,
+                    &services,
+                    empty_request(method.clone(), path),
+                )
+                .await;
+
+                assert_eq!(
+                    response.status(),
+                    StatusCode::NOT_FOUND,
+                    "{method} {path}: should answer 404"
+                );
+                assert!(
+                    upstream.requests().is_empty(),
+                    "{method} {path}: should send no outbound request"
+                );
+            }
+        }
     }
 
     #[test]

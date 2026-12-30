@@ -257,14 +257,20 @@ registration or `transport` if the handshake fails.
 Invalid tstoken signature
 ```
 
-**Cause:** URL was modified after signing, or proxy_secret mismatch
+**Cause:** URL was modified after signing, `proxy_secret` mismatch, a URL signed
+for `/first-party/proxy` was used on `/first-party/click` (or the reverse), or
+the URL was signed before signatures were bound to their endpoint
 
 **Solution:**
 
 1. Verify `publisher.proxy_secret` matches across environments
-2. Don't manually modify signed URLs
-3. Use `/first-party/sign` endpoint to generate new signatures
-4. Check for URL encoding issues
+2. Don't manually modify signed URLs, including their path: a signature is valid
+   only on the endpoint it was issued for
+3. Use `/first-party/sign` endpoint to generate new proxy signatures; click URLs
+   come only from creative processing and `/first-party/proxy-rebuild`
+4. After an upgrade, reload pages whose creatives were rendered by the older
+   version; its signed URLs stop validating
+5. Check for URL encoding issues
 
 **Debug:**
 
@@ -885,6 +891,7 @@ If you encounter an error not listed here:
 | **401** | Unauthorized                    | Missing/invalid auth                                                                   | Check credentials                                                               |
 | **403** | Forbidden                       | Invalid token, disabled feature                                                        | Verify token/config                                                             |
 | **404** | Not Found                       | Unknown endpoint, or the endpoint's switch is off (body `This endpoint is turned off`) | Check URL path; see [Route availability](./api-reference.md#route-availability) |
+| **404** | Not Found                       | Asset path that is [not canonical](./asset-routes.md#canonical-paths)                  | Request the resolved path                                                       |
 | **408** | Request Timeout                 | Request body still unread 30 s after the request arrived                               | Check the client's upload                                                       |
 | **413** | Payload Too Large               | Body over the endpoint's cap, or a publisher upload over 16 MiB                        | Reduce the body size                                                            |
 | **414** | URI Too Long                    | Request target over 8192 bytes                                                         | Shorten the URL or query                                                        |

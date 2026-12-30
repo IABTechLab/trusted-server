@@ -137,18 +137,16 @@ guard installs its listeners but never acts, because no link carries
 `data-tsclick`.
 
 Both switches also decide where the visitor's EC ID goes. `/first-party/click`
-appends an available request EC ID to the landing URL only when current-request
-consent permits EC use and EID disclosure. Its logs use a redacted EC prefix and
-omit the target URL, Referer and User-Agent. The `/first-party/proxy` asset path instead
-uses the [creative disclosure policy](/guide/first-party-proxy#ec-id-disclosure):
-only a valid canonical cookie EC, affirmative current-request consent and an
-explicit HTTPS recipient grant permit disclosure. By default, proxied assets
-receive no EC. With `rewrite_clicks = false`, creative links stop forwarding EC
-through click rewriting; with `rewrite_clicks = true` and
-`rewrite_creatives = false`, landing pages can receive it while assets load direct.
-The rewrite switches are not consent controls. Both disclosure paths evaluate
-current-request consent; creative proxy fetches also require the endpoint grants
-above.
+and the `/first-party/proxy` asset path use the same
+[disclosure policy](/guide/first-party-proxy#ec-id-disclosure): only a valid
+canonical cookie EC, affirmative current-request consent and an explicit HTTPS
+recipient grant permit disclosure. By default, neither proxied assets nor landing
+pages receive the EC. Click logs use a redacted EC prefix and omit the target
+URL, Referer and User-Agent. With `rewrite_clicks = false`, creative links stop
+forwarding EC through click rewriting; with `rewrite_clicks = true` and
+`rewrite_creatives = false`, granted landing pages can receive it while assets
+load direct. The rewrite switches are not consent controls: both paths check
+consent and grants on every request.
 
 The same switches decide which creative endpoints answer.
 `/first-party/proxy` and `/first-party/sign` answer only while
@@ -181,10 +179,10 @@ resolve against the bidder base, so bidders should use absolute asset URLs.
 With `sanitize_creatives = true` the sanitizer removes `<base>` entirely first.
 
 On `POST /auction` and in HTML fetched through `/first-party/proxy`, the
-injected click guard navigates a `data-tsclick` link
-using only the link's own `target`, not a kept `<base target>`. A creative that
-relies on `<base target="_blank">` can therefore open wrapped links in the frame
-and unwrapped links in a new tab; give links an explicit `target` to avoid this.
+injected click guard navigates a `data-tsclick` link to the link's own `target`
+if it has one, otherwise to a kept `<base target>`, otherwise in the frame. A
+middle click, or a click with Ctrl, Cmd, or Shift held, opens a new tab whatever
+the target is.
 
 ::: info Runtime protections inside the sandboxed creative iframe
 Creatives rendered by Trusted Server's own path run in a sandboxed iframe
@@ -198,7 +196,9 @@ ES modules, `crossorigin` fonts, `fetch`/XHR — cannot load through
 `Access-Control-Allow-Origin`: it is a generic signed fetcher that forwards the
 EC ID and client-derived headers, so letting an opaque creative frame read its
 responses would turn it into a readable bidder-controlled proxy. Ordinary
-subresources (`<img>`, `<script src>`, stylesheets, media) are unaffected. A
+subresources (`<img>`, `<script src>`, stylesheets, media) still load, provided
+their `Content-Type` is right (see
+[Response Isolation](/guide/first-party-proxy#response-isolation)). A
 separately constrained asset capability is tracked in
 [#982](https://github.com/IABTechLab/trusted-server/issues/982).
 

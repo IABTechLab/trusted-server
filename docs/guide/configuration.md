@@ -1481,7 +1481,7 @@ of each.
 
 | `kind`       | Server call                                               | Hashed email | Default `cookie_names`      | Lockr | `atype` | Kept for                                                                  |
 | ------------ | --------------------------------------------------------- | ------------ | --------------------------- | ----- | ------- | ------------------------------------------------------------------------- |
-| `id5`        | Fetch (`/gs/v2`) when no cookie holds an ID               | Yes (`pd`)   | `id5id`                     | Yes   | 1       | 30 days from each reply, refreshed after 8 hours; bare cookie ID 24 hours |
+| `id5`        | Fetch (`/gs/v2`) when no cookie holds an ID               | Yes (`hem`)  | `id5id`                     | Yes   | 1       | 30 days from each reply, refreshed after 8 hours; bare cookie ID 24 hours |
 | `liveintent` | Identity exchange                                         | No           | `_lc2_fpi` (sent as `duid`) | No    | 3       | Reply's `Expires`, else 24 hours (1 h–30 d)                               |
 | `liveramp`   | Optional envelope lookup by hashed email, and its refresh | Yes (`it=4`) | `_lr_env`, `idl_env`        | Yes   | 3       | 15 days                                                                   |
 | `connectid`  | None                                                      | No           | `connectId`                 | No    | 3       | Cookie's `lastSynced` + `ttl`, at most 14 days                            |
@@ -1629,23 +1629,24 @@ resolves nor keeps the `uid2` attribute (`uidapi.com`).
 
 ##### `id5`
 
-Settings: `partner_id` (required), `provider_name` (default the publisher
-domain), `cookie_names`, `lockr`, `hashed_email`. When no ID5 cookie holds a usable ID, it
-posts to ID5's server-side fetch endpoint (`/gs/v2`), as ID5's server-side
-fetch documentation describes, with `partner`, `provider`, `o`
+Settings: `partner_id` (required), `provider_name` (default
+`trusted-server-<partner_id>`), `cookie_names`, `lockr`, `hashed_email`. When
+no ID5 cookie holds a usable ID, it posts to ID5's server-side fetch endpoint
+(`/gs/v2`), as ID5's
+[server-side fetch documentation](https://wiki.id5.io/docs/server-side-fetch-endpoint) <!-- allow-domain: wiki.id5.io -->
+describes, with `partner`, `provider`, `o`
 (`server-side-fetch-api`), `u` (`https://` and the publisher domain), `top`
 (1), `v` (the Trusted Server version; ID5 rejects a fetch without it),
 `gdpr`, `gdpr_consent`, `us_privacy`, `gpp_string`, `gpp_sid`
 (comma-joined), `ts`, `ua`, `accept_language`, `ref` (the origin of the
 visitor's `Referer`), the client IP in `ipv4` or `ipv6` (routable addresses
-only), and `s`, the signature of the previous reply. The EC ID is never sent.
+only), and `signature`, the signature of the previous reply. The EC ID is never sent.
 A reply's `ids` are stored as given; a legacy `universal_uid` goes to the
 first configured source. As ID5 asks, the IDs are kept for 30 days from each
 reply, and the reply's signature is kept privately and used to refresh them
-after 8 hours; a reply's `cache_control` is ignored. A cookie holding a fetch
-reply or a bare ID is used instead of a fetch. With a hashed email the fetch also carries `pd`, the
-padded URL-safe base64 of `1=<percent-encoded hashed email>`, as ID5's
-server-side fetch documentation requires.
+after 8 hours. A reply without a signature keeps the one the fetch sent; a reply's `cache_control` is ignored. A cookie holding a fetch
+reply or a bare ID is used instead of a fetch. With a hashed email the fetch also carries it
+as the top-level `hem`.
 
 ##### `liveintent`
 
@@ -1852,7 +1853,10 @@ entry names `X-Example`.
 
 ::: warning Header Precedence
 Custom headers may be overwritten by application logic. `Content-Type` is
-controlled by the application.
+controlled by the application. A `Content-Security-Policy` or
+`X-Content-Type-Options` entry cannot remove the
+[isolation headers](/guide/first-party-proxy#response-isolation) on
+`/first-party/proxy` responses.
 :::
 
 ### Origin URLs in proxied response headers
@@ -2276,12 +2280,12 @@ Controls first-party proxy security settings and path-based asset routes.
 
 ### `[proxy]`
 
-| Field                | Type          | Required             | Description                                                           |
-| -------------------- | ------------- | -------------------- | --------------------------------------------------------------------- |
-| `allowed_domains`    | Array[String] | No (default: `[]`)   | Hosts permitted for signing, initial fetches, and redirects           |
-| `certificate_check`  | Boolean       | No (default: `true`) | Legacy setting; verification follows adapter/platform policy          |
-| `identity_endpoints` | Array[Table]  | No (default: `[]`)   | Explicit creative-proxy HTTPS origin/path EC grants; empty denies all |
-| `asset_routes`       | Array[Table]  | No (default: `[]`)   | Path prefixes proxied directly to configured origins                  |
+| Field                | Type          | Required             | Description                                                                                     |
+| -------------------- | ------------- | -------------------- | ----------------------------------------------------------------------------------------------- |
+| `allowed_domains`    | Array[String] | No (default: `[]`)   | Hosts permitted for signing, initial fetches, and redirects                                     |
+| `certificate_check`  | Boolean       | No (default: `true`) | Legacy setting; verification follows adapter/platform policy                                    |
+| `identity_endpoints` | Array[Table]  | No (default: `[]`)   | Explicit HTTPS origin/path EC grants for creative fetches and click redirects; empty denies all |
+| `asset_routes`       | Array[Table]  | No (default: `[]`)   | Path prefixes proxied directly to configured origins                                            |
 
 **Example**:
 
@@ -2361,10 +2365,21 @@ policy. For local development, plain-HTTP origins remain supported.
 
 ### `[[proxy.identity_endpoints]]`
 
-Explicitly authorize creative-proxy EC disclosure to selected HTTPS origin/path
-pairs. The default is empty and denies identity everywhere. This is independent
-of `allowed_domains`, whose empty list permits valid hosts: a grant never widens
-fetch permission, enables CORS, or enables identity on managed integration assets.
+Explicitly authorize EC disclosure to selected HTTPS origin/path pairs, both on
+creative fetches through `/first-party/proxy` and on `/first-party/click`
+redirects. The default is empty and denies identity everywhere, so a default
+deployment sends no EC on clicks either. This is independent of
+`allowed_domains`, whose empty list permits valid hosts: a grant never widens
+fetch permission, constrains click redirects, enables CORS, or enables identity
+on managed integration assets.
+
+::: warning One grant covers fetches and clicks
+Each grant applies to both creative fetches and click redirects. An EC in
+the 302 `Location` URL can appear in browser history, in `Referer` when
+referrer policy permits, or in redirects that copy the query string.
+`ts config proxy explain` applies `allowed_domains` and so reports no rule
+for a grant whose host is outside it, even though clicks still use that grant.
+:::
 
 ```toml
 # DEFAULT OFF: leave absent until destinations are reviewed and approved.
@@ -2424,7 +2439,9 @@ referrer, or client IP. Terminal 3xx responses carrying a retained normalized
 Location fail with 502. The pinned SDK can remove Location without preserving its
 original presence in the finished response; that case can return a headerless
 3xx instead. See the [original-evidence limitation](/guide/first-party-proxy#redirect-handling).
-Click behavior is unchanged. See [First-Party Proxy](/guide/first-party-proxy)
+Click redirects apply the same grant, cookie and consent checks. When they
+withhold the EC, they keep the signed target's query unchanged, including any
+`ts-ec` already in it. See [First-Party Proxy](/guide/first-party-proxy)
 for execution, response protections, and the separate future #982 capability.
 
 Inspect inventory samples without fetching or changing config:
@@ -2490,7 +2507,8 @@ target_path = "/image/upload/$1.$2"
 - Only `GET` and `HEAD` requests use asset routes.
 - Built-in and integration routes take precedence.
 - The longest matching asset-route prefix wins.
-- `path_pattern` and `target_path` must be configured together.
+- A path that is [not canonical](/guide/asset-routes#canonical-paths) gets `404` before any origin request.
+- `path_pattern` and `target_path` must be configured together. `target_path` must not hold a `.` or `..` segment.
 - `origin_url` must not include userinfo, a path, a query string, or a fragment.
 - Unsafe origin response headers such as `Set-Cookie` are stripped before the response reaches the browser.
 
