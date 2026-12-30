@@ -1074,7 +1074,9 @@ mod tests {
     use crate::auction::orchestrator::{
         provider_launch_failed_response, provider_skipped_response,
     };
-    use crate::auction::types::{AdFormat, AdSlot, DeviceInfo, PublisherInfo, UserInfo};
+    use crate::auction::types::{
+        AdFormat, AdSlot, DeviceInfo, FloorEnforcement, PublisherInfo, UserInfo,
+    };
 
     use super::*;
 
@@ -1152,6 +1154,7 @@ mod tests {
                     height: 250,
                 }],
                 floor_price: None,
+                floor_enforcement: FloorEnforcement::Enforced,
                 targeting: HashMap::new(),
                 bidders: HashMap::new(),
             }],

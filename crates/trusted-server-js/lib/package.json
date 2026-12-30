@@ -7,14 +7,13 @@
   "scripts": {
     "build": "node build-all.mjs",
     "build:trace-assets": "node build-trace-assets.mjs",
-    "build:prebid-external": "node build-prebid-external.mjs",
     "dev": "vite build --watch",
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "eslint . --max-warnings=0",
     "lint:fix": "eslint --fix . --max-warnings=0",
-    "format": "prettier --check \"**/*.{ts,tsx,js,json,css,md}\"",
-    "format:write": "prettier --write \"**/*.{ts,tsx,js,json,css,md}\""
+    "format": "prettier --check \"**/*.{ts,tsx,js,mjs,json,css,md}\"",
+    "format:write": "prettier --write \"**/*.{ts,tsx,js,mjs,json,css,md}\""
   },
   "dependencies": {
     "prebid.js": "^10.26.0"
