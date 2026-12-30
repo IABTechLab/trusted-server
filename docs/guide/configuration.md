@@ -1852,7 +1852,10 @@ entry names `X-Example`.
 
 ::: warning Header Precedence
 Custom headers may be overwritten by application logic. `Content-Type` is
-controlled by the application.
+controlled by the application. A `Content-Security-Policy` or
+`X-Content-Type-Options` entry cannot remove the
+[isolation headers](/guide/first-party-proxy#response-isolation) on
+`/first-party/proxy` responses.
 :::
 
 ### Origin URLs in proxied response headers
@@ -2276,12 +2279,12 @@ Controls first-party proxy security settings and path-based asset routes.
 
 ### `[proxy]`
 
-| Field                | Type          | Required             | Description                                                           |
-| -------------------- | ------------- | -------------------- | --------------------------------------------------------------------- |
-| `allowed_domains`    | Array[String] | No (default: `[]`)   | Hosts permitted for signing, initial fetches, and redirects           |
-| `certificate_check`  | Boolean       | No (default: `true`) | Legacy setting; verification follows adapter/platform policy          |
-| `identity_endpoints` | Array[Table]  | No (default: `[]`)   | Explicit creative-proxy HTTPS origin/path EC grants; empty denies all |
-| `asset_routes`       | Array[Table]  | No (default: `[]`)   | Path prefixes proxied directly to configured origins                  |
+| Field                | Type          | Required             | Description                                                                                     |
+| -------------------- | ------------- | -------------------- | ----------------------------------------------------------------------------------------------- |
+| `allowed_domains`    | Array[String] | No (default: `[]`)   | Hosts permitted for signing, initial fetches, and redirects                                     |
+| `certificate_check`  | Boolean       | No (default: `true`) | Legacy setting; verification follows adapter/platform policy                                    |
+| `identity_endpoints` | Array[Table]  | No (default: `[]`)   | Explicit HTTPS origin/path EC grants for creative fetches and click redirects; empty denies all |
+| `asset_routes`       | Array[Table]  | No (default: `[]`)   | Path prefixes proxied directly to configured origins                                            |
 
 **Example**:
 
@@ -2361,10 +2364,21 @@ policy. For local development, plain-HTTP origins remain supported.
 
 ### `[[proxy.identity_endpoints]]`
 
-Explicitly authorize creative-proxy EC disclosure to selected HTTPS origin/path
-pairs. The default is empty and denies identity everywhere. This is independent
-of `allowed_domains`, whose empty list permits valid hosts: a grant never widens
-fetch permission, enables CORS, or enables identity on managed integration assets.
+Explicitly authorize EC disclosure to selected HTTPS origin/path pairs, both on
+creative fetches through `/first-party/proxy` and on `/first-party/click`
+redirects. The default is empty and denies identity everywhere, so a default
+deployment sends no EC on clicks either. This is independent of
+`allowed_domains`, whose empty list permits valid hosts: a grant never widens
+fetch permission, constrains click redirects, enables CORS, or enables identity
+on managed integration assets.
+
+::: warning One grant covers fetches and clicks
+Each grant applies to both creative fetches and click redirects. An EC in
+the 302 `Location` URL can appear in browser history, in `Referer` when
+referrer policy permits, or in redirects that copy the query string.
+`ts config proxy explain` applies `allowed_domains` and so reports no rule
+for a grant whose host is outside it, even though clicks still use that grant.
+:::
 
 ```toml
 # DEFAULT OFF: leave absent until destinations are reviewed and approved.
@@ -2424,7 +2438,9 @@ referrer, or client IP. Terminal 3xx responses carrying a retained normalized
 Location fail with 502. The pinned SDK can remove Location without preserving its
 original presence in the finished response; that case can return a headerless
 3xx instead. See the [original-evidence limitation](/guide/first-party-proxy#redirect-handling).
-Click behavior is unchanged. See [First-Party Proxy](/guide/first-party-proxy)
+Click redirects apply the same grant, cookie and consent checks. When they
+withhold the EC, they keep the signed target's query unchanged, including any
+`ts-ec` already in it. See [First-Party Proxy](/guide/first-party-proxy)
 for execution, response protections, and the separate future #982 capability.
 
 Inspect inventory samples without fetching or changing config:
@@ -2961,14 +2977,18 @@ See [Google Tag Manager](/guide/integrations/google_tag_manager).
 
 **Section**: `[integrations.gpt]`
 
-| Field                     | Type           | Default                 | Contract                                               |
-| ------------------------- | -------------- | ----------------------- | ------------------------------------------------------ |
-| `enabled`                 | Boolean        | `true`                  | Enable GPT when the section exists                     |
-| `gam_attribution_enabled` | Boolean        | `false`                 | Add page-level `ts=true` targeting                     |
-| `script_url`              | URL            | Google's secure GPT URL | Bootstrap source                                       |
-| `cache_ttl_seconds`       | Integer        | `3600`                  | `60..=86400` seconds                                   |
-| `rewrite_script`          | Boolean        | `true`                  | Rewrite matching GPT script URLs                       |
-| `slim_prebid_url`         | String or null | `null`                  | Optional tsjs-prebid bundle loaded after `window.load` |
+| Field                     | Type           | Default                 | Contract                                   |
+| ------------------------- | -------------- | ----------------------- | ------------------------------------------ |
+| `enabled`                 | Boolean        | `true`                  | Enable GPT when the section exists         |
+| `gam_attribution_enabled` | Boolean        | `false`                 | Add page-level `ts=true` targeting         |
+| `script_url`              | URL            | Google's secure GPT URL | Bootstrap source                           |
+| `cache_ttl_seconds`       | Integer        | `3600`                  | `60..=86400` seconds                       |
+| `rewrite_script`          | Boolean        | `true`                  | Rewrite matching GPT script URLs           |
+| `slim_prebid_url`         | String or null | `null`                  | Optional script loaded after `window.load` |
+
+`slim_prebid_url` does not deliver the Trusted Server Prebid installer, which
+ships inside the packaged Prebid artifact. A URL that still points at the
+retired standalone route, `/static/tsjs=tsjs-prebid.min.js`, receives a 404.
 
 See [GPT](/guide/integrations/gpt).
 
@@ -3076,16 +3096,13 @@ overrides, and notification suppression belong under `[auction]`.
 | `excluded_gam_ad_unit_path_suffixes` | Array[String] | `[]`                                                                   | GAM suffixes excluded from Trusted Server refresh auctions                     |
 | `script_patterns`                    | Array[String] | `["/prebid.js", "/prebid.min.js", "/prebidjs.js", "/prebidjs.min.js"]` | Publisher Prebid script paths intercepted by Trusted Server                    |
 | `external_bundle_url`                | String        | Required when enabled                                                  | HTTPS publisher-specific Prebid.js bundle URL                                  |
-| `external_bundle_sha256` / `*_sri`   | String        | `None`                                                                 | Optional bundle integrity and cache metadata                                   |
-| `bundle.modules.bidder`              | Array[String] | Required and non-empty                                                 | Exact bidder module stems used by `ts prebid client`                           |
-| `bundle.modules.user_id`             | Array[String] | Curated preset when omitted                                            | Exact User ID module stems used by `ts prebid client`                          |
-| `bundle.modules.analytics`           | Array[String] | `[]`                                                                   | Exact analytics module stems used by `ts prebid client`                        |
+| `external_bundle_sha256` / `*_sri`   | String        | Required when enabled                                                  | Combined artifact integrity and cache metadata                                 |
 | `managed_user_ids`                   | Array[Table]  | `[]`                                                                   | Prebid User ID modules Trusted Server installs and keeps installed (see below) |
 
 Server-side bidder codes are derived from validated `[auction.bidders.*]`
 routes and injected into the browser. There is no second server bidder list in
-`[integrations.prebid]`. A browser bidder stays client-side only when named in
-`client_side_bidders` and its adapter is present in the generated bundle.
+`[integrations.prebid]`. Client-side demand needs a native adapter in the
+publisher's build. TS preserves all bidder codes the server plan does not own.
 
 **Example**:
 
@@ -3096,6 +3113,8 @@ timeout_ms = 1000
 debug = false
 client_side_bidders = ["rubicon"]
 external_bundle_url = "https://assets.example.com/prebid/trusted-prebid.js"
+external_bundle_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+external_bundle_sri = "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 script_patterns = ["/prebid.js", "/prebid.min.js"]
 
 [[integrations.prebid.managed_user_ids]]
@@ -3109,11 +3128,6 @@ refresh_in_seconds = 1800
 
 [proxy]
 allowed_domains = ["assets.example.com"]
-
-[integrations.prebid.bundle.modules]
-bidder = ["rubiconBidAdapter"]
-user_id = ["sharedIdSystem"]
-analytics = ["atsAnalyticsAdapter"]
 
 [auction.providers.pbs-main]
 protocol = "openrtb-2.6"
@@ -3171,17 +3185,11 @@ module uses the same vendor-neutral surface. The managed `name` must match a
 | `storage.expires`            | Integer | Prebid's own default           | Storage lifetime in days; must be at least 1. Any per-module ceiling is the module's |
 | `storage.refresh_in_seconds` | Integer | Prebid's own default           | Seconds before the module may refresh the stored value; must be at least 1           |
 
-The module must be present in the built bundle. Name it under
-`[integrations.prebid.bundle.modules].user_id`, or omit that list to take the
-generator's default preset. `ts prebid client` resolves each managed `name`
-through the checked-in `user_id_modules.json` registry, rejects unknown names,
-ambiguous names, and two names that resolve to the same module, and confirms the
-required modules in the newly generated
-manifest. A failure identifies the managed name or required module and does not
-update the configured bundle hash or SRI. The browser diagnostic remains a
-fallback for externally hosted, stale, or modified bundles. Trusted Server core
-does not interpret module-specific `params`; it forwards them to Prebid.js
-unchanged.
+The publisher's build must include the managed provider, `userId`,
+`consentManagementTcf`, and `tcfControl`. The installer checks registered modules
+before seeding any TS-managed entry. The operator must qualify the bundle with
+the publisher's consent setup. See [Prebid](/guide/integrations/prebid) for the
+hard cutover from the previous bundle configuration.
 
 Persisting a resolved ID into the Edge Cookie identity graph additionally
 requires a matching `[[ec.partners]]` entry whose `source_domain` equals the
@@ -3683,6 +3691,11 @@ for compatibility with existing configurations. Set it to `false` to stop
 publisher HTML and SPA page-bids template delivery while retaining the slot
 configuration and direct `POST /auction` endpoint.
 
+Each slot `id` must be unique across all creative opportunities, even when the
+page patterns do not overlap. If set, `auction_timeout_ms` must be greater than
+zero. Omit it to use `[auction].timeout_ms` for page and page-bids auctions.
+Direct `POST /auction` requests always use the global timeout.
+
 #### Publisher document cache policy
 
 For a successful GET publisher document, Trusted Server applies the
@@ -4130,7 +4143,7 @@ auction, TLS, or creative data and are for controlled non-production use only.
 
 | Field                                                     | Type          | Default                                | Contract                                                         |
 | --------------------------------------------------------- | ------------- | -------------------------------------- | ---------------------------------------------------------------- |
-| `ja4_endpoint_enabled`                                    | Boolean       | `false`                                | Expose `GET /_ts/debug/ja4` on Fastly                            |
+| `ja4_endpoint_enabled`                                    | Boolean       | `false`                                | Expose `GET /_ts/debug/ja4` on all adapters                      |
 | `auction_html_comment`                                    | Boolean       | `false`                                | Insert an auction diagnostic comment before `</body>`            |
 | `inject_adm_for_testing`                                  | Boolean       | `false`                                | Enable the direct GAM-replace test path and raw `debug_bid` data |
 | `auction_html_comment_options.include_provider_responses` | Boolean       | `true`                                 | Include provider response summaries                              |

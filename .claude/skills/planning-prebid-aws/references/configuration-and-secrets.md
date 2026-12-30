@@ -21,7 +21,7 @@ Before asking questions the repository can answer:
 | `auction.bidders.<bidder>.provider`                                | Group candidate server-side adapters under the referenced PBS provider                      |
 | `integrations.prebid.enabled`, `account_id`, `timeout_ms`, `debug` | Record browser integration intent and compatibility questions separately from server demand |
 | `integrations.prebid.client_side_bidders`                          | Browser-side participation; do not automatically enable these adapters in PBS               |
-| `integrations.prebid.bundle`                                       | Browser bundle and identity capabilities, not proof of server-side use                      |
+| `integrations.prebid.external_bundle_url`                          | Packaged publisher Prebid artifact; its bidders are not proof of server-side use            |
 | Relevant privacy, format, and stored-request settings              | Identify dependencies that need confirmation from the caller or request path                |
 
 Use `ts prebid server inspect --config <selected-path>` for redacted local discovery. It reports explicit values without expanding defaults or proving host-secret requirements. Resolve schema defaults and adapter metadata separately, recording unsupported details as unresolved rather than fetching credentials or inventing mappings. Read config without invoking commands that publish or rewrite it. Leave `trusted-server.toml` unchanged. Propose caller endpoint/account changes separately after integration approval; discovery must not activate bidders, publish configuration, or change traffic.

@@ -107,6 +107,9 @@ async fn configure(
         config["integrations"]["prebid"]["enabled"] = json!(true);
         config["integrations"]["prebid"]["external_bundle_url"] =
             json!("https://assets.example.com/prebid.js");
+        config["integrations"]["prebid"]["external_bundle_sha256"] = json!("0".repeat(64));
+        config["integrations"]["prebid"]["external_bundle_sri"] =
+            json!(format!("sha384-{}", STANDARD.encode([0; 48])));
         config["proxy"]["allowed_domains"] = json!(["assets.example.com", "127.0.0.1"]);
         config["creative_opportunities"]["slot"] = json!([{
             "id":"example-slot", "page_patterns":["/article"], "formats":[{"width":300,"height":250}]
@@ -474,9 +477,8 @@ async fn measure(file: &Path, reuse: bool, mode: &str, count: usize) -> Result<V
             );
             if auction {
                 assert!(
-                    urls.iter()
-                        .any(|s| s.starts_with("/static/tsjs=tsjs-prebid.min.js?v=")),
-                    "should defer Prebid"
+                    html.contains(r#"<script src="/integrations/prebid/bundle.js?v="#),
+                    "should inject the external Prebid bundle"
                 );
             }
             assert_eq!(

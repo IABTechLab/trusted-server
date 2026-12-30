@@ -111,6 +111,75 @@ if grep -Fq 'fastly-diagnostics' <<< "$sign$release"; then
   fail 'Unsigned diagnostics must not reach signing or publication'
 fi
 
+# Pull requests never run release-build.yml, so run its build-root step here for
+# a macOS and a Linux target. Only the Apple tools, rustup and the fixed path are
+# replaced. The build and upload must then use the step's outputs.
+macos_root=/private/tmp/ts-release
+build_root=$(run_block 'Choose the build root')
+[[ "$build_root" == *"root=$macos_root"$'\n'* ]] || fail "macOS builds must use $macos_root"
+mkdir "$root/root-bin" "$root/workspace"
+cat > "$root/root-bin/rustup" <<'MOCK'
+#!/usr/bin/env bash
+printf '%s %s\n' "$RUSTUP_HOME" "$*" >> "$RUNNER_TEMP/rustup.log"
+MOCK
+for tool in xcodebuild ld xcrun; do
+  printf '#!/usr/bin/env bash\necho mock\n' > "$root/root-bin/$tool"
+done
+chmod +x "$root/root-bin/"*
+commit() {
+  git -C "$root/workspace" -c user.name=example -c user.email=user@example.com -c commit.gpgSign=false \
+    commit --quiet --allow-empty -m "$1"
+}
+git -C "$root/workspace" init --quiet
+commit release
+release_commit=$(git -C "$root/workspace" rev-parse HEAD)
+commit later
+run_build_root() {
+  : > "$root/$1.output"
+  env -i PATH="$root/root-bin:$PATH" HOME=/home/example RUNNER_TEMP="$root" \
+    GITHUB_WORKSPACE="$root/workspace" GITHUB_OUTPUT="$root/$1.output" \
+    BUILD_TARGET="$1" RUST_VERSION=1.2.3 SOURCE_COMMIT="$release_commit" \
+    bash -c "${build_root//"$macos_root"/$root/ts-release}" > "$root/build-root.log" 2>&1
+}
+expect_build_root() {
+  printf 'dir=%s\ncargo-home=%s\nrustup-home=%s\ntemp=%s\n' "${@:2}" | cmp - "$root/$1.output" ||
+    fail "Wrong build paths for $1"
+}
+run_build_root x86_64-unknown-linux-gnu || fail "Linux build root failed: $(cat "$root/build-root.log")"
+expect_build_root x86_64-unknown-linux-gnu \
+  "$root/workspace" /home/example/.cargo /home/example/.rustup "$root"
+[[ ! -e "$root/rustup.log" ]] || fail 'Linux builds must keep the existing toolchain'
+# Another user may have created the root in the shared /private/tmp.
+mkdir "$root/ts-release"
+if run_build_root aarch64-apple-darwin; then fail 'Reused an existing macOS build root'; fi
+rmdir "$root/ts-release"
+run_build_root aarch64-apple-darwin || fail "macOS build root failed: $(cat "$root/build-root.log")"
+expect_build_root aarch64-apple-darwin \
+  "$root/ts-release/source" "$root/ts-release/cargo-home" "$root/ts-release/rustup" "$root/ts-release/temp"
+[[ $(git -C "$root/ts-release/source" rev-parse HEAD) == "$release_commit" ]] ||
+  fail 'macOS builds must use the release commit'
+[[ $(ls -ld "$root/ts-release") == drwx------* ]] || fail 'The macOS build root must be private'
+[[ $(cat "$root/rustup.log") == "$root/ts-release/rustup toolchain install 1.2.3 --profile minimal --target aarch64-apple-darwin" ]] ||
+  fail 'Install Rust in the fixed toolchain home'
+
+build_job=$(job_section "$workflow" build)
+build=$(run_block 'Build and generate the build inventory in a clean environment')
+# These match workflow text literally, so their $ must not expand.
+# shellcheck disable=SC2016
+{
+  for line in \
+    '        working-directory: ${{ steps.root.outputs.dir }}' \
+    '          BUILD_CARGO_HOME: ${{ steps.root.outputs.cargo-home }}' \
+    '          BUILD_RUSTUP_HOME: ${{ steps.root.outputs.rustup-home }}' \
+    '          BUILD_TEMP: ${{ steps.root.outputs.temp }}' \
+    '          path: ${{ steps.root.outputs.dir }}/release-assets/*'; do
+    grep -Fxq "$line" <<< "$build_job" || fail "Missing build path binding: $line"
+  done
+  for line in 'CARGO_HOME="$BUILD_CARGO_HOME"' 'RUSTUP_HOME="$BUILD_RUSTUP_HOME"' 'RUNNER_TEMP="$BUILD_TEMP"'; do
+    grep -Fq "$line" <<< "$build" || fail "Missing clean build setting: $line"
+  done
+}
+
 fixture() {
   mkdir release-assets comparison
   printf 'fixture %s' "$ASSET" > "release-assets/$ASSET"
@@ -367,6 +436,42 @@ awk '
 ' docs/guide/release-verification.md > "$root/verification.sh"
 test -s "$root/verification.sh"
 bash -n "$root/verification.sh"
+
+awk '
+  /^## Rebuild the macOS CLI$/ { section = 1; next }
+  section && /^## / { exit }
+  section && /^```bash$/ { script = 1; next }
+  script && /^```$/ { exit }
+  script { print }
+' docs/guide/release-verification.md > "$root/rebuild.sh"
+test -s "$root/rebuild.sh"
+bash -n "$root/rebuild.sh"
+grep -Fxq "ROOT=$macos_root" "$root/rebuild.sh" || fail "The macOS rebuild guide must use $macos_root"
+# A version manager's rustup ignores RUSTUP_HOME. The guide must stop before it
+# changes that installation.
+cat > "$root/root-bin/rustup" <<'MOCK'
+#!/usr/bin/env bash
+[[ "$*" == 'show home' ]] || touch "$RUNNER_TEMP/rustup-changed"
+echo /home/example/.asdf/installs/rust
+MOCK
+printf '#!/usr/bin/env bash\necho /example/Developer\n' > "$root/root-bin/xcode-select"
+chmod +x "$root/root-bin/xcode-select"
+rm -rf "$root/ts-release"
+rebuild=$(< "$root/rebuild.sh")
+run_rebuild() {
+  env -i PATH="$root/root-bin:$PATH" HOME=/home/example RUNNER_TEMP="$root" \
+    bash -c "${rebuild//\/private\/tmp/$root}" > "$root/rebuild.log" 2>&1
+}
+# Cargo merges configuration from every parent directory of the checkout.
+mkdir "$root/.cargo"
+if run_rebuild; then fail 'The rebuild guide accepted a Cargo configuration beside the build root'; fi
+grep -Fq "Cargo would read $root/.cargo" "$root/rebuild.log" || fail "Rebuild guide failed early: $(cat "$root/rebuild.log")"
+[[ ! -e "$root/ts-release" ]] || fail 'The rebuild guide continued with a Cargo configuration beside the build root'
+rmdir "$root/.cargo"
+if run_rebuild; then fail 'The rebuild guide accepted a rustup that ignores RUSTUP_HOME'; fi
+grep -Fq 'This rustup ignores RUSTUP_HOME' "$root/rebuild.log" || fail "Rebuild guide failed early: $(cat "$root/rebuild.log")"
+[[ ! -e "$root/rustup-changed" && ! -e "$root/ts-release/source" ]] ||
+  fail 'The rebuild guide continued with a rustup that ignores RUSTUP_HOME'
 
 # The package validator runs only in release builds, after merge. Compare its
 # Fastly CLI pins with .tool-versions and with the archive that pull request CI

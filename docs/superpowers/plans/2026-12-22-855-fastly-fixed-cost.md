@@ -192,7 +192,7 @@ Each reusable sequence contains five consecutive pages with one successful
 build. The origin serves a private inline page or public ESI input. A new
 ESI key per sequence separates the first stored miss from subsequent hits.
 `private` bypasses storage at the response, `bypass` sends authorization to
-bypass lookup. The two auction cases enable Didomi and deferred Prebid and
+bypass lookup. The two auction cases enable Didomi and the external Prebid bundle and
 send a real request to a local 204 bidder with signing on or off. The bidder
 checks signatures against a temporary Ed25519 key. Script body verification
 runs separately after the last group.

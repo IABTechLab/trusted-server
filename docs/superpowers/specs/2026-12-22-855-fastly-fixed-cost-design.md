@@ -128,8 +128,8 @@ Report simulator limits and leave inconclusive changes out.
   identity-encoded JS body and compare with its version and the expected
   concatenation (core first, exact separators). Check repeated and reordered
   IDs, unknown IDs, explicit core and the all-module fingerprint input in
-  library tests. Exercise deferred Prebid and standalone GPT diagnostics
-  separately, including disabled routes. Check matching one-year immutable
+  library tests. Exercise standalone GPT diagnostics separately, including
+  its disabled route. Check matching one-year immutable
   caching and absence of immutable for stale or missing versions.
 - Start with a valid CLI-produced envelope. Mutate the payload while retaining
   the old digest, then test malformed input, missing secrets and correctly
