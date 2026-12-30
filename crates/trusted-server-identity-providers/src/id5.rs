@@ -2,9 +2,8 @@
 //!
 //! Posts the request's consent and network signals to ID5's fetch endpoint.
 //! With the hashed-email capability enabled (`[settings.hashed_email]`) and a
-//! hashed email for the request, the body also carries it as partner data
-//! `pd`: the padded URL-safe base64 of `1=<percent-encoded hashed email>`,
-//! key 1 being ID5's SHA-256 email hash. ID5 returns complete EIDs
+//! hashed email for the request, the body also carries it as the top-level
+//! `hem`, the hex SHA-256 of the normalised email. ID5 returns complete EIDs
 //! under `ids`, or the legacy `universal_uid`, which is given to the first
 //! configured source with the reply's `ext.linkType` as UID `ext`, as
 //! Prebid's ID5 module does.
@@ -23,8 +22,9 @@
 //! a bare ID string becomes one UID on the first source with agent type 1
 //! and the default TTL. A reply's non-empty `signature` is kept as the
 //! UIDs' private refresh state, due 8 hours after the reply, and sent back
-//! as `s` in the next fetch so ID5 can return the same ID. A reply without a
-//! signature is not refreshed before its UIDs expire. A
+//! as `signature` in the next fetch so ID5 can return the same ID. A reply
+//! without a signature keeps the signature the fetch sent, as ID5 asks; with
+//! neither, its UIDs are not refreshed before they expire. A
 //! percent-encoded JSON cookie is decoded and its entries, `ext` objects
 //! included, are copied out of the decoded text. A cookie that yields no
 //! usable UID is ignored and the lookup runs as usual. A cookie holding
@@ -39,7 +39,7 @@
 //! `ipv6`, `ref` is the origin of the visitor's `Referer` and
 //! `accept_language` the visitor's `Accept-Language`. `gpp_sid` is sent
 //! comma-joined, `provider` names who operates the integration
-//! (`provider_name`, default the publisher domain) and `v` is the crate
+//! (`provider_name`, default `trusted-server-<partner_id>`) and `v` is the crate
 //! version, without which ID5 rejects the fetch.
 
 use std::borrow::Cow;
@@ -48,8 +48,6 @@ use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE;
 use bytes::Bytes;
 use chrono::{DateTime, SecondsFormat, Utc};
 use error_stack::{Report, ResultExt as _};
@@ -59,9 +57,9 @@ use serde::{Deserialize, Serialize};
 use trusted_server_core::consent::forwarded_gpp_fields;
 use trusted_server_core::ec::eid_types::{SourceDomain, UnixSeconds};
 use trusted_server_core::ec::provider::{
-    CookieRead, EidLevelFields, EidShape, HashedEmailPath, IdentityProvider, LookupInput,
-    LookupOutcome, ProviderCapabilities, ProviderCommon, ProviderConfigError, ProviderEid,
-    ProviderError, ProviderExpiry, ProviderKind, ProviderRefresh, ProviderRequest,
+    CookieRead, EidLevelFields, EidShape, HashedEmail, HashedEmailPath, IdentityProvider,
+    LookupInput, LookupOutcome, ProviderCapabilities, ProviderCommon, ProviderConfigError,
+    ProviderEid, ProviderError, ProviderExpiry, ProviderKind, ProviderRefresh, ProviderRequest,
     ProviderResponse, ProviderUid, RequestCookies, SourceCapability, SourceInput,
 };
 use url::Url;
@@ -118,7 +116,7 @@ pub struct Id5Settings {
     #[serde(default = "Id5Settings::default_cookie_names")]
     pub cookie_names: Vec<String>,
     /// Who operates this integration, sent to ID5 as `provider`. Defaults
-    /// to the publisher domain.
+    /// to `trusted-server-<partner_id>`.
     #[serde(default)]
     pub provider_name: Option<String>,
     /// The Lockr capability; see [`LockrSettings`].
@@ -141,10 +139,11 @@ pub struct Id5Provider {
     capabilities: ProviderCapabilities,
     url: Url,
     partner_id: u32,
-    provider_name: Option<String>,
+    /// Sent as `provider`: the configured name or `trusted-server-<partner_id>`.
+    provider_name: String,
     cookies: CookieReader,
     /// Where the hashed email sits in the status response; `None` sends no
-    /// `pd`.
+    /// `hem`.
     hashed_email_path: Option<HashedEmailPath>,
 }
 
@@ -197,7 +196,9 @@ impl ProviderKind for Id5 {
             },
             url,
             partner_id: settings.partner_id,
-            provider_name: settings.provider_name,
+            provider_name: settings
+                .provider_name
+                .unwrap_or_else(|| format!("trusted-server-{}", settings.partner_id)),
             cookies: CookieReader::with_lockr::<Self>(
                 common,
                 settings.cookie_names,
@@ -238,10 +239,10 @@ struct FetchBody<'a> {
     ipv6: Option<String>,
     /// The previous reply's `signature`, which lets ID5 return the same ID.
     #[serde(skip_serializing_if = "Option::is_none")]
-    s: Option<&'a str>,
-    /// Partner data carrying the hashed email; see [`partner_data`].
+    signature: Option<&'a str>,
+    /// The hashed email: the hex SHA-256 of the normalised email.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pd: Option<String>,
+    hem: Option<&'a str>,
 }
 
 /// The origin of a `Referer`, which ID5 takes as `ref` without path or query.
@@ -250,13 +251,6 @@ fn referer_origin(referer: &str) -> Option<String> {
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
         .map(|url| url.origin().ascii_serialization())
-}
-
-/// ID5 partner data for a hashed email: the padded URL-safe base64 of
-/// `1=<percent-encoded value>`, key 1 being the SHA-256 email hash. ID5's
-/// server-side fetch documentation requires the URL-safe alphabet.
-fn partner_data(hashed_email: &str) -> String {
-    URL_SAFE.encode(format!("1={}", urlencoding::encode(hashed_email)))
 }
 
 /// The top-level reply; each field is parsed separately so one bad shape
@@ -310,16 +304,25 @@ impl Id5Provider {
     }
 
     /// Parses an ID5 fetch reply into its kept EIDs.
+    ///
+    /// A reply without a signature keeps `sent_signature`, the one the fetch
+    /// carried, as the UIDs' refresh state.
     fn parse_reply<'body>(
         &self,
         body: &'body [u8],
+        sent_signature: Option<&'body str>,
     ) -> Result<Vec<ProviderEid<'body>>, serde_json::Error> {
         let reply: FetchReply<'body> = serde_json::from_slice(body)?;
         let expiry = ProviderExpiry::After(REPLY_TTL);
         let signature = reply
             .signature
             .and_then(|raw| serde_json::from_str::<Cow<'body, str>>(raw.get()).ok())
-            .filter(|signature| !signature.is_empty());
+            .filter(|signature| !signature.is_empty())
+            .or_else(|| {
+                sent_signature
+                    .filter(|signature| !signature.is_empty())
+                    .map(Cow::Borrowed)
+            });
         let refresh = || {
             signature.as_ref().map(|signature| ProviderRefresh {
                 state: signature.clone(),
@@ -385,9 +388,9 @@ impl Id5Provider {
         let decoded = percent_decoded(value);
         let eids = if decoded.trim_start().starts_with('{') {
             match partner_reply(decoded, self.partner_id)? {
-                Cow::Borrowed(reply) => self.parse_reply(reply.as_bytes()).ok()?,
+                Cow::Borrowed(reply) => self.parse_reply(reply.as_bytes(), None).ok()?,
                 Cow::Owned(reply) => self
-                    .parse_reply(reply.as_bytes())
+                    .parse_reply(reply.as_bytes(), None)
                     .ok()?
                     .into_iter()
                     .map(owned)
@@ -440,12 +443,15 @@ impl IdentityProvider for Id5Provider {
         let origin = format!("https://{}", lookup.publisher_domain);
         let routable_ip = lookup.client.ip.filter(|ip| is_routable_ip(*ip));
         let (gpp_string, gpp_sid) = forwarded_gpp_fields(consent);
+        let signature = lookup
+            .current
+            .iter()
+            .flat_map(|(_, eid)| eid.uids())
+            .find_map(|uid| uid.refresh())
+            .map(|refresh| refresh.state.as_str());
         let body = FetchBody {
             partner: self.partner_id,
-            provider: self
-                .provider_name
-                .as_deref()
-                .unwrap_or(lookup.publisher_domain),
+            provider: &self.provider_name,
             o: FETCH_ORIGIN,
             u: &origin,
             top: 1,
@@ -461,15 +467,8 @@ impl IdentityProvider for Id5Provider {
             accept_language: lookup.client.accept_language,
             ipv4: routable_ip.filter(IpAddr::is_ipv4).map(|ip| ip.to_string()),
             ipv6: routable_ip.filter(IpAddr::is_ipv6).map(|ip| ip.to_string()),
-            s: lookup
-                .current
-                .iter()
-                .flat_map(|(_, eid)| eid.uids())
-                .find_map(|uid| uid.refresh())
-                .map(|refresh| refresh.state.as_str()),
-            pd: lookup
-                .hashed_email
-                .map(|hashed_email| partner_data(hashed_email.as_str())),
+            signature,
+            hem: lookup.hashed_email.map(HashedEmail::as_str),
         };
         let body = serde_json::to_vec(&body).change_context(ProviderError::Request)?;
         let mut headers = HeaderMap::new();
@@ -486,7 +485,7 @@ impl IdentityProvider for Id5Provider {
             url: self.url.clone(),
             headers,
             body: Bytes::from(body),
-            context: None,
+            context: signature.map(str::to_owned),
         })
     }
 
@@ -505,7 +504,7 @@ impl IdentityProvider for Id5Provider {
             return Ok(LookupOutcome::OptedOut);
         }
         let eids = self
-            .parse_reply(response.body)
+            .parse_reply(response.body, response.context)
             .change_context(ProviderError::InvalidResponse)?;
         Ok(if eids.is_empty() {
             LookupOutcome::NoMatch
@@ -646,46 +645,106 @@ mod tests {
     }
 
     #[test]
-    fn reply_refresh_state_requires_a_signature() {
+    fn reply_refresh_state_uses_the_reply_or_the_sent_signature() {
         let provider = provider();
         let headers = HeaderMap::new();
-        for (case, payload, signature) in [
+        let shapes = [
             (
-                "signed",
-                json!({"universal_uid": "id5-example", "signature": "signature-example", "cache_control": {"max_age_sec": 36_000}}),
-                Some("signature-example"),
+                "universal_uid",
+                json!({ "universal_uid": "id5-example" }),
+                1,
             ),
             (
-                "empty signature",
-                json!({"universal_uid": "id5-example", "signature": ""}),
-                None,
+                "complete ids",
+                json!({
+                    "ids": {
+                        "id5": { "eid": { "source": "id5.example.com", "uids": [{ "id": "id5-example", "atype": 1 }, { "id": "id5-second", "atype": 1 }] } },
+                        "link": { "eid": { "source": "id5-link.example.com", "uids": [{ "id": "link-example", "atype": 1 }] } },
+                    },
+                }),
+                3,
             ),
-        ] {
-            let body = payload.to_string();
-            let LookupOutcome::Found(eids) = respond(&*provider, &headers, body.as_bytes()) else {
-                panic!("{case}: should find the ID5 ID");
-            };
-            let uid = &eids[0].uids[0];
-            assert_eq!(
-                uid.refresh.as_ref().map(|refresh| refresh.state.as_ref()),
-                signature,
-                "{case}: should store only a nonempty signature"
-            );
-            if let Some(refresh) = &uid.refresh {
-                assert!(
-                    matches!(refresh.from, ProviderExpiry::After(after) if after == REFRESH_AFTER),
-                    "{case}: should refresh 8 hours after reply"
+        ];
+        for (shape, reply, uid_count) in shapes {
+            for (case, reply_signature, sent_signature, expected) in [
+                (
+                    "reply signature",
+                    Some("signature-reply"),
+                    None,
+                    Some("signature-reply"),
+                ),
+                ("empty reply signature", Some(""), None, None),
+                ("no signature", None, None, None),
+                (
+                    "sent signature only",
+                    None,
+                    Some("signature-sent"),
+                    Some("signature-sent"),
+                ),
+                (
+                    "reply and sent signatures",
+                    Some("signature-reply"),
+                    Some("signature-sent"),
+                    Some("signature-reply"),
+                ),
+                (
+                    "empty reply signature and a sent one",
+                    Some(""),
+                    Some("signature-sent"),
+                    Some("signature-sent"),
+                ),
+            ] {
+                let mut payload = reply.clone();
+                payload["cache_control"] = json!({ "max_age_sec": 36_000 });
+                if let Some(signature) = reply_signature {
+                    payload["signature"] = json!(signature);
+                }
+                let body = payload.to_string();
+
+                let outcome = provider
+                    .parse_response(ProviderResponse {
+                        status: StatusCode::OK,
+                        headers: &headers,
+                        body: body.as_bytes(),
+                        context: sent_signature,
+                    })
+                    .unwrap_or_else(|error| {
+                        panic!("{shape}, {case}: should parse the reply: {error:?}")
+                    });
+
+                let LookupOutcome::Found(eids) = outcome else {
+                    panic!("{shape}, {case}: should find the ID5 IDs");
+                };
+                let uids: Vec<_> = eids.iter().flat_map(|eid| &eid.uids).collect();
+                assert_eq!(
+                    uids.len(),
+                    uid_count,
+                    "{shape}, {case}: should keep every UID"
                 );
+                for uid in uids {
+                    assert_eq!(
+                        uid.refresh.as_ref().map(|refresh| refresh.state.as_ref()),
+                        expected,
+                        "{shape}, {case}: should keep the expected signature on {}",
+                        uid.id
+                    );
+                    if let Some(refresh) = &uid.refresh {
+                        assert!(
+                            matches!(refresh.from, ProviderExpiry::After(after) if after == REFRESH_AFTER),
+                            "{shape}, {case}: should refresh 8 hours after the reply"
+                        );
+                    }
+                    assert!(
+                        matches!(uid.expiry, ProviderExpiry::After(ttl) if ttl == REPLY_TTL),
+                        "{shape}, {case}: should keep the UID for 30 days"
+                    );
+                }
             }
-            assert!(
-                matches!(uid.expiry, ProviderExpiry::After(ttl) if ttl == REPLY_TTL),
-                "{case}: should keep UID for 30 days"
-            );
         }
     }
 
     #[test]
-    fn sends_the_stored_signature_as_s() {
+    fn sends_the_stored_signature() {
         // Arrange
         let uid = KvUid::new(
             UidValue::try_from("id5-example".to_owned()).expect("should build uid"),
@@ -735,9 +794,15 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_slice(&request.body).expect("should send JSON");
         assert_eq!(
-            body.get("s"),
+            body.get("signature"),
             Some(&json!("signature-example")),
-            "should send the previous signature as s"
+            "should send the previous signature as signature"
+        );
+        assert!(body.get("s").is_none(), "should not send the legacy s");
+        assert_eq!(
+            request.context.as_deref(),
+            Some("signature-example"),
+            "should pass the sent signature to the response"
         );
     }
 
@@ -785,47 +850,53 @@ mod tests {
     }
 
     #[test]
-    fn hashed_email_partner_data_uses_url_encoding_then_url_safe_base64() {
+    fn sends_a_hashed_email_as_hem() {
+        // Arrange
         let provider = hashed_email_provider();
-        for (case, input, decoded, exact) in [
-            (
-                "percent encoding",
-                Some("ab+c/=d"),
-                Some("1=ab%2Bc%2F%3Dd"),
-                None,
-            ),
-            (
-                "URL-safe alphabet",
-                Some("~~"),
-                Some("1=~~"),
-                Some("MT1-fg=="),
-            ),
-            ("no hashed email", None, None, None),
-        ] {
-            let input = input.map(|value| {
-                HashedEmail::new(value)
-                    .unwrap_or_else(|| panic!("{case}: should accept hashed email fixture"))
-            });
-            let body = fetch_body(&*provider, input.as_ref());
-            if let Some(decoded) = decoded {
-                let pd = body["pd"]
-                    .as_str()
-                    .unwrap_or_else(|| panic!("{case}: should send pd: {body}"));
-                let bytes = URL_SAFE.decode(pd).unwrap_or_else(|error| {
-                    panic!("{case}: should be padded URL-safe base64: {error:?}")
-                });
-                assert_eq!(
-                    bytes,
-                    decoded.as_bytes(),
-                    "{case}: should encode the input under key 1"
-                );
-                if let Some(exact) = exact {
-                    assert_eq!(pd, exact, "{case}: should use URL-safe alphabet");
-                }
-            } else {
-                assert!(body.get("pd").is_none(), "{case}: should omit partner data");
-            }
-        }
+        let hashed_email =
+            HashedEmail::new("hash-example").expect("should accept the hashed email");
+
+        // Act
+        let body = fetch_body(&*provider, Some(&hashed_email));
+
+        // Assert
+        assert_eq!(body["hem"], "hash-example", "should send the value as hem");
+        assert!(
+            body.get("pd").is_none(),
+            "should not send the deprecated pd"
+        );
+    }
+
+    #[test]
+    fn sends_no_hem_without_a_hashed_email() {
+        let body = fetch_body(&*hashed_email_provider(), None);
+
+        assert!(body.get("hem").is_none(), "should omit hem");
+    }
+
+    #[test]
+    fn sends_a_configured_provider_name_instead_of_the_default() {
+        // Arrange
+        let config: IdentityProviderConfig = serde_json::from_value(json!({
+            "id": "id5",
+            "kind": "id5",
+            "endpoint": "https://id5.example.com/gs/v2",
+            "allowed_domains": ["id5.example.com"],
+            "sources": ["id5.example.com"],
+            "settings": { "partner_id": 1234, "provider_name": "publisher.example.com" },
+        }))
+        .expect("should parse provider config");
+        let provider =
+            build_kind::<Id5>(&config, &ProviderSecrets::default()).expect("should build provider");
+
+        // Act
+        let body = fetch_body(&*provider, None);
+
+        // Assert
+        assert_eq!(
+            body["provider"], "publisher.example.com",
+            "should send the configured provider_name"
+        );
     }
 
     #[test]
@@ -934,8 +1005,8 @@ mod tests {
             );
             assert_eq!(body["partner"], 1234, "{case}: should send the partner");
             assert_eq!(
-                body["provider"], "www.example.com",
-                "{case}: should name the publisher as operator by default"
+                body["provider"], "trusted-server-1234",
+                "{case}: should name Trusted Server and the partner by default"
             );
             assert_eq!(
                 body["o"], "server-side-fetch-api",

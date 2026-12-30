@@ -943,6 +943,7 @@ fn validate_pull_sync_fields(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ec::eid_types::{AgentType, Expiry, UidValue};
     use crate::redacted::Redacted;
 
     fn valid_api_token(label: &str) -> String {
@@ -1487,6 +1488,16 @@ mod tests {
         );
     }
 
+    fn owned_uid(id: &str, owner: ProviderId) -> KvUid {
+        KvUid::new(
+            UidValue::try_from(id).expect("should build UID"),
+            AgentType::try_from(1).expect("should build agent type"),
+            None,
+            Some(owner),
+            Expiry::At(UnixSeconds::new(5000)),
+        )
+    }
+
     #[test]
     fn manually_marked_provider_owner_can_serve_its_stored_uid() {
         // Arrange
@@ -1494,10 +1505,7 @@ mod tests {
         let partner = make_partner(source, &valid_api_token("example-partner"));
         let mut registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
         let owner = ProviderId::new("example-provider");
-        let uid = serde_json::from_value::<KvUid>(serde_json::json!({
-            "id": "provider-uid", "atype": 1, "owner": "example-provider", "exp": 5000
-        }))
-        .expect("should decode UID");
+        let uid = owned_uid("provider-uid", owner.clone());
 
         // Act
         let marked = registry.mark_provider_owned(source, owner, None);
@@ -1522,10 +1530,7 @@ mod tests {
     fn only_a_partners_pull_sync_url_configures_its_reserved_owner() {
         let source = "pull.example.com";
         let owner = pull_sync_provider_id(source);
-        let uid = serde_json::from_value::<KvUid>(serde_json::json!({
-            "id": "pulled-uid", "atype": 1, "owner": owner, "exp": 5000
-        }))
-        .expect("should decode UID");
+        let uid = owned_uid("pulled-uid", ProviderId::new(&owner));
         for (keeps_url, configured) in [(true, true), (false, false)] {
             // Arrange: a disabled provider entry reuses the partner's reserved
             // pull-sync owner ID and source.
