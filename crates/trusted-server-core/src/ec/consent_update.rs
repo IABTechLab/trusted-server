@@ -14,6 +14,7 @@ use crate::forwarder::{ForwarderOutcome, forwarder_outcome};
 use crate::http_util::{RequestInfo, RequestOriginSource, read_request_body};
 use crate::platform::RuntimeServices;
 use crate::response_privacy::enforce_terminal_private_cache_privacy;
+use crate::settings::FrontedConsentOrigin;
 
 /// Same-origin path the Sourcepoint module posts consent snapshots to.
 pub const CONSENT_UPDATE_PATH: &str = "/_ts/consent";
@@ -200,6 +201,43 @@ pub(super) fn same_origin(services: &RuntimeServices, req: &Request<EdgeBody>) -
     }
 }
 
+/// The browser identifies its page and its relationship to the target, not
+/// the forwarding service. Only immutable ingress can identify the transport.
+fn mapped_consent_origin_matches(
+    mapping: &FrontedConsentOrigin,
+    services: &RuntimeServices,
+    req: &Request<EdgeBody>,
+) -> bool {
+    let resolved = resolved_request_origin(services, req);
+    let single_field_matches = |name: &str, value: &str| {
+        req.headers()
+            .get_all(name)
+            .iter()
+            .map(HeaderValue::as_bytes)
+            .eq([value.as_bytes()])
+    };
+    let reason = match &resolved {
+        Some((transport, RequestOriginSource::Ingress)) => {
+            if transport.origin().ascii_serialization() != mapping.transport {
+                "transport_mismatch"
+            } else if !single_field_matches("origin", &mapping.public) {
+                "public_origin_mismatch"
+            } else if !single_field_matches("sec-fetch-site", "same-origin") {
+                "invalid_fetch_site"
+            } else {
+                return true;
+            }
+        }
+        _ => "missing_ingress",
+    };
+    let source = resolved.map_or_else(|| "-".to_owned(), |(_, source)| source.to_string());
+    log::info!(
+        target: "trusted_server::same_origin",
+        "same-origin check rejects request path={CONSENT_UPDATE_PATH} policy=fronted_consent_origin reason={reason} source={source}"
+    );
+    false
+}
+
 /// Reads one bounded CMP snapshot before adapters construct the EC context.
 ///
 /// Each request carries its own snapshot: a withdrawal must not accidentally
@@ -212,6 +250,7 @@ pub(super) fn same_origin(services: &RuntimeServices, req: &Request<EdgeBody>) -
 /// oversized bodies, or malformed snapshots. Error responses are boxed so the
 /// successful request path does not carry a large error variant.
 pub async fn prepare_consent_update(
+    mapping: Option<&FrontedConsentOrigin>,
     services: &RuntimeServices,
     req: Request<EdgeBody>,
 ) -> Result<Request<EdgeBody>, Box<Response<EdgeBody>>> {
@@ -222,7 +261,11 @@ pub async fn prepare_consent_update(
             .insert(header::ALLOW, HeaderValue::from_static("POST"));
         return Err(Box::new(response));
     }
-    if !same_origin(services, &req) {
+    let allowed = match mapping {
+        Some(pair) => mapped_consent_origin_matches(pair, services, &req),
+        None => same_origin(services, &req),
+    };
+    if !allowed {
         return Err(Box::new(response(StatusCode::FORBIDDEN)));
     }
     let (mut parts, body) = req.into_parts();
@@ -369,7 +412,7 @@ mod tests {
                 InboundOrigin::parse("https", "publisher.example", OriginSource::RuntimeUri)
                     .expect("should establish the fixture runtime origin"),
             ));
-            let response = prepare_consent_update(&noop_services(), req)
+            let response = prepare_consent_update(None, &noop_services(), req)
                 .await
                 .expect_err("should reject the failing consent body before reconciliation");
             assert_eq!(
@@ -406,7 +449,7 @@ mod tests {
         );
         req.headers_mut()
             .insert("sec-gpc", HeaderValue::from_static("1"));
-        let req = prepare_consent_update(&noop_services(), req)
+        let req = prepare_consent_update(None, &noop_services(), req)
             .await
             .expect("should accept the valid snapshot");
         let cookies = crate::cookies::handle_request_cookies(&req)
@@ -464,7 +507,7 @@ mod tests {
             header::COOKIE,
             HeaderValue::from_static("__gpp=stale; __gpp_sid=7; ordinary=retained"),
         );
-        let req = prepare_consent_update(&noop_services(), req)
+        let req = prepare_consent_update(None, &noop_services(), req)
             .await
             .expect("should accept the missing-signal snapshot");
         let jar = crate::cookies::handle_request_cookies(&req)
@@ -493,10 +536,13 @@ mod tests {
             Some("https://publisher.example/path"),
             Some("https://user@publisher.example"),
         ] {
-            let response =
-                prepare_consent_update(&noop_services(), request(Method::POST, origin, snapshot()))
-                    .await
-                    .expect_err("should reject the origin");
+            let response = prepare_consent_update(
+                None,
+                &noop_services(),
+                request(Method::POST, origin, snapshot()),
+            )
+            .await
+            .expect_err("should reject the origin");
             assert_eq!(
                 response.status(),
                 StatusCode::FORBIDDEN,
@@ -560,10 +606,13 @@ mod tests {
             ),
         ] {
             let capture = crate::test_support::logging::RecordCapture::start();
-            let response =
-                prepare_consent_update(&noop_services(), request(Method::POST, origin, snapshot()))
-                    .await
-                    .expect_err("should reject the origin");
+            let response = prepare_consent_update(
+                None,
+                &noop_services(),
+                request(Method::POST, origin, snapshot()),
+            )
+            .await
+            .expect_err("should reject the origin");
             let records = capture.take();
 
             assert_eq!(
@@ -590,7 +639,7 @@ mod tests {
             .expect("should construct the consent fixture request");
         let capture = crate::test_support::logging::RecordCapture::start();
 
-        let response = prepare_consent_update(&noop_services(), req)
+        let response = prepare_consent_update(None, &noop_services(), req)
             .await
             .expect_err("should reject an unresolvable request origin");
         let records = capture.take();
@@ -659,7 +708,7 @@ mod tests {
             });
             let capture = crate::test_support::logging::RecordCapture::start();
 
-            let response = prepare_consent_update(&noop_services(), req)
+            let response = prepare_consent_update(None, &noop_services(), req)
                 .await
                 .expect_err("should reject the cross-site origin");
             let records = capture.take();
@@ -681,11 +730,178 @@ mod tests {
         }
     }
 
+    fn mapping() -> FrontedConsentOrigin {
+        FrontedConsentOrigin {
+            public: "https://www.publisher.example".to_owned(),
+            transport: "https://edge.publisher.example".to_owned(),
+        }
+    }
+
+    fn mapped_request(origin: &str) -> Request<EdgeBody> {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("https://edge.publisher.example/_ts/consent")
+            .header(header::HOST, "edge.publisher.example")
+            .header(header::ORIGIN, origin)
+            .header("sec-fetch-site", "same-origin")
+            .body(EdgeBody::from("{}"))
+            .expect("should build a fronted POST");
+        req.extensions_mut().insert(RequestIngress::new(
+            CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+            Some(
+                InboundOrigin::parse("https", "edge.publisher.example", OriginSource::RuntimeUri)
+                    .expect("should capture the transport origin"),
+            ),
+            HeaderFidelity::default(),
+        ));
+        req
+    }
+
+    #[tokio::test]
+    async fn fronted_consent_origin_admits_the_public_page_only_when_enabled() {
+        let pair = mapping();
+        for (policy, status) in [
+            (None, StatusCode::FORBIDDEN),
+            (Some(&pair), StatusCode::BAD_REQUEST),
+        ] {
+            let response =
+                prepare_consent_update(policy, &noop_services(), mapped_request(&pair.public))
+                    .await
+                    .expect_err("should reject the origin or the invalid snapshot");
+            assert_eq!(
+                response.status(),
+                status,
+                "only the mapped page should reach the parser"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fronted_consent_origin_replaces_instead_of_extending_direct_origin_equality() {
+        let pair = mapping();
+        let response = prepare_consent_update(
+            Some(&pair),
+            &noop_services(),
+            mapped_request(&pair.transport),
+        )
+        .await
+        .expect_err("should reject the direct transport page");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    async fn assert_mapped_rejection(
+        mut req: Request<EdgeBody>,
+        pair: &FrontedConsentOrigin,
+        reason: &str,
+        source: &str,
+    ) {
+        *req.body_mut() = EdgeBody::stream(futures::stream::poll_fn(|_| {
+            panic!("should reject before reading the consent snapshot")
+        }));
+        let capture = crate::test_support::logging::RecordCapture::start();
+        let response = prepare_consent_update(Some(pair), &noop_services(), req)
+            .await
+            .expect_err("should reject the mapped request");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            rejection_log(&capture.take()),
+            format!(
+                "same-origin check rejects request path=/_ts/consent policy=fronted_consent_origin reason={reason} source={source}"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn fronted_consent_origin_requires_exactly_one_of_each_browser_field() {
+        let pair = mapping();
+        for (name, expected, invalid, reason) in [
+            (
+                "origin",
+                pair.public.as_str(),
+                &[
+                    "null",
+                    "https://www.publisher.example/",
+                    "https://www.publisher.example:8443",
+                    "http://www.publisher.example",
+                    "https://other.example",
+                ][..],
+                "public_origin_mismatch",
+            ),
+            (
+                "sec-fetch-site",
+                "same-origin",
+                &[
+                    "same-site",
+                    "cross-site",
+                    "none",
+                    "Same-Origin",
+                    " same-origin",
+                ][..],
+                "invalid_fetch_site",
+            ),
+        ] {
+            let joined = format!("{expected}, {expected}");
+            for fields in [vec![], vec![expected, expected], vec![joined.as_str()]]
+                .into_iter()
+                .chain(invalid.iter().map(|value| vec![*value]))
+            {
+                let mut req = mapped_request(&pair.public);
+                req.headers_mut().remove(name);
+                for field in fields {
+                    req.headers_mut().append(
+                        name,
+                        HeaderValue::from_str(field).expect("should build field"),
+                    );
+                }
+                assert_mapped_rejection(req, &pair, reason, "ingress").await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fronted_consent_origin_needs_matching_ingress_even_when_fallbacks_match() {
+        let mut pair = mapping();
+        let mut req = mapped_request(&pair.public);
+        req.extensions_mut().remove::<RequestIngress>();
+        req.headers_mut().insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("www.publisher.example"),
+        );
+        req.headers_mut()
+            .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert_mapped_rejection(req, &pair, "missing_ingress", "host").await;
+
+        let mut req = mapped_request(&pair.public);
+        req.extensions_mut().remove::<RequestIngress>();
+        req.extensions_mut().insert(RuntimeRequestOrigin::new(
+            InboundOrigin::parse("https", "edge.publisher.example", OriginSource::RuntimeUri)
+                .expect("should establish a matching runtime fallback"),
+        ));
+        assert_mapped_rejection(req, &pair, "missing_ingress", "runtime").await;
+
+        pair.transport.push_str(":8443");
+        assert_mapped_rejection(
+            mapped_request(&pair.public),
+            &pair,
+            "transport_mismatch",
+            "ingress",
+        )
+        .await;
+        let mut req = mapped_request(&pair.public);
+        *req.method_mut() = Method::OPTIONS;
+        let response = prepare_consent_update(Some(&pair), &noop_services(), req)
+            .await
+            .expect_err("method must win over origin failure");
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()[header::ALLOW], "POST");
+    }
+
     #[tokio::test]
     async fn accepted_origins_log_nothing() {
         let capture = crate::test_support::logging::RecordCapture::start();
 
         prepare_consent_update(
+            None,
             &noop_services(),
             request(Method::POST, Some("https://publisher.example"), snapshot()),
         )
@@ -705,6 +921,7 @@ mod tests {
     async fn rejects_unclaimed_methods_locally() {
         for method in [Method::GET, Method::OPTIONS, Method::HEAD] {
             let response = prepare_consent_update(
+                None,
                 &noop_services(),
                 request(
                     method.clone(),
@@ -773,6 +990,7 @@ mod tests {
             ),
         ] {
             let result = prepare_consent_update(
+                None,
                 &noop_services(),
                 request(Method::POST, Some("https://publisher.example"), body),
             )
@@ -796,6 +1014,7 @@ mod tests {
     async fn accepts_gpp_sentinel_sections() {
         for (sections, expected) in [(-1, "-1"), (0, "0")] {
             let req = prepare_consent_update(
+                None,
                 &noop_services(),
                 request(
                     Method::POST,
@@ -829,7 +1048,7 @@ mod tests {
             HeaderValue::from_bytes(b"city=\xff").expect("should build opaque field"),
         );
 
-        let response = prepare_consent_update(&noop_services(), req)
+        let response = prepare_consent_update(None, &noop_services(), req)
             .await
             .expect_err("should reject malformed Cookie field");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -889,7 +1108,7 @@ mod tests {
             HeaderValue::from_str(&format!("ts-ec={id}; __gpp={GPP}; __gpp_sid=7"))
                 .expect("should build the fixture cookie header"),
         );
-        let req = prepare_consent_update(&services, req)
+        let req = prepare_consent_update(None, &services, req)
             .await
             .expect("should accept the opt-out snapshot");
         assert_eq!(
@@ -950,6 +1169,7 @@ mod tests {
         // does not generate/recover identities or ingest EIDs, so it cannot
         // restore the tombstoned row or issue a live EC cookie.
         let grant_req = prepare_consent_update(
+            None,
             &services,
             request(Method::POST, Some("https://publisher.example"), snapshot()),
         )
@@ -1003,7 +1223,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounds_snapshot_body_before_parsing() {
-        let response = prepare_consent_update(&noop_services(), request(Method::POST, Some("https://publisher.example"), serde_json::json!({
+        let response = prepare_consent_update(None, &noop_services(), request(Method::POST, Some("https://publisher.example"), serde_json::json!({
             "gppString": "x".repeat(MAX_CONSENT_UPDATE_BODY_BYTES + 1), "applicableSections": [7]
         }))).await.expect_err("should reject the oversized snapshot");
         assert_eq!(
@@ -1016,6 +1236,7 @@ mod tests {
     #[tokio::test]
     async fn unavailable_store_is_not_acknowledged_as_success() {
         let req = prepare_consent_update(
+            None,
             &noop_services(),
             request(Method::POST, Some("https://publisher.example"), snapshot()),
         )
@@ -1048,6 +1269,7 @@ mod tests {
     async fn failed_revocation_returns_failure_while_expiring_the_browser_cookie() {
         let settings = create_test_settings();
         let req = prepare_consent_update(
+            None,
             &noop_services(),
             request(Method::POST, Some("https://publisher.example"), snapshot()),
         )

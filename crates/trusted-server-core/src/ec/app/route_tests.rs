@@ -10,7 +10,9 @@ use base64::Engine as _;
 use cookie::Cookie;
 use edgezero_core::body::Body;
 use edgezero_core::http::{HeaderValue, Method, StatusCode, header, request_builder};
-use edgezero_core::ingress::{InboundOrigin, OriginSource};
+use edgezero_core::ingress::{
+    CapturedTarget, HeaderFidelity, InboundOrigin, OriginSource, RequestIngress, TargetUnavailable,
+};
 use edgezero_core::ja4::Ja4Source;
 use error_stack::Report;
 use serde_json::json;
@@ -30,6 +32,7 @@ use crate::ec::registry::PartnerRegistry;
 use crate::http_util::RuntimeRequestOrigin;
 use crate::platform::test_support::{NoopConfigStore, NoopSecretStore, noop_services};
 use crate::platform::{ClientInfo, GeoInfo, PlatformError, PlatformGeo, RuntimeServices};
+use crate::settings::FrontedConsentOrigin;
 use crate::test_support::ja4::{
     CHROME_USER_AGENT, CHROMIUM_JA4, PYTHON_JA4, captured_ja4, insert_ja4,
 };
@@ -260,6 +263,50 @@ async fn ec_route_refused_requests_without_identity_mint_nothing_and_call_no_pro
             (calls.load(Ordering::SeqCst), keys.len(), minted),
             (usize::from(mints), usize::from(mints), mints),
             "{label}: should call the provider, create a record and set ts-ec only when allowed"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ec_post_ignores_fronted_consent_origin_and_still_requires_the_ingress_origin() {
+    let mut settings = create_test_settings();
+    settings.publisher.domain = "www.example.com".to_owned();
+    let public = "https://www.example.com";
+    let transport = "https://publisher.example.com";
+    settings.fronted_consent_origin = Some(FrontedConsentOrigin {
+        public: public.to_owned(),
+        transport: transport.to_owned(),
+    });
+    let app = IdentityApp::build(
+        Arc::new(settings),
+        IdentityPlatform {
+            record_store: Some(Arc::new(InMemoryEcKv::new("ec-route-origin"))),
+            rate_limiter: Some(Arc::new(NoRateLimit)),
+            providers: None,
+        },
+    )
+    .expect("should build the EC app");
+    for (origin, expected) in [
+        (public, StatusCode::FORBIDDEN),
+        (transport, StatusCode::BAD_REQUEST),
+    ] {
+        let mut req = route_request(Method::POST, Some(origin), None, CHROMIUM_JA4);
+        req.extensions_mut().insert(RequestIngress::new(
+            CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+            Some(
+                InboundOrigin::parse("https", "publisher.example.com", OriginSource::RuntimeUri)
+                    .expect("should capture the transport origin"),
+            ),
+            HeaderFidelity::default(),
+        ));
+        req.headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        // Only the transport page should reach the snapshot parser.
+        *req.body_mut() = Body::from("not json");
+        assert_eq!(
+            app.ec_route(&noop_services(), req).await.status(),
+            expected,
+            "EC POST from {origin}"
         );
     }
 }

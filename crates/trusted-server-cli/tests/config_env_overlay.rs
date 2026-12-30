@@ -292,6 +292,28 @@ fn config_push_applies_overrides_only_to_existing_leaves() {
 }
 
 #[test]
+fn fronted_consent_origin_push_preserves_the_pair_without_changing_creative_urls() {
+    let project = migrated_project();
+    let config = fs::read_to_string(&project.config_path).expect("should read test config");
+    let pair = r#"
+[fronted_consent_origin]
+public = "https://www.localhost"
+transport = "https://ts.localhost"
+"#;
+    fs::write(&project.config_path, config + pair).expect("should add the consent origin pair");
+    let pushed = pushed_config_with_env(
+        &project,
+        "TRUSTED_SERVER__FRONTED_CONSENT_ORIGIN__TRANSPORT",
+        "https://ts.localhost:8443",
+    );
+    assert_eq!(
+        pushed["fronted_consent_origin"],
+        serde_json::json!({"public": "https://www.localhost", "transport": "https://ts.localhost:8443"})
+    );
+    assert!(pushed["publisher"].get("public_origin").is_none());
+}
+
+#[test]
 fn public_origin_omission_warns_during_validate_but_explicit_origin_does_not() {
     let project = migrated_project();
     let output = validate_with_overlay(&project, "true");

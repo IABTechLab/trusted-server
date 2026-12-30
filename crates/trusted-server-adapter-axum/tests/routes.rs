@@ -23,7 +23,7 @@ use trusted_server_adapter_axum::app::TrustedServerApp;
 use trusted_server_core::config_payload::{CONFIG_BLOB_KEY, DEFAULT_CONFIG_STORE_ID};
 use trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY;
 use trusted_server_core::platform::HttpClient;
-use trusted_server_core::settings::Settings;
+use trusted_server_core::settings::{FrontedConsentOrigin, Settings};
 use trusted_server_core::test_support::nextjs_auction;
 use trusted_server_core::test_support::publisher_input_cap::{self, Served};
 use trusted_server_core::test_support::scripted_client::{
@@ -421,6 +421,40 @@ async fn consent_route_rejects_other_methods_and_foreign_origins_locally() {
         !response.headers().contains_key("set-cookie"),
         "should not set cookies for a foreign origin"
     );
+    server.assert_no_outbound_requests();
+}
+
+#[tokio::test]
+async fn consent_update_fronted_mapping_rejects_plain_http_ingress() {
+    const PUBLIC: &str = "https://www.test-publisher.example.com";
+    const TRANSPORT_HOST: &str = "test-publisher.example.com";
+    let mut settings = test_settings();
+    settings.fronted_consent_origin = Some(FrontedConsentOrigin {
+        public: PUBLIC.to_owned(),
+        transport: format!("https://{TRANSPORT_HOST}"),
+    });
+    let server = TestServer::start(settings).await;
+
+    // The listener reports HTTP ingress, so reject both the configured page
+    // and a direct request that the default same-origin policy would admit.
+    let direct_origin = format!("http://{TRANSPORT_HOST}");
+    for origin in [PUBLIC, direct_origin.as_str()] {
+        let response = send(
+            server
+                .request("POST", "/_ts/consent")
+                .header("host", TRANSPORT_HOST)
+                .header("origin", origin)
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", "application/json")
+                .body("{}"),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 403, "origin: {origin}");
+        assert_eq!(response.headers()["cache-control"], "no-store, private");
+        assert!(!response.headers().contains_key("set-cookie"));
+        let body = response.bytes().await.expect("should read response");
+        assert!(body.is_empty());
+    }
     server.assert_no_outbound_requests();
 }
 

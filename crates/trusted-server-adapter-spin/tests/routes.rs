@@ -15,7 +15,10 @@ use edgezero_core::body::Body;
 use edgezero_core::http::{
     HeaderValue, Method, Request, Response, StatusCode, header, request_builder,
 };
-use edgezero_core::ingress::{IngressDispatchOutcome, IngressFraming, IngressHeadAccounting};
+use edgezero_core::ingress::{
+    CapturedTarget, HeaderFidelity, InboundOrigin, IngressDispatchOutcome, IngressFraming,
+    IngressHeadAccounting, OriginSource, RequestIngress, TargetUnavailable,
+};
 use edgezero_core::outbound::ResponseDecoding;
 use edgezero_core::response_egress_framing::ResponseEgressFramingMode;
 use edgezero_core::router::RouterService;
@@ -23,7 +26,7 @@ use trusted_server_adapter_spin::app::TrustedServerApp;
 use trusted_server_core::constants::TS_GIT_VERSION;
 use trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY;
 use trusted_server_core::platform::HttpClient;
-use trusted_server_core::settings::Settings;
+use trusted_server_core::settings::{FrontedConsentOrigin, Settings};
 use trusted_server_core::test_support::insert_outbound_client;
 use trusted_server_core::test_support::logging::LogCapture;
 use trusted_server_core::test_support::publisher_input_cap::{self, Served};
@@ -1485,6 +1488,56 @@ async fn unrouted_trusted_server_path_answers_404_locally() {
 
 /// Public origin of the test publisher, as Spin's runtime URL carries it.
 const PUBLISHER_ORIGIN: &str = "https://test-publisher.example.com";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consent_update_fronted_mapping_requires_ingress_not_spin_full_url() {
+    const PUBLIC: &str = "https://www.test-publisher.example.com";
+    let mut settings = test_settings();
+    settings.fronted_consent_origin = Some(FrontedConsentOrigin {
+        public: PUBLIC.to_owned(),
+        transport: PUBLISHER_ORIGIN.to_owned(),
+    });
+    let router = TrustedServerApp::routes_with_settings(settings)
+        .expect("should build router with fronted consent mapping");
+    let origin = ScriptedHttpClient::forbidding();
+
+    for (with_https_ingress, invalid_snapshot, expected) in [
+        (false, false, StatusCode::FORBIDDEN),
+        (true, true, StatusCode::BAD_REQUEST),
+        (true, false, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let mut request = consent_update_request(Method::POST, PUBLIC);
+        request
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        // Only the explicit test fixture adds ingress; spin-full-url alone is runtime origin.
+        if with_https_ingress {
+            request.extensions_mut().insert(RequestIngress::new(
+                CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+                Some(
+                    InboundOrigin::parse(
+                        "https",
+                        "test-publisher.example.com",
+                        OriginSource::RuntimeUri,
+                    )
+                    .expect("should parse fixture HTTPS ingress"),
+                ),
+                HeaderFidelity::default(),
+            ));
+        }
+        if invalid_snapshot {
+            *request.body_mut() = Body::from("{}");
+        }
+        let response = route_to_origin(router.clone(), request, &origin).await;
+        assert_eq!(
+            response.status(),
+            expected,
+            "HTTPS ingress: {with_https_ingress}, invalid snapshot: {invalid_snapshot}"
+        );
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
+    origin.assert_no_requests();
+}
 
 /// A `/_ts/consent` request with `method`, sent by a page on `page_origin`.
 ///

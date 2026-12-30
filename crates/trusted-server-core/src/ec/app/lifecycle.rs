@@ -403,10 +403,16 @@ impl IdentityApp {
     ///
     /// Returns a private error response for invalid origin, method or payload.
     pub async fn prepare_consent_update(
+        &self,
         services: &RuntimeServices,
         request: Request,
     ) -> Result<Request, Box<Response>> {
-        crate::ec::consent_update::prepare_consent_update(services, request).await
+        crate::ec::consent_update::prepare_consent_update(
+            self.settings.fronted_consent_origin.as_ref(),
+            services,
+            request,
+        )
+        .await
     }
 
     /// Answers an already prepared compatibility consent update locally.

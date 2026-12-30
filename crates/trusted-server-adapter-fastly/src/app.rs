@@ -660,7 +660,7 @@ async fn execute_named(
     let services = build_per_request_services(&state, &ctx)?;
     let mut req = ctx.into_request()?;
     if matches!(handler, NamedRouteHandler::ConsentUpdate) {
-        req = match IdentityApp::prepare_consent_update(&services, req).await {
+        req = match state.identity.prepare_consent_update(&services, req).await {
             Ok(req) => req,
             Err(response) => return Ok(*response),
         };
@@ -1622,7 +1622,7 @@ mod tests {
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::response_privacy::TerminalPrivateResponse;
     use trusted_server_core::settings::{
-        EcPartner, IdentityProviderConfig, Settings, TrustedForwarderConfig,
+        EcPartner, FrontedConsentOrigin, IdentityProviderConfig, Settings, TrustedForwarderConfig,
     };
     use trusted_server_core::test_support::identity_conformance::RecordingStore;
     use trusted_server_core::test_support::ja4::{
@@ -7304,6 +7304,7 @@ mod tests {
         state: &Arc<AppState>,
         ingress_host: &str,
         origin: &str,
+        fetch_site: Option<&'static str>,
         forwarding: ConsentForwarding,
         ec_id: &str,
     ) -> Response {
@@ -7321,6 +7322,11 @@ mod tests {
             .header(header::COOKIE, format!("ts-ec={ec_id}"))
             .body(Body::from(body.to_string()))
             .expect("should build the consent request");
+        if let Some(site) = fetch_site {
+            request
+                .headers_mut()
+                .insert("sec-fetch-site", HeaderValue::from_static(site));
+        }
         request.extensions_mut().insert(RequestIngress::new(
             CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
             Some(
@@ -7403,6 +7409,7 @@ mod tests {
                 &state,
                 ingress_host,
                 CONSENT_PAGE_ORIGIN,
+                None,
                 forwarding,
                 &ec_id,
             );
@@ -7421,6 +7428,79 @@ mod tests {
                 "{name}: should persist the withdrawal as a tombstone"
             );
         }
+    }
+
+    #[test]
+    fn consent_update_mapped_page_alone_can_withdraw_over_the_transport() {
+        let mut settings = consent_origin_settings(false);
+        let transport = "https://edge.publisher.example";
+        settings.fronted_consent_origin = Some(FrontedConsentOrigin {
+            public: CONSENT_PAGE_ORIGIN.to_owned(),
+            transport: transport.to_owned(),
+        });
+        let state = app_state_for_settings(settings);
+        let same = Some("same-origin");
+        for (i, (host, origin, site)) in [
+            (CONSENT_EDGE_HOST, transport, same),
+            (CONSENT_EDGE_HOST, transport, Some("same-site")),
+            (CONSENT_EDGE_HOST, CONSENT_PAGE_ORIGIN, Some("same-site")),
+            (CONSENT_EDGE_HOST, "https://news.publisher.example", same),
+            (CONSENT_EDGE_HOST, CONSENT_PAGE_ORIGIN, None),
+            (CONSENT_PAGE_HOST, CONSENT_PAGE_ORIGIN, same),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ec_id = format!("{}.Cu01{i:02}", "c".repeat(64));
+            seed_consented_row(&state, &ec_id);
+            let response = route_consent_update(
+                &state,
+                host,
+                origin,
+                site,
+                ConsentForwarding::Absent,
+                &ec_id,
+            );
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "should reject {host} {origin} {site:?}"
+            );
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store, private"
+            );
+            assert!(!response.headers().contains_key(header::SET_COOKIE));
+            assert!(
+                block_on(response.into_body().into_bytes_bounded(1024))
+                    .expect("should read the rejection body")
+                    .is_empty()
+            );
+            assert!(
+                consent_row_is_live(&state, &ec_id),
+                "denial must not withdraw the held EC"
+            );
+        }
+
+        let ec_id = format!("{}.Cu0200", "c".repeat(64));
+        seed_consented_row(&state, &ec_id);
+        let response = route_consent_update(
+            &state,
+            CONSENT_EDGE_HOST,
+            CONSENT_PAGE_ORIGIN,
+            same,
+            ConsentForwarding::Absent,
+            &ec_id,
+        );
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(
+            ec_cookie_expired(&response),
+            "should expire the held cookie"
+        );
+        assert!(
+            !consent_row_is_live(&state, &ec_id),
+            "should persist the withdrawal"
+        );
     }
 
     #[test]
@@ -7460,8 +7540,14 @@ mod tests {
             let state = app_state_for_settings(consent_origin_settings(forwarder));
             seed_consented_row(&state, &ec_id);
 
-            let response =
-                route_consent_update(&state, CONSENT_EDGE_HOST, origin, forwarding, &ec_id);
+            let response = route_consent_update(
+                &state,
+                CONSENT_EDGE_HOST,
+                origin,
+                Some("same-origin"),
+                forwarding,
+                &ec_id,
+            );
 
             assert_eq!(
                 response.status(),

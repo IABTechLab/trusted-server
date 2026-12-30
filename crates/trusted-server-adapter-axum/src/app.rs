@@ -165,7 +165,7 @@ where
     let services = state.services_for_request(&ctx)?;
     let mut req = ctx.into_request()?;
     if req.uri().path() == trusted_server_core::ec::consent_update::CONSENT_UPDATE_PATH {
-        req = match IdentityApp::prepare_consent_update(&services, req).await {
+        req = match state.identity.prepare_consent_update(&services, req).await {
             Ok(request) => request,
             Err(response) => return Ok(*response),
         };
