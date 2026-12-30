@@ -1622,7 +1622,9 @@ refreshing it, or consent is withdrawn.
   through a hashed-email mapping file.
 - `id5`: with a value, the `/gs/v2` fetch body carries it as the top-level
   `hem` (ID5's hex SHA-256 email hash, which replaces the deprecated
-  partner-data `pd`). Without one the fetch is unchanged.
+  partner-data `pd`), as ID5's
+  [server-side fetch documentation](https://wiki.id5.io/docs/server-side-fetch-endpoint) <!-- allow-domain: wiki.id5.io -->
+  describes. Without one the fetch is unchanged.
 
 ## 9. KV write counting, failure and retry
 

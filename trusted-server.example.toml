@@ -278,7 +278,8 @@ store = "trusted_server_kv"
 # [ec.identity_providers.settings.lockr]
 # enabled = true
 # cookie_names = ["example_lockr_id5"]
-# Optional: send the hashed email to ID5 as `hem`.
+# Optional: send the hashed email to ID5 as `hem`. ID5 documents the field at
+# https://wiki.id5.io/docs/server-side-fetch-endpoint # allow-domain: wiki.id5.io
 # [ec.identity_providers.settings.hashed_email]
 # enabled = true
 # path = ".user.sha256"
