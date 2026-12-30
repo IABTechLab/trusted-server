@@ -548,7 +548,7 @@ fn encode_complete_body(
 /// - **Unified bundle** (`tsjs-unified.min.js`): core + immediate (non-deferred)
 ///   integration modules.
 /// - **Deferred module** (`tsjs-{id}.min.js`): a single self-contained IIFE for
-///   modules loaded with `defer` (e.g., prebid).
+///   modules loaded with `defer`.
 ///
 /// # Errors
 ///
@@ -568,7 +568,7 @@ pub fn handle_tsjs_dynamic(
     let filename = &path[PREFIX.len()..];
 
     if UNIFIED_FILENAMES.contains(&filename) {
-        // Serve core + immediate modules (excludes deferred like prebid).
+        // Serve core + immediate modules, excluding deferred modules.
         let module_ids = integration_registry.js_module_ids_immediate();
         let body = trusted_server_js::concatenate_modules(&module_ids);
         let hash = trusted_server_js::concatenated_hash(&module_ids);
@@ -8376,7 +8376,7 @@ mod tests {
         );
     }
 
-    use crate::auction::types::{AdFormat, AdSlot, MediaType};
+    use crate::auction::types::{AdFormat, AdSlot, FloorEnforcement, MediaType};
     use crate::consent::ConsentContext;
     use crate::ec::kv_backend::test_support::InMemoryEcKv;
     use crate::ec::kv_backend::{EcKvLookup, EcKvStore, EcKvWrite, EcKvWriteOutcome};
@@ -8386,6 +8386,9 @@ mod tests {
     use edgezero_core::body::Body as EdgeBody;
     use http::{Method, Request as HttpRequest, StatusCode, header};
     use std::sync::Arc;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod owner_tests;
 
     /// [`EcKvStore`] that records how many origin requests the upstream had
     /// received at the moment of each identity-graph lookup. This exposes the
@@ -9677,6 +9680,7 @@ mod tests {
                     height: 250,
                 }],
                 floor_price: None,
+                floor_enforcement: FloorEnforcement::Enforced,
                 targeting: Default::default(),
                 bidders: Default::default(),
             }],
@@ -11088,6 +11092,8 @@ mod tests {
                 serde_json::json!({
                     "enabled": enabled,
                     "external_bundle_url": "https://assets.example.com/prebid/bundle.js",
+                    "external_bundle_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "external_bundle_sri": "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                     "timeout_ms": timeout_ms,
                 }),
             );
@@ -15399,6 +15405,8 @@ mod tests {
                 serde_json::json!({
                     "enabled": true,
                     "external_bundle_url": "https://assets.example.com/prebid/bundle.js",
+                    "external_bundle_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "external_bundle_sri": "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                     "timeout_ms": timeout_ms,
                 }),
             );
@@ -22583,7 +22591,7 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
     }
 
     #[test]
-    fn tsjs_dynamic_serves_prebid_shim_when_enabled() {
+    fn tsjs_dynamic_does_not_serve_packaged_prebid_installer() {
         let settings = create_test_settings();
         let registry = IntegrationRegistry::with_plan(
             &settings,
@@ -22602,8 +22610,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
             .expect("should handle tsjs request");
         assert_eq!(
             response.status(),
-            StatusCode::OK,
-            "should serve the deferred prebid shim module when prebid is enabled"
+            StatusCode::NOT_FOUND,
+            "should serve the installer only through the combined bundle"
         );
     }
 
@@ -29839,7 +29847,8 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                     let graph = app.identity_graph().expect("should have shared graph");
                     let ec_id = format!("{}.mirr01", "a".repeat(64));
                     let uid = "11111111-1111-4111-8111-111111111111";
-                    let mut row = crate::ec::kv_types::KvEntry::tombstone(1000);
+                    let now = crate::ec::current_timestamp();
+                    let mut row = crate::ec::kv_types::KvEntry::tombstone(now);
                     row.consent.ok = true;
                     row.ids.insert(
                         "ids.example.com".to_owned(),
@@ -29853,10 +29862,14 @@ for (const mode of ['ready', 'queued', 'stale', 'inactive', 'throws']) {
                                         .expect("should build agent type"),
                                     None,
                                     Some(crate::ec::eid_types::ProviderId::new("example-provider")),
-                                    crate::ec::eid_types::Expiry::Never,
+                                    crate::ec::eid_types::Expiry::At(
+                                        crate::ec::eid_types::UnixSeconds::new(
+                                            now + crate::ec::eid_types::MAX_EXPIRY_SECS,
+                                        ),
+                                    ),
                                 )],
                             )],
-                            crate::ec::eid_types::UnixSeconds::new(1000),
+                            crate::ec::eid_types::UnixSeconds::new(now),
                         )
                         .expect("should build live provider record"),
                     );

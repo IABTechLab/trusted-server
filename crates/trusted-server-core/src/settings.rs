@@ -1166,6 +1166,17 @@ pub struct HashedEmailSource {
     /// cookie the visitor cannot be signed in, so no call is made.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, HashedEmailHeader>,
+    /// Query parameters appended to `endpoint`, by name: a fixed value, or
+    /// `{ cookie = "name" }` for the value of the visitor's cookie `name`
+    /// (unquoted). Without that cookie no call is made.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub query: BTreeMap<String, HashedEmailHeader>,
+    /// How Trusted Server turns the value at a provider's path into the
+    /// hashed email it sends. `None` (default) sends the value as returned;
+    /// [`HashedEmailHash::Sha256`] treats it as a plain email and sends its
+    /// normalised SHA-256.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<HashedEmailHash>,
     /// Cutoff for the status call, in milliseconds. The call shares the
     /// collection phase's identity budget with the lookups, so it must be
     /// below `identity_budget_ms`, and below
@@ -1194,7 +1205,16 @@ pub enum HashedEmailMethod {
     Post,
 }
 
-/// Value of an extra header on the hashed-email status call.
+/// Hash Trusted Server applies to a plain email read from the status reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HashedEmailHash {
+    /// Lowercase hex SHA-256 of the trimmed, lowercased email.
+    Sha256,
+}
+
+/// Value of an extra header or query parameter on the hashed-email status
+/// call.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum HashedEmailHeader {
@@ -1222,7 +1242,8 @@ impl HashedEmailSource {
     /// Why the configured method, body and headers cannot form a request, if
     /// they cannot: a body without `POST`, a header name that is not valid
     /// or that the call sets itself, a fixed value that is not a valid header
-    /// value, or an empty cookie name.
+    /// value, an empty query parameter name, a query parameter the endpoint
+    /// already carries, or an empty cookie name.
     #[must_use]
     pub fn request_error(&self) -> Option<String> {
         if self.body.is_some() && self.method != HashedEmailMethod::Post {
@@ -1246,6 +1267,28 @@ impl HashedEmailSource {
                     return Some(format!("header `{name}` names an empty cookie"));
                 }
                 _ => {}
+            }
+        }
+        let endpoint_query: Vec<String> = Url::parse(&self.endpoint)
+            .map(|url| {
+                url.query_pairs()
+                    .map(|(name, _)| name.into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (name, value) in &self.query {
+            if name.is_empty() {
+                return Some("query has an empty parameter name".to_owned());
+            }
+            if endpoint_query.iter().any(|existing| existing == name) {
+                return Some(format!(
+                    "query parameter `{name}` is already in the endpoint"
+                ));
+            }
+            if let HashedEmailHeader::Cookie { cookie } = value
+                && cookie.trim().is_empty()
+            {
+                return Some(format!("query parameter `{name}` names an empty cookie"));
             }
         }
         None
@@ -3648,8 +3691,8 @@ pub struct DebugConfig {
     /// Expose the JA4/TLS probabilistic identifier debug endpoint at `GET /_ts/debug/ja4`.
     ///
     /// When `false` (the default), the endpoint returns 404. Enable only for
-    /// intentional Fastly/browser TLS investigation. The endpoint reflects
-    /// Fastly-observed TLS details that browser JS cannot normally read.
+    /// intentional debugging. The endpoint reflects adapter-observed TLS
+    /// details that browser JavaScript cannot normally read.
     #[serde(default)]
     pub ja4_endpoint_enabled: bool,
 
@@ -5815,6 +5858,8 @@ mod tests {
                     method: HashedEmailMethod::Get,
                     body: None,
                     headers: BTreeMap::new(),
+                    query: BTreeMap::new(),
+                    hash: None,
                 }),
                 ..settings.ec.clone()
             };
@@ -5946,12 +5991,54 @@ mod tests {
                     method,
                     body: body.map(str::to_owned),
                     headers,
+                    query: BTreeMap::new(),
+                    hash: None,
                 }),
                 ..settings.ec.clone()
             };
 
             assert_eq!(ec.validate().is_err(), invalid, "should check {case}");
         }
+    }
+
+    #[test]
+    fn hashed_email_source_parses_query_parameters_and_hash() {
+        let source: HashedEmailSource = toml::from_str(
+            r#"
+            endpoint = "https://ads.example.com/user-info"
+            hash = "sha256"
+            [query]
+            sid = { cookie = "sid" }
+            v = "2"
+            "#,
+        )
+        .expect("should parse query parameters and hash");
+
+        assert_eq!(
+            source.hash,
+            Some(HashedEmailHash::Sha256),
+            "should parse the hash"
+        );
+        assert_eq!(
+            source.query,
+            BTreeMap::from([
+                (
+                    "sid".to_owned(),
+                    HashedEmailHeader::Cookie {
+                        cookie: "sid".to_owned()
+                    }
+                ),
+                ("v".to_owned(), HashedEmailHeader::Value("2".to_owned())),
+            ]),
+            "should parse a cookie and a fixed query parameter"
+        );
+        assert!(
+            toml::from_str::<HashedEmailSource>(
+                "endpoint = \"https://ads.example.com/user-info\"\nhash = \"md5\""
+            )
+            .is_err(),
+            "should reject an unsupported hash"
+        );
     }
 
     /// `DebugConfig` denies unknown fields, so a binary built before
@@ -11537,6 +11624,47 @@ gam_network_id = "21765378893"
     }
 
     #[test]
+    fn settings_rejects_zero_creative_opportunity_auction_timeout() {
+        let toml = format!(
+            r#"{}
+[creative_opportunities]
+gam_network_id = "12345"
+auction_timeout_ms = 0
+"#,
+            crate_test_settings_str()
+        );
+        let err = Settings::from_toml(&toml).expect_err("should reject a zero timeout override");
+        assert!(
+            format!("{err:?}").contains("auction_timeout_ms must be greater than zero"),
+            "error should identify the invalid timeout override, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn settings_accepts_distinct_creative_opportunity_slots_without_timeout_override() {
+        let toml = creative_opportunity_settings_toml(
+            r#"
+id = "header"
+page_patterns = ["/"]
+formats = [{ width = 728, height = 90 }]
+
+[[creative_opportunities.slot]]
+id = "sidebar"
+page_patterns = ["/"]
+formats = [{ width = 300, height = 250 }]
+"#,
+        );
+        let settings = Settings::from_toml(&toml).expect("should accept distinct slot IDs");
+        let config = settings
+            .creative_opportunities
+            .expect("should have creative opportunities");
+        assert_eq!(
+            config.auction_timeout_ms, None,
+            "should leave the global timeout in effect"
+        );
+    }
+
+    #[test]
     fn settings_rejects_invalid_creative_opportunity_slots() {
         let gam_unit_path = "{network_id}".repeat(10);
         let oversized_slot = format!(
@@ -11548,6 +11676,20 @@ formats = [{{ width = 300, height = 250 }}]
 "#
         );
         let cases = [
+            (
+                "duplicate slot IDs",
+                r#"
+id = "header"
+page_patterns = ["/news/*"]
+formats = [{ width = 728, height = 90 }]
+
+[[creative_opportunities.slot]]
+id = "header"
+page_patterns = ["/sports/*"]
+formats = [{ width = 300, height = 250 }]
+"#,
+                "duplicate slot id `header`",
+            ),
             (
                 "no page patterns",
                 r#"
