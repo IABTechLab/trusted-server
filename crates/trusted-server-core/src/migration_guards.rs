@@ -189,6 +189,7 @@ const CHECKED_SOURCES: &[(&str, &str)] = checked_sources![
     "secret_resolution.rs",
     "settings.rs",
     "settings_data.rs",
+    "signed_url.rs",
     "streaming_processor.rs",
     "streaming_processor/finish.rs",
     "streaming_replacer.rs",
