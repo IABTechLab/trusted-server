@@ -73,7 +73,35 @@ test('relative GPT writes use the first effective base before the request starts
   const script = '<script src="js/gpt.js?x=1&amp;y=3"></script>'
   const proxy = origin + '/integrations/gpt/tag/js/gpt.js?x=1&y=3'
   const local = origin + '/js/gpt.js?x=1&y=3'
+  const changeBase = `<script>document.querySelector('base').href = '/assets/'</script>`
+  const restrictBase = `<meta http-equiv="Content-Security-Policy" content="base-uri 'self'">`
+  const absolute = script.replace('js/gpt.js', 'https://securepubads.g.doubleclick.net/tag/js/gpt.js')
   const cases = [
+    { name: 'late write discards the old base', late: true, head: base, html: script, expected: [local] },
+    {
+      name: 'late write accepts a new base',
+      late: true,
+      head: '<base href="/">',
+      html: base + script,
+      expected: [proxy],
+    },
+    {
+      name: 'inline script changes the base before a relative source',
+      head: base,
+      html: changeBase + script + absolute,
+      expected: [origin + '/assets/js/gpt.js?x=1&y=3', proxy],
+    },
+    {
+      name: 'written policy blocks a later base',
+      html: restrictBase + base + script + absolute,
+      expected: [local, proxy],
+    },
+    {
+      name: 'inert JSON keeps the existing base',
+      head: base,
+      html: '<script type="application/json">{}</script>' + script,
+      expected: [proxy],
+    },
     { name: 'existing base', head: base, html: script, expected: [proxy] },
     { name: 'written base', html: base + script, expected: [proxy] },
     { name: 'source order', html: script + base + script, expected: [local, proxy] },
@@ -81,15 +109,16 @@ test('relative GPT writes use the first effective base before the request starts
     { name: 'blocked base', policy: "base-uri 'self'", html: base + script, expected: [local] },
   ]
 
-  for (const { name, head = '', html, policy = '', expected } of cases) {
+  for (const { name, head = '', html, policy = '', late = false, expected } of cases) {
     await t.test(name, async (t) => {
       const page = await browser.newPage()
       t.after(() => page.close())
       const requests = []
+      const write = `<script>document.write(${JSON.stringify(html).replaceAll('<', '\\u003c')});</script>`
       const body = `<!doctype html>${head}
         <script>window.__tsjs_gpt_enabled = true; window.executed = 0;</script>
         <script src="${origin}/bundle.js"></script>
-        <script>document.write(${JSON.stringify(html).replaceAll('<', '\\u003c')});</script>`
+        ${late ? '' : write}`
       await page.route('**/*', (route) => {
         const url = route.request().url()
         if (url === origin + '/') {
@@ -110,6 +139,15 @@ test('relative GPT writes use the first effective base before the request starts
         return route.fulfill({ contentType: 'application/javascript', body: 'window.executed++' })
       })
       await page.goto(origin)
+      if (late) {
+        assert.equal(await page.locator('base').count(), 1)
+        await page.evaluate((markup) => {
+          document.write(markup)
+          document.close()
+        }, html)
+        await page.waitForFunction(() => document.readyState === 'complete')
+        assert.equal(await page.locator('script[src$="/bundle.js"]').count(), 0)
+      }
       assert.deepEqual(requests, expected)
       assert.equal(await page.evaluate(() => window.executed), expected.length)
     })

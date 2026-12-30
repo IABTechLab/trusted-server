@@ -266,6 +266,25 @@ describe('GPT script guard', () => {
     expect(document.baseURI).toBe(initialBase);
   });
 
+  it('leaves uncertain relative sources to the parser across writeln arguments', () => {
+    const nativeWriteln = vi.fn<typeof document.writeln>();
+    document.writeln = nativeWriteln;
+    installGptGuard();
+
+    const base = `<base href="https://${gptHost}/tag/">`;
+    const change = "<script>document.querySelector('base').remove()</script>";
+    const relative = '<script src="app.js"></script>';
+    const explicit = `<script src="//${gptHost}/tag/js/gpt.js"></script>`;
+    document.writeln(base, change, relative, explicit);
+    document.writeln(base, relative);
+
+    const proxy = `${window.location.origin}/integrations/gpt/tag`;
+    expect(nativeWriteln.mock.calls).toEqual([
+      [base, change, relative, `<script src="${proxy}/js/gpt.js"></script>`],
+      [base, `<script src="${proxy}/app.js"></script>`],
+    ]);
+  });
+
   it.each(['missing', 'rejecting'])('preserves ordinary writes with a %s DOMParser', (mode) => {
     const nativeWrite = vi.fn<typeof document.write>();
     document.write = nativeWrite;

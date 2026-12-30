@@ -198,19 +198,48 @@ function rewriteLinkHref(
 function writeTargets(html: string) {
   const { childNodes } = parseFragment(html, { sourceCodeLocationInfo: true });
   const pending = [...childNodes];
-  const targets: { tag: 'base' | 'script'; start: number; value: string }[] = [];
+  const targets: (
+    | { tag: 'base' | 'script'; start: number; value: string }
+    | { tag: 'inline'; start: number }
+    | { tag: 'policy'; start: number }
+  )[] = [];
   while (pending.length) {
     const node = pending.pop();
     if (!node || !('tagName' in node)) continue;
     for (const child of node.childNodes) pending.push(child);
     const tag = node.tagName;
+    const start = node.sourceCodeLocation?.startOffset;
+    if (start === undefined) continue;
+    if (tag === 'meta' && node.namespaceURI === parse5Html.NS.HTML) {
+      const directive = node.attrs.find((attr) => attr.name === 'http-equiv');
+      const content = node.attrs.find((attr) => attr.name === 'content');
+      if (
+        directive?.value.toLowerCase() === 'content-security-policy' &&
+        /(?:^|[;,])\s*base-uri(?:\s|[;,]|$)/i.test(content?.value ?? '')
+      ) {
+        targets.push({ tag: 'policy', start });
+      }
+      continue;
+    }
     if (tag !== 'script' && tag !== 'base') continue;
     if (tag === 'base' && node.namespaceURI !== parse5Html.NS.HTML) continue;
 
     const name = tag === 'base' ? 'href' : 'src';
     const attr = node.attrs.find((attr) => attr.name === name);
     const location = node.sourceCodeLocation?.attrs?.[name];
-    if (attr && location) targets.push({ tag, start: location.startOffset, value: attr.value });
+    if (attr && location) {
+      targets.push({ tag, start: location.startOffset, value: attr.value });
+    } else if (tag === 'script' && !attr && node.childNodes.length) {
+      // Data blocks are inert and modules run after parsing. Only classic
+      // inline scripts can change the base before the parser continues.
+      const type = node.attrs.find((attr) => attr.name === 'type')?.value.trim();
+      if (
+        !type ||
+        /^(?:text|application)\/(?:x-)?(?:java|ecma|live|j)script(?:1\.[0-5])?$/i.test(type)
+      ) {
+        targets.push({ tag: 'inline', start });
+      }
+    }
   }
   // The HTML parser can move elements out of source order around tables.
   return targets.sort((a, b) => a.start - b.start);
@@ -226,19 +255,32 @@ function writtenBase(doc: Document, href: string): string {
 }
 
 function rewriteWriteArgs(doc: Document, args: string[]): string[] {
-  let base: string | undefined;
+  // A write after parsing implicitly opens a new document, dropping the old base.
+  const loading = doc.readyState === 'loading';
+  let base = loading ? doc.baseURI : doc.URL;
+  let canSetBase = true;
   return args.map((html) => {
-    if (typeof html !== 'string' || !/<(?:script|base)[\t\n\f\r />]/i.test(html)) return html;
+    if (typeof html !== 'string' || !/<(?:script|base|meta)[\t\n\f\r />]/i.test(html)) return html;
 
     let result = '';
     let offset = 0;
     for (const target of writeTargets(html)) {
-      if (target.tag === 'base') {
-        // Only the first base with an href applies, including across arguments.
-        base ??= doc.querySelector('base[href]') ? doc.baseURI : writtenBase(doc, target.value);
+      if (target.tag === 'inline' || target.tag === 'policy') {
+        // Inline code can change the live base. A written CSP can block later
+        // bases, but the detached copy only knows the document's current policy.
+        if (target.tag === 'inline') base = doc.URL;
+        canSetBase = false;
         continue;
       }
-      const { url, didRewrite } = maybeRewrite(target.value, base ?? doc.baseURI);
+      if (target.tag === 'base') {
+        // Only the first base with an href applies, including across arguments.
+        if (canSetBase && !(loading && doc.querySelector('base[href]'))) {
+          base = writtenBase(doc, target.value);
+        }
+        canSetBase = false;
+        continue;
+      }
+      const { url, didRewrite } = maybeRewrite(target.value, base);
       if (!didRewrite) continue;
 
       // parse5 can end the range at the attribute name if the next attribute
