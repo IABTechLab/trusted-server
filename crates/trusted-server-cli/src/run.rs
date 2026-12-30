@@ -16,7 +16,7 @@ use crate::commands::config::ad_templates::{AdTemplatesCommand, run_ad_templates
 use crate::commands::config::init::{ConfigInitArgs, run_config_init};
 use crate::commands::config::proxy::{ProxyCommand, run_proxy};
 use crate::commands::pbs::{self, PbsArgs};
-use crate::prebid_bundle::{NpmPrebidBundleGenerator, PrebidBundleArgs, run_bundle};
+use crate::prebid_bundle::{PrebidBundleArgs, run_bundle};
 
 // Labels the fields so the package version is not read as the release tag.
 static VERSION_TEXT: LazyLock<String> = LazyLock::new(|| version_text(TS_GIT_VERSION));
@@ -123,7 +123,7 @@ struct PrebidArgs {
 
 #[derive(Debug, Subcommand)]
 enum PrebidCommand {
-    /// Generate a local external Prebid client bundle and update config metadata.
+    /// Package a publisher's existing Prebid.js file with the Trusted Server installer.
     Client(PrebidBundleArgs),
     /// Configure and operate a self-hosted Prebid Server deployment.
     Server(PbsArgs),
@@ -254,11 +254,7 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
         }
         Command::Prebid(prebid) => match prebid.command {
             PrebidCommand::Client(args) => {
-                let mut generator = NpmPrebidBundleGenerator;
-                let mut stdout = std::io::stdout();
-                let mut stderr = std::io::stderr();
-                run_bundle(&args, &mut generator, &mut stdout, &mut stderr)
-                    .map(|()| RunOutcome::Success)
+                run_bundle(&args, &mut std::io::stdout()).map(|()| RunOutcome::Success)
             }
             PrebidCommand::Server(args) => pbs::run(&args)
                 .map(|()| RunOutcome::Success)
@@ -445,7 +441,7 @@ mod tests {
             .is_ok()
         );
         assert!(
-            Args::try_parse_from(["ts", "prebid", "client", "--config", "trusted-server.toml"])
+            Args::try_parse_from(["ts", "prebid", "client", "--from-bundle", "publisher.js"])
                 .is_ok()
         );
     }
@@ -1300,12 +1296,22 @@ mod tests {
 
     #[test]
     fn prebid_client_resolves_default_and_explicit_paths() {
-        for (case, flags, config, out) in [
-            ("defaults", &[][..], "trusted-server.toml", "dist/prebid"),
+        for (case, flags, from_bundle, out) in [
+            (
+                "defaults",
+                &["--from-bundle", "publisher.js"][..],
+                "publisher.js",
+                "dist/prebid",
+            ),
             (
                 "explicit",
-                &["--config", "publisher.toml", "--out", "build/prebid"],
-                "publisher.toml",
+                &[
+                    "--from-bundle",
+                    "assets/publisher.js",
+                    "--out",
+                    "build/prebid",
+                ],
+                "assets/publisher.js",
                 "build/prebid",
             ),
         ] {
@@ -1320,9 +1326,9 @@ mod tests {
                 panic!("{case}: should parse the client command");
             };
             assert_eq!(
-                client.config,
-                PathBuf::from(config),
-                "{case}: should select the config file"
+                client.from_bundle,
+                PathBuf::from(from_bundle),
+                "{case}: should select the publisher bundle"
             );
             assert_eq!(
                 client.out,
@@ -1330,6 +1336,24 @@ mod tests {
                 "{case}: should select the output directory"
             );
         }
+    }
+
+    #[test]
+    fn prebid_client_requires_input_and_rejects_config_option() {
+        let error = Args::try_parse_from(["ts", "prebid", "client"])
+            .expect_err("should require the publisher file");
+        assert!(error.to_string().contains("--from-bundle"));
+        let error = Args::try_parse_from([
+            "ts",
+            "prebid",
+            "client",
+            "--from-bundle",
+            "publisher.js",
+            "--config",
+            "publisher.toml",
+        ])
+        .expect_err("should reject legacy config option");
+        assert!(error.to_string().contains("unexpected argument"));
     }
 
     #[test]
