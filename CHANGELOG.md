@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Publish the provenance- and SBOM-attested `trusted-server-fastly.tar.gz` alongside the Fastly Wasm. Operators can verify and deploy the downloaded package unchanged (#1449).
 - Build Fastly twice on every push to `main` and every `v*` tag. The complete Wasm and deployable package must match byte for byte before signing and publication. The signed `trusted-server-fastly.wasm.rebuild-check.json` records the result (#1449).
 - Add opt-in publication to GitHub Packages (#1543). When a maintainer sets the repository variable `PACKAGE_PUBLICATION_ENABLED=true`, each release also publishes `trusted-server-cli` and a container image, `trusted-server-axum-image`, for `linux/amd64` and `linux/arm64`. Each image platform is built on a native runner, and one tag names both. The CLI packages hold the release's own files, so the release verification steps cover them. The Fastly wasm and `trusted-server-fastly.tar.gz` stay release files only. The image has development status, the default features only, and GitHub build provenance. See [Download from GitHub Packages](docs/guide/release-verification.md#download-from-github-packages).
+- Build the macOS `ts` release binaries at fixed paths, so you can rebuild one from its release commit and compare the SHA-256 with the signed asset (#1923). It needs the same Xcode, linker and SDK versions as the release job. See [Rebuild the macOS CLI](docs/guide/release-verification.md#rebuild-the-macos-cli).
 
 ### Changed
 
