@@ -20,14 +20,17 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use edgezero_core::app_config::{AppConfigMeta, SecretField};
-use edgezero_core::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
+use edgezero_core::config_diagnostics::ApprovedDiagnostic;
 use error_stack::{AttachmentKind, FrameKind, Report};
 use serde::{Deserialize, Serialize};
 use trusted_server_core::auction::compile_auction_plan;
 use trusted_server_core::auction::plan::reject_auction_mtls;
 use trusted_server_core::config::TrustedServerAppConfig;
 use trusted_server_core::ec::provider::{ProviderConfigError, reject_enabled_providers};
-use trusted_server_core::native_snapshot::validate_native_snapshot_settings;
+use trusted_server_core::native_snapshot::{
+    NATIVE_SNAPSHOT_DIAGNOSTICS, NATIVE_SNAPSHOT_VALIDATION_FIELD,
+    validate_native_snapshot_settings,
+};
 use trusted_server_core::settings::Settings;
 use trusted_server_identity_providers::{partner_tcf_vendor_warnings, validate_providers};
 use validator::{Validate, ValidationError, ValidationErrors};
@@ -38,23 +41,11 @@ const PROVIDER_VALIDATION_FIELD: &str = "identity_providers";
 /// Field that unsupported auction-provider `mtls` errors are reported under.
 const AUCTION_MTLS_VALIDATION_FIELD: &str = "auction_providers";
 
-/// Field that native snapshot and EC storage errors are reported under.
-const NATIVE_SNAPSHOT_VALIDATION_FIELD: &str = "native_snapshot";
-
-/// Explains a native snapshot rejection. `EdgeZero` prints only approved
-/// diagnostics, never the validation error's own message.
-const NATIVE_SNAPSHOT_DIAGNOSTIC: ApprovedDiagnostic = ApprovedDiagnostic {
-    path: &[ValidationPathSegment::Field(
-        NATIVE_SNAPSHOT_VALIDATION_FIELD,
-    )],
-    code: "trusted_server_adapter_native_snapshot",
-    explanation: "Axum refuses this config at startup. Use an absolute HTTP or HTTPS publisher.origin_url, disable request_signing.enabled and DataDome Config Store CIDR sources, and set ec.storage to provider = \"records\" with store = \"trusted_server_kv\" or remove it. Replace the legacy ec.ec_store.",
-};
-
-/// The core diagnostics plus [`NATIVE_SNAPSHOT_DIAGNOSTIC`].
+/// The core diagnostics plus [`NATIVE_SNAPSHOT_DIAGNOSTICS`]. `EdgeZero` prints only
+/// approved diagnostics, never a validation error's own message.
 static AXUM_DIAGNOSTICS: LazyLock<Vec<ApprovedDiagnostic>> = LazyLock::new(|| {
     let mut diagnostics = NoMtlsAppConfig::validation_diagnostics().to_vec();
-    diagnostics.push(NATIVE_SNAPSHOT_DIAGNOSTIC);
+    diagnostics.extend(NATIVE_SNAPSHOT_DIAGNOSTICS);
     diagnostics
 });
 
@@ -189,7 +180,13 @@ impl Validate for AxumAppConfig {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let mut errors = self.0.validate().err().unwrap_or_default();
         if let Err(report) = validate_native_snapshot_settings(self.0.settings()) {
-            let mut error = ValidationError::new(NATIVE_SNAPSHOT_DIAGNOSTIC.code);
+            let mut error = ValidationError::new(
+                report
+                    .downcast_ref::<ApprovedDiagnostic>()
+                    .map_or("trusted_server_adapter_native_snapshot", |diagnostic| {
+                        diagnostic.code
+                    }),
+            );
             error.message = Some(Cow::Owned(report.current_context().to_string()));
             errors.add(NATIVE_SNAPSHOT_VALIDATION_FIELD, error);
         }
@@ -587,6 +584,48 @@ mod tests {
     {
         let errors = validate_as::<T>(config, "diagnostics").expect("should fail validation");
         ValidationReport::from_errors(&errors, T::validation_diagnostics()).operator_message()
+    }
+
+    #[test]
+    fn axum_rejection_points_at_the_rule_that_failed() {
+        let bad_origin = {
+            let example_origin = "origin_url = \"https://origin.example.com\"";
+            assert!(
+                EXAMPLE_CONFIG.contains(example_origin),
+                "should find the example's origin URL"
+            );
+            EXAMPLE_CONFIG.replace(example_origin, "origin_url = \"ftp://origin.example.com\"")
+        };
+        let signing = format!(
+            "{EXAMPLE_CONFIG}\n[request_signing]\nenabled = true\n\
+             config_store_id = \"example-config\"\nsecret_store_id = \"example-secrets\"\n"
+        );
+        let storage = with_ec_storage("provider = \"fastly\"\nstore = \"ec_store\"");
+        let settings = [
+            "publisher.origin_url",
+            "request_signing.enabled",
+            "ec.storage",
+        ];
+
+        for (config, failed) in [
+            (bad_origin, "publisher.origin_url"),
+            (signing, "request_signing.enabled"),
+            (storage, "ec.storage"),
+        ] {
+            let message = operator_message::<AxumAppConfig>(&config);
+            // Skip the core diagnostics, which the example's placeholders cause.
+            let snapshot = message
+                .split("; ")
+                .find(|part| part.starts_with(NATIVE_SNAPSHOT_VALIDATION_FIELD))
+                .unwrap_or_else(|| panic!("{failed}: should explain the rejection: {message}"));
+            for setting in settings {
+                assert_eq!(
+                    snapshot.contains(setting),
+                    setting == failed,
+                    "{failed}: should name only the failed setting, got: {snapshot}"
+                );
+            }
+        }
     }
 
     #[test]
