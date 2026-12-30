@@ -23,6 +23,7 @@ use trusted_server_adapter_spin::app::TrustedServerApp;
 use trusted_server_core::constants::TS_GIT_VERSION;
 use trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY;
 use trusted_server_core::platform::HttpClient;
+use trusted_server_core::response_privacy::CREATIVE_DOCUMENT_SANDBOX;
 use trusted_server_core::settings::Settings;
 use trusted_server_core::test_support::insert_outbound_client;
 use trusted_server_core::test_support::logging::LogCapture;
@@ -30,6 +31,7 @@ use trusted_server_core::test_support::publisher_input_cap::{self, Served};
 use trusted_server_core::test_support::scripted_client::{
     RecordedRequest, ScriptedHttpClient, ScriptedReply, TestClock,
 };
+use trusted_server_core::test_support::{FirstPartyEndpoint, nextjs_auction, sign_first_party_url};
 
 /// Build the full application router from explicit test settings.
 ///
@@ -1064,8 +1066,6 @@ async fn discovery_endpoint_does_not_require_auth() {
 /// Fastly adapter alone and not by this test.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn nextjs_auction_output_holds_until_the_structural_body_close() {
-    use trusted_server_core::test_support::nextjs_auction;
-
     let client = nextjs_auction::NextJsAuctionOrigin::default();
     let router = TrustedServerApp::routes_with_settings_and_services(
         nextjs_auction::settings(),
@@ -1191,6 +1191,72 @@ async fn processed_output_keeps_its_own_bound_spin() {
         )
     })
     .await;
+}
+
+/// This adapter's finalize middleware applies `[response_headers]` after the
+/// handler, so it must restore both isolation headers itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_party_proxy_keeps_document_isolation_after_operator_headers() {
+    let operator_policy = "default-src 'self'";
+    let mut settings = test_settings();
+    settings.response_headers = [
+        (
+            "content-security-policy".to_owned(),
+            operator_policy.to_owned(),
+        ),
+        ("x-content-type-options".to_owned(), "sniff".to_owned()),
+    ]
+    .into();
+    let target = "https://cdn.example.com/creative.html";
+    let path = sign_first_party_url(&settings, FirstPartyEndpoint::Proxy, "", target, &[]);
+    let clock = TestClock::new();
+    let origin = ScriptedHttpClient::new(&clock);
+    origin.respond_to(
+        Method::GET,
+        target,
+        ScriptedReply::status(StatusCode::OK)
+            .header("content-type", "text/html")
+            .body("<html><body><p>creative</p></body></html>"),
+    );
+    // The followed proxy chain takes its deadline from the services' clock, so
+    // the services must read the scripted client's clock.
+    let router = TrustedServerApp::routes_with_settings_and_services(
+        settings,
+        nextjs_auction::services_with_outbound_client(&origin, &clock),
+    )
+    .expect("should build router with scripted services");
+    let request = publisher_get(&path);
+
+    let response = route_to_origin(router, request, &origin).await;
+
+    let header_values = |name: header::HeaderName| -> Vec<&str> {
+        response
+            .headers()
+            .get_all(name)
+            .iter()
+            .map(|value| {
+                value
+                    .to_str()
+                    .expect("should be a visible ASCII header value")
+            })
+            .collect()
+    };
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "should proxy the signed creative"
+    );
+    assert_eq!(origin.requests().len(), 1, "should fetch the creative once");
+    assert_eq!(
+        header_values(header::CONTENT_SECURITY_POLICY),
+        [operator_policy, CREATIVE_DOCUMENT_SANDBOX],
+        "should keep the sandbox beside the operator policy"
+    );
+    assert_eq!(
+        header_values(header::X_CONTENT_TYPE_OPTIONS),
+        ["nosniff"],
+        "should not let the operator weaken nosniff"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
