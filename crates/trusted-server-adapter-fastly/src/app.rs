@@ -6968,9 +6968,15 @@ mod tests {
 
         for method in [Method::GET, Method::HEAD] {
             for path in [
+                // The Fastly SDK leaves these spellings in the URL it hands over.
+                "/.images/..%2Fprivate/logo.png",
+                "/.images/..%5Cprivate/logo.png",
+                "/.images/..;/private/logo.png",
+                "/.images/%252e%252e/private/logo.png",
+                // The SDK resolves these before dispatch, so a deployed service
+                // routes the resolved path. Dispatch still refuses them as sent.
                 "/.images/../private/logo.png",
                 "/.images/%2e%2e/private/logo.png",
-                "/.images/..%2Fprivate/logo.png",
                 r"/.images/..\private\logo.png",
                 "/x/../.images/logo.png",
             ] {
