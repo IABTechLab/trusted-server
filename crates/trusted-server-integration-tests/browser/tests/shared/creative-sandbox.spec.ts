@@ -1,4 +1,5 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
+import { createServer, type Server } from "node:http";
 import { runtimeUrl } from "../../helpers/state.js";
 
 // Creative iframes are sandboxed WITHOUT `allow-same-origin`, so the creative
@@ -28,6 +29,96 @@ const HOSTILE_STAMP_OVERWRITE = `<script>
   });
 </script>`;
 
+// A loopback creative origin. The browser runtime allows `127.0.0.1` in
+// `proxy.allowed_domains` (global-setup.ts), so `/first-party/proxy` may fetch
+// it, and the creative pass wraps its anchor in a real signed click URL.
+let creativeServer: Server;
+let creativeOrigin: string;
+
+test.beforeAll(async () => {
+  creativeServer = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "text/html" });
+    response.end(
+      `<!doctype html><html><head><title>Creative</title></head><body><a href="${runtimeUrl("/health")}">ad</a></body></html>`,
+    );
+  });
+  await new Promise<void>((resolve, reject) => {
+    creativeServer.once("error", reject);
+    creativeServer.listen(0, "127.0.0.1", resolve);
+  });
+  const address = creativeServer.address();
+  if (!address || typeof address === "string")
+    throw new Error("Missing creative listener");
+  creativeOrigin = `http://127.0.0.1:${address.port}`;
+});
+
+test.afterAll(async () => {
+  if (creativeServer)
+    await new Promise<void>((resolve, reject) =>
+      creativeServer.close((error) => (error ? reject(error) : resolve())),
+    );
+});
+
+/** Sign `url` through `/first-party/sign` and return the proxy `href`. */
+async function signProxyUrl(page: Page, url: string): Promise<string> {
+  const response = await page.request.post(runtimeUrl("/first-party/sign"), {
+    data: { url },
+  });
+  expect(
+    response.ok(),
+    "signing endpoint should mint a token for the fixture URL",
+  ).toBe(true);
+  return ((await response.json()) as { href: string }).href;
+}
+
+/** Get a real signed click from the creative HTML processor, not a proxy token. */
+async function mintSignedClick(page: Page, origin: string): Promise<string> {
+  const proxyHref = await signProxyUrl(page, `${creativeOrigin}/creative.html`);
+  const proxied = await page.request.get(proxyHref);
+  expect(proxied.ok(), "proxy should serve the signed creative").toBe(true);
+  const html = await proxied.text();
+  const raw = await page.evaluate((markup) => {
+    const doc = new DOMParser().parseFromString(markup, "text/html");
+    const anchor = doc.querySelector("a");
+    return anchor?.dataset.tsclick ?? anchor?.getAttribute("href");
+  }, html);
+  expect(raw, "the creative pass should wrap the anchor").toBeTruthy();
+  const click = new URL(raw!, origin);
+  expect(click.origin).toBe(origin);
+  expect(click.pathname).toBe("/first-party/click");
+  expect(click.searchParams.get("tsurl")).toBe(runtimeUrl("/health"));
+  return click.href;
+}
+
+test.describe("Signed first-party URLs", () => {
+  test("are rejected on the other endpoint", async ({ page }) => {
+    const origin = new URL(runtimeUrl("/")).origin;
+
+    const signedProxy = new URL(
+      await signProxyUrl(page, runtimeUrl("/health")),
+    );
+    expect(signedProxy.pathname).toBe("/first-party/proxy");
+    signedProxy.pathname = "/first-party/click";
+    const proxyAsClick = await page.request.get(signedProxy.href, {
+      maxRedirects: 0,
+    });
+    expect(
+      proxyAsClick.status(),
+      "a /first-party/sign URL should not redirect as a click",
+    ).toBe(403);
+
+    const clickAsProxy = new URL(await mintSignedClick(page, origin));
+    clickAsProxy.pathname = "/first-party/proxy";
+    const clickReplay = await page.request.get(clickAsProxy.href, {
+      maxRedirects: 0,
+    });
+    expect(
+      clickReplay.status(),
+      "a click URL should not be fetched by the proxy",
+    ).toBe(403);
+  });
+});
+
 test.describe("Sandboxed creative iframe", () => {
   for (const [parent, attack] of [
     ["first-party", "before capture"],
@@ -40,26 +131,7 @@ test.describe("Sandboxed creative iframe", () => {
     }) => {
       const origin = new URL(runtimeUrl("/")).origin;
 
-      // Mint a genuinely signed click without knowing the proxy secret: the
-      // signing endpoint computes its token over `tsurl` plus params, which is
-      // exactly what the click endpoint validates, so the same query is valid
-      // under either path.
-      const landing = runtimeUrl("/health");
-      const signResponse = await page.request.post(
-        runtimeUrl("/first-party/sign"),
-        { data: { url: landing } },
-      );
-      expect(
-        signResponse.ok(),
-        "signing endpoint should mint a token for the fixture URL",
-      ).toBe(true);
-      const signedProxyHref = ((await signResponse.json()) as { href: string })
-        .href;
-      const signedUrl = new URL(signedProxyHref);
-      expect(signedUrl.origin).toBe(origin);
-      expect(signedUrl.pathname).toBe("/first-party/proxy");
-      signedUrl.pathname = "/first-party/click";
-      const signedClick = signedUrl.href;
+      const signedClick = await mintSignedClick(page, origin);
 
       await page.goto(runtimeUrl("/"), { waitUntil: "domcontentloaded" });
 
