@@ -78,6 +78,11 @@ GET /first-party/proxy?tsurl=https://example.com/ad.html&tstoken=signature
 | `tsexp`    | No       | Unix timestamp expiration (30s default from signing) |
 | _(others)_ | No       | Original query parameters from target URL            |
 
+`tsurl` must come first and `tstoken` last, with the signed parameters between
+them in their original order. `tsurl` must be the canonical base the signer
+emits, with no query or fragment. Any other layout is rejected. See
+[Proxy Signing](/guide/proxy-signing#signature-validation).
+
 **Behavior**:
 
 1. **Validates** the `tstoken` signature and fetch allowlist
@@ -93,6 +98,8 @@ GET /first-party/proxy?tsurl=https://example.com/ad.html&tstoken=signature
    - **CSS** (`text/css`) - Rewrites `url()` values, returns `text/css`
    - **Images** - Detects pixels, sets `application/octet-stream` if missing
    - **Other** - Passthrough without modification
+5. **Isolates** every response from the publisher origin with a sandbox CSP and
+   `nosniff`. See [Response Isolation](#response-isolation).
 
 **Example**:
 
@@ -132,11 +139,16 @@ GET /first-party/click?tsurl=https://advertiser.example.com/landing&tstoken=sign
 
 **Behavior**:
 
-1. **Validates** the `tstoken` signature
-2. **Appends** an available `ts-ec` only when current-request consent permits disclosure
+1. **Validates** the `tstoken` signature, which must be issued for the click
+   endpoint. A `/first-party/proxy` or `/first-party/sign` URL whose path is
+   rewritten to `/first-party/click` returns `403`.
+2. **Appends** `ts-ec` only when the request has a canonical `ts-ec` cookie,
+   current-request consent permits disclosure, and the target matches a
+   [`[[proxy.identity_endpoints]]`](#default-off-endpoint-grants) grant
 3. **Issues** 302 redirect to target (browser navigates directly)
-4. **Logs** whether parameters were present and a redacted EC ID (if available),
-   without target URLs, Referer or User-Agent
+4. **Logs** whether parameters were present, the matched grant, the disclosure
+   reason and a redacted EC ID (only when disclosed), without target URLs,
+   Referer or User-Agent
 
 **Example**:
 
@@ -153,11 +165,12 @@ Click URL in creative:
 </a>
 ```
 
-With an existing EC and current-request disclosure consent, the server responds:
+With an existing cookie EC, current-request disclosure consent and a grant for
+`https://advertiser.example.com/buy`, the server responds:
 
 ```
 HTTP/1.1 302 Found
-Location: https://advertiser.example.com/buy?product=widget&ts-ec=xyz
+Location: https://advertiser.example.com/buy?product=widget&ts-ec=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.abc123
 ```
 
 ::: tip Click vs Proxy
@@ -187,7 +200,7 @@ POST /first-party/sign
 
 ```json
 {
-  "href": "https://ads.publisher.example/first-party/proxy?tsurl=https://example.com/resource.jpg&param=value&tstoken=signature&tsexp=1234567890",
+  "href": "https://ads.publisher.example/first-party/proxy?tsurl=https://example.com/resource.jpg&param=value&tsexp=1234567890&tstoken=signature",
   "base": "https://example.com/resource.jpg"
 }
 ```
@@ -208,8 +221,9 @@ This blocked-assignment behavior applies when the runtime intercepts a `src` set
 **Expiration**:
 
 - Default: 30 seconds from signing
-- `tsexp` parameter included in signed URL
-- Validation fails after expiration
+- `tsexp` parameter included in signed URL, after the target's own parameters
+- Validation fails after expiration; when several signed parameters are named
+  `tsexp`, the last one is the expiry
 
 **Example Usage**:
 
@@ -227,6 +241,8 @@ fetch('/first-party/sign?url=' + encodeURIComponent(imageUrl))
 Re-signs an existing signed click URL after creative script adds or removes
 query parameters. The original `tstoken` is validated before any change is
 applied, and `tsurl`, `tstoken`, and `tsexp` may never be added or deleted.
+The server processes `del` before `add`. To replace an ordinary parameter,
+include its name in `del` and its new value in `add`.
 
 JSON POST, GET navigation, and form-encoded POST navigation are supported,
 differing only in transport and response.
@@ -238,24 +254,24 @@ POST /first-party/proxy-rebuild
 Content-Type: application/json
 
 {
-  "tsclick": "/first-party/click?tsurl=https%3A%2F%2Fexample.com&product=A&tstoken=sig1",
+  "tsclick": "/first-party/click?tsurl=https%3A%2F%2Fexample.com%2F&product=A&tstoken=sig1",
   "add": { "variant": "red" },
   "del": ["product"]
 }
 ```
 
-| Field     | Required | Description                                              |
-| --------- | -------- | -------------------------------------------------------- |
-| `tsclick` | Yes      | The signed click URL, root-relative or absolute          |
-| `add`     | No       | Object of parameters to add; keys must not already exist |
-| `del`     | No       | Array of parameter names to remove                       |
+| Field     | Required | Description                                                  |
+| --------- | -------- | ------------------------------------------------------------ |
+| `tsclick` | Yes      | The signed click URL, root-relative or absolute              |
+| `add`     | No       | Object of parameters to add; keys must be absent after `del` |
+| `del`     | No       | Array of parameter names to remove                           |
 
 Responds `200` with the rebuilt URL and diagnostics:
 
 ```json
 {
-  "href": "https://ads.publisher.example/first-party/click?tsurl=https%3A%2F%2Fexample.com&variant=red&tstoken=sig2",
-  "base": "https://example.com",
+  "href": "https://ads.publisher.example/first-party/click?tsurl=https%3A%2F%2Fexample.com%2F&variant=red&tstoken=sig2",
+  "base": "https://example.com/",
   "added": { "variant": "red" },
   "removed": ["product"]
 }
@@ -297,7 +313,7 @@ This endpoint is designed for advanced scenarios like A/B testing where you need
 
 ## URL Signing & Validation
 
-Trusted Server signs proxy and click URLs using the publisher `proxy_secret`. Signed URLs include a `tstoken` and may include `tsexp` for expiration.
+Trusted Server signs proxy and click URLs using the publisher `proxy_secret`. Signed URLs include a `tstoken` and may include `tsexp` for expiration. Each signature is bound to the endpoint it was issued for: a proxy URL does not validate on `/first-party/click`, and a click URL does not validate on `/first-party/proxy`.
 
 For the detailed signing algorithm, validation steps, and security notes, see [Proxy Signing](/guide/proxy-signing).
 
@@ -426,9 +442,10 @@ through its response API. Click redirects retain their separate existing navigat
 
 ### Default-off endpoint grants
 
-An empty or omitted `proxy.identity_endpoints` grants no EC disclosure. Images,
-CSS, scripts, and iframe HTML receive no automatic EC merely because they are
-proxied. File extensions and pixel detection do not grant identity. Fetch
+An empty or omitted `proxy.identity_endpoints` grants no EC disclosure, on
+creative fetches or on click redirects. Images, CSS, scripts, iframe HTML and
+click landing pages receive no automatic EC merely because they are proxied or
+wrapped. File extensions and pixel detection do not grant identity. Fetch
 permission remains separate: empty `allowed_domains` permits valid hosts, while
 empty `identity_endpoints` denies identity everywhere.
 
@@ -482,13 +499,30 @@ retaining forbidden EC is not a compatibility workaround.
 
 ### Click ID forwarding
 
-`/first-party/click` and click rebuild retain their existing signing, navigation,
-and no-store behavior. Endpoint grants affect creative fetches only;
-they do not enable query EC on managed integration assets or change intentional
-identity in integration payloads.
+::: warning One grant covers fetches and clicks
+A `[[proxy.identity_endpoints]]` grant applies to creative fetches and click
+redirects alike. When a click discloses the EC, the 302 `Location` URL
+contains it. The URL can appear in browser history and, depending on referrer
+policy, in the `Referer` header of subsequent requests. The landing host can
+also copy the EC into another redirect. Grant only landing pages approved to
+receive the EC that way.
+:::
 
-Click redirects forward an existing EC ID when current-request consent permits
-disclosure:
+`/first-party/click` and click rebuild retain their navigation and no-store
+behavior. Click redirects use the same endpoint grants and the same canonical
+cookie EC as creative fetches. Grants do not enable query EC on managed
+integration assets or change intentional identity in integration payloads, and
+`proxy.allowed_domains` does not constrain click redirects.
+
+Click redirects forward an existing cookie EC ID when current-request consent
+permits disclosure and the target matches a grant, for example:
+
+```toml
+[[proxy.identity_endpoints]]
+id = "landing"
+origin = "https://advertiser.example.com"
+path_exact = "/"
+```
 
 ```html
 <a
@@ -500,12 +534,15 @@ With disclosure consent, the redirect includes the ID:
 
 ```
 302 Found
-Location: https://advertiser.example.com?ts-ec=user123
+Location: https://advertiser.example.com/?ts-ec=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.abc123
 ```
 
 ::: tip Forwarding Conditions
-Click redirects forward EC IDs only when an ID exists in the request and the
-current request permits both EC use and EID disclosure. TCF requires Purposes 1
+Click redirects forward EC IDs only when the request carries a canonical `ts-ec`
+cookie, the target matches an identity endpoint grant, and the current request
+permits both EC use and EID disclosure. The `x-ts-ec` request header is never
+forwarded. Grant matching is the same as for creative fetches: HTTPS only, no
+userinfo, and no percent-escaped paths. TCF requires Purposes 1
 and 4 where applicable; expired consent, GPC, applicable US opt-outs and unknown
 jurisdiction block disclosure. Consent at the time the EC was issued is not
 sufficient.
@@ -513,11 +550,12 @@ sufficient.
 US opt-outs here apply under the same jurisdiction and consent rules as EC
 creation; see the [Consent Model](/guide/edge-cookies#consent-model).
 
-When disclosure is denied, the redirect preserves the validated signed target
-and its existing query without appending an EC ID. A `ts-ec` value already
-embedded in that signed target is preserved too; this click gate controls
-insertion of the request's EC, not arbitrary tracking parameters supplied by the
-creative. Creative fetches follow the endpoint grants above instead.
+When disclosure is denied or no grant matches, the redirect preserves the
+validated signed target and its existing query without appending an EC ID. A
+`ts-ec` value already embedded in that signed target is preserved too; this
+click gate controls insertion of the request's EC, not arbitrary tracking
+parameters supplied by the creative. When the request's EC is disclosed, it
+replaces any embedded `ts-ec`.
 :::
 
 ## Configuration
@@ -689,32 +727,30 @@ Origins depending on browser UA, referrer, or client IP need migration testing.
 This profile does not promise anonymity: negotiation headers and vendor identity
 already present elsewhere in a URL may identify a reader. Creative responses
 strip upstream `Set-Cookie`, `Strict-Transport-Security`, `Clear-Site-Data`, and
-CORS grants. An identity rule does not enable CORS. A separate stricter readable
+CORS grants, and they add the sandbox `Content-Security-Policy` and
+`X-Content-Type-Options: nosniff` described in
+[Response Isolation](#response-isolation). An identity rule does not enable CORS. A separate stricter readable
 asset capability is future work under #982; it is not part of this policy.
 
 ## Error Handling
 
 ### Common Errors
 
-**Invalid Signature**:
+For the following signing errors, the response body is always
+`An internal error occurred`. Check the server logs for the specific reason.
 
-```
-HTTP 403 Forbidden
-Forbidden: invalid tstoken
-```
+**Invalid Signature (403 Forbidden)**:
 
 **Solutions**:
 
 - Verify `proxy_secret` matches signing configuration
 - Check URL reconstruction includes all parameters in correct order
+- Use each signed URL on the endpoint it was issued for: proxy and
+  `/first-party/sign` URLs only on `/first-party/proxy`, click URLs only on
+  `/first-party/click` and `/first-party/proxy-rebuild`
 - Ensure no URL encoding issues
 
-**Expired URL**:
-
-```
-HTTP 502 Bad Gateway
-tstoken expired
-```
+**Expired URL (502 Bad Gateway)**:
 
 **Solutions**:
 
@@ -722,17 +758,12 @@ tstoken expired
 - Re-sign URL if needed
 - Check client/server clock sync
 
-**Missing Parameters**:
-
-```
-HTTP 400 Bad Request
-Missing required parameter: tsurl
-```
+**Missing or Malformed Parameters (502 Bad Gateway)**:
 
 **Solutions**:
 
-- Ensure `tsurl` parameter is present
-- Include `tstoken` in request
+- Ensure `tsurl` is the first parameter and `tstoken` the last
+- Use the signed URL exactly as issued; do not move parameters into `tsurl`
 - Verify URL encoding is correct
 
 **Endpoint Turned Off**:
@@ -775,6 +806,14 @@ rule ID, identity eligibility, headers, upstream/downstream cache policy, and
 redirect handling without echoing URL queries/fragments. Allowed and blocked
 decisions exit 0; malformed input or invalid configuration exits nonzero.
 
+::: warning Click-only grants
+`explain` evaluates a URL as a creative fetch, so it applies
+`proxy.allowed_domains` first. For a grant whose host is outside
+`allowed_domains`, it reports no rule, although `/first-party/click`, which
+ignores `allowed_domains`, still discloses the EC to that grant's landing
+pages.
+:::
+
 Validate reviewed grants with `ts config validate` before publishing them.
 Audit observations are advisory and never automatically create identity grants.
 See [identity endpoint configuration](/guide/configuration#proxy-identity-endpoints)
@@ -791,8 +830,15 @@ For rollback, first publish an old-compatible config without the field, then
 roll back binaries. An old binary restores the old forwarding/header behavior,
 which is a privacy regression requiring an operator decision.
 
-Previously signed URLs reaching TS use the current policy on every fetch; removing
-a rule revokes future EC disclosure without re-signing. Purge relevant shared
+Previously signed URLs reaching TS use the current policy on every fetch and
+click; removing a rule revokes future EC disclosure without re-signing.
+
+Signed URLs are bound to their endpoint, and that binding is a hard cutover:
+URLs minted by a binary without it, including `data-tsclick` values sent to
+`/first-party/proxy-rebuild`, return `403` on a binary with it, and the
+reverse. During a rolling or canary deploy, old and new binaries reject each
+other's signed URLs in both directions, so keep them in separate traffic pools
+or limit the overlap to the rollout itself. Purge relevant shared
 cache entries at activation where cached responses could skip evaluation. Server
 changes cannot retract browser-held responses; bound rollout expectations by
 existing TTLs. Immediate reevaluation needs a separately reviewed signed-URL
@@ -820,13 +866,61 @@ Signed URLs prevent injection attacks:
 
 ```
 Attacker tries:
-  /first-party/proxy?tsurl=https%3A%2F%2Funtrusted.example.com&tstoken=forged
+  /first-party/proxy?tsurl=https%3A%2F%2Funtrusted.example.com%2F&tstoken=forged
 
 Trusted Server:
-  1. Computes expected token for https://untrusted.example.com
+  1. Computes expected token for https://untrusted.example.com/
   2. Compares with provided token
   3. Rejects if mismatch (403 Forbidden)
 ```
+
+### Response Isolation
+
+`/first-party/proxy` serves upstream responses from the publisher's own origin.
+To keep a proxied document from running with that origin's cookies, storage,
+and same-origin requests, every proxied response, upstream errors included,
+carries two headers:
+
+- `Content-Security-Policy: sandbox allow-forms allow-popups allow-popups-to-escape-sandbox allow-scripts allow-top-navigation-by-user-activation`.
+  The policy has no `allow-same-origin`, so a proxied HTML, SVG, or other
+  document runs in an opaque origin, whether it is opened directly or embedded
+  by an unsandboxed frame. The tokens match the sandbox of the creative frames
+  the runtime renders. The header is appended and never replaces an upstream
+  policy; the browser enforces each policy, so an upstream policy can only
+  tighten the result. Images, scripts, stylesheets, and fonts loaded as
+  subresources ignore it.
+- `X-Content-Type-Options: nosniff`, replacing any upstream value. The browser
+  refuses a proxied script or stylesheet whose `Content-Type` is wrong or
+  missing, such as JavaScript served as `text/plain`. In a creative frame,
+  Chromium also refuses an image served as `text/plain` or `application/json`,
+  and Firefox one served as `application/json`. This applies to ordinary
+  `/auction` creatives too, so origins must label their resources correctly.
+
+Operator `[response_headers]` and integration request filters cannot remove
+either header. They may still replace an upstream `Content-Security-Policy`.
+Integration proxies, such as Google Tag Manager, and [Asset Routes](/guide/asset-routes)
+serve publisher-approved content and do not get these headers. Neither do
+Trusted Server's own answers, such as the `403` for a rejected signature or the
+`404` while the endpoint is off, so check for them with a valid signed URL.
+
+A proxied document therefore has the same limits as a sandboxed creative
+frame:
+
+- CORS-mode subresources it loads from `/first-party/proxy`, such as
+  `@font-face` fonts, module scripts, and `fetch`, fail.
+- Scripts cannot reach `window.top` or `window.parent`.
+- Only a user click can navigate the top page. In a nested frame, a `_parent`
+  link to a cross-origin parent that is not the top page is blocked.
+- Requests from an opaque origin are cross-site, so Chromium and Firefox leave
+  `SameSite=Lax` cookies such as `ts-ec` off the resources the document loads
+  and off clicks that stay in its frame. Identity endpoints and those click
+  redirects then get no EC. A click that navigates the top page or opens a new
+  tab still sends the cookie.
+
+The proxy normally keeps the origin's cache policy, so a copy that a browser or
+shared cache stored before you upgraded to a release with these headers does not
+have them until it expires. Purge any shared cache in front of Trusted Server
+after upgrading.
 
 ### Content Security
 
@@ -840,7 +934,10 @@ Trusted Server:
 
 - Origin content is still served (validate trusted sources)
 - Streaming mode bypasses HTML inspection
-- Enable CSP headers for additional protection
+- Enable CSP headers for additional protection. A configured
+  `Content-Security-Policy` or `X-Content-Type-Options` in `[response_headers]`
+  cannot remove the `/first-party/proxy` sandbox or `nosniff`; see
+  [Response Isolation](#response-isolation)
 
 ## Monitoring & Debugging
 
@@ -850,7 +947,13 @@ Creative policy diagnostics use endpoint ID, normalized origin/path, and decisio
 reason. They omit EC, cookies, query strings, and complete final URLs. This is a
 creative-route logging boundary, not repository-wide log redaction.
 
-The click redirect log omits target URLs, Referer, User-Agent and the full EC ID.
+The click redirect log line is
+`redirect params_present=<bool> rule=… disclosure=<reason> ec_id=<redacted>`.
+`rule` names the matched grant even when no EC is disclosed, or is `(none)`
+when no grant matches. `disclosure` is
+`Eligible`, `ConsentWithheld` or `NoCanonicalCookie`, and `ec_id` is set only
+when `ts-ec` was appended. It omits target URLs, Referer, User-Agent and the
+full EC ID.
 
 ### Diagnostic Headers
 
