@@ -2507,7 +2507,7 @@ target_path = "/image/upload/$1.$2"
 - Built-in and integration routes take precedence.
 - The longest matching asset-route prefix wins.
 - A path that is [not canonical](/guide/asset-routes#canonical-paths) gets `404` before any origin request.
-- `path_pattern` and `target_path` must be configured together.
+- `path_pattern` and `target_path` must be configured together. `target_path` must not hold a `.` or `..` segment.
 - `origin_url` must not include userinfo, a path, a query string, or a fragment.
 - Unsafe origin response headers such as `Set-Cookie` are stripped before the response reaches the browser.
 

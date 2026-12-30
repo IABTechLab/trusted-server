@@ -1412,6 +1412,8 @@ configured query policy to the selected origin, preserves range and conditional
 request semantics, and returns the origin status/body after stripping unsafe
 response headers. Cache behavior follows the route's normalized cache policy;
 credentialed or otherwise private responses are forced `private, no-store`.
+A path that is [not canonical](./asset-routes.md#canonical-paths) gets a local
+`404` with `Cache-Control: no-store, private` and no origin request.
 No dedicated CORS grant or rate limiter is installed. Example: if the prefix is
 `/assets/`, request `curl -I https://edge.example.com/assets/logo.svg`.
 
