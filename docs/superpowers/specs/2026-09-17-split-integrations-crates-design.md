@@ -1660,10 +1660,11 @@ using exactly the runtime's HTTP-method partitioning, trailing `/*` to
 `/{*rest}` normalization, and pinned `matchit` insertion behavior. A conflict
 is a failed insertion, not merely equal source strings or overlapping accepted
 URLs. Runtime registry construction calls the same helper. Duplicate routes
-therefore fail in `ValidatedSourceConfig`; runtime uses only the narrow
-operator-asset drift fallback above. A future integration whose route shape
-depends on a resolved secret needs a separate contract; it may not defer an
-otherwise source-visible route collision to startup.
+therefore fail in `ValidatedSourceConfig`. For a route collision in a stored entry,
+runtime uses the operator-asset fallback above, or the rule for configured paths at
+reserved routes below. Any other route collision fails composition. A future
+integration whose route shape depends on a resolved secret needs a separate
+contract; it may not defer an otherwise source-visible route collision to startup.
 
 The same router begins with fixed `ReservedRouteClaim` values. A claim reserves
 either a namespace or a single path. Two namespaces are reserved whole, for
@@ -2837,9 +2838,9 @@ normalizer and the schema-one stored-blob reader. The two callers keep the
 baseline's different strictness. The source normalizer rejects unknown
 integration IDs and fields, as deploy validation does today. The stored-blob
 reader accepts everything that the baseline typed loader plus runtime validation
-accepts. It is more lenient in one case, the script overlap described with the
-asset policy, which it logs instead of failing. Unknown integration IDs
-are ignored with a warning, integration-specific omitted
+accepts. It also accepts one thing that the baseline refuses: the script overlap
+described with the asset policy, which it logs instead of failing. Unknown
+integration IDs are ignored with a warning, integration-specific omitted
 `enabled` fields retain their baseline defaults, implicit APS activation
 remains, and providers enter the independent flat sequence in global lexical
 local-ID order. Identity entries keep their array order and their `kind`. Both
@@ -3939,14 +3940,31 @@ modules, JavaScript compilation failures, and missing generated bundles.
 CLI validation rejects retired or mixed configuration shapes, unknown
 definitions, invalid integration settings, unresolved qualified provider
 references, duplicate routes, incompatible capabilities, invalid auction plans,
-and unavailable assets. Startup repeats these checks and normally fails on the
-same conditions. The one exception is a schema-2 operator-asset conflict that a
-newer binary introduces over data an older one accepted. As defined above, the
-asset policy already wins for script sources because it runs first, and a
-colliding newly declared integration-owned route is dropped. Both cases log a
-sampled diagnostic. Reserved application routes are never dropped. The
-exception does not make native/native duplicates or other invalid configuration
-recoverable.
+and unavailable assets. Startup repeats the checks that apply to a stored entry,
+under the rules for that entry's own schema, and normally fails on the same
+conditions. Checks on the source file itself, such as table order or the names of
+environment overlay variables, have no counterpart at startup. A stored entry can
+be older than a check, or older than a claim that a newer binary makes. So in these
+integration and route cases startup logs the problem and continues:
+
+- **An asset that another enabled integration would remove**, in either schema.
+  The asset policy wins, because it runs first and is final.
+- **An operator asset path that a newly declared integration-owned route also
+  claims**, in either schema. The asset route is kept and the integration route is
+  dropped.
+- **A path from the operator's configuration at a reserved route**, such as an
+  asset path or a Prebid `script_patterns` entry, in either schema. Nothing is
+  dropped, and a fixed route still answers first.
+- **An unknown integration ID in a schema-1 entry.** It is ignored, as today. In a
+  schema-2 entry it fails startup.
+
+No log line in these cases contains a configured path or URL. If a stored entry
+fails any other integration or route check that startup runs, startup fails, in
+both schemas. That includes two integration routes that collide with each other,
+and a route that an integration declares in its own code at a reserved route. A
+fixed application route is never dropped. Core settings outside `[integrations]`
+that a push rejects and startup only warns about today, such as
+`proxy.certificate_check = false`, stay as they are.
 
 Runtime hooks retain their current `Report<TrustedServerError>` context and HTTP
 behavior. Request filters and HTML hooks preserve their existing propagation;
