@@ -387,7 +387,7 @@ fn read_uid(raw: &RawValue, skipped: &mut ReadSkips) -> Option<KvUid> {
         expiry: stored.expiry,
         // An invalid refresh state drops only that state and keeps the UID
         // (§6.3).
-        refresh: read_optional(stored.refresh.as_deref(), skipped),
+        refresh: read_refresh(stored.refresh.as_deref(), skipped),
         derived: None,
     })
 }
@@ -403,6 +403,17 @@ fn read_optional<T: de::DeserializeOwned>(
         skipped.fields += 1;
     }
     value
+}
+
+/// Reads stored refresh state, reading one whose state provider validation
+/// would not store as absent.
+fn read_refresh(raw: Option<&RawValue>, skipped: &mut ReadSkips) -> Option<KvRefresh> {
+    let refresh: KvRefresh = read_optional(raw, skipped)?;
+    if !KvRefresh::is_usable_state(&refresh.state) {
+        skipped.fields += 1;
+        return None;
+    }
+    Some(refresh)
 }
 
 /// Reads a stored `inserter` or `matcher`, reading one over
@@ -707,6 +718,9 @@ impl PartialEq for KvUid {
     }
 }
 
+/// Largest private refresh state a provider may keep with one UID.
+pub(crate) const MAX_REFRESH_STATE_BYTES: usize = 2048;
+
 /// Refresh state a provider keeps with one of its UIDs.
 ///
 /// It stays in the row only: outbound EIDs are built from the UID's `id`,
@@ -717,6 +731,14 @@ pub struct KvRefresh {
     pub state: String,
     /// When the owning provider should be asked to refresh the UID.
     pub from: UnixSeconds,
+}
+
+impl KvRefresh {
+    /// Whether a row may hold `state`: 1 to [`MAX_REFRESH_STATE_BYTES`] bytes.
+    /// Provider validation and stored-row reads share this rule.
+    pub(crate) fn is_usable_state(state: &str) -> bool {
+        !state.is_empty() && state.len() <= MAX_REFRESH_STATE_BYTES
+    }
 }
 
 impl core::fmt::Debug for KvRefresh {
@@ -2659,6 +2681,40 @@ mod tests {
             );
             assert_valid_record_kept(&entry);
         }
+    }
+
+    #[test]
+    fn refresh_state_outside_the_write_limit_is_read_as_absent() {
+        let owner = ProviderId::new("example-provider");
+        let now = UnixSeconds::new(1000);
+
+        let read = [0, 1, 2048, 2049].map(|len| {
+            let (entry, skipped) = read_row(&row_beside_valid_record(&serde_json::json!({
+                "uid": "x",
+                "eids": [{ "uids": [{
+                    "id": "x", "atype": 1, "owner": "example-provider",
+                    "refresh": { "state": "s".repeat(len), "from": 1 }
+                }] }]
+            })));
+            assert_valid_record_kept(&entry);
+            let record = &entry.ids["bad.example.com"];
+            assert!(
+                record.has_live_uid(now),
+                "should keep the UID with {len}-byte refresh state"
+            );
+            (len, skipped.fields, record.refresh_due_for(&owner, now))
+        });
+
+        assert_eq!(
+            read,
+            [
+                (0, 1, false),
+                (1, 0, true),
+                (2048, 0, true),
+                (2049, 1, false)
+            ],
+            "should count and drop only empty or oversized refresh state"
+        );
     }
 
     #[test]
