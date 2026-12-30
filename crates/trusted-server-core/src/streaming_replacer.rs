@@ -6,6 +6,13 @@
 // Note: std::io::{Read, Write} were previously used by stream_process function
 // which has been removed in favor of StreamingPipeline
 
+use crate::host_rewrite::{
+    HOST_LEFT_CONTEXT_LENGTH, is_host_char, replace_at_host_end, rewrite_bare_host_after,
+};
+
+/// Longest `host:port`: a 253-byte DNS name, a colon and a five-digit port
+const MAX_AUTHORITY_LENGTH: usize = 259;
+
 /// A replacement pattern configuration
 #[derive(Debug, Clone)]
 pub struct Replacement {
@@ -23,6 +30,12 @@ pub struct StreamingReplacer {
     overlap_buffer: Vec<u8>,
     // Maximum pattern length to determine overlap size
     max_pattern_length: usize,
+    // Host to rewrite after the replacements. When set, every pass matches only
+    // whole hosts.
+    bare_host: Option<Replacement>,
+    // Last bytes already released, so a bare host at the start of the next pass
+    // is checked against the text before it.
+    left_context: Vec<u8>,
 }
 
 impl StreamingReplacer {
@@ -40,6 +53,8 @@ impl StreamingReplacer {
             replacements,
             overlap_buffer: Vec::with_capacity(max_pattern_length),
             max_pattern_length,
+            bare_host: None,
+            left_context: Vec::new(),
         }
     }
 
@@ -87,7 +102,11 @@ impl StreamingReplacer {
                     }
                 }
 
-                boundary
+                if self.bare_host.is_some() {
+                    self.host_safe_boundary(&combined, boundary)
+                } else {
+                    boundary
+                }
             }
         };
 
@@ -107,12 +126,39 @@ impl StreamingReplacer {
 
                 // Apply all replacements
                 for replacement in &self.replacements {
-                    processed = processed.replace(&replacement.find, &replacement.replace_with);
+                    processed = if self.bare_host.is_some() {
+                        replace_at_host_end(
+                            &processed,
+                            &replacement.find,
+                            &replacement.replace_with,
+                        )
+                    } else {
+                        processed.replace(&replacement.find, &replacement.replace_with)
+                    };
+                }
+                if let Some(bare_host) = &self.bare_host {
+                    let rewritten = rewrite_bare_host_after(
+                        &self.left_context,
+                        &processed,
+                        &bare_host.find,
+                        &bare_host.replace_with,
+                    );
+
+                    let tail = processed.len().saturating_sub(HOST_LEFT_CONTEXT_LENGTH);
+                    self.left_context
+                        .extend_from_slice(&processed.as_bytes()[tail..]);
+                    let excess = self
+                        .left_context
+                        .len()
+                        .saturating_sub(HOST_LEFT_CONTEXT_LENGTH);
+                    self.left_context.drain(..excess);
+
+                    processed = rewritten.unwrap_or(processed);
                 }
 
                 // Save the overlap for the next chunk
                 if is_last_chunk {
-                    self.overlap_buffer.clear();
+                    self.reset();
                 } else {
                     self.overlap_buffer = combined[adjusted_end_bytes..].to_vec();
                 }
@@ -127,9 +173,54 @@ impl StreamingReplacer {
         Vec::new()
     }
 
-    /// Reset the internal buffer (useful when reusing the replacer)
+    /// Moves `boundary` back until it splits neither a host nor a URL pattern, so
+    /// the host boundary checks see the bytes on both sides of every match.
+    fn host_safe_boundary(&self, bytes: &[u8], mut boundary: usize) -> usize {
+        loop {
+            let mut start = host_start(bytes, boundary);
+            for replacement in self.replacements.iter().chain(&self.bare_host) {
+                let find = replacement.find.as_bytes();
+                let first = start.saturating_sub(find.len().saturating_sub(1));
+                if let Some(split) = (first..start).find(|&index| bytes[index..].starts_with(find))
+                {
+                    start = split;
+                }
+            }
+
+            if start == boundary {
+                return boundary;
+            }
+            boundary = start;
+        }
+    }
+
+    /// Reset the internal buffers (useful when reusing the replacer)
     pub fn reset(&mut self) {
         self.overlap_buffer.clear();
+        self.left_context.clear();
+    }
+}
+
+/// Returns where the `host:port` text that `boundary` splits starts, or
+/// `boundary` when it splits none.
+///
+/// Text longer than [`MAX_AUTHORITY_LENGTH`] is no host, so it is split where it
+/// is instead of being buffered.
+fn host_start(bytes: &[u8], boundary: usize) -> usize {
+    if !bytes.get(boundary).copied().is_some_and(is_host_char) {
+        return boundary;
+    }
+
+    let length = bytes[..boundary]
+        .iter()
+        .rev()
+        .take(MAX_AUTHORITY_LENGTH + 1)
+        .take_while(|&&byte| is_host_char(byte))
+        .count();
+    if length > MAX_AUTHORITY_LENGTH {
+        boundary
+    } else {
+        boundary - length
     }
 }
 
@@ -170,13 +261,13 @@ pub fn create_url_replacer(
         replace_with: format!("//{request_host}"),
     });
 
+    let mut replacer = StreamingReplacer::new(replacements);
     // Replace host in various contexts
-    replacements.push(Replacement {
+    replacer.bare_host = Some(Replacement {
         find: origin_host.to_owned(),
         replace_with: request_host.to_owned(),
     });
-
-    StreamingReplacer::new(replacements)
+    replacer
 }
 
 #[cfg(test)]
@@ -387,6 +478,211 @@ mod tests {
         assert!(result.contains("http://test.example.com"));
         assert!(!result.contains("https://test.example.com"));
         assert!(result.contains("//test.example.com/script.js"));
+    }
+
+    #[test]
+    fn url_replacer_rewrites_only_whole_origin_hosts_at_every_chunk_size() {
+        let cases = [
+            (
+                "origin URL",
+                "https://example.com/x",
+                "https://www.example.com/x",
+            ),
+            (
+                "HTTP origin URL",
+                "http://example.com/x",
+                "https://www.example.com/x",
+            ),
+            (
+                "protocol-relative origin URL",
+                "//example.com/x",
+                "//www.example.com/x",
+            ),
+            (
+                "origin URL with port",
+                "http://example.com:8443/x",
+                "https://www.example.com:8443/x",
+            ),
+            (
+                "bare origin host",
+                r#"{"host":"example.com"}"#,
+                r#"{"host":"www.example.com"}"#,
+            ),
+            (
+                "repeated origin hosts",
+                "example.com example.com example.com",
+                "www.example.com www.example.com www.example.com",
+            ),
+            (
+                "origin URLs after multibyte text",
+                "\u{1f389}\u{601d}\u{6019} https://example.com/f\u{f8}r http://example.com",
+                "\u{1f389}\u{601d}\u{6019} https://www.example.com/f\u{f8}r https://www.example.com",
+            ),
+            (
+                "request host URL",
+                "https://www.example.com/x",
+                "https://www.example.com/x",
+            ),
+            ("sibling host", "cdn.example.com", "cdn.example.com"),
+            (
+                "sibling host URL",
+                "https://cdn.example.com/x",
+                "https://cdn.example.com/x",
+            ),
+            (
+                "longer host URL",
+                "https://example.com.test/x",
+                "https://example.com.test/x",
+            ),
+            (
+                "longer HTTP host URL",
+                "http://example.com.test/x",
+                "http://example.com.test/x",
+            ),
+            (
+                "longer protocol-relative host",
+                "//example.com.test/x",
+                "//example.com.test/x",
+            ),
+            (
+                "hyphenated longer host URL",
+                "https://example.com-test.example/x",
+                "https://example.com-test.example/x",
+            ),
+            (
+                "underscored longer host URL",
+                "https://example.com_assets.example/x",
+                "https://example.com_assets.example/x",
+            ),
+            (
+                "percent-encoded origin URL",
+                "https%3A%2F%2Fexample.com%2Fa.jpg",
+                "https%3A%2F%2Fwww.example.com%2Fa.jpg",
+            ),
+            (
+                "unicode-escaped origin URL",
+                r"https:\u002F\u002Fexample.com\u002Fa.jpg",
+                r"https:\u002F\u002Fwww.example.com\u002Fa.jpg",
+            ),
+            (
+                "hex-escaped origin URL",
+                r"https:\x2f\x2fexample.com\x2fa.jpg",
+                r"https:\x2f\x2fwww.example.com\x2fa.jpg",
+            ),
+            (
+                "percent-encoded sibling host URL",
+                "https%3A%2F%2Fcdn.example.com%2Fa.jpg",
+                "https%3A%2F%2Fcdn.example.com%2Fa.jpg",
+            ),
+            (
+                "letter after the origin host",
+                "https://example.community.test/x",
+                "https://example.community.test/x",
+            ),
+        ];
+
+        for (case, input, expected) in cases {
+            for chunk_size in 1..=input.len() {
+                let replacer = create_url_replacer(
+                    "example.com",
+                    "https://example.com",
+                    "www.example.com",
+                    "https",
+                );
+                let output = process_with_fixed_chunk_size(replacer, input.as_bytes(), chunk_size);
+                assert_eq!(
+                    output, expected,
+                    "{case}: should rewrite only whole origin hosts in {chunk_size}-byte chunks"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn url_replacer_rewrites_split_bare_hosts_with_underscores() {
+        let input = "one my_site.example.com two my_site.example.com three";
+        for chunk_size in 1..=input.len() {
+            let replacer = create_url_replacer(
+                "my_site.example.com",
+                "https://my_site.example.com",
+                "www.example.com",
+                "https",
+            );
+            assert_eq!(
+                process_with_fixed_chunk_size(replacer, input.as_bytes(), chunk_size),
+                "one www.example.com two www.example.com three",
+                "should rewrite bare hosts split into {chunk_size}-byte chunks"
+            );
+        }
+    }
+
+    #[test]
+    fn url_replacer_releases_long_runs_of_host_characters() {
+        let mut replacer = create_url_replacer(
+            "example.com",
+            "https://example.com",
+            "www.example.com",
+            "https",
+        );
+        let run = "a".repeat(10_000);
+
+        let mut output = replacer.process_chunk(run.as_bytes(), false);
+        assert!(
+            output.len() > 9_000,
+            "should not buffer a run that is too long to be a host name"
+        );
+
+        output.extend(replacer.process_chunk(b" https://example.com/x", true));
+        let output = String::from_utf8(output).expect("output should be valid UTF-8");
+        assert_eq!(
+            output.strip_prefix(&run),
+            Some(" https://www.example.com/x"),
+            "should keep the run and rewrite the origin URL after it"
+        );
+    }
+
+    #[test]
+    fn url_replacer_keeps_left_context_when_it_splits_a_long_run() {
+        let input = format!("{}.example.com/image.png", "a".repeat(260));
+        for split in 1..input.len() {
+            let replacer = create_url_replacer(
+                "example.com",
+                "https://example.com",
+                "www.example.com",
+                "https",
+            );
+            assert_eq!(
+                process_with_explicit_splits(replacer, input.as_bytes(), &[split, input.len()]),
+                input,
+                "should leave the longer host unchanged when split at byte {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_replacer_drops_left_context_between_bodies() {
+        let mut replacer = create_url_replacer(
+            "example.com",
+            "https://example.com",
+            "www.example.com",
+            "https",
+        );
+        let run = "a".repeat(400);
+
+        replacer.process_chunk(run.as_bytes(), false);
+        replacer.reset();
+        assert_eq!(
+            replacer.process_chunk(b"example.com", true),
+            b"www.example.com",
+            "should start a new body without context after a reset"
+        );
+
+        replacer.process_chunk(run.as_bytes(), true);
+        assert_eq!(
+            replacer.process_chunk(b"example.com", true),
+            b"www.example.com",
+            "should start a new body without context after the last chunk"
+        );
     }
 
     #[test]

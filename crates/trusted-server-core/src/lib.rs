@@ -34,6 +34,7 @@
 )]
 
 pub(crate) mod asset_image_optimizer;
+mod asset_path;
 pub mod auction;
 pub mod auction_config_types;
 pub mod auth;

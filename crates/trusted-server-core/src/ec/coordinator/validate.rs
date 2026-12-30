@@ -12,9 +12,6 @@ use crate::ec::kv_types::{KvEid, KvRefresh, KvUid};
 use crate::ec::provider::{EidLevelFields, EidShape, ProviderEid, ProviderExpiry, ProviderUid};
 use crate::ec::registry::{PartnerConfig, PartnerRegistry};
 
-/// Largest private refresh state a provider may keep with one UID.
-const MAX_REFRESH_STATE_BYTES: usize = 2048;
-
 /// Policy one response is validated against.
 pub(crate) struct ValidationPolicy<'a> {
     /// Owner recorded on every kept UID.
@@ -143,7 +140,7 @@ fn stored_uid(
     // State that is already due is kept, so a live UID imported after its
     // refresh time, or held through a failed refresh, can still be
     // refreshed; `rate_limit_per_hour` bounds the retries.
-    let usable = !refresh.state.is_empty() && refresh.state.len() <= MAX_REFRESH_STATE_BYTES;
+    let usable = KvRefresh::is_usable_state(&refresh.state);
     match resolve_expiry(refresh.from, policy.now) {
         Some(from) if usable => Ok(stored.with_refresh(KvRefresh {
             state: refresh.state.into_owned(),
@@ -211,6 +208,7 @@ fn is_duplicate(earlier: &[KvEid], current: &[KvUid], uid: &KvUid) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ec::kv_types::MAX_REFRESH_STATE_BYTES;
     use crate::ec::provider::ProviderRefresh;
     use crate::settings::EcPartner;
     use serde_json::value::RawValue;
