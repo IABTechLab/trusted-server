@@ -51,18 +51,20 @@ Both subcommands send one request through a private `send` helper:
 
 - **No credentials.** Neither command reads `TRUSTED_SERVER_ADMIN_PASSWORD` or sends an
   `Authorization` header or cookie. Tests assert this.
-- **Service URL checks.** `url_guard::service_endpoint` applies
-  `url_guard::require_credential_safe_transport`, the transport rule that
-  `ts cache purge` also uses: HTTPS, with plain HTTP only for loopback hosts
-  (`127.0.0.0/8`, `::1`, `localhost`), and no userinfo. It also rejects a base
-  URL that has a path, query or fragment, and normalizes trailing slashes. HTTPS also matters without credentials, because the commands
+- **Service URL checks.** `url_guard::service_endpoint` calls
+  `url_guard::service_base_url`, the same check that `ts keys rotate`,
+  `ts keys deactivate` and `ts cache purge` use through `AdminClient`: HTTPS,
+  with plain HTTP only for loopback hosts (`127.0.0.0/8`, `::1`, `localhost`),
+  no userinfo, and no path, query or fragment. It then sets the endpoint path,
+  so trailing slashes do not matter. HTTPS also matters without credentials, because the commands
   report what the service answered, and a forged answer in transit would
   mislead the operator.
 - **JSON headers.** Both requests send `Accept: application/json`, and the
   verify request also sends `Content-Type: application/json`.
 - **No redirects.** A redirect means the service is misconfigured, and
   following it would report on a different host than the operator named.
-- **30-second timeout.**
+- **30-second timeout, 10 seconds of it to connect.** The connect limit is
+  `AdminClient`'s, so a stalled TCP or TLS handshake fails early.
 - **Response bodies capped at 1 MiB of decoded bytes.** The check counts
   decoded chunks rather than trusting `Content-Length`, so neither a chunked
   nor a gzip body gets past it. If the cap is reached, the command fails, the
