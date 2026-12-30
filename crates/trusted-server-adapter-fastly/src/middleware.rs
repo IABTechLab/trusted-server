@@ -239,13 +239,8 @@ pub(crate) fn apply_finalize_headers(
     );
 }
 
-/// Forces cookie-bearing responses to stay private to shared caches.
-///
-/// Re-exported from [`trusted_server_core::response_privacy`] so the `EdgeZero`
-/// entry point (`main.rs`) can re-apply it after
-/// [`ec_finalize_response`](trusted_server_core::ec::finalize::ec_finalize_response)
-/// writes the EC identity `Set-Cookie`, using the single shared implementation.
-pub(crate) use trusted_server_core::response_privacy::{
+#[cfg(test)]
+use trusted_server_core::response_privacy::{
     enforce_set_cookie_cache_privacy, enforce_uncacheable_cache_privacy,
 };
 

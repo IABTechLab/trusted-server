@@ -21,7 +21,12 @@ import { fileURLToPath } from 'node:url';
 import { JSDOM } from 'jsdom';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { main } from '../build-prebid-external.mjs';
+import { moduleBuildOptions } from '../build-module-options.mjs';
+import {
+  buildPublisherPrebid,
+  prebidFixtureConsentModules,
+  wrapPublisherFixture,
+} from './fixtures/publisher-prebid.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const libDir = path.resolve(__dirname, '..');
@@ -54,47 +59,32 @@ function envelopeRequests(urls) {
 let outputDirectory;
 let bundleCode;
 let shimCode;
+let coreCode;
 
 beforeAll(async () => {
   outputDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'trusted-server-prebid-consent-'));
 
-  await main([
-    '--modules-json',
-    JSON.stringify({
-      bidder: ['adfBidAdapter'],
-      userId: ['identityLinkIdSystem'],
-    }),
-    '--out',
-    outputDirectory,
+  bundleCode = await buildPublisherPrebid(outputDirectory, 'publisher-consent', [
+    ...prebidFixtureConsentModules,
+    'adfBidAdapter',
+    'identityLinkIdSystem',
   ]);
-  const manifest = JSON.parse(fs.readFileSync(path.join(outputDirectory, 'manifest.json'), 'utf8'));
-  bundleCode = fs.readFileSync(path.join(outputDirectory, manifest.filename), 'utf8');
 
   const { build } = await import('vite');
-  await build({
-    configFile: false,
-    root: libDir,
-    build: {
-      emptyOutDir: false,
-      outDir: outputDirectory,
-      assetsDir: '.',
-      sourcemap: false,
-      minify: 'esbuild',
-      rollupOptions: {
-        input: path.join(libDir, 'src', 'integrations', 'prebid', 'index.ts'),
-        output: {
-          format: 'iife',
-          dir: outputDirectory,
-          entryFileNames: 'tsjs-prebid.js',
-          inlineDynamicImports: true,
-          extend: false,
-          name: 'tsjs_prebid',
-        },
-      },
-    },
-    logLevel: 'warn',
-  });
+  for (const [name, entry] of [
+    ['prebid', 'integrations/prebid/index.ts'],
+    ['core', 'core/index.ts'],
+  ]) {
+    await build(
+      moduleBuildOptions({
+        name,
+        entryPath: path.join(libDir, 'src', entry),
+        outDir: outputDirectory,
+      })
+    );
+  }
   shimCode = fs.readFileSync(path.join(outputDirectory, 'tsjs-prebid.js'), 'utf8');
+  coreCode = fs.readFileSync(path.join(outputDirectory, 'tsjs-core.js'), 'utf8');
 }, 240_000);
 
 afterAll(() => {
@@ -169,8 +159,11 @@ async function exerciseGdprPage(
     lateCmp = false,
     observePending = false,
     queueAuction = true,
+    prepareRelayBeforeLateConfig = false,
+    throwAfterRelayConfig = false,
     replaceTcfApiBeforeLateEvent = false,
     replaceStalledCmp = false,
+    replaceStubBeforeRelay = false,
     tcDataOverrides,
     lateTcDataOverrides,
     waitPastConsentTimeoutMs = 0,
@@ -207,9 +200,14 @@ async function exerciseGdprPage(
   let registeredConsentListenerCount = 0;
   let removedConsentListenerCount = 0;
   let replacementApiRemoveCount = 0;
+  // A bootstrap stub queues calls until the real CMP drains the queue and
+  // takes over the global. Calls that reach the stub afterwards are lost.
+  let stubDrained = false;
+  let drainedStubSubscriptionCount = 0;
+  const realCmpListenerIds = [];
   const event = (listenerId) => ({ ...tcData(grants, listenerId), ...tcDataOverrides });
   const consentData = event();
-  const cmp = (command, _version, callback, parameter) => {
+  const answerCmp = (command, _version, callback, parameter) => {
     if (command === 'addEventListener') {
       const listenerId = nextListenerId++;
       consentListeners.set(listenerId, callback);
@@ -230,6 +228,24 @@ async function exerciseGdprPage(
       callback(true, true);
     }
   };
+  const cmp = (command, version, callback, parameter) => {
+    if (stubDrained) {
+      if (command === 'addEventListener') drainedStubSubscriptionCount += 1;
+      return;
+    }
+    answerCmp(command, version, callback, parameter);
+  };
+  const realCmp = (command, version, callback, parameter) => {
+    if (command === 'addEventListener' && typeof callback === 'function') {
+      const recordId = (result, success) => {
+        if (result?.listenerId !== undefined) realCmpListenerIds.push(result.listenerId);
+        callback(result, success);
+      };
+      answerCmp(command, version, recordId, parameter);
+      return;
+    }
+    answerCmp(command, version, callback, parameter);
+  };
 
   if (!lateCmp) pageWindow.__tcfapi = cmp;
 
@@ -237,7 +253,9 @@ async function exerciseGdprPage(
   // script in document order.
   pageWindow.eval('window.pbjs = { que: [], cmd: [] };');
   pageWindow.__tsjs_prebid = {
+    rehostProtocolVersion: 1,
     clientSideBidders: [],
+    relaySoftVendorException: prepareRelayBeforeLateConfig,
     managedUserIds: [
       {
         name: 'identityLink',
@@ -252,7 +270,7 @@ async function exerciseGdprPage(
     ],
   };
 
-  pageWindow.eval(bundleCode);
+  pageWindow.pbjs.yield = false;
   const publisherConfig = {
     // Resolve User IDs before the auction so one auction is enough to observe
     // whether IdentityLink ran.
@@ -261,7 +279,23 @@ async function exerciseGdprPage(
   if (publisherConsentManagement !== undefined) {
     publisherConfig.consentManagement = publisherConsentManagement;
   }
-  pageWindow.pbjs.setConfig(publisherConfig);
+  pageWindow.pbjs.que.push(() => pageWindow.pbjs.setConfig(publisherConfig));
+  const consentPatches = [];
+  // Wrap setConfig once Prebid defines it and before the queue drains, so the
+  // installer at the head of the queue captures the recording wrapper.
+  pageWindow.__beforePublisherQueue = () => {
+    const originalSetConfig = pageWindow.pbjs.setConfig.bind(pageWindow.pbjs);
+    pageWindow.pbjs.setConfig = (value) => {
+      if (Object.prototype.hasOwnProperty.call(value, 'consentManagement')) {
+        consentPatches.push(JSON.parse(JSON.stringify(value.consentManagement)));
+      }
+      const result = originalSetConfig(value);
+      if (throwAfterRelayConfig && Array.isArray(value.consentManagement?.gdpr?.rules)) {
+        throw new Error('synthetic relay config subscriber failure');
+      }
+      return result;
+    };
+  };
   if (lateCmp && queueAuction) {
     pageWindow.pbjs.que.push(() => {
       pageWindow.pbjs.requestBids({ adUnits: [], bidsBackHandler: () => {} });
@@ -276,13 +310,44 @@ async function exerciseGdprPage(
     };
   };
 
-  pageWindow.eval(shimCode);
+  pageWindow.eval(coreCode);
+  pageWindow.eval(wrapPublisherFixture(bundleCode, shimCode));
   if (lateCmp) {
     // Let the shim start and process any queued auction before the CMP appears.
     await vi.advanceTimersByTimeAsync(0);
     pageWindow.__tcfapi = cmp;
   }
 
+  const consentCheckpoint = () => ({
+    registered: registeredConsentListenerCount,
+    removed: removedConsentListenerCount,
+    remaining: consentListeners.size,
+    listenerIds: [...consentListeners.keys()],
+    originalTcfApiRestored: pageWindow.__tcfapi === cmp,
+    patchCount: consentPatches.length,
+    consentManagement: JSON.parse(
+      JSON.stringify(pageWindow.pbjs.getConfig('consentManagement') ?? null)
+    ),
+  });
+  const beforeRelay = consentCheckpoint();
+  if (replaceStubBeforeRelay) {
+    stubDrained = true;
+    pageWindow.__tcfapi = realCmp;
+  }
+  if (prepareRelayBeforeLateConfig) {
+    pageWindow.pbjs.requestBids({
+      adUnits: [
+        {
+          code: 'example-relay-slot',
+          mediaTypes: { banner: { sizes: [[300, 250]] } },
+          bids: [{ bidder: 'trustedServer', params: {} }],
+        },
+      ],
+      timeout: 100,
+      bidsBackHandler: () => {},
+    });
+  }
+  const afterRelay = consentCheckpoint();
   let pending;
   if (observePending) {
     requestBids();
@@ -336,6 +401,9 @@ async function exerciseGdprPage(
   }
 
   return {
+    beforeRelay,
+    afterRelay,
+    consentPatches,
     requestedUrls,
     cookies: pageWindow.document.cookie,
     pending,
@@ -344,6 +412,9 @@ async function exerciseGdprPage(
     removedConsentListenerCount,
     remainingConsentListenerCount: consentListeners.size,
     replacementApiRemoveCount,
+    drainedStubSubscriptionCount,
+    realCmpListenerIds: [...new Set(realCmpListenerIds)],
+    remainingConsentListenerIds: [...consentListeners.keys()],
   };
 }
 
@@ -458,6 +529,99 @@ describe('external bundle TCF enforcement', () => {
     const { consentManagement } = await runGdprPage({}, { publisherConsentManagement });
 
     expect(consentManagement.gdpr).toEqual(publisherConsentManagement.gdpr);
+  });
+
+  it('keeps automatic CMP ownership while preparing a nonempty relay auction', async () => {
+    const result = await runGdprPage(
+      { purpose1: false, vendor97: false },
+      { prepareRelayBeforeLateConfig: true }
+    );
+    const relayPatches = result.consentPatches.slice(result.beforeRelay.patchCount);
+    expect(result.beforeRelay.consentManagement.gdpr.cmpApi).toBe('iab');
+    expect(result.beforeRelay.registered).toBe(2);
+    expect(result.beforeRelay.remaining).toBe(1);
+    for (const automaticListener of result.beforeRelay.listenerIds) {
+      expect(result.afterRelay.listenerIds).toContain(automaticListener);
+    }
+    expect(relayPatches.some((patch) => patch.gdpr?.enabled === false)).toBe(false);
+  });
+
+  it('adds the relay soft vendor exception while automatic CMP consent is active', async () => {
+    const result = await runGdprPage(
+      { purpose1: false, vendor97: false },
+      { prepareRelayBeforeLateConfig: true }
+    );
+    const rulePatch = result.consentPatches
+      .slice(result.beforeRelay.patchCount)
+      .find((patch) => Array.isArray(patch.gdpr?.rules));
+    expect(rulePatch?.gdpr.rules).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          purpose: 'basicAds',
+          softVendorExceptions: expect.arrayContaining(['trustedServer']),
+        }),
+      ])
+    );
+  });
+
+  it.each([
+    [false, false],
+    [true, false],
+    [true, true],
+  ])(
+    'keeps publisher takeover protected after a nonempty automatic-CMP relay auction, deferred=%s, subscriber throws=%s',
+    async (deferPrebidCmpResponse, throwAfterRelayConfig) => {
+      const result = await runGdprPage(
+        { purpose1: false, vendor97: false },
+        {
+          prepareRelayBeforeLateConfig: true,
+          deferPrebidCmpResponse,
+          throwAfterRelayConfig,
+          latePublisherConsentManagement: {
+            gdpr: {
+              cmpApi: 'static',
+              consentData: tcData({ purpose1: false, vendor97: false }),
+            },
+          },
+          cmpEventAfterLateConfig: {},
+        }
+      );
+      expect(result.beforeRelay.consentManagement.gdpr.cmpApi).toBe('iab');
+      expect(result.beforeRelay.originalTcfApiRestored).toBe(true);
+      expect(result.afterRelay.originalTcfApiRestored).toBe(true);
+      expect(result.remainingConsentListenerCount).toBe(0);
+      expect(envelopeRequests(result.requestedUrls)).toEqual([]);
+      expect(result.cookies).not.toContain(LIVE_RAMP_STORAGE_NAME);
+    }
+  );
+
+  it('subscribes relay rule writes through the CMP that replaced the activation stub', async () => {
+    const result = await runGdprPage(
+      { purpose1: false, vendor97: false },
+      {
+        prepareRelayBeforeLateConfig: true,
+        replaceStubBeforeRelay: true,
+        latePublisherConsentManagement: {
+          gdpr: {
+            cmpApi: 'static',
+            consentData: tcData({ purpose1: false, vendor97: false }),
+          },
+        },
+        cmpEventAfterLateConfig: {},
+      }
+    );
+    expect(result.beforeRelay.consentManagement.gdpr.cmpApi).toBe('iab');
+    // Prebid's relay subscription reached the replacement CMP, which
+    // answered it, instead of a stub whose queue was already drained.
+    expect(result.drainedStubSubscriptionCount).toBe(0);
+    expect(result.realCmpListenerIds.length).toBeGreaterThan(0);
+    // After publisher takeover, the replacement's subscriptions are removed
+    // through the replacement itself.
+    for (const listenerId of result.realCmpListenerIds) {
+      expect(result.remainingConsentListenerIds).not.toContain(listenerId);
+    }
+    expect(envelopeRequests(result.requestedUrls)).toEqual([]);
+    expect(result.cookies).not.toContain(LIVE_RAMP_STORAGE_NAME);
   });
 
   it('retires automatic IAB consent when late static GDPR configuration takes ownership', async () => {
