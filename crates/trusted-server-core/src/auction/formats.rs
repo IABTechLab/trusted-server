@@ -31,21 +31,31 @@ use crate::trace::{TraceAuctionCarry, TraceAuctionTransportV1, TraceClientSlotRe
 
 use super::orchestrator::OrchestrationResult;
 use super::types::{
-    AdFormat, AdSlot, AuctionRequest, BidRenderer, DeviceInfo, MediaType, OrchestratorExt,
-    ProviderSummary, PublisherInfo, SiteInfo, UserInfo,
+    AdFormat, AdSlot, AuctionRequest, BidRenderer, DeviceInfo, FloorEnforcement, MediaType,
+    OrchestratorExt, ProviderSummary, PublisherInfo, SiteInfo, UserInfo, is_valid_floor_price,
 };
+
+/// The only floor currency `/auction` accepts; providers price in USD.
+const FLOOR_CURRENCY: &str = "USD";
 
 /// Request body for `POST /auction` (tsjs / Prebid.js wire format).
 ///
 /// `adUnits` lists the placements to bid on. `config` carries optional
 /// context values (e.g. audience segments) filtered through
 /// [`auction.allowed_context_keys`][`crate::settings::AuctionConfig::allowed_context_keys`].
+///
+/// `eids` carries the browser's persistent EIDs, which `/auction` may store in
+/// the EC's record. `forwardOnlyEids` carries EIDs present only in the
+/// auction's first-party data, such as a Prebid RTD provider's: they pass the
+/// same filters as `eids` and reach bidders on this auction, but are never
+/// stored.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdRequest {
     pub ad_units: Vec<AdUnit>,
     pub config: Option<JsonValue>,
     pub eids: Option<JsonValue>,
+    pub forward_only_eids: Option<JsonValue>,
 }
 
 /// A single ad placement in an [`AdRequest`].
@@ -65,6 +75,59 @@ pub struct AdUnit {
     pub code: String,
     pub media_types: Option<MediaTypes>,
     pub bids: Option<Vec<BidConfig>>,
+    /// Minimum CPM for this unit, which becomes [`AdSlot::floor_price`].
+    ///
+    /// Applied only when it is a JSON number that is finite, `>= 0`, and
+    /// priced in USD. Any other value is ignored with a debug log, and the unit
+    /// is auctioned without a floor. It is kept as raw JSON so that a floor of
+    /// the wrong type costs the floor, not the request. `null` means no floor.
+    #[serde(default)]
+    pub bidfloor: Option<JsonValue>,
+    /// Currency of [`bidfloor`](Self::bidfloor). Absent or `null` means USD,
+    /// as in `OpenRTB`. Any value other than the string `"USD"` makes the floor
+    /// ignored.
+    #[serde(default)]
+    pub bidfloorcur: Option<JsonValue>,
+}
+
+impl AdUnit {
+    /// Returns the unit's floor when it is a usable USD amount.
+    fn floor_price(&self) -> Option<f64> {
+        let floor = self.bidfloor.as_ref().filter(|value| !value.is_null())?;
+        let Some(floor) = floor.as_f64() else {
+            log::debug!(
+                "Auction ad unit '{}': ignoring bidfloor that is not a JSON number",
+                self.code
+            );
+            return None;
+        };
+        match &self.bidfloorcur {
+            None | Some(JsonValue::Null) => {}
+            Some(JsonValue::String(currency)) if currency == FLOOR_CURRENCY => {}
+            Some(JsonValue::String(_)) => {
+                log::debug!(
+                    "Auction ad unit '{}': ignoring floor in a currency other than {FLOOR_CURRENCY}",
+                    self.code
+                );
+                return None;
+            }
+            Some(_) => {
+                log::debug!(
+                    "Auction ad unit '{}': ignoring floor with a bidfloorcur that is not a string",
+                    self.code
+                );
+                return None;
+            }
+        }
+        if !is_valid_floor_price(floor) {
+            log::debug!(
+                "Auction ad unit '{}': ignoring floor {floor} that is not a finite value >= 0",
+                self.code
+            );
+            return None;
+        }
+        Some(floor)
+    }
 }
 
 /// Inline bidder params for one SSP within an [`AdUnit`].
@@ -167,7 +230,8 @@ fn publisher_page_url(req: &Request<EdgeBody>, publisher_domain: &str) -> String
 /// # Errors
 ///
 /// Returns an error if the request contains invalid banner sizes
-/// (must be `[width, height]`).
+/// (must be `[width, height]`). An invalid ad unit floor is not an error; see
+/// [`AdUnit::bidfloor`].
 pub fn convert_tsjs_to_auction_request(
     body: &AdRequest,
     settings: &Settings,
@@ -214,7 +278,10 @@ pub fn convert_tsjs_to_auction_request(
             slots.push(AdSlot {
                 id: unit.code.clone(),
                 formats,
-                floor_price: None,
+                floor_price: unit.floor_price(),
+                // The caller checks returned bids against its own floors. Without
+                // that check, the floor is only a signal to bidders.
+                floor_enforcement: FloorEnforcement::BiddersOnly,
                 targeting: HashMap::new(),
                 bidders,
             });
@@ -596,6 +663,7 @@ mod tests {
     };
     use crate::openrtb::{Eid, Uid};
     use crate::platform::test_support::noop_services;
+    use crate::test_support::logging::RecordCapture;
     use crate::test_support::tests::create_test_settings;
     use http::Method;
     use serde_json::json;
@@ -651,6 +719,7 @@ mod tests {
                     height: 250,
                 }],
                 floor_price: None,
+                floor_enforcement: FloorEnforcement::Enforced,
                 targeting: HashMap::new(),
                 bidders: HashMap::new(),
             }],
@@ -752,9 +821,12 @@ mod tests {
                         params: json!({ "accountId": 456 }),
                     },
                 ]),
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config,
             eids: None,
+            forward_only_eids: None,
         }
     }
 
@@ -803,9 +875,12 @@ mod tests {
                     }),
                 }),
                 bids: None,
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
         let request = convert_body_to_auction_request(&body, &make_settings());
         let routed = route_auction(request, &make_request(), &single_prebid_plan(), None);
@@ -976,6 +1051,145 @@ mod tests {
                 },
             ],
             "should convert banner sizes to formats"
+        );
+    }
+
+    /// Deserializes a one-unit `/auction` body whose unit also carries `floor_fields`.
+    fn floored_wire_body(floor_fields: &JsonValue) -> AdRequest {
+        let mut unit = json!({
+            "code": "div-gpt-top",
+            "mediaTypes": { "banner": { "sizes": [[300, 250]] } },
+            "bids": [{ "bidder": "trustedServer", "params": {} }]
+        });
+        for (key, value) in floor_fields
+            .as_object()
+            .expect("should pass floor fields as an object")
+        {
+            unit[key] = value.clone();
+        }
+        serde_json::from_value(json!({ "adUnits": [unit] }))
+            .expect("should deserialize any floor field types")
+    }
+
+    #[test]
+    fn convert_tsjs_to_auction_request_maps_valid_floor_to_floor_price() {
+        let settings = make_settings();
+        for (floor_fields, expected) in [
+            (json!({ "bidfloor": 1.25, "bidfloorcur": "USD" }), 1.25),
+            (json!({ "bidfloor": 0.5 }), 0.5),
+            (json!({ "bidfloor": 2, "bidfloorcur": null }), 2.0),
+            (json!({ "bidfloor": 0.0, "bidfloorcur": "USD" }), 0.0),
+        ] {
+            let body = floored_wire_body(&floor_fields);
+
+            let auction_request = convert_body_to_auction_request(&body, &settings);
+
+            assert_eq!(
+                auction_request.slots[0].floor_price,
+                Some(expected),
+                "should map {floor_fields} to the slot floor price"
+            );
+            assert_eq!(
+                auction_request.slots[0].floor_enforcement,
+                FloorEnforcement::BiddersOnly,
+                "should leave {floor_fields} for Prebid.js to enforce"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_tsjs_to_auction_request_ignores_invalid_floors() {
+        let settings = make_settings();
+        for (floor_fields, expected_log) in [
+            (
+                json!({ "bidfloor": -0.01, "bidfloorcur": "USD" }),
+                "not a finite value >= 0",
+            ),
+            (
+                json!({ "bidfloor": 1.0, "bidfloorcur": "EUR" }),
+                "currency other than USD",
+            ),
+            (
+                json!({ "bidfloor": "1.0", "bidfloorcur": "USD" }),
+                "not a JSON number",
+            ),
+            (json!({ "bidfloor": true }), "not a JSON number"),
+            (json!({ "bidfloor": { "floor": 1.0 } }), "not a JSON number"),
+            (json!({ "bidfloor": [1.0] }), "not a JSON number"),
+            (
+                json!({ "bidfloor": 1.0, "bidfloorcur": 840 }),
+                "bidfloorcur that is not a string",
+            ),
+            (
+                json!({ "bidfloor": 1.0, "bidfloorcur": ["USD"] }),
+                "bidfloorcur that is not a string",
+            ),
+        ] {
+            let records = RecordCapture::start();
+            let body = floored_wire_body(&floor_fields);
+
+            let auction_request = convert_body_to_auction_request(&body, &settings);
+
+            assert_eq!(
+                auction_request.slots.len(),
+                1,
+                "should still auction the unit with {floor_fields}"
+            );
+            assert_eq!(
+                auction_request.slots[0].floor_price, None,
+                "should ignore the floor in {floor_fields}"
+            );
+            assert!(
+                records
+                    .take()
+                    .iter()
+                    .any(|record| record.level == log::Level::Debug
+                        && record.message.contains("div-gpt-top")
+                        && record.message.contains(expected_log)),
+                "should log the ignored floor in {floor_fields} at debug"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_tsjs_to_auction_request_leaves_floor_unset_without_bidfloor() {
+        let settings = make_settings();
+        for floor_fields in [
+            json!({}),
+            json!({ "bidfloor": null }),
+            json!({ "bidfloorcur": "USD" }),
+        ] {
+            let records = RecordCapture::start();
+            let body = floored_wire_body(&floor_fields);
+
+            let auction_request = convert_body_to_auction_request(&body, &settings);
+
+            assert_eq!(
+                auction_request.slots[0].floor_price, None,
+                "should leave the slot floor unset for {floor_fields}"
+            );
+            assert!(
+                !records
+                    .take()
+                    .iter()
+                    .any(|record| record.message.contains("ignoring")),
+                "should not report an ignored floor for {floor_fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn auction_body_rejects_a_floor_beyond_the_json_number_range() {
+        // `serde_json` rejects a number it cannot hold as `f64` while parsing,
+        // before any field type applies, as it would anywhere in the body.
+        // Browsers cannot produce one: `JSON.stringify` writes `Infinity` as `null`.
+        let result = serde_json::from_slice::<AdRequest>(
+            br#"{"adUnits":[{"code":"div-gpt-top","bidfloor":1e400}]}"#,
+        );
+
+        assert!(
+            result.is_err(),
+            "should fail JSON parsing for an out-of-range number"
         );
     }
 
@@ -1150,9 +1364,12 @@ mod tests {
                     banner: Some(BannerUnit { sizes: vec![] }),
                 }),
                 bids: None,
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let auction_request = convert_tsjs_to_auction_request(
@@ -1187,9 +1404,12 @@ mod tests {
                     }),
                 }),
                 bids: None,
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let err = convert_tsjs_to_auction_request(
@@ -1220,15 +1440,20 @@ mod tests {
                     code: "no-media".to_string(),
                     media_types: None,
                     bids: None,
+                    bidfloor: None,
+                    bidfloorcur: None,
                 },
                 AdUnit {
                     code: "no-banner".to_string(),
                     media_types: Some(MediaTypes { banner: None }),
                     bids: None,
+                    bidfloor: None,
+                    bidfloorcur: None,
                 },
             ],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let auction_request = convert_tsjs_to_auction_request(
@@ -2148,9 +2373,12 @@ mod convert_tests {
                     }),
                 }),
                 bids: None,
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let auction_request = call_convert(&body);
@@ -2180,9 +2408,12 @@ mod convert_tests {
                     bidder: "kargo".to_string(),
                     params: serde_json::json!({ "placementId": "client_123" }),
                 }]),
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let auction_request = call_convert(&body);
@@ -2219,6 +2450,7 @@ mod convert_tests {
                 "disallowed_key": "should be dropped",
             })),
             eids: None,
+            forward_only_eids: None,
         };
 
         let auction_request = convert_tsjs_to_auction_request(
@@ -2254,9 +2486,12 @@ mod convert_tests {
                     }),
                 }),
                 bids: None,
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let settings = make_settings();
