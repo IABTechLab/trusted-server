@@ -72,6 +72,20 @@ pub(crate) const INVALID_IDENTITY_ENDPOINT: ApprovedDiagnostic = deploy_diagnost
     "Check proxy.identity_endpoints for invalid origins, paths or duplicate entries.",
 );
 
+/// Approves one `publisher.origin_url` error code from
+/// [`Publisher`](crate::settings::Publisher) validation. The CLI drops every
+/// validation message that has no approved diagnostic.
+const fn origin_url_diagnostic(code: &'static str) -> ApprovedDiagnostic {
+    ApprovedDiagnostic {
+        path: &[
+            ValidationPathSegment::Field("publisher"),
+            ValidationPathSegment::Field("origin_url"),
+        ],
+        code,
+        explanation: "Use http:// or https:// followed by a host and an optional port only: no trailing slash, path, query, fragment or spaces.",
+    }
+}
+
 const DEPLOY_VALIDATED_INTEGRATION_IDS: &[&str] = &[
     #[cfg(feature = "test-utils")]
     crate::test_support::async_html_finalization::ID,
@@ -230,6 +244,13 @@ impl edgezero_core::app_config::AppConfigMeta for TrustedServerAppConfig {
             INVALID_INTEGRATION,
             PLACEHOLDER,
             INVALID_IDENTITY_ENDPOINT,
+            const { origin_url_diagnostic("trailing_slash") },
+            const { origin_url_diagnostic("invalid_origin_url") },
+            const { origin_url_diagnostic("invalid_origin_url_scheme") },
+            const { origin_url_diagnostic("missing_origin_host") },
+            const { origin_url_diagnostic("origin_url_has_path") },
+            const { origin_url_diagnostic("origin_url_has_query") },
+            const { origin_url_diagnostic("origin_url_has_fragment") },
         ]
     }
 
@@ -1045,6 +1066,7 @@ mod tests {
     use crate::test_support::tests::crate_test_settings_str;
     use edgezero_core::app_config::AppConfigMeta;
     use edgezero_core::blob_envelope::BlobEnvelope;
+    use edgezero_core::config_diagnostics::ValidationReport;
 
     #[test]
     fn typed_config_checks_ec_cookie_lifetime() {
@@ -2434,23 +2456,62 @@ password = "production-admin-password-32-bytes"
     }
 
     #[test]
-    fn origin_url_that_is_not_an_http_origin_is_rejected_on_validate_and_push() {
-        for origin_url in [
-            "ftp://origin.test-publisher.example.com",
-            "https://:8443", // allow-domain: :8443
-            "https://origin.test-publisher.example.com/blog",
-            "https://origin.test-publisher.example.com?edition=1",
-            "https://origin.test-publisher.example.com#top",
+    fn origin_url_that_is_not_an_http_origin_is_named_on_validate_and_push() {
+        for (origin_url, code) in [
+            (
+                "https://origin.test-publisher.example.com/",
+                "trailing_slash",
+            ),
+            ("origin.test-publisher.example.com", "invalid_origin_url"),
+            (
+                "ftp://origin.test-publisher.example.com",
+                "invalid_origin_url_scheme",
+            ),
+            ("https://:8443", "missing_origin_host"), // allow-domain: :8443
+            ("https:///blog", "missing_origin_host"),
+            (
+                "https://origin.test-publisher.example.com/blog",
+                "origin_url_has_path",
+            ),
+            (
+                "https://origin.test-publisher.example.com/blog/..",
+                "origin_url_has_path",
+            ),
+            (
+                "https://origin.test-publisher.example.com?edition=1",
+                "origin_url_has_query",
+            ),
+            (
+                "https://origin.test-publisher.example.com#top",
+                "origin_url_has_fragment",
+            ),
+            (
+                "https://example-user:example-pass@origin.test-publisher.example.com/blog",
+                "origin_url_has_path",
+            ),
         ] {
-            let mut settings = valid_settings();
-            settings.publisher.origin_url = origin_url.to_owned();
+            let mut data =
+                serde_json::to_value(valid_settings()).expect("should serialize settings");
+            data["publisher"]["origin_url"] = serde_json::json!(origin_url);
+            let config: TrustedServerAppConfig =
+                serde_json::from_value(data).expect("should decode the config before validation");
 
-            let error = TrustedServerAppConfig::new(settings)
+            let errors = edgezero_core::app_config::validate_excluding_secrets(&config)
                 .expect_err("should reject an origin URL that is not an HTTP origin");
+            // The CLI prints only this message.
+            let message = ValidationReport::from_errors(
+                &errors,
+                TrustedServerAppConfig::validation_diagnostics(),
+            )
+            .operator_message();
 
             assert!(
-                error.to_string().contains("publisher.origin_url: "),
-                "should name the rejected setting for {origin_url}: {error}"
+                message.contains(&format!("publisher.origin_url [{code}]: ")),
+                "should name the rejected setting for {origin_url}: {message}"
+            );
+            assert!(
+                !message.contains("example-pass"),
+                "should never echo the credentials: {message}"
             );
         }
     }

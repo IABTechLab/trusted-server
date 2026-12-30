@@ -203,7 +203,7 @@ impl Publisher {
     /// An invalid URL leaves nothing stored. Settings validation reports it, and
     /// every load runs that validation.
     pub fn prepare_runtime(&mut self) {
-        self.parsed_origin_url = parse_origin_url(&self.origin_url).ok();
+        self.parsed_origin_url = parse_publisher_origin_url(&self.origin_url).ok();
     }
 
     /// Returns [`Self::origin_url`] as parsed at load.
@@ -5153,11 +5153,35 @@ fn validate_proxy_origin_url(value: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
+fn validate_publisher_origin_url(value: &str) -> Result<(), ValidationError> {
+    parse_publisher_origin_url(value).map(|_| ())
+}
+
+/// Parses `publisher.origin_url`, also rejecting a spelling that [`Url::parse`]
+/// repairs into an origin: `https:///blog` parses with the host `blog`, and
+/// `https://origin.example.com/blog/..` with the path `/`.
+///
 /// Accepts an origin with a username or password, unlike
 /// [`validate_proxy_origin_url`]: the push check rejects one, and the runtime
 /// only warns so that a live config keeps loading.
-fn validate_publisher_origin_url(value: &str) -> Result<(), ValidationError> {
-    parse_origin_url(value).map(|_| ())
+fn parse_publisher_origin_url(value: &str) -> Result<Url, ValidationError> {
+    let parsed = parse_origin_url(value)?;
+
+    if value.contains(|c: char| c.is_whitespace() || c.is_control()) {
+        return Err(invalid_origin_url(value));
+    }
+    let Some(after_scheme) = value
+        .get(parsed.scheme().len()..)
+        .and_then(|rest| rest.strip_prefix("://"))
+    else {
+        return Err(missing_origin_host(value));
+    };
+    // `Url::parse` reads a backslash as a slash.
+    match after_scheme.find(['/', '\\']) {
+        None => Ok(parsed),
+        Some(0) => Err(missing_origin_host(value)),
+        Some(_) => Err(origin_url_has_path(value)),
+    }
 }
 
 /// Parses an absolute `http` or `https` URL that has no trailing slash, path,
@@ -5169,10 +5193,8 @@ fn parse_origin_url(value: &str) -> Result<Url, ValidationError> {
         if parse_error == url::ParseError::EmptyHost {
             return missing_origin_host(value);
         }
-        let mut err = ValidationError::new("invalid_origin_url");
-        err.add_param("value".into(), &value);
+        let mut err = invalid_origin_url(value);
         err.add_param("message".into(), &parse_error.to_string());
-        err.message = Some("origin_url must be an absolute http or https URL".into());
         err
     })?;
 
@@ -5195,11 +5217,7 @@ fn parse_origin_url(value: &str) -> Result<Url, ValidationError> {
     }
 
     if !matches!(parsed.path(), "" | "/") {
-        let mut err = ValidationError::new("origin_url_has_path");
-        err.add_param("value".into(), &value);
-        err.message =
-            Some("origin_url must not include a path; only scheme/host/port are used".into());
-        return Err(err);
+        return Err(origin_url_has_path(value));
     }
 
     if parsed.query().is_some() {
@@ -5210,6 +5228,20 @@ fn parse_origin_url(value: &str) -> Result<Url, ValidationError> {
     }
 
     Ok(parsed)
+}
+
+fn invalid_origin_url(value: &str) -> ValidationError {
+    let mut err = ValidationError::new("invalid_origin_url");
+    err.add_param("value".into(), &value);
+    err.message = Some("origin_url must be an absolute http or https URL".into());
+    err
+}
+
+fn origin_url_has_path(value: &str) -> ValidationError {
+    let mut err = ValidationError::new("origin_url_has_path");
+    err.add_param("value".into(), &value);
+    err.message = Some("origin_url must not include a path; only scheme/host/port are used".into());
+    err
 }
 
 fn missing_origin_host(value: &str) -> ValidationError {
@@ -8042,10 +8074,26 @@ destinations = ["second", "first"]
         for (origin_url, code) in [
             ("origin.example.com", "invalid_origin_url"),
             ("https://:8443", "missing_origin_host"), // allow-domain: :8443
+            // `Url::parse` repairs a missing authority by taking the host from the path.
+            ("https:///blog", "missing_origin_host"),
+            ("https:/origin.example.com", "missing_origin_host"),
+            ("https:origin.example.com", "missing_origin_host"),
+            (r"https:\\origin.example.com", "missing_origin_host"),
+            ("https://?edition=1", "missing_origin_host"),
+            (" https://origin.example.com", "invalid_origin_url"),
+            ("https://origin.example\t.com", "invalid_origin_url"),
             ("ftp://origin.example.com", "invalid_origin_url_scheme"),
             // Without a scheme, the host reads as one.
             ("localhost:9090", "invalid_origin_url_scheme"),
             ("https://origin.example.com/blog", "origin_url_has_path"),
+            // `Url::parse` normalizes these paths to `/`.
+            ("https://origin.example.com/.", "origin_url_has_path"),
+            ("https://origin.example.com/blog/..", "origin_url_has_path"),
+            (
+                "https://origin.example.com/blog/%2e%2e",
+                "origin_url_has_path",
+            ),
+            (r"https://origin.example.com\", "origin_url_has_path"),
             (
                 "https://origin.example.com?edition=1",
                 "origin_url_has_query",
@@ -8078,6 +8126,7 @@ destinations = ["second", "first"]
         for (origin_url, host) in [
             ("http://origin.example.com", "origin.example.com"),
             ("https://origin.example.com", "origin.example.com"),
+            ("HTTPS://origin.example.com", "origin.example.com"),
             ("https://origin.example.com:443", "origin.example.com"),
             ("https://origin.example.com:8443", "origin.example.com:8443"),
             ("http://127.0.0.1:9000", "127.0.0.1:9000"),

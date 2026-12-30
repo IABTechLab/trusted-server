@@ -436,6 +436,7 @@ silently ignored. The example TOML above includes that leaf.
 - ✅ `https://origin.publisher.com:8080`
 - ✅ `http://192.168.1.1:9000`
 - ❌ `origin.publisher.com` (missing protocol)
+- ❌ `https:///blog` (missing host)
 - ❌ `ftp://origin.example.com` (not `http` or `https`)
 - ❌ `https://origin.example.com/` (trailing slash)
 - ❌ `https://origin.example.com/blog` (path)
