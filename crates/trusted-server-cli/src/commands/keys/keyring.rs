@@ -23,6 +23,7 @@ pub(super) fn update(
     path: &Path,
     publisher: Option<&Path>,
     change: Change<'_>,
+    confirm: impl FnOnce() -> CliResult<()>,
     out: &mut impl Write,
 ) -> CliResult<()> {
     let parent = path.parent().ok_or("invalid keyring path")?;
@@ -80,6 +81,8 @@ pub(super) fn update(
     let bytes = ring
         .encode()
         .map_err(|error| error.current_context().to_string())?;
+    // Validate under the lock before asking, and keep it through publication.
+    confirm()?;
     let mut tmp = NamedTempFile::new_in(parent).map_err(|error| io_error(&error))?;
     tmp.write_all(&bytes).map_err(|error| io_error(&error))?;
     tmp.as_file().sync_all().map_err(|error| io_error(&error))?;
@@ -90,12 +93,16 @@ pub(super) fn update(
     }
     .map_err(|error| io_error(&error.error))?;
 
+    // Persist the directory entry before deploying the new generation.
+    #[cfg(unix)]
+    File::open(parent).and_then(|directory| directory.sync_all()).map_err(|error| {
+        format!("keyring replaced but directory sync failed ({error}). Publication skipped. Check the saved file before retrying")
+    })?;
+
     let status = if let Some(program) = publisher {
-        if !publish(program, &bytes).unwrap_or(false) {
-            return cli_error(
-                "keyring saved but publication failed. Resolve the failure and republish the saved file via stdin without repeating the change",
-            );
-        }
+        publish(program, &bytes).map_err(|failure| format!(
+            "keyring saved but publication failed ({failure}). Resolve the failure and republish the saved file via stdin without repeating the change"
+        ))?;
         "saved keyring and publisher succeeded. Reload and verify the deployment"
     } else {
         "staged keyring. Publish the saved secret, reload and verify the deployment"
@@ -141,18 +148,24 @@ fn check_file(path: &Path) -> CliResult<bool> {
     Ok(true)
 }
 
-fn publish(program: &Path, bytes: &[u8]) -> io::Result<bool> {
+fn publish(program: &Path, bytes: &[u8]) -> CliResult<()> {
     let mut child = Command::new(program)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+        .map_err(|error| format!("cannot start publisher: {error}"))?;
     // Close stdin before waiting and reap the child even if the pipe broke.
     let written = child
         .stdin
         .take()
         .expect("should have piped stdin")
         .write_all(bytes);
-    let status = child.wait()?;
-    Ok(written.is_ok() && status.success())
+    let status = child
+        .wait()
+        .map_err(|error| format!("cannot wait for publisher: {error}"))?;
+    if !status.success() {
+        return cli_error(format!("publisher exited with {status}"));
+    }
+    written.map_err(|error| format!("cannot write publisher input: {error}"))
 }

@@ -775,6 +775,10 @@ Only a confirmed absence of both metadata entries permits initialization.
 A read failure, partial metadata or a current ID outside the active list
 requires investigation before any further change.
 
+The error for an uncertain `active-kids` or `current-kid` write includes
+the attempted key ID, even for automatic rotation. Use it to locate the
+pair in both stores. Its presence in the error does not confirm activation.
+
 - If writing `active-kids` failed, the write may have taken effect. Keep
   the new pair until you confirm the outcome. If listed, verify discovery
   and the matching private entry before completing activation. Otherwise

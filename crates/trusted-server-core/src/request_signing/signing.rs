@@ -139,7 +139,7 @@ impl RequestSigner {
     ///
     /// # Errors
     ///
-    /// Returns an error if the key ID cannot be retrieved or the key cannot be parsed.
+    /// Returns an error if the current ID is unavailable or inactive, or the key cannot be loaded.
     pub fn from_services(services: &RuntimeServices) -> Result<Self, Report<TrustedServerError>> {
         if let Some(snapshot) = &services.signing_snapshot {
             return Ok(Self {
@@ -152,6 +152,7 @@ impl RequestSigner {
                 message: "failed to get current-kid".into(),
             })?;
 
+        require_active_store_key(services, &key_id)?;
         let key_bytes = services
             .secret_store()
             .get_bytes(&SIGNING_STORE_NAME, &key_id)
@@ -195,25 +196,35 @@ impl RequestSigner {
     }
 }
 
+fn inactive_key() -> Report<TrustedServerError> {
+    Report::new(TrustedServerError::Configuration {
+        message: "signing key is not active".to_owned(),
+    })
+}
+
+// Retirement can leave both the private key and public JWK readable.
+fn require_active_store_key(
+    services: &RuntimeServices,
+    kid: &str,
+) -> Result<(), Report<TrustedServerError>> {
+    if super::read_active_kids(services)?
+        .iter()
+        .any(|active| active == kid)
+    {
+        Ok(())
+    } else {
+        Err(inactive_key())
+    }
+}
+
 fn active_verifying_key(
     services: &RuntimeServices,
     kid: &str,
 ) -> Result<VerifyingKey, Report<TrustedServerError>> {
-    let inactive = || {
-        Report::new(TrustedServerError::Configuration {
-            message: "signing key is not active".to_owned(),
-        })
-    };
     if let Some(snapshot) = &services.signing_snapshot {
-        return snapshot.active.get(kid).copied().ok_or_else(inactive);
+        return snapshot.active.get(kid).copied().ok_or_else(inactive_key);
     }
-    // Soft retirement retains the public JWK, so lookup alone cannot authorize it.
-    if !super::read_active_kids(services)?
-        .iter()
-        .any(|active| active == kid)
-    {
-        return Err(inactive());
-    }
+    require_active_store_key(services, kid)?;
     let jwk_json = services
         .config_store()
         .get(&JWKS_STORE_NAME, kid)

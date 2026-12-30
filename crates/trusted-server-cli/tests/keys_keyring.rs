@@ -48,6 +48,11 @@ fn rotation_retains_keys_until_confirmed_removal() {
         !rotate(&[]).status.success(),
         "should require explicit init"
     );
+    let missing = deactivate(&["--kid", "key-a", "--delete"]);
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("missing keyring"),
+        "should reject missing file before confirmation"
+    );
     let result = rotate(&["--init", "--kid", "key-a"]);
     assert!(
         result.status.success(),
@@ -67,6 +72,17 @@ fn rotation_retains_keys_until_confirmed_removal() {
         rotate(&["--kid", "key-b"]).status.success(),
         "should rotate"
     );
+    for (kid, reason) in [
+        ("key-b", "current signing key"),
+        ("absent", "unknown signing key"),
+        ("key-a", "--yes"),
+    ] {
+        let result = deactivate(&["--kid", kid, "--delete"]);
+        assert!(
+            !result.status.success() && String::from_utf8_lossy(&result.stderr).contains(reason),
+            "should settle local refusals before prompting for {kid}"
+        );
+    }
     let overlap = load(&path);
     assert_eq!(overlap["current"], "key-b", "should switch current key");
     assert!(
@@ -107,6 +123,29 @@ fn rotation_retains_keys_until_confirmed_removal() {
     );
 }
 
+#[test]
+fn missing_publisher_reports_launch_error_after_saving() {
+    let dir = private_dir();
+    let path = dir.path().join("ring");
+    let result = keys(&path, "rotate")
+        .args(["--init", "--kid", "key-a", "--publish-with"])
+        .arg(dir.path().join("absent"))
+        .output()
+        .expect("should run ts");
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        !result.status.success()
+            && error.contains("cannot start publisher")
+            && error.contains("republish"),
+        "should explain launch failure and recovery"
+    );
+    assert_eq!(
+        load(&path)["current"],
+        "key-a",
+        "should retain the staged key"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn publisher_receives_saved_bytes_and_cannot_echo_secrets() {
@@ -128,7 +167,8 @@ fn publisher_receives_saved_bytes_and_cannot_echo_secrets() {
         .expect("should run ts");
     assert!(!result.status.success(), "should report publisher failure");
     assert!(
-        String::from_utf8_lossy(&result.stderr).contains("republish"),
+        String::from_utf8_lossy(&result.stderr).contains("republish")
+            && String::from_utf8_lossy(&result.stderr).contains("publisher exited"),
         "should explain recovery"
     );
     assert!(

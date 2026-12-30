@@ -617,6 +617,10 @@ mod tests {
                 .await
                 .expect_err("should refuse rotation on a read failure");
             if key != "key-b" {
+                assert!(
+                    RequestSigner::from_services(&services).is_err(),
+                    "should refuse signing when {key} is unreadable"
+                );
                 let _ = manager
                     .delete_key(&services, "key-b")
                     .await
@@ -677,6 +681,15 @@ mod tests {
             !verify_signature(b"tampered", &b, "key-b", &services).expect("should check payload"),
             "should reject tampering"
         );
+        stores
+            .config
+            .lock()
+            .expect("should lock config")
+            .insert("current-kid".to_owned(), "key-a".to_owned());
+        assert!(
+            RequestSigner::from_services(&services).is_err(),
+            "should refuse a stale pointer to retired A"
+        );
     }
 
     #[tokio::test]
@@ -686,10 +699,17 @@ mod tests {
         let (services, stores) = rotation_services(&upstream, &clock);
         let manager = KeyRotationManager::new("config-store-id", "secret-store-id");
         queue_rotation(&upstream, "key-a", StatusCode::INTERNAL_SERVER_ERROR);
-        let _ = manager
+        let error = manager
             .rotate_key(&services, Some("key-a".to_owned()))
             .await
             .expect_err("should report current write failure");
+        assert!(
+            error
+                .to_string()
+                .contains("current-kid for attempted kid 'key-a'")
+                && error.to_string().contains("reconcile before retrying"),
+            "should identify the uncertain write and attempted key"
+        );
         assert_discovery(&services, &["key-a"]);
         let _ = manager
             .rotate_key(&services, Some("key-b".to_owned()))
@@ -734,10 +754,17 @@ mod tests {
             .lose_active_reply
             .lock()
             .expect("should lock write fault") = true;
-        let _ = manager
+        let error = manager
             .rotate_key(&services, Some("key-b".to_owned()))
             .await
             .expect_err("should report lost reply");
+        assert!(
+            error
+                .to_string()
+                .contains("active-kids for attempted kid 'key-b'")
+                && error.to_string().contains("reconcile before retrying"),
+            "should identify the uncertain write and attempted key"
+        );
         assert_eq!(
             upstream.requests().len(),
             7,
@@ -884,7 +911,7 @@ mod tests {
         assert!(
             matches!(
                 error.current_context(),
-                TrustedServerError::Configuration { message } if message == "failed to update active-kids"
+                TrustedServerError::Configuration { message } if message.contains("active-kids for attempted kid 'example-kid'") && message.contains("reconcile before retrying")
             ),
             "should report the failed active-kids write"
         );

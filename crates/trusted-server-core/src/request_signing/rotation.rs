@@ -115,12 +115,21 @@ impl KeyRotationManager {
 
         // Step 3: a lost response can mean active-kids already references the new pair.
         // Keep both entries for reconciliation and stop before changing current.
+        let uncertain_write = |field: &str| TrustedServerError::Configuration {
+            message: format!(
+                "could not confirm {field} for attempted kid '{new_kid}'. Check both stores and reconcile before retrying"
+            ),
+        };
         active_kids.push(new_kid.clone());
-        self.update_active_kids(services, &active_kids).await?;
+        self.update_active_kids(services, &active_kids)
+            .await
+            .change_context_lazy(|| uncertain_write("active-kids"))?;
 
         // Step 4: flip current-kid last. A lost response requires reconciliation
         // before retrying, especially when this was the first activation.
-        self.update_current_kid(services, &new_kid).await?;
+        self.update_current_kid(services, &new_kid)
+            .await
+            .change_context_lazy(|| uncertain_write("current-kid"))?;
 
         Ok(KeyRotationResult {
             new_kid,
@@ -366,7 +375,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use crate::request_signing::handle_rotate_key;
+    use crate::test_support::tests::create_test_settings;
+    use edgezero_core::body::Body;
     use error_stack::Report;
+    use http::{Request, StatusCode};
 
     use crate::platform::test_support::build_services_with_config_and_secret;
     use crate::platform::{
@@ -822,6 +835,44 @@ mod tests {
             result.is_err(),
             "should fail to deactivate the last active key"
         );
+    }
+
+    #[tokio::test]
+    async fn uncertain_activation_reports_the_generated_kid_without_claiming_success() {
+        let settings = create_test_settings();
+        for (writes, field) in [(1, "active-kids"), (2, "current-kid")] {
+            let config = SpyConfigStore::with_put_failure_after(writes);
+            let services =
+                build_services_with_config_and_secret(config.clone(), SpySecretStore::new());
+            let request = Request::post("/_ts/admin/keys/rotate")
+                .body(Body::empty())
+                .expect("should build automatic rotation request");
+
+            let response = handle_rotate_key(&settings, &services, request)
+                .await
+                .expect("should return a rotation response");
+
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "should report uncertain activation"
+            );
+            let bytes = response
+                .into_body()
+                .into_bytes()
+                .expect("should have response bytes");
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("should return JSON");
+            assert_eq!(body["success"], false, "should not claim success");
+            assert_eq!(body["new_kid"], "", "should not claim a new current key");
+            let attempted = &config.puts()[0].1;
+            let error = body["error"].as_str().expect("should explain recovery");
+            assert!(
+                error.contains(&format!("{field} for attempted kid '{attempted}'"))
+                    && error.contains("reconcile before retrying"),
+                "should identify the stored pair and advise reconciliation"
+            );
+        }
     }
 
     #[tokio::test]

@@ -745,11 +745,8 @@ async function runVariant(originPort, variant = 'none', rotation) {
       ),
       kid: 'fixture-kid',
     }
-    await checkSignature(
-      port,
-      signed,
-      hasPublicMetadata && variant !== 'retained'
-    )
+    const active = hasPublicMetadata && variant !== 'retained'
+    await checkSignature(port, signed, active)
     await checkSignature(
       port,
       { ...signed, payload: payload + '-tampered' },
@@ -757,7 +754,7 @@ async function runVariant(originPort, variant = 'none', rotation) {
     )
     await auction(
       port,
-      adapter === 'spin' && variant !== 'missing-private-key',
+      active && variant !== 'missing-private-key',
       'fixture-kid',
       publicKey
     )

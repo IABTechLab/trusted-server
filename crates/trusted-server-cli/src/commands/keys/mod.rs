@@ -197,7 +197,13 @@ fn run_rotate(args: RotateArgs, out: &mut impl Write) -> CliResult<()> {
         } else {
             keyring::Change::Rotate(args.kid)
         };
-        return keyring::update(path, args.target.publish_with.as_deref(), change, out);
+        return keyring::update(
+            path,
+            args.target.publish_with.as_deref(),
+            change,
+            || Ok(()),
+            out,
+        );
     }
     let client = admin_client(&args.target)?;
     let response = client.send(AdminRequest::PostJson {
@@ -221,12 +227,17 @@ fn run_deactivate(
     out: &mut impl Write,
 ) -> CliResult<()> {
     if let Some(path) = &args.target.keyring {
-        confirm_delete(args, confirm)?;
         let change = keyring::Change::Deactivate {
             kid: &args.kid,
             delete: args.delete,
         };
-        return keyring::update(path, args.target.publish_with.as_deref(), change, out);
+        return keyring::update(
+            path,
+            args.target.publish_with.as_deref(),
+            change,
+            || confirm_delete(args, confirm),
+            out,
+        );
     }
     let client = admin_client(&args.target)?;
     confirm_delete(args, confirm)?;
@@ -271,7 +282,7 @@ fn confirm_delete(args: &DeactivateArgs, confirm: &mut impl Confirm) -> CliResul
             escape_terminal_text(&args.kid)
         );
         if !confirm.confirm(&question)? {
-            return cli_error("key deletion cancelled; nothing was sent");
+            return cli_error("key deletion cancelled; nothing was changed");
         }
     }
 

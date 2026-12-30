@@ -980,7 +980,9 @@ curl https://edge.example.com/.well-known/trusted-server.json
 
 ### POST /verify-signature
 
-Verifies a signature against a payload and key ID.
+Verifies a signature against a payload and key ID. Supply the exact signed
+text as `payload`, preserving whitespace and field order. Encode only the
+signature as unpadded base64url.
 
 **Contract:** Auth: none. The JSON body is limited to 4 KiB. A syntactically
 valid request always returns `200 application/json`: `verified` is false for an
@@ -994,7 +996,7 @@ policy. `[request_signing]` storage must be readable.
 
 ```json
 {
-  "payload": "base64-encoded-data",
+  "payload": "Hello World",
   "signature": "base64-signature",
   "kid": "ts-2025-01-A"
 }
@@ -1026,7 +1028,7 @@ policy. `[request_signing]` storage must be readable.
 ```bash
 curl -X POST https://edge.example.com/verify-signature \
   -H "Content-Type: application/json" \
-  -d '{"payload":"SGVsbG8gV29ybGQ=","signature":"abc123...","kid":"ts-2025-01-A"}'
+  -d '{"payload":"Hello World","signature":"abc123...","kid":"ts-2025-01-A"}'
 ```
 
 ---
