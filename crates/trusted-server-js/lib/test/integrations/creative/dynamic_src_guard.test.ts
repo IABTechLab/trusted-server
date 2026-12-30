@@ -27,8 +27,9 @@ it('applies the settled signer decision to image and iframe source setters', asy
       const element = create();
       if (existing) element.src = existing;
       const initial = existing ? `${location.origin}${existing}` : '';
-      const raw = `https://assets.example.com/${name}?case=${outcome}`;
-      const signed = `https://ads.example.com/first-party/proxy?tsurl=${encodeURIComponent(raw)}&tstoken=fixture&tsexp=1`;
+      const base = `https://assets.example.com/${name}`;
+      const raw = `${base}?case=${outcome}`;
+      const signed = `https://ads.example.com/first-party/proxy?tsurl=${encodeURIComponent(base)}&case=${outcome}&tsexp=1&tstoken=fixture`;
       let resolve!: (response: Response) => void;
       let reject!: (error: Error) => void;
       fetch.mockClear().mockReturnValue(
