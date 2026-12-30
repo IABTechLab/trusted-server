@@ -4,13 +4,13 @@
 //! it appears on (via glob patterns), what ad formats it supports, and how it
 //! maps to provider-specific identifiers such as GAM unit paths and APS slot IDs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use glob::Pattern;
 
-use crate::auction::types::{AdFormat, AdSlot, MediaType};
+use crate::auction::types::{AdFormat, AdSlot, FloorEnforcement, MediaType, is_valid_floor_price};
 use crate::price_bucket::PriceGranularity;
 use crate::settings::vec_from_seq_or_map;
 
@@ -258,7 +258,7 @@ pub struct CreativeOpportunitiesConfig {
     /// for `</body>`. 500 ms is the recommended default and the hard upper
     /// bound on DCL slip the publisher is willing to accept.
     ///
-    /// When absent, falls back to `[auction].timeout_ms` from global config.
+    /// Must be greater than zero. When absent, falls back to `[auction].timeout_ms`.
     #[serde(default)]
     pub auction_timeout_ms: Option<u32>,
     /// Price granularity for header-bidding price bucketing. Defaults to `Dense`.
@@ -493,8 +493,9 @@ impl CreativeOpportunitiesConfig {
     /// # Errors
     ///
     /// Returns an error string when [`gam_network_id`](Self::gam_network_id) is
-    /// blank but consumed by a default path or `{network_id}` template; when a
-    /// slot has an invalid identifier, page pattern set, format list, or
+    /// blank but consumed by a default path or `{network_id}` template; when
+    /// `auction_timeout_ms` is zero; when slot IDs repeat; when a slot has
+    /// an invalid identifier, page pattern set, format list, or
     /// dimensions; when cookie policy names are invalid, duplicated, or overlapping,
     /// or when the key list names a Trusted Server identity cookie;
     /// when `template_cache_max_age_seconds` falls outside 1–86,400;
@@ -502,6 +503,10 @@ impl CreativeOpportunitiesConfig {
     /// [`section_root`](Self::section_root); or when configured values make a
     /// dynamic path exceed 100 UTF-8 bytes.
     pub fn validate_runtime(&self) -> Result<(), String> {
+        if self.auction_timeout_ms == Some(0) {
+            return Err("auction_timeout_ms must be greater than zero".to_string());
+        }
+
         crate::cookies::template_cache_policy::validate_cookie_names(
             self.template_cache_key_cookies(),
             self.template_cache_bypass_cookies(),
@@ -547,8 +552,12 @@ impl CreativeOpportunitiesConfig {
             return Err("gam_network_id must not be empty".to_string());
         }
 
+        let mut slot_ids = HashSet::with_capacity(self.slot.len());
         for slot in &self.slot {
             slot.validate_runtime()?;
+            if !slot_ids.insert(slot.id.as_str()) {
+                return Err(format!("duplicate slot id `{}`", slot.id));
+            }
         }
 
         if self
@@ -680,11 +689,8 @@ impl CreativeOpportunitySlot {
             format.validate_runtime(&self.id)?;
         }
 
-        // A negative floor silently disables minimum-price enforcement, and a
-        // non-finite floor (NaN/infinity) produces surprising all-pass/all-drop
-        // comparisons and an invalid OpenRTB `bidfloor`.
         if let Some(floor_price) = self.floor_price
-            && (!floor_price.is_finite() || floor_price < 0.0)
+            && !is_valid_floor_price(floor_price)
         {
             return Err(format!(
                 "slot `{}` floor_price must be a finite value >= 0.0, got {floor_price}",
@@ -943,6 +949,7 @@ impl CreativeOpportunitySlot {
                 .map(CreativeOpportunityFormat::to_ad_format)
                 .collect(),
             floor_price: self.floor_price,
+            floor_enforcement: FloorEnforcement::Enforced,
             targeting: self
                 .targeting
                 .iter()
