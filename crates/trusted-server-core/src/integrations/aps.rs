@@ -1973,7 +1973,8 @@ mod tests {
         aps_user_eids, assert_no_user_eids, canonical_parity_auction_request,
     };
     use crate::auction::types::{
-        AdFormat, AdSlot, AuctionContext, AuctionRequest, BidStatus, PublisherInfo, UserInfo,
+        AdFormat, AdSlot, AuctionContext, AuctionRequest, BidStatus, FloorEnforcement,
+        PublisherInfo, UserInfo,
     };
     use crate::integrations::IntegrationDocumentState;
     use crate::platform::test_support::{build_services_with_outbound_client, noop_services};
@@ -2008,6 +2009,7 @@ mod tests {
                     height: 250,
                 }],
                 floor_price: Some(1.0),
+                floor_enforcement: FloorEnforcement::Enforced,
                 targeting: HashMap::new(),
                 bidders: HashMap::new(),
             }],
@@ -2422,6 +2424,37 @@ mod tests {
             json!({"country": "US", "region": "CA", "type": 2}),
             "should export only the supplied US country and CA region to APS without inventing Geo detail"
         );
+    }
+
+    #[test]
+    fn legacy_aps_serializes_ec_only_when_selected_by_auction() {
+        let provider = ApsAuctionProvider::new(config());
+        let mut auction = request();
+        let settings = create_test_settings();
+        let downstream = http::Request::new(EdgeBody::empty());
+        let services = noop_services();
+        let context = AuctionContext {
+            settings: &settings,
+            request: &downstream,
+            timeout_ms: 321,
+            provider_responses: None,
+            services: &services,
+        };
+        let ec_id = "example-ec";
+        for enabled in [false, true] {
+            auction.user = crate::auction::types::UserInfo::for_auction(
+                Some(ec_id),
+                crate::test_support::tests::purpose_one_and_four_consent(),
+                enabled,
+            );
+            let body = serde_json::to_value(provider.build_openrtb_request(&auction, &context))
+                .expect("should serialize legacy APS auction");
+            assert_eq!(
+                body["user"].get("id"),
+                enabled.then(|| serde_json::json!(ec_id)).as_ref(),
+                "should serialize the EC only when selected by the auction"
+            );
+        }
     }
 
     #[test]

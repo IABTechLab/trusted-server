@@ -21,6 +21,7 @@ use crate::ec::eid_types::UnixSeconds;
 use crate::ec::kv::KvIdentityGraph;
 use crate::ec::kv_types::{MAX_STORED_UID_LENGTH, MAX_UID_LENGTH};
 use crate::ec::page_load::KvWriteError;
+use crate::ec::partner::normalize_partner_source_domain;
 use crate::ec::prebid_eids::{collect_eid_updates, parse_prebid_eids_cookie};
 use crate::ec::registry::PartnerRegistry;
 use crate::ec::sharedid::{
@@ -39,6 +40,7 @@ use crate::trace::{
 
 use super::AuctionOrchestrator;
 use super::formats::{convert_to_openrtb_response_with_trace, convert_tsjs_to_auction_request};
+use super::orchestrator::failed_dispatch_responses;
 use super::telemetry::{
     AuctionObservationContext, AuctionSource, AuctionTerminalOutcome, build_auction_events,
     emit_auction_events_best_effort_lazy,
@@ -124,6 +126,14 @@ pub struct AuctionIdentity<'a> {
 /// Only keys listed there reach the auction providers (e.g. `"permutive_segments"`).
 /// All other keys are silently dropped. Values must be either strings or arrays of
 /// strings.
+///
+/// ## Client EIDs (`eids` and `forwardOnlyEids`)
+///
+/// Both lists pass the same identity-consent, opt-out and provider-policy
+/// filters before they reach bidders as `user.eids`, after the EC record's
+/// stored EIDs. Body `eids` may also fill missing partner UIDs in the record.
+/// `forwardOnlyEids` are never stored, and a forward-only UID for a
+/// provider-owned source the record already supplies is dropped.
 ///
 /// ## Response
 ///
@@ -330,6 +340,13 @@ pub async fn handle_auction(
             )
         })
         .flatten();
+    // EIDs present only in this auction's first-party data, such as a Prebid
+    // RTD provider's, pass the same identity-consent gate. They are never
+    // stored: `persist_auction_body` above reads only `eids`.
+    let forward_only_eids = ec_id
+        .is_some()
+        .then(|| parse_client_auction_eids(body.forward_only_eids.as_ref()))
+        .flatten();
     // Read the EC's row whenever an EC store exists: it decides whether the
     // EC may go to bidders as `user.id` (see `bidder_ec_id`), and with a
     // partner registry it supplies the server-side EIDs.
@@ -374,8 +391,20 @@ pub async fn handle_auction(
         &auction_kv_snapshot,
         ec_context,
     );
+    let forward_only_eids = without_stored_provider_sources(
+        filter_client_eids_by_provider_policy(
+            forward_only_eids,
+            registry,
+            &auction_kv_snapshot,
+            ec_context,
+        ),
+        eids.as_deref(),
+        registry,
+    );
+    // Forward-only EIDs merge after the stored and client EIDs, so an
+    // existing UID keeps its position and fields.
     let merged_eids = strip_opted_out_sharedid_eids(
-        merge_auction_eids(client_eids, eids),
+        merge_auction_eids(forward_only_eids, merge_auction_eids(client_eids, eids)),
         sharedid_opted_out(&http_req),
     )
     .filter(|_| !prebid_user_ids_opted_out(&http_req));
@@ -414,7 +443,7 @@ pub async fn handle_auction(
                     observation,
                     AuctionTerminalOutcome::ExecutionFailed {
                         request: Some(&auction_request),
-                        provider_responses: &[],
+                        provider_responses: failed_dispatch_responses(&err),
                         reason: "execution_failed",
                         elapsed_ms,
                     },
@@ -766,6 +795,40 @@ pub(crate) fn filter_client_eids_by_provider_policy(
     Some(eids)
 }
 
+/// Drops forward-only EIDs for provider-owned sources that `stored_eids`
+/// already carries.
+///
+/// An enabled identity provider owns its source's value, so a stored UID wins
+/// and the auction sends that source once. Other sources pass unchanged and
+/// [`merge_auction_eids`] appends their UIDs after the stored and client ones.
+fn without_stored_provider_sources(
+    forward_only_eids: Option<Vec<Eid>>,
+    stored_eids: Option<&[Eid]>,
+    registry: Option<&PartnerRegistry>,
+) -> Option<Vec<Eid>> {
+    let (Some(registry), Some(stored_eids)) = (registry, stored_eids) else {
+        return forward_only_eids;
+    };
+    let mut eids = forward_only_eids?;
+    eids.retain(|eid| {
+        if !registry.source_has_enabled_provider_owner(&eid.source) {
+            return true;
+        }
+        let source = emitted_source(&eid.source);
+        !stored_eids.iter().any(|stored| {
+            !stored.uids.is_empty() && source.is_some() && emitted_source(&stored.source) == source
+        })
+    });
+    Some(eids)
+}
+
+/// The normalized source an EID is sent under, with either `SharedID` source
+/// as `pubcid.org`.
+fn emitted_source(source: &str) -> Option<String> {
+    let normalized = normalize_partner_source_domain(source).ok()?;
+    Some(canonical_source(&normalized).to_owned())
+}
+
 pub(crate) fn merge_auction_eids(
     client_eids: Option<Vec<Eid>>,
     resolved_eids: Option<Vec<Eid>>,
@@ -852,15 +915,21 @@ mod tests {
     use super::*;
     use crate::auction::config::AuctionConfig;
 
+    use crate::auction::plan::{
+        BidderRouteConfig, NotificationConfig, ProviderConfig, RoutingMode,
+    };
     use crate::auction::telemetry::{AuctionEventBatch, AuctionTelemetrySink};
-    use crate::auction::test_support::{assert_no_user_eids, user_eids};
+    use crate::auction::test_support::{
+        assert_launch_failure_telemetry, assert_no_user_eids, user_eids,
+    };
 
     use crate::consent::jurisdiction::Jurisdiction;
     use crate::consent::types::ConsentContext;
-    use crate::error::IntoHttpResponse as _;
+    use crate::error::http_error;
 
+    use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, UidValue};
     use crate::ec::kv_backend::test_support::ConditionalWriteCountingEcKv;
-    use crate::ec::kv_types::{KvEntry, KvPartnerId};
+    use crate::ec::kv_types::{KvEid, KvEntry, KvPartnerId, KvUid};
     use crate::integrations::adserver_mock::{AdServerMockConfig, AdServerMockProvider};
     use crate::openrtb::Uid;
     use crate::platform::ClientInfo;
@@ -881,6 +950,7 @@ mod tests {
     use edgezero_core::error::{BadGatewayReason, EdgeError};
     use edgezero_core::{FastlyFailureCause, ProviderFailureDetail, ProviderFailurePhase};
     use serde_json::json;
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -1275,6 +1345,7 @@ mod tests {
             pull_sync_ttl_sec: crate::settings::EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: crate::settings::EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: None,
+            tcf_vendor_id: None,
         }
     }
 
@@ -2046,91 +2117,104 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn all_planned_launch_failures_return_bad_gateway_and_execution_failed_telemetry() {
-        // The plan accepts a backslash in the endpoint query, but `EdgeZero`
-        // builds no request for it. The other endpoint gets the error Fastly
-        // reports when it cannot register the bidder backend.
-        let unbuildable = r"https://failing.example/auction?x=\";
-        let unregistered = "https://failing.example/auction";
-        for endpoint in [unbuildable, unregistered] {
-            let settings_toml = format!(
-                "{}\n[auction]\nenabled = true\n\n[auction.providers.launch-fail]\nprotocol = \"openrtb-2.6\"\nprofile = \"standard\"\nendpoint = '{endpoint}'\nrouting = \"all_eligible\"\n",
-                crate_test_settings_str()
-            );
-            let settings =
-                Settings::from_toml(&settings_toml).expect("should parse launch-failure settings");
-            let orchestrator = crate::auction::build_orchestrator(&settings)
-                .expect("should build the orchestrator");
-            let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
-            let clock = TestClock::new();
-            let bidders = ScriptedHttpClient::new(&clock);
-            bidders.respond_to(
-                http::Method::POST,
-                unregistered,
-                ScriptedReply::error(EdgeError::bad_gateway_with_detail(
-                    "Fastly failed to register a dynamic backend",
-                    BadGatewayReason::Unspecified,
-                    ProviderFailureDetail::Fastly {
-                        phase: ProviderFailurePhase::BackendRegistration,
-                        cause: FastlyFailureCause::BackendHostError { status: 1 },
-                    },
-                )),
-            );
-            let services = RuntimeServices {
-                outbound_client: bidders.http_client(),
-                clock: clock.monotonic_clock(),
-                ..services_with_telemetry(Arc::clone(&telemetry_sink))
-            };
-            let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
-            let body = json!({
-                "adUnits": [{
-                    "code": "div-gpt-ad-1",
-                    "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
-                }]
-            });
-            let request = Request::builder()
-                .method("POST")
-                .uri("https://test-publisher.example/auction")
-                .body(EdgeBody::from(
-                    serde_json::to_vec(&body).expect("should serialize launch-failure body"),
-                ))
-                .expect("should build launch-failure request");
+    async fn all_planned_launch_failures_return_bad_gateway_and_attributed_telemetry() {
+        // The plan accepts a backslash in the endpoint query, but EdgeZero
+        // cannot build a request for it. The second bidder fails registration.
+        let unbuildable = r"https://build-failure.example/auction?x=\";
+        let unregistered = "https://registration-failure.example/auction";
+        let settings_toml = format!(
+            r#"{}
+[auction]
+enabled = true
 
-            let error = handle_auction(
-                &settings,
-                &orchestrator,
-                AuctionIdentity::default(),
-                &mut ec_context,
-                &services,
-                request,
-            )
-            .await
-            .expect_err("should fail the auction endpoint when every planned launch fails");
+[auction.providers.build-failure]
+protocol = "openrtb-2.6"
+endpoint = '{unbuildable}'
+routing = "all_eligible"
 
-            assert_eq!(
-                error.current_context().status_code(),
-                StatusCode::BAD_GATEWAY,
-                "{endpoint} should answer 502"
-            );
-            let batches = telemetry_sink
-                .batches
-                .lock()
-                .expect("should lock telemetry batches");
-            assert_eq!(
-                batches.len(),
-                1,
-                "{endpoint} should emit one telemetry batch"
-            );
-            let rows = batches[0].rows();
-            assert_eq!(
-                rows.len(),
-                1,
-                "{endpoint} should emit one execution-failure summary"
-            );
-            assert_eq!(rows[0].event_kind, "summary");
-            assert_eq!(rows[0].terminal_status.as_deref(), Some("execution_failed"));
-            assert_eq!(rows[0].terminal_reason.as_deref(), Some("execution_failed"));
-        }
+[auction.providers.registration-failure]
+protocol = "openrtb-2.6"
+endpoint = '{unregistered}'
+routing = "all_eligible"
+
+[auction.providers.ineligible]
+protocol = "openrtb-2.6"
+endpoint = "https://ineligible.example/auction"
+routing = "explicit"
+"#,
+            crate_test_settings_str()
+        );
+        let settings =
+            Settings::from_toml(&settings_toml).expect("should parse launch-failure settings");
+        let orchestrator =
+            crate::auction::build_orchestrator(&settings).expect("should build the orchestrator");
+        let telemetry_sink = Arc::new(RecordingTelemetrySink::default());
+        let clock = TestClock::new();
+        let bidders = ScriptedHttpClient::new(&clock);
+        bidders.respond_to(
+            http::Method::POST,
+            unregistered,
+            ScriptedReply::error(EdgeError::bad_gateway_with_detail(
+                "Fastly failed to register a dynamic backend",
+                BadGatewayReason::Unspecified,
+                ProviderFailureDetail::Fastly {
+                    phase: ProviderFailurePhase::BackendRegistration,
+                    cause: FastlyFailureCause::BackendHostError { status: 1 },
+                },
+            )),
+        );
+        let services = RuntimeServices {
+            outbound_client: bidders.http_client(),
+            clock: clock.monotonic_clock(),
+            ..services_with_telemetry(Arc::clone(&telemetry_sink))
+        };
+        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
+        let body = json!({
+            "adUnits": [{
+                "code": "div-gpt-ad-1",
+                "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
+            }]
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("https://test-publisher.example/auction")
+            .body(EdgeBody::from(
+                serde_json::to_vec(&body).expect("should serialize launch-failure body"),
+            ))
+            .expect("should build launch-failure request");
+
+        let error = handle_auction(
+            &settings,
+            &orchestrator,
+            AuctionIdentity::default(),
+            &mut ec_context,
+            &services,
+            request,
+        )
+        .await
+        .expect_err("should fail the auction endpoint when every planned launch fails");
+
+        assert_eq!(
+            http_error(&error).status(),
+            StatusCode::BAD_GATEWAY,
+            "should answer 502 when all launches fail"
+        );
+        let requests = bidders.requests();
+        assert_eq!(
+            requests.len(),
+            1,
+            "only registration should reach the client"
+        );
+        assert_eq!(requests[0].uri, unregistered, "should attempt registration");
+        let batches = telemetry_sink
+            .batches
+            .lock()
+            .expect("should lock telemetry batches");
+        assert_launch_failure_telemetry(
+            &batches,
+            "auction_api",
+            &["build-failure", "registration-failure"],
+        );
     }
 
     #[tokio::test]
@@ -2331,6 +2415,181 @@ mod tests {
                     "should keep trace association out of outbound JSON: {private}"
                 );
             }
+        }
+    }
+
+    const FLOOR_PBS_ENDPOINT: &str = "https://pbs.example.com/openrtb2/auction";
+    const FLOOR_APS_ENDPOINT: &str = "https://aps.example.com/e/pb/bid";
+
+    /// Runs `/auction` for one ad unit carrying `floor_fields` against Prebid
+    /// Server and APS providers. Prebid Server answers with a 0.50 bid and APS
+    /// with no bid.
+    ///
+    /// Returns the `/auction` response body and each provider's request body,
+    /// keyed by endpoint.
+    async fn run_floored_auction(
+        floor_fields: &JsonValue,
+    ) -> (JsonValue, HashMap<String, JsonValue>) {
+        let settings_toml = format!(
+            "{}\n[auction]\nenabled = true\n\n\
+             [auction.providers.pbs-main]\nprotocol = \"openrtb-2.6\"\nprofile = \"prebid-server\"\nendpoint = \"{FLOOR_PBS_ENDPOINT}\"\nrouting = \"explicit\"\n\n\
+             [auction.providers.aps-main]\nprotocol = \"openrtb-2.6\"\nprofile = \"aps\"\nendpoint = \"{FLOOR_APS_ENDPOINT}\"\nrouting = \"all_eligible\"\n\n\
+             [auction.providers.aps-main.profile_config]\naccount_id = \"example-aps-account-id\"\n\n\
+             [auction.bidders.example-bidder]\nprovider = \"pbs-main\"\n",
+            crate_test_settings_str()
+        );
+        let settings =
+            Settings::from_toml(&settings_toml).expect("should parse floor provider settings");
+        let plan = Arc::new(
+            crate::auction::compile_auction_plan(&settings)
+                .expect("should compile floor provider plan"),
+        );
+        let orchestrator = AuctionOrchestrator::from_plan(plan, None);
+        let clock = TestClock::new();
+        let http = ScriptedHttpClient::new(&clock);
+        http.respond_to(
+            http::Method::POST,
+            FLOOR_PBS_ENDPOINT,
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "application/json")
+                .body(
+                    serde_json::to_vec(&json!({
+                        "id": "example-response",
+                        "cur": "USD",
+                        "seatbid": [{"seat": "example-bidder", "bid": [{
+                            "id": "example-bid", "impid": "div-gpt-floor", "price": 0.5,
+                            "adm": "<div>Example creative</div>", "w": 300, "h": 250,
+                            "crid": "example-creative"
+                        }]}]
+                    }))
+                    .expect("should serialize PBS response"),
+                ),
+        );
+        http.respond_to(
+            http::Method::POST,
+            FLOOR_APS_ENDPOINT,
+            ScriptedReply::status(StatusCode::NO_CONTENT),
+        );
+        let services = build_services_with_outbound_client(&http, &clock);
+        let mut unit = json!({
+            "code": "div-gpt-floor",
+            "mediaTypes": {"banner": {"sizes": [[300, 250]]}},
+            "bids": [{
+                "bidder": "trustedServer",
+                "params": {"bidderParams": {"example-bidder": {"placementId": 1}}}
+            }]
+        });
+        for (key, value) in floor_fields
+            .as_object()
+            .expect("should pass floor fields as an object")
+        {
+            unit[key] = value.clone();
+        }
+        let request = Request::builder()
+            .method("POST")
+            .uri("https://publisher.example.com/auction")
+            .body(EdgeBody::from(
+                serde_json::to_vec(&json!({"adUnits": [unit]})).expect("should encode body"),
+            ))
+            .expect("should build auction request");
+        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, None);
+
+        let response = handle_auction(
+            &settings,
+            &orchestrator,
+            AuctionIdentity::default(),
+            &mut ec_context,
+            &services,
+            request,
+        )
+        .await
+        .expect("should run the floored auction");
+
+        let response_body: JsonValue = serde_json::from_slice(
+            &response
+                .into_body()
+                .into_bytes()
+                .expect("should collect auction response"),
+        )
+        .expect("should decode auction response");
+        let provider_bodies = http
+            .requests()
+            .into_iter()
+            .map(|sent| {
+                (
+                    sent.uri.to_string(),
+                    serde_json::from_slice(&sent.body).expect("should send JSON bid requests"),
+                )
+            })
+            .collect();
+        (response_body, provider_bodies)
+    }
+
+    fn delivered_prices(response: &JsonValue) -> Vec<f64> {
+        response["seatbid"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|seatbid| seatbid["bid"].as_array().into_iter().flatten())
+            .filter_map(|bid| bid["price"].as_f64())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn auction_body_floor_reaches_pbs_and_aps_and_keeps_a_lower_winner() {
+        let (response, provider_bodies) =
+            run_floored_auction(&json!({"bidfloor": 1.0, "bidfloorcur": "USD"})).await;
+
+        for endpoint in [FLOOR_PBS_ENDPOINT, FLOOR_APS_ENDPOINT] {
+            let imp = &provider_bodies
+                .get(endpoint)
+                .unwrap_or_else(|| panic!("should send a bid request to {endpoint}"))["imp"][0];
+            assert_eq!(
+                imp["bidfloor"],
+                json!(1.0),
+                "should send imp.bidfloor to {endpoint}"
+            );
+            assert_eq!(
+                imp["bidfloorcur"],
+                json!("USD"),
+                "should send imp.bidfloorcur to {endpoint}"
+            );
+        }
+        // The server only passes the floor to bidders. The caller judges the
+        // returned bids: `priceFloors` in Prebid.js does so by each bid's own
+        // size, deal status and the publisher's enforcement settings.
+        assert_eq!(
+            delivered_prices(&response),
+            vec![0.5],
+            "should keep the 0.50 winning bid below the 1.00 floor for the caller to judge: {response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn auction_body_without_usable_floor_sends_no_bidfloor_and_keeps_the_winner() {
+        // A missing floor, and floors of the wrong JSON type, which cost only
+        // the floor and not the impression.
+        for floor_fields in [
+            json!({}),
+            json!({"bidfloor": "1.0", "bidfloorcur": "USD"}),
+            json!({"bidfloor": 1.0, "bidfloorcur": 840}),
+        ] {
+            let (response, provider_bodies) = run_floored_auction(&floor_fields).await;
+
+            for endpoint in [FLOOR_PBS_ENDPOINT, FLOOR_APS_ENDPOINT] {
+                let imp = &provider_bodies.get(endpoint).unwrap_or_else(|| {
+                    panic!("should send a bid request to {endpoint} for {floor_fields}")
+                })["imp"][0];
+                assert!(
+                    imp.get("bidfloor").is_none() && imp.get("bidfloorcur").is_none(),
+                    "should send no floor to {endpoint} for {floor_fields}: {imp}"
+                );
+            }
+            assert_eq!(
+                delivered_prices(&response),
+                vec![0.5],
+                "should deliver the 0.50 winner for {floor_fields}: {response}"
+            );
         }
     }
 
@@ -3030,7 +3289,16 @@ mod tests {
         ec_id: &str,
         body_eids: JsonValue,
     ) -> serde_json::Value {
-        bid_request_with_headers(identity, ec_id, body_eids, &[]).await
+        let mut settings = capturing_auction_settings();
+        settings.ec.send_to_bidders = true;
+        bid_request_with_settings(
+            &settings,
+            identity,
+            &mut make_ec_context(Jurisdiction::NonRegulated, Some(ec_id)),
+            json!({ "eids": body_eids }),
+            &[],
+        )
+        .await
     }
 
     async fn bid_request_with_headers(
@@ -3039,14 +3307,54 @@ mod tests {
         body_eids: JsonValue,
         cookie_fields: &[&str],
     ) -> serde_json::Value {
-        let settings = create_test_settings();
-        let orchestrator = orchestrator_with(AuctionConfig {
+        bid_request_for_body(
+            identity,
+            &mut make_ec_context(Jurisdiction::NonRegulated, Some(ec_id)),
+            json!({ "eids": body_eids }),
+            cookie_fields,
+        )
+        .await
+    }
+
+    async fn bid_request_for_body(
+        identity: AuctionIdentity<'_>,
+        ec_context: &mut EcContext,
+        body_eids: JsonValue,
+        cookie_fields: &[&str],
+    ) -> serde_json::Value {
+        bid_request_with_settings(
+            &capturing_auction_settings(),
+            identity,
+            ec_context,
+            body_eids,
+            cookie_fields,
+        )
+        .await
+    }
+
+    fn capturing_auction_settings() -> Settings {
+        let mut settings = create_test_settings();
+        settings.auction = AuctionConfig {
             enabled: true,
             providers: AuctionConfig::legacy_provider_map(&["eid-capture"]),
             timeout_ms: 2000,
             mediator: None,
             ..Default::default()
-        });
+        };
+        settings
+    }
+
+    /// Runs `/auction` with one banner unit plus the `eids` fields of
+    /// `body_eids` and returns the bid request the bidder received.
+    async fn bid_request_with_settings(
+        settings: &Settings,
+        identity: AuctionIdentity<'_>,
+        ec_context: &mut EcContext,
+        body_eids: JsonValue,
+        cookie_fields: &[&str],
+    ) -> serde_json::Value {
+        let orchestrator = crate::auction::build_orchestrator(settings)
+            .expect("should compile the capture provider");
         let clock = TestClock::new();
         let bidders = ScriptedHttpClient::new(&clock);
         bidders.respond_to(
@@ -3055,21 +3363,23 @@ mod tests {
             ScriptedReply::status(StatusCode::NO_CONTENT),
         );
         let services = build_services_with_outbound_client(&bidders, &clock);
-        let mut ec_context = make_ec_context(Jurisdiction::NonRegulated, Some(ec_id));
+        let mut body = json!({
+            "adUnits": [
+                {
+                    "code": "div-gpt-ad-1",
+                    "bids": [{"bidder": "example-bidder", "params": {"placement": "example"}}],
+                    "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
+                }
+            ]
+        });
+        if let (JsonValue::Object(body), JsonValue::Object(fields)) = (&mut body, body_eids) {
+            body.extend(fields);
+        }
         let mut req = Request::builder()
             .method("POST")
             .uri("https://publisher.example.com/auction")
             .body(EdgeBody::from(
-                serde_json::to_vec(&json!({
-                    "adUnits": [
-                        {
-                            "code": "div-gpt-ad-1",
-                            "mediaTypes": { "banner": { "sizes": [[300, 250]] } }
-                        }
-                    ],
-                    "eids": body_eids
-                }))
-                .expect("should serialize body"),
+                serde_json::to_vec(&body).expect("should serialize body"),
             ))
             .expect("should build auction request");
 
@@ -3081,10 +3391,10 @@ mod tests {
         }
 
         let _ = handle_auction(
-            &settings,
+            settings,
             &orchestrator,
             identity,
-            &mut ec_context,
+            ec_context,
             &services,
             req,
         )
@@ -3097,6 +3407,168 @@ mod tests {
             "should send the auction request to the bidder"
         );
         serde_json::from_slice(&sent[0].body).expect("should send a JSON bid request")
+    }
+
+    const PERMUTIVE_PBS_ENDPOINT: &str = "https://pbs.example/openrtb2/auction";
+
+    /// Send one `/auction` request carrying Permutive context through a Prebid
+    /// Server provider under `consent` and return the outbound bid request.
+    async fn permutive_pbs_bid_request(
+        allowed_context_keys: &[&str],
+        consent: ConsentContext,
+    ) -> serde_json::Value {
+        let provider_id: crate::auction::plan::ProviderId =
+            "fictional-pbs".parse().expect("should parse provider");
+        let mut settings = create_test_settings();
+        settings.auction = AuctionConfig {
+            enabled: true,
+            providers: BTreeMap::from([(
+                provider_id.clone(),
+                ProviderConfig {
+                    allow_insecure_http: false,
+                    mtls: false,
+                    protocol: "openrtb-2.6".to_string(),
+                    profile: "prebid-server".to_string(),
+                    endpoint: PERMUTIVE_PBS_ENDPOINT.to_string(),
+                    timeout_ms: None,
+                    routing: RoutingMode::Explicit,
+                    notifications: NotificationConfig::default(),
+                    profile_config: json!({}),
+                },
+            )]),
+            bidders: BTreeMap::from([(
+                "exampleBidder".parse().expect("should parse bidder"),
+                BidderRouteConfig {
+                    provider: provider_id,
+                },
+            )]),
+            allowed_context_keys: allowed_context_keys
+                .iter()
+                .map(|key| (*key).to_string())
+                .collect(),
+            timeout_ms: 2000,
+            ..Default::default()
+        };
+        let orchestrator =
+            crate::auction::build_orchestrator(&settings).expect("should build the orchestrator");
+        let clock = TestClock::new();
+        let bidders = ScriptedHttpClient::new(&clock);
+        bidders.respond_to(
+            http::Method::POST,
+            PERMUTIVE_PBS_ENDPOINT,
+            ScriptedReply::status(StatusCode::NO_CONTENT),
+        );
+        let services = build_services_with_outbound_client(&bidders, &clock);
+        let mut ec_context = EcContext::new_for_test(None, consent);
+        let fragment = json!({
+            "user": {
+                "data": [{"name": "permutive.com", "segment": [{"id": "20000001"}]}],
+                "keywords": "p_standard=20000001"
+            }
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri("https://publisher.example.com/auction")
+            .body(EdgeBody::from(
+                serde_json::to_vec(&json!({
+                    "adUnits": [{
+                        "code": "div-gpt-ad-1",
+                        "mediaTypes": { "banner": { "sizes": [[300, 250]] } },
+                        "bids": [{
+                            "bidder": "trustedServer",
+                            "params": {"bidderParams": {"exampleBidder": {"placement": "p"}}}
+                        }]
+                    }],
+                    "config": {
+                        "permutive_segments": ["90000001"],
+                        "permutive_bidder_ortb2": {
+                            "exampleBidder": fragment,
+                            "otherBidder": fragment
+                        }
+                    }
+                }))
+                .expect("should serialize body"),
+            ))
+            .expect("should build auction request");
+
+        let _ = handle_auction(
+            &settings,
+            &orchestrator,
+            AuctionIdentity::default(),
+            &mut ec_context,
+            &services,
+            req,
+        )
+        .await;
+
+        let sent = bidders.requests();
+        assert_eq!(sent.len(), 1, "should send the auction to Prebid Server");
+        serde_json::from_slice(&sent[0].body).expect("should send a JSON bid request")
+    }
+
+    #[tokio::test]
+    async fn allowed_permutive_bidder_ortb2_reaches_prebid_server_bidderconfig() {
+        let sent = permutive_pbs_bid_request(
+            &["permutive_segments", "permutive_bidder_ortb2"],
+            non_regulated_consent(),
+        )
+        .await;
+
+        assert_eq!(
+            sent["ext"]["prebid"]["bidderconfig"],
+            json!([{
+                "bidders": ["exampleBidder"],
+                "config": {"ortb2": {"user": {
+                    "data": [{"name": "permutive.com", "segment": [{"id": "20000001"}]}],
+                    "keywords": "p_standard=20000001"
+                }}}
+            }]),
+            "should carry the routed bidder's fragment only"
+        );
+        assert!(
+            !sent.to_string().contains("90000001"),
+            "should never send permutive_segments to a bidder"
+        );
+    }
+
+    #[tokio::test]
+    async fn permutive_bidder_ortb2_is_withheld_from_an_opted_out_reader() {
+        // GPC in a US state still runs the auction, but withholds audience data.
+        let sent = permutive_pbs_bid_request(
+            &["permutive_segments", "permutive_bidder_ortb2"],
+            ConsentContext {
+                jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+                gpc: true,
+                ..ConsentContext::default()
+            },
+        )
+        .await;
+
+        assert_eq!(
+            sent["ext"]["prebid"],
+            json!({}),
+            "should write no bidderconfig when consent withholds audience data"
+        );
+        assert!(
+            !sent.to_string().contains("20000001"),
+            "should carry no Permutive cohort"
+        );
+    }
+
+    #[tokio::test]
+    async fn permutive_bidder_ortb2_without_the_allowed_key_changes_nothing() {
+        let sent =
+            permutive_pbs_bid_request(&["permutive_segments"], non_regulated_consent()).await;
+
+        assert_eq!(
+            sent["ext"]["prebid"],
+            json!({}),
+            "should write no bidderconfig when the key is not allowed"
+        );
+        assert!(
+            !sent.to_string().contains("20000001"),
+            "should carry no Permutive cohort"
+        );
     }
 
     #[tokio::test]
@@ -3182,6 +3654,283 @@ mod tests {
             encoded.contains("other-uid"),
             "should preserve unrelated current-request identity"
         );
+    }
+
+    /// The UID ids `user.eids` carries for each source, in order.
+    fn sent_uids(request: &JsonValue, context: &str) -> Vec<(String, Vec<String>)> {
+        user_eids(request, context)
+            .iter()
+            .map(|eid| {
+                let ids = eid["uids"]
+                    .as_array()
+                    .expect("should send uids")
+                    .iter()
+                    .filter_map(|uid| uid["id"].as_str().map(str::to_owned))
+                    .collect();
+                (
+                    eid["source"]
+                        .as_str()
+                        .expect("should send a source")
+                        .to_owned(),
+                    ids,
+                )
+            })
+            .collect()
+    }
+
+    fn uids_of(source: &str, ids: &[&str]) -> (String, Vec<String>) {
+        (
+            source.to_owned(),
+            ids.iter().map(|id| (*id).to_owned()).collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn forward_only_eids_reach_bidders_after_stored_and_client_eids() {
+        // Arrange
+        let graph = KvIdentityGraph::in_memory("forward-only-order");
+        let registry = partner_registry(&["stored.example.com"]);
+        let ec_id = format!("{}.fwd001", "a".repeat(64));
+        let mut row = KvEntry::tombstone(crate::ec::current_timestamp());
+        row.consent.ok = true;
+        row.ids.insert(
+            "stored.example.com".to_owned(),
+            KvPartnerId::single("stored-uid"),
+        );
+        graph
+            .create(&ec_id, &row)
+            .await
+            .expect("should seed live row");
+
+        // Act
+        let sent = bid_request_for_body(
+            AuctionIdentity {
+                graph: Some(&graph),
+                registry: Some(&registry),
+                persist_body: true,
+            },
+            &mut make_ec_context(Jurisdiction::NonRegulated, Some(&ec_id)),
+            json!({
+                "eids": [{"source":"client.example.com","uids":[{"id":"client-uid","atype":1}]}],
+                "forwardOnlyEids": [
+                    {"source":"rtd.example.com","uids":[{"id":"rtd-uid","atype":3}]},
+                    {"source":"client.example.com","uids":[{"id":"client-uid","atype":1}]},
+                    {"source":"stored.example.com","uids":[
+                        {"id":"stored-uid","atype":1},
+                        {"id":"rtd-stored-uid","atype":3}
+                    ]}
+                ]
+            }),
+            &[],
+        )
+        .await;
+
+        // Assert: a source no provider owns keeps the general merge rule.
+        assert_eq!(
+            sent_uids(&sent, "should send the merged EIDs"),
+            vec![
+                uids_of("stored.example.com", &["stored-uid", "rtd-stored-uid"]),
+                uids_of("client.example.com", &["client-uid"]),
+                uids_of("rtd.example.com", &["rtd-uid"]),
+            ],
+            "should append forward-only UIDs after the stored and client ones, once each"
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_only_eids_are_never_stored() {
+        for field in ["eids", "forwardOnlyEids"] {
+            // Arrange: a registered partner source with no stored UID, which
+            // body `eids` fill.
+            let writes = Arc::new(AtomicUsize::new(0));
+            let graph = KvIdentityGraph::new(ConditionalWriteCountingEcKv::new(
+                Arc::clone(&writes),
+                false,
+            ));
+            let registry = partner_registry(&["rtd.example.com"]);
+            let ec_id = format!("{}.fwd002", "a".repeat(64));
+            let mut row = KvEntry::tombstone(crate::ec::current_timestamp());
+            row.consent.ok = true;
+            graph
+                .create(&ec_id, &row)
+                .await
+                .expect("should seed live row");
+
+            // Act
+            let sent = bid_request_for_body(
+                AuctionIdentity {
+                    graph: Some(&graph),
+                    registry: Some(&registry),
+                    persist_body: true,
+                },
+                &mut make_ec_context(Jurisdiction::NonRegulated, Some(&ec_id)),
+                json!({
+                    field: [{"source":"rtd.example.com","uids":[{"id":"rtd-uid","atype":3}]}]
+                }),
+                &[],
+            )
+            .await;
+
+            // Assert
+            assert_eq!(
+                sent_uids(&sent, field),
+                vec![uids_of("rtd.example.com", &["rtd-uid"])],
+                "should send the {field} UID to the bidder"
+            );
+            let stored = graph
+                .get(&ec_id)
+                .await
+                .expect("should read record")
+                .expect("should retain record")
+                .0;
+            let expect_stored = field == "eids";
+            assert_eq!(
+                writes.load(Ordering::Relaxed),
+                usize::from(expect_stored),
+                "should write the record only for body eids, not {field}"
+            );
+            assert_eq!(
+                stored.ids.contains_key("rtd.example.com"),
+                expect_stored,
+                "should store the UID only from body eids, not {field}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn forward_only_eids_follow_the_client_eid_filters() {
+        let forward_only = json!({
+            "forwardOnlyEids": [
+                {"source":"owned.example.com","uids":[{"id":"owned-uid","atype":3}]},
+                {"source":"optout.example.com","uids":[{"id":"optout-uid","atype":3}]},
+                {"source":"sharedid.org","uids":[{"id":"33333333-3333-4333-8333-333333333333","atype":1}]},
+                {"source":"rtd.example.com","uids":[{"id":"rtd-uid","atype":3}]}
+            ]
+        });
+        let mut registry =
+            partner_registry(&["owned.example.com", "optout.example.com", "pubcid.org"]);
+        assert!(
+            registry.mark_provider_owned(
+                "owned.example.com",
+                crate::ec::eid_types::ProviderId::new("example-provider"),
+                std::num::NonZeroU16::new(42)
+            ),
+            "should mark the provider source"
+        );
+        let ec_id = format!("{}.fwd003", "a".repeat(64));
+        let graph = KvIdentityGraph::in_memory("forward-only-filters");
+        let mut row = KvEntry::tombstone(crate::ec::current_timestamp());
+        row.consent.ok = true;
+        graph
+            .create(&ec_id, &row)
+            .await
+            .expect("should seed live row");
+        let identity = AuctionIdentity {
+            graph: Some(&graph),
+            registry: Some(&registry),
+            persist_body: true,
+        };
+
+        // Vendor consent, provider cookie opt-outs and the SharedID opt-out
+        // each withhold their source.
+        let mut ec_context = EcContext::new_for_test(Some(ec_id.clone()), vendor_denied_consent());
+        ec_context.set_cookie_opted_out_sources(vec!["optout.example.com".to_owned()]);
+        let sent = bid_request_for_body(
+            identity,
+            &mut ec_context,
+            forward_only.clone(),
+            &["unrelated=present", "_pubcid_optout=1"],
+        )
+        .await;
+        assert_eq!(
+            sent_uids(&sent, "should send the kept forward-only EID"),
+            vec![uids_of("rtd.example.com", &["rtd-uid"])],
+            "should drop vendor-denied, cookie opted-out and SharedID forward-only EIDs"
+        );
+
+        // Prebid's user ID opt-out withholds every EID.
+        let sent = bid_request_for_body(
+            identity,
+            &mut make_ec_context(Jurisdiction::NonRegulated, Some(&ec_id)),
+            forward_only,
+            &["_pbjs_id_optout=1"],
+        )
+        .await;
+        assert_no_user_eids(
+            &sent,
+            "should send no forward-only EIDs after a Prebid opt-out",
+        );
+    }
+
+    /// A provider-written record holding one live UID.
+    fn provider_record(id: &str) -> KvPartnerId {
+        let uid = KvUid::new(
+            UidValue::try_from(id).expect("should build uid"),
+            AgentType::try_from(3).expect("should build atype"),
+            None,
+            Some(ProviderId::new("example-provider")),
+            Expiry::Never,
+        );
+        KvPartnerId::from_eids(
+            vec![KvEid::new(EidFields::default(), vec![uid])],
+            UnixSeconds::new(0),
+        )
+        .expect("should build provider record")
+    }
+
+    #[tokio::test]
+    async fn forward_only_uid_yields_to_a_stored_provider_owned_uid() {
+        let mut registry = partner_registry(&["uidapi.com"]);
+        assert!(
+            registry.mark_provider_owned("uidapi.com", ProviderId::new("example-provider"), None),
+            "should mark the provider source"
+        );
+        for (stored, expected) in [(Some("stored-token"), "stored-token"), (None, "rtd-token")] {
+            // Arrange
+            let graph = KvIdentityGraph::in_memory("forward-only-provider");
+            let ec_id = format!("{}.fwd004", "a".repeat(64));
+            let mut row = KvEntry::tombstone(crate::ec::current_timestamp());
+            row.consent.ok = true;
+            if let Some(stored) = stored {
+                row.ids
+                    .insert("uidapi.com".to_owned(), provider_record(stored));
+            }
+            graph
+                .create(&ec_id, &row)
+                .await
+                .expect("should seed live row");
+
+            // Act
+            let sent = bid_request_for_body(
+                AuctionIdentity {
+                    graph: Some(&graph),
+                    registry: Some(&registry),
+                    persist_body: true,
+                },
+                &mut make_ec_context(Jurisdiction::NonRegulated, Some(&ec_id)),
+                json!({
+                    "forwardOnlyEids": [
+                        {"source":"UIDAPI.com","uids":[{"id":"rtd-token","atype":3}]}
+                    ]
+                }),
+                &[],
+            )
+            .await;
+
+            // Assert
+            assert_eq!(
+                sent_uids(&sent, "should send one uidapi.com UID"),
+                vec![uids_of(
+                    if stored.is_some() {
+                        "uidapi.com"
+                    } else {
+                        "UIDAPI.com"
+                    },
+                    &[expected]
+                )],
+                "should send only {expected} with stored value {stored:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3275,6 +4024,102 @@ mod tests {
                     !body.to_string().contains(&ec_id),
                     "{label}: should omit the EC from every request field"
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn auction_sends_ec_only_when_opted_in_across_profiles() {
+        // Arrange
+        let graph = KvIdentityGraph::in_memory("test_store");
+        let ec_id = format!("{}.hasrow", "a".repeat(64));
+        let registry = partner_registry(&["stored.example.com"]);
+        let mut live = KvEntry::tombstone(crate::ec::current_timestamp());
+        live.consent.ok = true;
+        live.ids.insert(
+            "stored.example.com".to_owned(),
+            KvPartnerId::single("stored-id"),
+        );
+        graph
+            .create(&ec_id, &live)
+            .await
+            .expect("should seed live row");
+
+        for (profile, routing, profile_config) in [
+            ("prebid-server", "explicit", json!({})),
+            (
+                "aps",
+                "all_eligible",
+                json!({"account_id": "example-account"}),
+            ),
+            ("standard", "all_eligible", json!({})),
+        ] {
+            for opt_in in [None, Some(false), Some(true)] {
+                let mut settings = capturing_auction_settings();
+                if let Some(enabled) = opt_in {
+                    settings.ec.send_to_bidders = enabled;
+                }
+                settings.auction.providers = serde_json::from_value(json!({
+                    "eid-capture": {
+                        "protocol": "openrtb-2.6",
+                        "profile": profile,
+                        "endpoint": EID_CAPTURE_ENDPOINT,
+                        "routing": routing,
+                        "profile_config": profile_config
+                    }
+                }))
+                .expect("should configure provider");
+                settings.auction.bidders = serde_json::from_value(json!({
+                    "example-bidder": {"provider": "eid-capture"}
+                }))
+                .expect("should configure matching bidder route");
+
+                let mut ec_context = EcContext::new_for_test(
+                    Some(ec_id.clone()),
+                    crate::test_support::tests::purpose_one_and_four_consent(),
+                );
+                let body = bid_request_with_settings(
+                    &settings,
+                    AuctionIdentity {
+                        graph: Some(&graph),
+                        registry: Some(&registry),
+                        persist_body: false,
+                    },
+                    &mut ec_context,
+                    json!({ "eids": [{
+                        "source": "browser.example.com",
+                        "uids": [{"id": "browser-id", "atype": 1}]
+                    }] }),
+                    &[],
+                )
+                .await;
+
+                let expected_id = opt_in.filter(|enabled| *enabled).map(|_| json!(ec_id));
+                assert_eq!(
+                    body["user"].get("id"),
+                    expected_id.as_ref(),
+                    "{profile} {opt_in:?}: should forward the EC only when opted in: {body}"
+                );
+                let wire = body.to_string();
+                assert_eq!(
+                    wire.matches(&ec_id).count(),
+                    usize::from(expected_id.is_some()),
+                    "{profile} {opt_in:?}: should carry the EC only as user.id"
+                );
+                for uid in ["stored-id", "browser-id"] {
+                    let eids = [&body["user"]["eids"], &body["user"]["ext"]["eids"]];
+                    assert!(
+                        eids.iter()
+                            .filter_map(|value| value.as_array())
+                            .flatten()
+                            .any(|eid| {
+                                eid["uids"]
+                                    .as_array()
+                                    .is_some_and(|uids| uids.iter().any(|entry| entry["id"] == uid))
+                            }),
+                        "{profile} {opt_in:?}: should preserve {uid}: {body}"
+                    );
+                }
             }
         }
     }
@@ -3382,7 +4227,8 @@ mod tests {
     /// Runs `/auction` for an active EC under `consent`, without an EC store,
     /// and returns the bid request the bidder received.
     async fn bid_request_under_consent(ec_id: &str, consent: ConsentContext) -> serde_json::Value {
-        let settings = create_test_settings();
+        let mut settings = create_test_settings();
+        settings.ec.send_to_bidders = true;
         let orchestrator = orchestrator_with(AuctionConfig {
             enabled: true,
             providers: AuctionConfig::legacy_provider_map(&["eid-capture"]),
@@ -3524,6 +4370,12 @@ mod tests {
                 {
                     "source": "id5-sync.com",
                     "uids": [{ "id": "body_uid", "atype": 1 }]
+                }
+            ],
+            "forwardOnlyEids": [
+                {
+                    "source": "rtd.example.com",
+                    "uids": [{ "id": "forward_only_uid", "atype": 3 }]
                 }
             ]
         });

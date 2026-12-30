@@ -1,5 +1,6 @@
 #[cfg(test)]
 use config::{Config, Environment, File, FileFormat};
+use edgezero_core::events::EventBindings;
 use error_stack::{Report, ResultExt};
 use glob::{MatchOptions, Pattern};
 use regex::Regex;
@@ -20,6 +21,7 @@ use url::Url;
 use validator::{Validate, ValidationError};
 
 use crate::asset_image_optimizer::image_optimizer_region;
+use crate::asset_path::{has_dot_segment, resolve_asset_path};
 use crate::auction_config_types::AuctionConfig;
 use crate::cache_policy::{CachePolicy, CacheVisibility};
 use crate::consent_config::ConsentConfig;
@@ -590,6 +592,14 @@ pub struct EcPartner {
     /// Outbound bearer token for pull sync requests.
     #[serde(default)]
     pub ts_pull_token: Option<Redacted<String>>,
+    /// The partner's TCF vendor ID, when it has one.
+    ///
+    /// While TCF applies and the reader withholds consent from this vendor,
+    /// the partner is withheld: pull sync skips it, identify answers it
+    /// without the EC, batch sync refuses its writes as `ineligible`, and its
+    /// source's UIDs are left out of the bidstream and the mirror.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcf_vendor_id: Option<NonZeroU16>,
 }
 
 impl EcPartner {
@@ -612,6 +622,7 @@ impl EcPartner {
             pull_sync_rate_limit: Self::default_pull_sync_rate_limit(),
             ts_pull_token: None,
             uid_lifetime_days: None,
+            tcf_vendor_id: None,
         }
     }
 
@@ -1125,6 +1136,17 @@ pub struct HashedEmailSource {
     /// cookie the visitor cannot be signed in, so no call is made.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub headers: BTreeMap<String, HashedEmailHeader>,
+    /// Query parameters appended to `endpoint`, by name: a fixed value, or
+    /// `{ cookie = "name" }` for the value of the visitor's cookie `name`
+    /// (unquoted). Without that cookie no call is made.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub query: BTreeMap<String, HashedEmailHeader>,
+    /// How Trusted Server turns the value at a provider's path into the
+    /// hashed email it sends. `None` (default) sends the value as returned;
+    /// [`HashedEmailHash::Sha256`] treats it as a plain email and sends its
+    /// normalised SHA-256.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<HashedEmailHash>,
     /// Cutoff for the status call, in milliseconds. The call shares the
     /// collection phase's identity budget with the lookups, so it must be
     /// below `identity_budget_ms`, and below
@@ -1153,7 +1175,16 @@ pub enum HashedEmailMethod {
     Post,
 }
 
-/// Value of an extra header on the hashed-email status call.
+/// Hash Trusted Server applies to a plain email read from the status reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HashedEmailHash {
+    /// Lowercase hex SHA-256 of the trimmed, lowercased email.
+    Sha256,
+}
+
+/// Value of an extra header or query parameter on the hashed-email status
+/// call.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum HashedEmailHeader {
@@ -1181,7 +1212,8 @@ impl HashedEmailSource {
     /// Why the configured method, body and headers cannot form a request, if
     /// they cannot: a body without `POST`, a header name that is not valid
     /// or that the call sets itself, a fixed value that is not a valid header
-    /// value, or an empty cookie name.
+    /// value, an empty query parameter name, a query parameter the endpoint
+    /// already carries, or an empty cookie name.
     #[must_use]
     pub fn request_error(&self) -> Option<String> {
         if self.body.is_some() && self.method != HashedEmailMethod::Post {
@@ -1196,13 +1228,37 @@ impl HashedEmailSource {
                 return Some(format!("header `{name}` is set by Trusted Server"));
             }
             match value {
-                HashedEmailHeader::Value(value) if http::HeaderValue::from_str(value).is_err() => {
+                HashedEmailHeader::Value(value)
+                    if http::HeaderValue::from_bytes(value.as_bytes()).is_err() =>
+                {
                     return Some(format!("header `{name}` has an invalid value"));
                 }
                 HashedEmailHeader::Cookie { cookie } if cookie.trim().is_empty() => {
                     return Some(format!("header `{name}` names an empty cookie"));
                 }
                 _ => {}
+            }
+        }
+        let endpoint_query: Vec<String> = Url::parse(&self.endpoint)
+            .map(|url| {
+                url.query_pairs()
+                    .map(|(name, _)| name.into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (name, value) in &self.query {
+            if name.is_empty() {
+                return Some("query has an empty parameter name".to_owned());
+            }
+            if endpoint_query.iter().any(|existing| existing == name) {
+                return Some(format!(
+                    "query parameter `{name}` is already in the endpoint"
+                ));
+            }
+            if let HashedEmailHeader::Cookie { cookie } = value
+                && cookie.trim().is_empty()
+            {
+                return Some(format!("query parameter `{name}` names an empty cookie"));
             }
         }
         None
@@ -1252,6 +1308,12 @@ pub struct Ec {
     /// Defaults to disabled.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sliding_refresh: bool,
+
+    /// Allow built-in auctions to send a consent-eligible EC as `OpenRTB` `user.id`.
+    ///
+    /// Defaults to disabled and is omitted from serialized config at that default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub send_to_bidders: bool,
 
     /// Publisher passphrase used as HMAC key for EC generation.
     #[validate(custom(function = Ec::validate_passphrase))]
@@ -1372,6 +1434,7 @@ impl Default for Ec {
         Self {
             max_age_days: MaxAgeDays::default(),
             sliding_refresh: false,
+            send_to_bidders: false,
             passphrase: Redacted::default(),
             ec_store: None,
             storage: None,
@@ -2633,7 +2696,8 @@ impl ProxyAssetRoute {
     /// # Errors
     ///
     /// Returns a configuration error if the asset-route prefix, origin URL, or
-    /// path rewrite settings are invalid.
+    /// path rewrite settings are invalid, including a `target_path` that holds a
+    /// `.` or `..` segment.
     pub fn prepare_runtime(&self) -> Result<(), Report<TrustedServerError>> {
         validate_asset_route_prefix(&self.prefix).map_err(|err| {
             Report::new(TrustedServerError::Configuration {
@@ -2673,7 +2737,18 @@ impl ProxyAssetRoute {
         }
 
         match (&self.path_pattern, &self.target_path) {
-            (None, None) | (Some(_), Some(_)) => {}
+            (None, None) => {}
+            (Some(_), Some(target_path)) => {
+                // Every rewrite would keep the segment, so the route could only answer 404.
+                if has_dot_segment(target_path) {
+                    return Err(Report::new(TrustedServerError::Configuration {
+                        message: format!(
+                            "proxy.asset_routes prefix `{}` target_path `{target_path}` must not hold a `.` or `..` segment",
+                            self.prefix
+                        ),
+                    }));
+                }
+            }
             _ => {
                 return Err(Report::new(TrustedServerError::Configuration {
                     message: format!(
@@ -2866,7 +2941,8 @@ impl Proxy {
     ///
     /// Returns a configuration error if an asset route or identity endpoint is invalid.
     pub fn prepare_runtime(&mut self) -> Result<(), Report<TrustedServerError>> {
-        self.compiled_identity_policy = CompiledProxyPolicy::compile(&self.identity_endpoints)?;
+        self.compiled_identity_policy = CompiledProxyPolicy::compile(&self.identity_endpoints)
+            .map_err(|error| error.attach_opaque(crate::config::INVALID_IDENTITY_ENDPOINT))?;
         for route in &self.asset_routes {
             route.prepare_runtime()?;
         }
@@ -2883,8 +2959,24 @@ impl Proxy {
     }
 
     /// Resolve the longest matching asset route for the given request path.
+    ///
+    /// A path that matches no prefix as sent is matched again in the form an
+    /// upstream fetch resolves it to, so `/x/../assets/a.png` belongs to the
+    /// `/assets/` route. [`handle_asset_proxy_request`] refuses every such
+    /// non-canonical path before any upstream call.
+    ///
+    /// [`handle_asset_proxy_request`]: crate::proxy::handle_asset_proxy_request
     #[must_use]
     pub fn asset_route_for_path(&self, path: &str) -> Option<&ProxyAssetRoute> {
+        if self.asset_routes.is_empty() {
+            return None;
+        }
+
+        self.longest_asset_route(path)
+            .or_else(|| self.longest_asset_route(&resolve_asset_path(path)))
+    }
+
+    fn longest_asset_route(&self, path: &str) -> Option<&ProxyAssetRoute> {
         let mut best_match: Option<&ProxyAssetRoute> = None;
 
         for route in &self.asset_routes {
@@ -2900,6 +2992,35 @@ impl Proxy {
 
         best_match
     }
+}
+
+/// Application streams selected independently of the platform bindings and Tinybird.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetrySettings {
+    #[serde(default)]
+    pub auction: AuctionTelemetrySettings,
+}
+
+impl TelemetrySettings {
+    fn is_empty(&self) -> bool {
+        self.auction.destinations.is_empty()
+    }
+}
+
+/// Logical destinations in submission order.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuctionTelemetrySettings {
+    #[serde(default)]
+    pub destinations: Vec<String>,
+}
+
+fn event_config_error(
+    error: edgezero_core::events::EventBindingError,
+) -> Report<TrustedServerError> {
+    let message = format!("telemetry.auction.destinations: {error}");
+    Report::new(error).change_context(TrustedServerError::Configuration { message })
 }
 
 /// Direct Tinybird Events API telemetry configuration.
@@ -3568,8 +3689,8 @@ pub struct DebugConfig {
     /// Expose the JA4/TLS probabilistic identifier debug endpoint at `GET /_ts/debug/ja4`.
     ///
     /// When `false` (the default), the endpoint returns 404. Enable only for
-    /// intentional Fastly/browser TLS investigation. The endpoint reflects
-    /// Fastly-observed TLS details that browser JS cannot normally read.
+    /// intentional debugging. The endpoint reflects adapter-observed TLS
+    /// details that browser JavaScript cannot normally read.
     #[serde(default)]
     pub ja4_endpoint_enabled: bool,
 
@@ -4130,6 +4251,12 @@ pub struct Settings {
     pub image_optimizer: ImageOptimizerSettings,
     #[serde(default)]
     pub tinybird: TinybirdSettings,
+    /// Older binaries reject unknown sections. Omit defaults, but retain explicitly
+    /// configured bindings even when the last stream is disabled.
+    #[serde(default, skip_serializing_if = "EventBindings::is_empty")]
+    pub events: EventBindings,
+    #[serde(default, skip_serializing_if = "TelemetrySettings::is_empty")]
+    pub telemetry: TelemetrySettings,
     #[serde(default)]
     pub debug: DebugConfig,
 }
@@ -4255,6 +4382,32 @@ impl Settings {
         Ok(settings)
     }
 
+    /// Selected platform writers. Tinybird is configured independently.
+    #[must_use]
+    pub fn auction_event_destinations(&self) -> &[String] {
+        &self.telemetry.auction.destinations
+    }
+
+    /// Validate Fastly bindings without opening any endpoints.
+    ///
+    /// # Errors
+    /// Returns a configuration error for missing or duplicate physical targets.
+    pub fn validate_fastly_events(&self) -> Result<(), Report<TrustedServerError>> {
+        self.events
+            .resolve_fastly(self.auction_event_destinations())
+            .map(|_| ())
+            .map_err(event_config_error)
+    }
+
+    /// Report the unsupported path at adapter startup, not on each emitted row.
+    pub fn warn_unsupported_auction_events(&self, adapter: &str) {
+        if !self.telemetry.is_empty() {
+            log::warn!(
+                "{adapter} does not support event writers; telemetry.auction.destinations will not emit on this adapter"
+            );
+        }
+    }
+
     /// Eagerly prepare runtime-only settings artifacts.
     ///
     /// # Errors
@@ -4269,6 +4422,9 @@ impl Settings {
         self.cache.prepare_runtime()?;
         self.proxy.prepare_runtime()?;
         self.tinybird.prepare_runtime()?;
+        self.events
+            .validate_selection(self.auction_event_destinations())
+            .map_err(event_config_error)?;
         self.debug
             .auction_html_comment_options
             .validate_metadata_keys()?;
@@ -4311,7 +4467,7 @@ impl Settings {
                     message: format!("Invalid response header name: {name}"),
                 })
             })?;
-            http::header::HeaderValue::from_str(value).map_err(|_| {
+            http::header::HeaderValue::from_bytes(value.as_bytes()).map_err(|_| {
                 Report::new(TrustedServerError::Configuration {
                     message: format!("Invalid response header value for {name}"),
                 })
@@ -5123,6 +5279,34 @@ where
     }
 }
 
+/// Deserializes one entry of a list field, naming the entry and the field
+/// that failed.
+///
+/// [`vec_from_seq_or_map`] re-parses each buffered entry on its own, which
+/// drops the path serde would otherwise report, so a bad value inside
+/// `[[ec.partners]]` would name only the list. The error now reads, for
+/// example, ``entry 2 (`Example SSP`): tcf_vendor_id: invalid value: ...``,
+/// using the entry's `name` or `id` when it has one.
+fn deserialize_list_entry<T: DeserializeOwned>(
+    index: usize,
+    entry: JsonValue,
+) -> Result<T, String> {
+    let label = ["name", "id"]
+        .iter()
+        .find_map(|key| entry.get(*key).and_then(JsonValue::as_str))
+        .map(|label| format!(" (`{label}`)"))
+        .unwrap_or_default();
+    serde_path_to_error::deserialize(entry).map_err(|error| {
+        let path = error.path().to_string();
+        let field = if path == "." {
+            String::new()
+        } else {
+            format!("{path}: ")
+        };
+        format!("entry {index}{label}: {field}{}", error.into_inner())
+    })
+}
+
 pub(crate) fn vec_from_seq_or_map<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -5132,7 +5316,10 @@ where
     match v {
         JsonValue::Array(arr) => arr
             .into_iter()
-            .map(|item| serde_json::from_value(item).map_err(serde::de::Error::custom))
+            .enumerate()
+            .map(|(index, item)| {
+                deserialize_list_entry(index, item).map_err(serde::de::Error::custom)
+            })
             .collect(),
         JsonValue::Object(map) => {
             let mut items: Vec<(usize, T)> = Vec::with_capacity(map.len());
@@ -5140,7 +5327,8 @@ where
                 let idx = k.parse::<usize>().map_err(|_| {
                     serde::de::Error::custom(format!("Invalid index '{}' in map for Vec field", k))
                 })?;
-                let parsed: T = serde_json::from_value(val).map_err(serde::de::Error::custom)?;
+                let parsed: T =
+                    deserialize_list_entry(idx, val).map_err(serde::de::Error::custom)?;
                 items.push((idx, parsed));
             }
             items.sort_by_key(|(idx, _)| *idx);
@@ -5520,6 +5708,45 @@ mod tests {
     }
 
     #[test]
+    fn ec_send_to_bidders_round_trips_only_when_enabled() {
+        let base = format!(
+            "{}\n[proxy]\nallowed_domains = [\"*.example\"]",
+            crate_test_settings_str()
+        );
+        for (input, expected) in [("", false), ("false", false), ("true", true)] {
+            let mut toml = base.clone();
+            if !input.is_empty() {
+                toml = toml.replace("[ec]", &format!("[ec]\nsend_to_bidders = {input}"));
+            }
+            let settings = Settings::from_toml(&toml).expect("should parse bidder forwarding");
+            let config = crate::config::TrustedServerAppConfig::new(settings)
+                .expect("should validate config for publication");
+            let serialized = serde_json::to_value(config).expect("should serialize app config");
+            assert_eq!(
+                serialized["ec"].get("send_to_bidders"),
+                expected.then_some(JsonValue::Bool(true)).as_ref(),
+                "should emit the key only when enabled"
+            );
+            let restored = Settings::from_json_value(serialized)
+                .expect("should reload published settings at runtime");
+            assert_eq!(
+                restored.ec.send_to_bidders, expected,
+                "should preserve forwarding"
+            );
+        }
+        assert!(
+            !Ec::default().send_to_bidders,
+            "should default to private bidding"
+        );
+
+        let invalid = crate_test_settings_str().replace("[ec]", "[ec]\nsend_to_bidders = 1");
+        assert!(
+            Settings::from_toml(&invalid).is_err(),
+            "should require a boolean"
+        );
+    }
+
+    #[test]
     fn ec_cookie_lifetime_rejects_invalid_toml_and_json() {
         for invalid in ["0", "401", "-1", "1.5", "true", "\"30\""] {
             let toml = crate_test_settings_str()
@@ -5606,6 +5833,8 @@ mod tests {
                     method: HashedEmailMethod::Get,
                     body: None,
                     headers: BTreeMap::new(),
+                    query: BTreeMap::new(),
+                    hash: None,
                 }),
                 ..settings.ec.clone()
             };
@@ -5685,6 +5914,13 @@ mod tests {
             (
                 HashedEmailMethod::Get,
                 None,
+                header("x-label", fixed("Zürich")),
+                false,
+                "a fixed non-ASCII header value",
+            ),
+            (
+                HashedEmailMethod::Get,
+                None,
                 header("Cookie", fixed("a=1")),
                 true,
                 "Cookie",
@@ -5730,12 +5966,54 @@ mod tests {
                     method,
                     body: body.map(str::to_owned),
                     headers,
+                    query: BTreeMap::new(),
+                    hash: None,
                 }),
                 ..settings.ec.clone()
             };
 
             assert_eq!(ec.validate().is_err(), invalid, "should check {case}");
         }
+    }
+
+    #[test]
+    fn hashed_email_source_parses_query_parameters_and_hash() {
+        let source: HashedEmailSource = toml::from_str(
+            r#"
+            endpoint = "https://ads.example.com/user-info"
+            hash = "sha256"
+            [query]
+            sid = { cookie = "sid" }
+            v = "2"
+            "#,
+        )
+        .expect("should parse query parameters and hash");
+
+        assert_eq!(
+            source.hash,
+            Some(HashedEmailHash::Sha256),
+            "should parse the hash"
+        );
+        assert_eq!(
+            source.query,
+            BTreeMap::from([
+                (
+                    "sid".to_owned(),
+                    HashedEmailHeader::Cookie {
+                        cookie: "sid".to_owned()
+                    }
+                ),
+                ("v".to_owned(), HashedEmailHeader::Value("2".to_owned())),
+            ]),
+            "should parse a cookie and a fixed query parameter"
+        );
+        assert!(
+            toml::from_str::<HashedEmailSource>(
+                "endpoint = \"https://ads.example.com/user-info\"\nhash = \"md5\""
+            )
+            .is_err(),
+            "should reject an unsupported hash"
+        );
     }
 
     /// `DebugConfig` denies unknown fields, so a binary built before
@@ -5811,6 +6089,75 @@ mod tests {
                 "should identify the lifetime field for {invalid}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn partner_tcf_vendor_id_round_trips_and_is_omitted_when_unset() {
+        let base = "name = \"ids\"\nsource_domain = \"ids.example.com\"";
+        let unset: EcPartner = toml::from_str(base).expect("should parse a partner without it");
+        assert!(unset.tcf_vendor_id.is_none(), "should default to no vendor");
+        assert!(
+            serde_json::to_value(&unset)
+                .expect("should serialize partner")
+                .get("tcf_vendor_id")
+                .is_none(),
+            "should omit an unset vendor so older readers accept the config"
+        );
+
+        let set: EcPartner = toml::from_str(&format!("{base}\ntcf_vendor_id = 755"))
+            .expect("should accept a vendor ID");
+        assert_eq!(
+            set.tcf_vendor_id.map(NonZeroU16::get),
+            Some(755),
+            "should keep the configured vendor"
+        );
+        assert_eq!(
+            serde_json::to_value(&set).expect("should serialize partner")["tcf_vendor_id"],
+            json!(755),
+            "should serialize the configured vendor"
+        );
+    }
+
+    #[test]
+    fn partner_tcf_vendor_id_rejects_values_outside_one_to_65535() {
+        let base = "name = \"ids\"\nsource_domain = \"ids.example.com\"";
+        for invalid in ["0", "65536", "-1", "\"7\""] {
+            let error = toml::from_str::<EcPartner>(&format!("{base}\ntcf_vendor_id = {invalid}"))
+                .expect_err("should reject an invalid vendor ID");
+            assert!(
+                error.to_string().contains("tcf_vendor_id"),
+                "should identify the vendor field for {invalid}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_entry_errors_name_the_entry_and_field() {
+        // Arrange: the second partner carries an invalid vendor ID, and a
+        // provider without a `name` carries one too.
+        let partners = "[[ec.partners]]\nname = \"Example SSP\"\nsource_domain = \"ssp.example.com\"\n\
+            [[ec.partners]]\nname = \"Example DSP\"\nsource_domain = \"dsp.example.com\"\ntcf_vendor_id = 0";
+        let providers = "[[ec.identity_providers]]\nid = \"example-ids\"\nkind = \"example\"\ntcf_vendor_id = 70000";
+
+        // Act
+        let partner_error =
+            Settings::from_toml(&format!("{}\n{partners}\n", crate_test_settings_str()))
+                .expect_err("should reject a zero partner vendor");
+        let provider_error =
+            Settings::from_toml(&format!("{}\n{providers}\n", crate_test_settings_str()))
+                .expect_err("should reject an out-of-range provider vendor");
+
+        // Assert
+        let partner_message = format!("{partner_error:?}");
+        assert!(
+            partner_message.contains("entry 1 (`Example DSP`): tcf_vendor_id: invalid value"),
+            "should name the partner entry and field: {partner_message}"
+        );
+        let provider_message = format!("{provider_error:?}");
+        assert!(
+            provider_message.contains("entry 0 (`example-ids`): tcf_vendor_id: invalid value"),
+            "should name the provider entry by id and the field: {provider_message}"
+        );
     }
 
     #[test]
@@ -6262,6 +6609,7 @@ mod tests {
             pull_sync_ttl_sec: EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: Some(Redacted::new(CANARY_EC_PARTNER_TS_PULL_TOKEN.to_string())),
+            tcf_vendor_id: None,
         }];
 
         settings.trusted_client_ip = Some(TrustedClientIpConfig {
@@ -6891,6 +7239,65 @@ mod tests {
             value.get("auction_html_comment_options").is_some(),
             "non-default options must still serialize, got {value}"
         );
+    }
+
+    #[test]
+    fn inactive_auction_events_preserve_the_legacy_blob_shape() {
+        let base = crate_test_settings_str();
+        let legacy = Settings::from_toml(&base).expect("should load existing configuration");
+        let mut value = serde_json::to_value(&legacy).expect("should serialize defaults");
+        assert!(value.get("events").is_none());
+        assert!(value.get("telemetry").is_none());
+
+        let empty = Settings::from_toml(&format!(
+            "{base}\n[events]\n[telemetry.auction]\ndestinations = []\n"
+        ))
+        .expect("should allow explicit opt-out");
+        assert_eq!(
+            serde_json::to_value(empty).expect("should serialize"),
+            value
+        );
+
+        value["events"] =
+            serde_json::json!({"destinations":{"unused":{"fastly":{"endpoint":"Archive"}}}});
+        let unused =
+            Settings::from_json_value(value.clone()).expect("should allow unused bindings");
+        assert!(unused.auction_event_destinations().is_empty());
+        assert_eq!(
+            serde_json::to_value(unused).expect("should serialize"),
+            value
+        );
+    }
+
+    #[test]
+    fn auction_event_selection_is_ordered_and_independent_of_tinybird() {
+        let config = format!(
+            r#"{}
+[events.destinations.first.fastly]
+endpoint = "Warehouse"
+[events.destinations.second.fastly]
+endpoint = "Archive"
+[telemetry.auction]
+destinations = ["second", "first"]
+"#,
+            crate_test_settings_str()
+        );
+        let settings = Settings::from_toml(&config).expect("should load both bindings");
+        settings
+            .validate_fastly_events()
+            .expect("should resolve both");
+        assert_eq!(settings.auction_event_destinations(), ["second", "first"]);
+        assert!(!settings.tinybird.enabled);
+        for invalid in [
+            config.replace("Archive", "stdout"),
+            config.replace("\"second\", \"first\"", "\"first\", \"first\""),
+            config.replace("\"second\"", "\"unknown\""),
+        ] {
+            assert!(Settings::from_toml(&invalid).is_err());
+        }
+        let aliases = Settings::from_toml(&config.replace("Archive", "Warehouse"))
+            .expect("logical destinations are distinct");
+        assert!(aliases.validate_fastly_events().is_err());
     }
 
     #[test]
@@ -8319,6 +8726,7 @@ source_domain = "partner.example.com"
             pull_sync_ttl_sec: EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: Some(Redacted::new(ts_pull_token.to_owned())),
+            tcf_vendor_id: None,
         }
     }
 
@@ -8701,6 +9109,20 @@ source_domain = "partner.example.com"
                     Some(&"custom value".to_string())
                 );
             },
+        );
+    }
+
+    #[test]
+    fn response_headers_accept_non_ascii_values() {
+        let toml_str = crate_test_settings_str() + "\n[response_headers]\nX-Label = \"Zürich\"\n";
+
+        let settings = Settings::from_toml(&toml_str)
+            .expect("should accept a non-ASCII response header value");
+
+        assert_eq!(
+            settings.response_headers.get("X-Label").map(String::as_str),
+            Some("Zürich"),
+            "should keep the UTF-8 header value"
         );
     }
 
@@ -10350,6 +10772,38 @@ source_domain = "partner.example.com"
     }
 
     #[test]
+    fn proxy_asset_route_validation_rejects_a_target_path_with_a_dot_segment() {
+        for (target_path, valid) in [
+            ("/public/../moved/$1", false),
+            ("/public/./$1", false),
+            ("/public/%2e%2E/$1", false),
+            ("/public/..%2F$1", false),
+            ("/public/.$1", true),
+            ("/public/$1..", true),
+        ] {
+            let mut route = ProxyAssetRoute::new("/.image/", "https://assets.example.com");
+            route.path_pattern = Some(r"^/\.image/(.*)$".to_string());
+            route.target_path = Some(target_path.to_string());
+
+            let result = route.prepare_runtime();
+
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "{target_path}: should be refused only when every rewrite holds a dot segment"
+            );
+            if let Err(err) = result {
+                assert!(
+                    format!("{err:?}").contains(&format!(
+                        "prefix `/.image/` target_path `{target_path}` must not hold"
+                    )),
+                    "{target_path}: should name the route and its target_path: {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn proxy_asset_route_for_path_prefers_longest_prefix() {
         let proxy = Proxy {
             certificate_check: true,
@@ -10376,6 +10830,33 @@ source_domain = "partner.example.com"
             route.origin_url, "https://b.example.com",
             "should prefer the most specific prefix"
         );
+    }
+
+    #[test]
+    fn proxy_asset_route_for_path_matches_paths_that_resolve_under_a_prefix() {
+        let proxy = Proxy {
+            asset_routes: vec![ProxyAssetRoute::new(
+                "/.images/",
+                "https://assets.example.com",
+            )],
+            ..Proxy::default()
+        };
+
+        for (path, expected) in [
+            ("/.images/banner.png", true),
+            ("/x/../.images/banner.png", true),
+            ("/x/%2e%2E/.images/banner.png", true),
+            (r"/.images\banner.png", true),
+            ("/.images/../articles/example", true),
+            ("/articles/example", false),
+            ("/articles/../example", false),
+        ] {
+            assert_eq!(
+                proxy.asset_route_for_path(path).is_some(),
+                expected,
+                "{path}: should match when the path as sent or as fetched is under the prefix"
+            );
+        }
     }
 
     #[test]
@@ -11081,6 +11562,47 @@ gam_network_id = "21765378893"
     }
 
     #[test]
+    fn settings_rejects_zero_creative_opportunity_auction_timeout() {
+        let toml = format!(
+            r#"{}
+[creative_opportunities]
+gam_network_id = "12345"
+auction_timeout_ms = 0
+"#,
+            crate_test_settings_str()
+        );
+        let err = Settings::from_toml(&toml).expect_err("should reject a zero timeout override");
+        assert!(
+            format!("{err:?}").contains("auction_timeout_ms must be greater than zero"),
+            "error should identify the invalid timeout override, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn settings_accepts_distinct_creative_opportunity_slots_without_timeout_override() {
+        let toml = creative_opportunity_settings_toml(
+            r#"
+id = "header"
+page_patterns = ["/"]
+formats = [{ width = 728, height = 90 }]
+
+[[creative_opportunities.slot]]
+id = "sidebar"
+page_patterns = ["/"]
+formats = [{ width = 300, height = 250 }]
+"#,
+        );
+        let settings = Settings::from_toml(&toml).expect("should accept distinct slot IDs");
+        let config = settings
+            .creative_opportunities
+            .expect("should have creative opportunities");
+        assert_eq!(
+            config.auction_timeout_ms, None,
+            "should leave the global timeout in effect"
+        );
+    }
+
+    #[test]
     fn settings_rejects_invalid_creative_opportunity_slots() {
         let gam_unit_path = "{network_id}".repeat(10);
         let oversized_slot = format!(
@@ -11092,6 +11614,20 @@ formats = [{{ width = 300, height = 250 }}]
 "#
         );
         let cases = [
+            (
+                "duplicate slot IDs",
+                r#"
+id = "header"
+page_patterns = ["/news/*"]
+formats = [{ width = 728, height = 90 }]
+
+[[creative_opportunities.slot]]
+id = "header"
+page_patterns = ["/sports/*"]
+formats = [{ width = 300, height = 250 }]
+"#,
+                "duplicate slot id `header`",
+            ),
             (
                 "no page patterns",
                 r#"

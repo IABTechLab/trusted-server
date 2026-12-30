@@ -14,6 +14,36 @@ fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
+/// Returns whether `floor_price` can serve as an [`AdSlot::floor_price`].
+///
+/// A negative floor silently disables minimum-price enforcement, and a
+/// non-finite floor (NaN or infinity) makes every floor comparison pass or
+/// fail and is not a valid `OpenRTB` `bidfloor`.
+pub(crate) fn is_valid_floor_price(floor_price: f64) -> bool {
+    floor_price.is_finite() && floor_price >= 0.0
+}
+
+/// Whether the orchestrator enforces an [`AdSlot::floor_price`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FloorEnforcement {
+    /// Providers receive the floor, and the orchestrator drops winning bids
+    /// below it. Used for floors the publisher configures on the server.
+    #[default]
+    Enforced,
+    /// Providers receive the floor as `imp.bidfloor`, but the orchestrator
+    /// keeps winning bids below it.
+    ///
+    /// Used for `/auction` ad unit floors. When the publisher's Prebid.js build
+    /// includes `priceFloors`, that module enforces its own floors on the
+    /// returned bids using each bid's size, deal status and the publisher's
+    /// enforcement settings. One floor per slot can't reproduce those rules, so
+    /// enforcing it here would drop bids Prebid.js accepts. Any other
+    /// `/auction` floor, such as one from `ortb2Imp.bidfloor`, is only a signal
+    /// to bidders.
+    BiddersOnly,
+}
+
 /// Represents a unified auction request across all providers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuctionRequest {
@@ -40,8 +70,15 @@ pub struct AdSlot {
     pub id: String,
     /// Media types and formats supported
     pub formats: Vec<AdFormat>,
-    /// Floor price if any
+    /// Floor price in CPM (USD), if any.
+    ///
+    /// Must satisfy [`is_valid_floor_price`].
     pub floor_price: Option<f64>,
+    /// Whether the orchestrator drops winning bids below
+    /// [`floor_price`](Self::floor_price). Providers receive the floor either
+    /// way.
+    #[serde(default)]
+    pub floor_enforcement: FloorEnforcement,
     /// Slot-specific targeting
     pub targeting: HashMap<String, serde_json::Value>,
     /// Bidder configurations (bidder name -> params)
@@ -108,7 +145,9 @@ impl UserInfo {
     /// Builds the user for an outbound auction request.
     ///
     /// This is the one place that decides whether bidders receive the EC as
-    /// `user.id`. `ec_id` must already pass [`crate::ec::EcContext::ec_allowed`],
+    /// `user.id`. Forwarding requires the publisher to opt in through
+    /// `[ec].send_to_bidders`. `ec_id` must already pass
+    /// [`crate::ec::EcContext::ec_allowed`],
     /// which under GDPR needs only TCF Purpose 1. Passing the EC to bidders is
     /// processing beyond storage, so it also needs the rule that gates partner
     /// EIDs, [`crate::consent::allows_eid_persistence`] (Purposes 1 and 4).
@@ -119,9 +158,10 @@ impl UserInfo {
     pub(crate) fn for_auction(
         ec_id: Option<&str>,
         consent: crate::consent::ConsentContext,
+        send_to_bidders: bool,
     ) -> Self {
         let id = ec_id
-            .filter(|id| !id.is_empty())
+            .filter(|id| send_to_bidders && !id.is_empty())
             .filter(|_| crate::consent::allows_eid_persistence(&consent))
             .map(str::to_owned);
         Self {
@@ -439,6 +479,16 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn is_valid_floor_price_accepts_only_finite_nonnegative_values() {
+        for floor in [0.0, 0.01, 1.0, 1_000.0] {
+            assert!(is_valid_floor_price(floor), "should accept floor {floor}");
+        }
+        for floor in [-0.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!is_valid_floor_price(floor), "should reject floor {floor}");
+        }
+    }
+
+    #[test]
     fn auction_user_carries_ec_only_when_eid_consent_allows_it() {
         let cases = [
             (
@@ -463,7 +513,7 @@ mod tests {
         ];
 
         for (name, consent, expected) in cases {
-            let user = UserInfo::for_auction(Some("ec-abc"), consent);
+            let user = UserInfo::for_auction(Some("ec-abc"), consent, true);
 
             assert_eq!(user.id.as_deref(), expected, "{name}: should gate user.id");
             assert!(user.consent.is_some(), "{name}: should keep consent");
@@ -473,7 +523,7 @@ mod tests {
 
     #[test]
     fn auction_user_omits_an_empty_ec() {
-        let user = UserInfo::for_auction(Some(""), purpose_one_and_four_consent());
+        let user = UserInfo::for_auction(Some(""), purpose_one_and_four_consent(), true);
 
         assert_eq!(user.id, None, "should not send an empty EC as user.id");
     }

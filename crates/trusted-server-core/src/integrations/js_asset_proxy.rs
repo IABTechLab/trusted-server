@@ -646,6 +646,7 @@ mod tests {
             max_buffered_body_bytes: 16 * 1024 * 1024,
             gpt_diagnostics: None,
             trace_bootstrap: None,
+            gpc_honored: false,
             suppress_datadome_client_side_tag: false,
         });
         let pipeline_config = PipelineConfig {

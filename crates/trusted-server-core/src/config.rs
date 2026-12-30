@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 
 use edgezero_core::app_config::{SecretField, SecretKind, SecretPathSegment};
+use edgezero_core::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
 use error_stack::Report;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::{Host, Url};
@@ -39,6 +40,38 @@ use crate::response_privacy::is_forbidden_operator_response_header;
 use crate::settings::{AssetOriginAuth, Ec, IntegrationConfig, IntegrationSettings, Settings};
 
 const DEPLOY_VALIDATION_FIELD: &str = "trusted_server";
+
+// Attach only fixed diagnostics at the validation boundary. The underlying
+// report can name arbitrary map keys or include rejected configuration values.
+const fn deploy_diagnostic(code: &'static str, explanation: &'static str) -> ApprovedDiagnostic {
+    ApprovedDiagnostic {
+        path: &[ValidationPathSegment::Field(DEPLOY_VALIDATION_FIELD)],
+        code,
+        explanation,
+    }
+}
+
+const DISABLED_TLS_CHECK: ApprovedDiagnostic = deploy_diagnostic(
+    "disabled_tls_check",
+    "Remove proxy.certificate_check = false. The adapter and platform control certificate verification.",
+);
+const UNKNOWN_INTEGRATION: ApprovedDiagnostic = deploy_diagnostic(
+    "unknown_integration",
+    "Unknown integration ID. Check the table names under [integrations].",
+);
+const INVALID_INTEGRATION: ApprovedDiagnostic = deploy_diagnostic(
+    "invalid_integration",
+    "Invalid integration configuration. Check field names and settings under [integrations].",
+);
+const PLACEHOLDER: ApprovedDiagnostic = deploy_diagnostic(
+    "deploy_placeholder",
+    "Insecure default. Replace template values in [publisher] (including publisher.public_origin) and [request_signing].",
+);
+pub(crate) const INVALID_IDENTITY_ENDPOINT: ApprovedDiagnostic = deploy_diagnostic(
+    "invalid_identity_endpoint",
+    "Check proxy.identity_endpoints for invalid origins, paths or duplicate entries.",
+);
+
 const DEPLOY_VALIDATED_INTEGRATION_IDS: &[&str] = &[
     #[cfg(feature = "test-utils")]
     crate::test_support::async_html_finalization::ID,
@@ -179,10 +212,7 @@ impl Validate for TrustedServerAppConfig {
     fn validate(&self) -> Result<(), ValidationErrors> {
         let mut errors = self.settings.validate().err().unwrap_or_default();
         if let Err(report) = validate_settings_for_deploy(&self.settings) {
-            errors.add(
-                DEPLOY_VALIDATION_FIELD,
-                report_to_validation_error(&report, "trusted_server_deploy_validation"),
-            );
+            errors.add(DEPLOY_VALIDATION_FIELD, report_to_validation_error(&report));
         }
         if errors.errors().is_empty() {
             Ok(())
@@ -193,6 +223,16 @@ impl Validate for TrustedServerAppConfig {
 }
 
 impl edgezero_core::app_config::AppConfigMeta for TrustedServerAppConfig {
+    fn validation_diagnostics() -> &'static [ApprovedDiagnostic] {
+        &[
+            DISABLED_TLS_CHECK,
+            UNKNOWN_INTEGRATION,
+            INVALID_INTEGRATION,
+            PLACEHOLDER,
+            INVALID_IDENTITY_ENDPOINT,
+        ]
+    }
+
     fn secret_fields() -> Vec<SecretField> {
         let field = |path: Vec<SecretPathSegment>, optional| SecretField {
             kind: SecretKind::KeyInDefault,
@@ -331,11 +371,14 @@ pub fn validate_settings_for_deploy(settings: &Settings) -> Result<(), Report<Tr
                 unknown_ids.join(", "),
                 DEPLOY_VALIDATED_INTEGRATION_IDS.join(", ")
             ),
-        }));
+        })
+        .attach_opaque(UNKNOWN_INTEGRATION));
     }
     validate_secret_key_references(settings)?;
-    validate_non_secret_deploy_placeholders(settings)?;
-    reject_disabled_certificate_check(settings)?;
+    validate_non_secret_deploy_placeholders(settings)
+        .map_err(|error| error.attach_opaque(PLACEHOLDER))?;
+    reject_disabled_certificate_check(settings)
+        .map_err(|error| error.attach_opaque(DISABLED_TLS_CHECK))?;
     reject_origin_readthrough(settings)?;
     reject_origin_url_userinfo(settings)?;
     reject_hashed_email_endpoint_scope(settings)?;
@@ -348,7 +391,8 @@ pub fn validate_settings_for_deploy(settings: &Settings) -> Result<(), Report<Tr
     structural_settings.validate_admin_coverage()?;
 
     let plan = crate::auction::compile_auction_plan(settings)?;
-    validate_enabled_integrations(settings, &plan, false)?;
+    validate_enabled_integrations(settings, &plan, false)
+        .map_err(|error| error.attach_opaque(INVALID_INTEGRATION))?;
     PartnerRegistry::validate_config_for_deploy(&settings.ec.partners)?;
     // Provider kinds are registered outside core, so `ts config` refuses an
     // enabled provider whose kind is not registered by building it.
@@ -978,10 +1022,12 @@ fn missing_secret_key_reference(path: &str) -> Report<TrustedServerError> {
     })
 }
 
-fn report_to_validation_error(
-    report: &Report<TrustedServerError>,
-    code: &'static str,
-) -> ValidationError {
+fn report_to_validation_error(report: &Report<TrustedServerError>) -> ValidationError {
+    let code = report
+        .downcast_ref::<ApprovedDiagnostic>()
+        .map_or("trusted_server_deploy_validation", |diagnostic| {
+            diagnostic.code
+        });
     let mut error = ValidationError::new(code);
     error.message = Some(Cow::Owned(report.to_string()));
     error
@@ -2973,10 +3019,7 @@ password = "production-admin-password-32-bytes"
             .insert_config(
                 "prebid",
                 &serde_json::json!({
-                    "enabled": true,
-                    "bundle": {
-                        "modules": { "bidder": ["exampleBidderBidAdapter"] }
-                    }
+                    "enabled": true
                 }),
             )
             .expect("should insert enabled Prebid config");
@@ -3025,11 +3068,29 @@ password = "production-admin-password-32-bytes"
     }
 
     #[test]
-    fn deploy_validation_accepts_typed_prebid_bundle_build_table() {
-        let settings = valid_settings();
-
-        validate_settings_for_deploy(&settings)
-            .expect("test config with typed Prebid bundle build table should validate");
+    fn deploy_validation_requires_prebid_artifact_integrity() {
+        for field in ["external_bundle_sha256", "external_bundle_sri"] {
+            let mut settings = valid_settings();
+            let mut prebid = serde_json::json!({
+                "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
+                "external_bundle_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "external_bundle_sri": "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            });
+            prebid
+                .as_object_mut()
+                .expect("should have Prebid config")
+                .remove(field);
+            settings
+                .integrations
+                .insert_config("prebid", &prebid)
+                .expect("should insert Prebid config");
+            let error = validate_settings_for_deploy(&settings)
+                .expect_err("should require both digest values");
+            assert!(
+                error.to_string().contains(field),
+                "should name missing field {field}"
+            );
+        }
     }
 
     #[test]
@@ -3096,7 +3157,11 @@ password = "production-admin-password-32-bytes"
             ),
             (
                 "prebid",
-                serde_json::json!({ "external_bundle_url": "https://cdn.example.com/prebid.js" }),
+                serde_json::json!({
+                    "external_bundle_url": "https://cdn.example.com/prebid.js",
+                    "external_bundle_sha256": "0".repeat(64),
+                    "external_bundle_sri": format!("sha384-{}", "A".repeat(64)),
+                }),
             ),
             ("sourcepoint", serde_json::json!({})),
             (
@@ -3181,6 +3246,8 @@ password = "production-admin-password-32-bytes"
             serde_json::json!({
                 "enabled": true,
                 "external_bundle_url": "https://cdn.example.com/prebid.js",
+                "external_bundle_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "external_bundle_sri": "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
                 "managed_user_ids": [{ "name": "sharedId", "params": { "example_option": true } }]
             }),
         );

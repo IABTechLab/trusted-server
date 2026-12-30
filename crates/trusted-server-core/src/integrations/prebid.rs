@@ -21,6 +21,7 @@ use http::{Method, StatusCode, header};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+use trusted_server_js::PREBID_REHOST_PROTOCOL_VERSION;
 use url::{Url, Url as ParsedUrl};
 use validator::{Validate, ValidationError};
 
@@ -41,7 +42,9 @@ use crate::auction::types::{AuctionResponse, Bid as AuctionBid};
 use crate::cache_policy::EDGE_CACHE_HEADER_NAMES;
 use crate::cache_policy::{CachePolicy, EdgeCacheHeader};
 use crate::consent_config::ConsentForwardingMode;
-use crate::constants::{COOKIE_EUCONSENT_V2, COOKIE_GPP, COOKIE_GPP_SID, COOKIE_US_PRIVACY};
+use crate::constants::{
+    COOKIE_EUCONSENT_V2, COOKIE_GPP, COOKIE_GPP_SID, COOKIE_US_PRIVACY, TS_GIT_VERSION,
+};
 use crate::cookies::{CONSENT_COOKIE_NAMES, parse_cookies_to_jar, tcf_consent_cookie};
 use crate::error::TrustedServerError;
 #[cfg(test)]
@@ -497,33 +500,6 @@ impl IntegrationConfig for LegacyPrebidServerConfig {
     }
 }
 
-/// CLI build inputs retained in app config but ignored safely by the runtime.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PrebidBundleBuildConfig {
-    /// Typed Prebid.js module selections consumed by `ts prebid client`.
-    #[serde(default)]
-    pub modules: PrebidBundleModulesConfig,
-}
-
-/// Exact Prebid.js module stems selected by `ts prebid client`.
-///
-/// The CLI validates these values. The runtime only parses them so app config
-/// carrying build inputs remains loadable.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct PrebidBundleModulesConfig {
-    /// Bidder adapter module stems.
-    #[serde(default)]
-    pub bidder: Vec<String>,
-    /// User ID module stems; omission selects the generator's curated preset.
-    #[serde(default)]
-    pub user_id: Option<Vec<String>>,
-    /// Analytics adapter module stems; omission selects no analytics adapters.
-    #[serde(default)]
-    pub analytics: Option<Vec<String>>,
-}
-
 /// Browser behavior installed by the Prebid integration.
 #[derive(Debug, Default, Copy, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -576,6 +552,11 @@ pub struct PrebidIntegrationConfig {
     pub timeout_ms: u32,
     #[serde(default)]
     pub debug: bool,
+    /// Opt into the relay's basic-ads soft vendor exception for testing.
+    ///
+    /// Defaults to false. Purpose consent and publisher GVL mappings remain enforced.
+    #[serde(default)]
+    pub relay_soft_vendor_exception: bool,
     #[serde(
         default = "default_script_patterns",
         deserialize_with = "crate::settings::vec_from_seq_or_map"
@@ -606,9 +587,6 @@ pub struct PrebidIntegrationConfig {
     #[serde(default)]
     #[validate(nested, custom(function = "validate_unique_managed_user_id_names"))]
     pub managed_user_ids: Vec<PrebidManagedUserIdConfig>,
-    /// CLI-only external bundle build inputs; runtime registration ignores these fields.
-    #[serde(default)]
-    pub bundle: PrebidBundleBuildConfig,
 }
 
 impl Default for PrebidIntegrationConfig {
@@ -620,6 +598,7 @@ impl Default for PrebidIntegrationConfig {
             account_id: None,
             timeout_ms: default_timeout_ms(),
             debug: false,
+            relay_soft_vendor_exception: false,
             script_patterns: default_script_patterns(),
             external_bundle_url: None,
             external_bundle_sha256: None,
@@ -627,7 +606,6 @@ impl Default for PrebidIntegrationConfig {
             client_side_bidders: Vec::new(),
             excluded_gam_ad_unit_path_suffixes: Vec::new(),
             managed_user_ids: Vec::new(),
-            bundle: PrebidBundleBuildConfig::default(),
         }
     }
 }
@@ -721,6 +699,7 @@ impl From<&LegacyPrebidServerConfig> for PrebidIntegrationConfig {
             account_id: config.account_id.clone(),
             timeout_ms: config.timeout_ms,
             debug: config.debug,
+            relay_soft_vendor_exception: false,
             script_patterns: config.script_patterns.clone(),
             external_bundle_url: config.external_bundle_url.clone(),
             external_bundle_sha256: config.external_bundle_sha256.clone(),
@@ -728,7 +707,6 @@ impl From<&LegacyPrebidServerConfig> for PrebidIntegrationConfig {
             client_side_bidders: config.client_side_bidders.clone(),
             excluded_gam_ad_unit_path_suffixes: config.excluded_gam_ad_unit_path_suffixes.clone(),
             managed_user_ids: config.managed_user_ids.clone(),
-            bundle: PrebidBundleBuildConfig::default(),
         }
     }
 }
@@ -1054,7 +1032,23 @@ pub(crate) fn validate_browser_config_for_startup(
     config: &PrebidIntegrationConfig,
     allowed_domains: &[String],
 ) -> Result<(), Report<TrustedServerError>> {
-    validate_external_bundle_url_allowed(config.external_bundle_url.as_deref(), allowed_domains)
+    validate_external_bundle_url_allowed(config.external_bundle_url.as_deref(), allowed_domains)?;
+    for (configured, field) in [
+        (
+            config.external_bundle_sha256.is_some(),
+            "external_bundle_sha256",
+        ),
+        (config.external_bundle_sri.is_some(), "external_bundle_sri"),
+    ] {
+        if !configured {
+            return Err(Report::new(TrustedServerError::Configuration {
+                message: format!(
+                    "integrations.prebid.{field} is required when Prebid is enabled; package the publisher script with `ts prebid client --from-bundle`"
+                ),
+            }));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_browser_bidder_ownership(
@@ -1439,7 +1433,7 @@ pub fn register_for_plan(
             .with_proxy(integration.clone())
             .with_attribute_rewriter(integration.clone())
             .with_head_injector(integration)
-            .with_deferred_js()
+            .without_js()
             .build(),
     ))
 }
@@ -1458,7 +1452,7 @@ pub fn register(
             .with_proxy(integration.clone())
             .with_attribute_rewriter(integration.clone())
             .with_head_injector(integration)
-            .with_deferred_js()
+            .without_js()
             .build(),
     ))
 }
@@ -1654,11 +1648,14 @@ impl<'a> From<&'a PrebidManagedUserIdConfig> for InjectedManagedUserId<'a> {
 #[serde(rename_all = "camelCase")]
 struct InjectedPrebidClientConfig<'a> {
     mode: PrebidMode,
+    rehost_protocol_version: u8,
+    ts_git_version: Option<&'static str>,
     account_id: &'a str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     managed_user_ids: Vec<InjectedManagedUserId<'a>>,
     timeout: u32,
     debug: bool,
+    relay_soft_vendor_exception: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     bidders: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1675,6 +1672,8 @@ impl<'a> From<&'a PrebidIntegrationConfig> for InjectedPrebidClientConfig<'a> {
     fn from(config: &'a PrebidIntegrationConfig) -> Self {
         Self {
             mode: config.mode,
+            rehost_protocol_version: PREBID_REHOST_PROTOCOL_VERSION,
+            ts_git_version: TS_GIT_VERSION,
             account_id: config.account_id.as_deref().unwrap_or_default(),
             managed_user_ids: config
                 .managed_user_ids
@@ -1683,6 +1682,7 @@ impl<'a> From<&'a PrebidIntegrationConfig> for InjectedPrebidClientConfig<'a> {
                 .collect(),
             timeout: config.timeout_ms,
             debug: config.debug,
+            relay_soft_vendor_exception: config.relay_soft_vendor_exception,
             bidders: None,
             server_side_bidders: None,
             client_side_bidders: &config.client_side_bidders,
@@ -3805,7 +3805,8 @@ mod tests {
         create_test_auction_context as shared_test_auction_context, user_eids,
     };
     use crate::auction::types::{
-        AdFormat, AdSlot, AuctionContext, AuctionRequest, DeviceInfo, PublisherInfo, UserInfo,
+        AdFormat, AdSlot, AuctionContext, AuctionRequest, DeviceInfo, FloorEnforcement,
+        PublisherInfo, UserInfo,
     };
 
     use crate::consent::{ConsentContext, ConsentSource};
@@ -4007,6 +4008,7 @@ mod tests {
                     height: 250,
                 }],
                 floor_price: None,
+                floor_enforcement: FloorEnforcement::Enforced,
                 targeting: HashMap::new(),
                 bidders: HashMap::new(),
             }],
@@ -4148,61 +4150,22 @@ passphrase = "test-secret-key-32-bytes-minimum"
     }
 
     #[test]
-    fn browser_config_accepts_strict_nested_bundle_modules() {
-        let config = parse_browser_prebid_toml_result(
-            r#"
-[integrations.prebid]
-enabled = true
-
-[integrations.prebid.bundle.modules]
-bidder = ["rubiconBidAdapter"]
-user_id = ["sharedIdSystem"]
-analytics = ["atsAnalyticsAdapter"]
-"#,
-        )
-        .expect("should parse nested Prebid bundle modules")
-        .expect("should enable Prebid browser config");
-        let bundle = serde_json::to_value(config.bundle).expect("should serialize bundle config");
-
-        assert_eq!(
-            bundle,
-            json!({
-                "modules": {
-                    "bidder": ["rubiconBidAdapter"],
-                    "user_id": ["sharedIdSystem"],
-                    "analytics": ["atsAnalyticsAdapter"]
-                }
-            }),
-            "should retain nested Prebid bundle module stems"
-        );
-    }
-
-    #[test]
-    fn browser_config_rejects_removed_and_unknown_bundle_fields() {
+    fn browser_config_rejects_removed_bundle_table() {
         for enabled in [true, false] {
-            for (section, field, value) in [
-                ("bundle", "adapters", "[\"rubicon\"]"),
-                ("bundle", "user_id_modules", "[\"sharedIdSystem\"]"),
-                ("bundle", "analytics_adapters", "[\"atsAnalyticsAdapter\"]"),
-                ("bundle.modules", "unsupported_kind", "[]"),
-            ] {
-                let error = parse_browser_prebid_toml_result(&format!(
-                    r#"
+            let error = parse_browser_prebid_toml_result(&format!(
+                r#"
 [integrations.prebid]
 enabled = {enabled}
 
-[integrations.prebid.{section}]
-{field} = {value}
+[integrations.prebid.bundle.modules]
+bidder = ["rubiconBidAdapter"]
 "#
-                ))
-                .expect_err("should reject a removed or unknown Prebid bundle field");
-
-                let error = format!("{error:?}");
-                assert!(
-                    error.contains(field),
-                    "should identify rejected field {field:?} when enabled is {enabled}: {error}"
-                );
-            }
+            ))
+            .expect_err("should reject the removed Prebid bundle table");
+            assert!(
+                format!("{error:?}").contains("bundle"),
+                "should name the removed table"
+            );
         }
     }
 
@@ -4279,7 +4242,9 @@ server_url = "https://prebid.example/openrtb2/auction"
                             "enabled": true,
                             "mode": mode,
                             "managed_user_ids": [{"name":"sharedId","storage":{"type":"cookie","name":"_pubcid"}}],
-                            "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js"
+                            "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
+                            "external_bundle_sha256": "a".repeat(64),
+                            "external_bundle_sri": format!("sha384-{}", "A".repeat(64)),
                         }),
                     )
                     .expect("should configure Prebid mode");
@@ -4353,6 +4318,8 @@ server_url = "https://prebid.example/openrtb2/auction"
                 &json!({
                     "enabled": true,
                     "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
+                    "external_bundle_sha256": "0".repeat(64),
+                    "external_bundle_sri": format!("sha384-{}", "A".repeat(64)),
                     "excluded_gam_ad_unit_path_suffixes": [
                         "/trackingonly",
                         "/measurement-only",
@@ -4671,6 +4638,8 @@ excluded_gam_ad_unit_path_suffixes = ["{suffix}"]
                 &json!({
                     "enabled": true,
                     "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
+                    "external_bundle_sha256": "0".repeat(64),
+                    "external_bundle_sri": format!("sha384-{}", "A".repeat(64)),
                     "timeout_ms": 1000,
                     "script_patterns": [],
                     "debug": false
@@ -4727,6 +4696,8 @@ excluded_gam_ad_unit_path_suffixes = ["{suffix}"]
                 &json!({
                     "enabled": true,
                     "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
+                    "external_bundle_sha256": "0".repeat(64),
+                    "external_bundle_sri": format!("sha384-{}", "A".repeat(64)),
                     "timeout_ms": 1000,
                     "script_patterns": ["/prebid.js", "/prebid.min.js"],
                     "debug": false
@@ -4766,18 +4737,15 @@ excluded_gam_ad_unit_path_suffixes = ["{suffix}"]
             !processed.contains("cdn.prebid.org/prebid.js"),
             "Prebid preload should be removed when auto-config is enabled"
         );
-        // Both scripts are `defer`, so they execute in document order. The
-        // bundle must run first: the shim disables the whole integration when
-        // it finds no Prebid.js API on window.pbjs.
-        let bundle_index = processed
-            .find(PREBID_BUNDLE_ROUTE)
-            .expect("should inject external prebid bundle route");
-        let shim_index = processed
-            .find("tsjs-prebid.min.js")
-            .expect("should inject deferred tsjs prebid shim");
+        assert_eq!(
+            processed.matches(PREBID_BUNDLE_ROUTE).count(),
+            1,
+            "should inject the combined bundle once"
+        );
         assert!(
-            bundle_index < shim_index,
-            "external prebid bundle must execute before the deferred tsjs shim"
+            processed.contains("\"rehostProtocolVersion\":1")
+                && !processed.contains("tsjs-prebid.min.js"),
+            "should announce the protocol without serving a separate installer"
         );
     }
 
@@ -4912,7 +4880,7 @@ external_bundle_url = "{url}"
                     "external_bundle_sha256": "0".repeat(64)
                 }),
                 &[],
-                None,
+                Some("external_bundle_sri"),
             ),
             (
                 "SHA-256 with valid SHA-384 SRI",
@@ -5503,6 +5471,55 @@ external_bundle_url = "{url}"
     }
 
     #[test]
+    fn planned_registration_injects_relay_soft_vendor_exception() {
+        assert!(
+            !PrebidIntegrationConfig::default().relay_soft_vendor_exception,
+            "should default the relay exception to false"
+        );
+        for configured in [None, Some(false), Some(true)] {
+            let mut settings = make_settings();
+            let mut config = json!({
+                "enabled": true,
+                "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
+                "external_bundle_sha256": "0".repeat(64),
+                "external_bundle_sri": format!("sha384-{}", "A".repeat(64))
+            });
+            if let Some(value) = configured {
+                config["relay_soft_vendor_exception"] = json!(value);
+            }
+            settings
+                .integrations
+                .insert_config("prebid", &config)
+                .expect("should configure prebid");
+            let plan = crate::auction::compile_auction_plan(&settings)
+                .expect("should compile auction plan");
+            let document_state = IntegrationDocumentState::default();
+            let ctx = IntegrationHtmlContext {
+                request_host: "pub.example",
+                request_scheme: "https",
+                origin_host: "origin.example",
+                document_state: &document_state,
+            };
+            for enabled in [true, false] {
+                let registration =
+                    register_for_plan(&settings, &plan.clone().with_enabled(enabled))
+                        .expect("should register prebid")
+                        .expect("should enable prebid");
+                let inserts = registration.head_injectors[0].head_inserts(&ctx);
+                let expected = format!(
+                    r#""relaySoftVendorException":{}"#,
+                    configured.unwrap_or(false)
+                );
+                assert!(
+                    inserts[0].contains(&expected),
+                    "should inject the configured relay exception for {configured:?}: {}",
+                    inserts[0]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn planned_registration_injects_only_configured_managed_user_id_fields() {
         let document_state = IntegrationDocumentState::default();
         let ctx = IntegrationHtmlContext {
@@ -5538,7 +5555,12 @@ external_bundle_url = "{url}"
             ("unconfigured", None, None),
         ] {
             let mut settings = make_settings();
-            let mut config = json!({"enabled": true, "external_bundle_url":"https://assets.example/prebid/trusted-prebid.js"});
+            let mut config = json!({
+                "enabled": true,
+                "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
+                "external_bundle_sha256": "0".repeat(64),
+                "external_bundle_sri": format!("sha384-{}", "A".repeat(64))
+            });
             if let Some(entries) = configured {
                 config["managed_user_ids"] = entries;
             }
@@ -6839,6 +6861,7 @@ external_bundle_url = "{url}"
                 height: 250,
             }],
             floor_price: None,
+            floor_enforcement: FloorEnforcement::Enforced,
             targeting: HashMap::new(),
             bidders: HashMap::new(),
         }];
@@ -7165,6 +7188,26 @@ external_bundle_url = "{url}"
             eids[2]["uids"][0]["atype"], 571187,
             "should preserve PAIR's vendor-specific atype"
         );
+    }
+
+    #[test]
+    fn legacy_prebid_serializes_ec_only_when_selected_by_auction() {
+        let mut request = create_test_auction_request();
+        let ec_id = "example-ec";
+        for enabled in [false, true] {
+            request.user = crate::auction::types::UserInfo::for_auction(
+                Some(ec_id),
+                crate::test_support::tests::purpose_one_and_four_consent(),
+                enabled,
+            );
+            let body = serde_json::to_value(call_to_openrtb(base_config(), &request))
+                .expect("should serialize legacy Prebid auction");
+            assert_eq!(
+                body["user"].get("id"),
+                enabled.then(|| serde_json::json!(ec_id)).as_ref(),
+                "should serialize the EC only when selected by the auction"
+            );
+        }
     }
 
     #[test]
@@ -7628,6 +7671,7 @@ external_bundle_url = "{url}"
                 height: 250,
             }],
             floor_price: None,
+            floor_enforcement: FloorEnforcement::Enforced,
             targeting: HashMap::new(),
             bidders,
         }

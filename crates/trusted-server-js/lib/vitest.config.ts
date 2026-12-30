@@ -16,6 +16,17 @@ export default defineConfig({
         __dirname,
         'node_modules/prebid.js/dist/src/src/adRendering.js'
       ),
+      // The package's public `modules/*.js` entry only installs the module.
+      // The Permutive drift test needs the module's named exports, and the
+      // hook module to ready the storage manager.
+      'prebid.js/modules/permutiveRtdProvider.js': path.resolve(
+        __dirname,
+        'node_modules/prebid.js/dist/src/modules/permutiveRtdProvider.js'
+      ),
+      'prebid.js/src/hook.js': path.resolve(
+        __dirname,
+        'node_modules/prebid.js/dist/src/src/hook.js'
+      ),
     },
   },
   test: {
@@ -27,6 +38,9 @@ export default defineConfig({
     // Explicitly use thread pool (no forks) when workers are enabled.
     // Kept for clarity if threads are re-enabled later.
     pool: 'threads',
+    // Node 25+ defines a global `localStorage` that shadows jsdom's, and it is
+    // undefined without `--localstorage-file`. Turn it off so tests get jsdom's.
+    execArgv: ['--no-experimental-webstorage'],
     setupFiles: [],
     // The GPT diagnostics export contract is expressed as `expectTypeOf`
     // assertions, which `vitest run` alone never evaluates. Scope the type

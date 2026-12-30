@@ -69,8 +69,10 @@ pub struct ConsentConfig {
     #[serde(default)]
     pub us_privacy_defaults: UsPrivacyDefaultsConfig,
 
-    /// How to resolve conflicts when both TCF and GPP strings are present
-    /// but disagree on consent status.
+    /// How to resolve conflicts when both a standalone TC string and a GPP EU
+    /// TCF section are present but disagree on storage (Purpose 1) or EID
+    /// transmission (Purposes 1 and 4). Expired strings are dropped before
+    /// conflict resolution runs.
     #[serde(default)]
     pub conflict_resolution: ConflictResolutionConfig,
 }
@@ -277,11 +279,14 @@ impl Default for ConflictResolutionConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConflictMode {
-    /// Deny consent when signals disagree (most restrictive).
+    /// Use the signal that grants less when signals disagree (most
+    /// restrictive).
     Restrictive,
-    /// Use the newer signal based on timestamps.
+    /// Use the signal newer by more than the freshness threshold, otherwise
+    /// fall back to `Restrictive`.
     Newest,
-    /// Grant consent when signals disagree (least restrictive).
+    /// Use the signal that grants more when signals disagree (least
+    /// restrictive).
     Permissive,
 }
 

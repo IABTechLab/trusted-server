@@ -21,29 +21,31 @@ crates/
   trusted-server-adapter-cloudflare/    # Cloudflare Workers entry point (wasm32-unknown-unknown binary)
   trusted-server-adapter-spin/          # Fermyon Spin entry point (wasm32-wasip1 component)
   trusted-server-cli/                   # Host-target `ts` operator CLI
+  trusted-server-release/               # Host-target release producer and package inspection
   trusted-server-identity-providers/    # Server-side identity provider kinds (used by the Fastly adapter and the CLI)
   trusted-server-js/                    # TypeScript/JS build — per-integration IIFE bundles
     lib/         # TS source, Vitest tests, esbuild pipeline
 ```
 
-Supporting files: `edgezero.toml`, `fastly.toml`,
+Supporting files: `edgezero.toml`,
+`crates/trusted-server-adapter-fastly/fastly.toml`,
 `trusted-server.example.toml`, `.env.dev`, `rust-toolchain.toml`,
 `CONTRIBUTING.md`. Operator-owned `trusted-server.toml` files are gitignored.
 
 ## Toolchain
 
-| Tool        | Version / Target                         |
-| ----------- | ---------------------------------------- |
-| Rust        | 1.98.1 (pinned in `rust-toolchain.toml`) |
-| WASM target | `wasm32-wasip1`                          |
-| Node        | 24.20.0 (from `.tool-versions`)          |
-| Fastly CLI  | 16.0.0 (from `.tool-versions`)           |
-| Viceroy     | 0.22.0 (from `.tool-versions`)           |
-| Wasmtime    | 48.0.1 (from `.tool-versions`)           |
-| Spin        | 4.1.0 (from `.tool-versions`)            |
-| Wrangler    | 4.83.0 (from `.tool-versions`)           |
-| AWS CLI     | 2.36.45 (from `.tool-versions`)          |
-| Terraform   | 1.16.2 (from `.tool-versions`)           |
+| Tool        | Version / Target                          |
+| ----------- | ----------------------------------------- |
+| Rust        | 1.100.1 (pinned in `rust-toolchain.toml`) |
+| WASM target | `wasm32-wasip1`                           |
+| Node        | 26.15.0 (from `.tool-versions`)           |
+| Fastly CLI  | 17.3.0 (from `.tool-versions`)            |
+| Viceroy     | 0.23.0 (from `.tool-versions`)            |
+| Wasmtime    | 51.0.1 (from `.tool-versions`)            |
+| Spin        | 4.3.1 (from `.tool-versions`)             |
+| Wrangler    | 4.172.1 (from `.tool-versions`)           |
+| AWS CLI     | 2.36.45 (from `.tool-versions`)           |
+| Terraform   | 1.16.2 (from `.tool-versions`)            |
 
 ---
 
@@ -59,7 +61,7 @@ cargo build-fastly && cargo build-axum && cargo build-cloudflare
 cargo build --package trusted-server-adapter-fastly --release --target wasm32-wasip1
 
 # Run locally with Fastly simulator
-fastly compute serve
+fastly compute serve -C crates/trusted-server-adapter-fastly
 
 # Deploy to Fastly (managed path; links logical stores to the version)
 EDGEZERO_MANIFEST="<release-root>/edgezero.toml" \
@@ -162,7 +164,7 @@ cd crates/trusted-server-js/lib && node build-all.mjs
 ### Install prerequisites
 
 ```bash
-cargo install viceroy --version 0.22.0 --locked --force
+cargo install viceroy --version 0.23.0 --locked --force
 ```
 
 ---
@@ -334,7 +336,7 @@ IntegrationRegistration::builder(ID)
     .build()
 ```
 
-- Integration IDs match JS directory names: `prebid` (deferred), `lockr`, `permutive`, `datadome`, `didomi`, `testlight`.
+- Integration IDs match JS directories. Prebid uses `.without_js()`: `ts prebid client` packages its installer with the publisher's Prebid script.
 - `creative` is JS-only (no Rust registration); `nextjs`, `aps`, `adserver_mock` are Rust-only.
 - Integrations opt into deferred loading via `.with_deferred_js()` on the registration builder. Deferred modules are served as separate `<script defer>` tags instead of being concatenated into the main bundle.
 - `IntegrationRegistry::js_module_ids_immediate()` returns modules for the main bundle; `js_module_ids_deferred()` returns modules loaded with `defer`.
@@ -351,14 +353,14 @@ IntegrationRegistration::builder(ID)
 
 ## Configuration Files
 
-| File                          | Purpose                                                                                           |
-| ----------------------------- | ------------------------------------------------------------------------------------------------- |
-| `edgezero.toml`               | EdgeZero app/platform manifest and logical stores                                                 |
-| `fastly.toml`                 | Fastly service configuration and build settings                                                   |
-| `trusted-server.example.toml` | Source-controlled Trusted Server app-config template                                              |
-| `trusted-server.toml`         | Operator-owned app config; gitignored; `ts config push` publishes it as an EdgeZero blob envelope |
-| `rust-toolchain.toml`         | Pins Rust version to 1.98.1                                                                       |
-| `.env.dev`                    | Local development environment variables                                                           |
+| File                                               | Purpose                                                                                           |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `edgezero.toml`                                    | EdgeZero app/platform manifest and logical stores                                                 |
+| `crates/trusted-server-adapter-fastly/fastly.toml` | Fastly service configuration and build settings                                                   |
+| `trusted-server.example.toml`                      | Source-controlled Trusted Server app-config template                                              |
+| `trusted-server.toml`                              | Operator-owned app config; gitignored; `ts config push` publishes it as an EdgeZero blob envelope |
+| `rust-toolchain.toml`                              | Pins Rust version to 1.100.1                                                                      |
+| `.env.dev`                                         | Local development environment variables                                                           |
 
 ---
 
@@ -411,7 +413,7 @@ Every PR must pass:
 13. CI Node pin guard (`format.yml` job `repository scripts`, as are items 11, 16, 17, 19 and 24, plus the CLAUDE.md symlink guard): `node --test scripts/check-ci-node-pin.test.mjs && node scripts/check-ci-node-pin.mjs` with the `.tool-versions` Node (every CI job that compiles Rust sets up the `.tool-versions` Node before its first cargo step)
 14. Fastly absolute-deadline network fixtures under Viceroy (the harness builds the adapter test binary itself): `node crates/trusted-server-adapter-fastly/tests/deadline-origin.mjs "$(command -v viceroy)"`; the creative-proxy identity policy fixture, `node --test crates/trusted-server-adapter-fastly/tests/proxy-policy-origin.test.mjs && node crates/trusted-server-adapter-fastly/tests/proxy-policy-origin.mjs "$(command -v viceroy)"`; and the identity conformance launcher, `node --test scripts/test-identity-conformance.test.mjs && node scripts/test-identity-conformance.mjs fastly` with `cargo test -p trusted-server-core --lib identity_conformance`
 15. Worker auction-deadline runtime fixtures (`worker-auction-deadlines.yml`): build and lint the runtime fixture, then run it under the local runtime. For Cloudflare, `cargo build --locked -p trusted-server-adapter-cloudflare --example deadline-runtime --target wasm32-unknown-unknown --features cloudflare` and `node scripts/test-worker-auction-deadlines.mjs cloudflare --runtime "$(command -v wrangler)"` (requires wrangler and the `Cargo.lock` wasm-bindgen CLI). For Spin, `cargo build --locked -p trusted-server-adapter-spin --example deadline-runtime --target wasm32-wasip1 --features spin` and `node scripts/test-worker-auction-deadlines.mjs spin --runtime "$(command -v spin)"`. The request-store fixture follows the same steps with `--example store-runtime` in place of `--example deadline-runtime`: check its harness with `node --test scripts/test-runtime-stores.test.mjs`, build it, then run `node scripts/test-runtime-stores.mjs cloudflare --runtime "$(command -v wrangler)"` or `node scripts/test-runtime-stores.mjs spin --runtime "$(command -v spin)"`. CI lints each fixture with the same `cargo clippy` arguments plus `-- -D warnings`
-16. Release producer checks: `node --test scripts/release/phase1.test.mjs && shellcheck scripts/release/phase1-build.sh`
+16. Release workflow and producer checks: `shellcheck scripts/release/*.sh` and run each `scripts/release/test-*.sh` with Bash. The release shell tests include the GitHub Packages mirror. The Rust release producer has separate host tests below.
 17. Fastly response diff script: `node --test scripts/fastly-response-diff.test.mjs` with the `.tool-versions` Node
 18. Core executor lint: `scripts/lint-core-block-on.sh` (core production code must await, never call `futures::executor::block_on`; adapters bridge at their entry points)
 19. Native provider acceptance script helpers: `node --test 'scripts/tests/*.test.mjs'` with the `.tool-versions` Node. CI runs only these helper tests and never starts Axum against the AppConfig Agent or Secrets Manager, so run the full Docker acceptance, `node scripts/test-native-providers.mjs <absolute binary path>` against a build with `aws-appconfig-agent,aws-secrets-manager`, locally before changing provider-selected startup
@@ -423,7 +425,9 @@ Every PR must pass:
 25. Native container and record image (`native-container.yml`, Docker): `docker build -t ts-rc-local:test .` and `node scripts/test-native-container.mjs ts-rc-local:test`, then the DynamoDB Local record image run, `node scripts/test-native-ec-image.mjs` (see the workflow for its arguments)
 26. Stock celld records (`stock-celld-records.yml`): the ignored `real_celld` Axum tests against EdgeZero's stock celld service; the workflow sets up the service and its sentinels
 27. Geo consent conformance: `node --test --test-timeout=60000 scripts/test-geo-consent.test.mjs && node scripts/test-geo-consent.mjs "$(command -v viceroy)"` (the real Fastly geo lookup under Viceroy), and the native identity and geo conformance rejection controls: `cargo test -p trusted-server-core --lib identity_conformance && cargo test -p trusted-server-core --lib geo_consent`
-28. CI concurrency policy guard: `node --test scripts/check-ci-concurrency.test.mjs && scripts/check-ci-concurrency.sh` (requires yq v4); every PR-triggered workflow must use `test.yml`'s first-attempt per-PR cancellation block, and every job that does not call a reusable workflow must set `timeout-minutes`
+28. Native release producer tests and lint: `cargo test --package trusted-server-release --target <host-triple> --locked` and `cargo clippy --package trusted-server-release --target <host-triple> --all-targets --all-features --locked -- -D warnings`. The Axum PR job also builds and packs the production Fastly Wasm, and CI exercises the release process tests on macOS.
+29. Ordinary JS release fixtures: `cargo test --package trusted-server-js --target <host-triple> --locked --test release_prebuilt` and `cargo clippy --package trusted-server-js --target <host-triple> --all-targets --all-features --locked -- -D warnings`.
+30. CI concurrency policy guard: `node --test scripts/check-ci-concurrency.test.mjs && scripts/check-ci-concurrency.sh` (requires yq v4); every PR-triggered workflow must use `test.yml`'s first-attempt per-PR cancellation block, and every job that does not call a reusable workflow must set `timeout-minutes`
 
 CI also runs these HTML EOF checks. Run them locally only when changing EOF
 finalization, publisher or HTML-processor code:

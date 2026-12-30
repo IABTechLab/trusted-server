@@ -17,7 +17,7 @@ use crate::openrtb::Eid;
 use crate::settings::Settings;
 
 use super::eid_types::UnixSeconds;
-use super::eids::{StoredRecordPolicy, source_views, stored_record_policy};
+use super::eids::{StoredRecordPolicy, StoredUidPolicy, source_views, stored_record_policy};
 use super::kv::KvIdentityGraph;
 use super::log_id;
 use super::registry::PartnerRegistry;
@@ -58,15 +58,14 @@ pub async fn handle_identify(
         );
     };
 
-    // TODO(#1684): Also enforce TCF vendor consent for the authenticated
-    // partner's own vendor ID. Only its owning provider's vendor is checked.
     if !ec_consent_granted(ec_context.consent()) || !allows_eid_persistence(ec_context.consent()) {
         return consent_denied(allowed_origin.as_deref());
     }
     // The coordinator never contacts a provider whose TCF vendor the reader
     // refused, or whose own cookie on this request records an opt-out,
     // because a lookup discloses the EC. Identify must not disclose it to
-    // that provider's partner either.
+    // that provider's partner either, nor to a partner whose own TCF vendor
+    // the reader refused.
     if partner.owner_vendor_consent_denied(ec_context.consent())
         || ec_context.source_opted_out_in_cookies(&partner.source_domain)
     {
@@ -130,7 +129,13 @@ pub async fn handle_identify(
                     == StoredRecordPolicy::Eligible
         })
         .and_then(|record| {
-            source_views(&partner.source_domain, record, partner.openrtb_atype, now).next()
+            source_views(
+                &partner.source_domain,
+                record,
+                partner.openrtb_atype,
+                StoredUidPolicy::new(registry, ec_context.consent(), now),
+            )
+            .next()
         })
         .map(Eid::from);
 
@@ -603,6 +608,7 @@ mod tests {
             pull_sync_ttl_sec: EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: None,
+            tcf_vendor_id: None,
         }
     }
 
@@ -1097,7 +1103,8 @@ mod tests {
     async fn identify_body_for_record(record: KvPartnerId) -> serde_json::Value {
         let registry =
             PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
-                .expect("should build registry");
+                .expect("should build registry")
+                .with_stored_owner("example-provider", &["ssp.example.com"], Some(9999));
         let consent = ConsentContext {
             jurisdiction: Jurisdiction::NonRegulated,
             source: ConsentSource::Cookie,
@@ -1174,8 +1181,11 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn identify_only_discloses_live_uids_permitted_by_source_policy() {
         let partner = || make_test_partner("ssp.example.com", VALID_API_TOKEN);
-        let default_registry =
-            || PartnerRegistry::from_config(&[partner()]).expect("should build registry");
+        let default_registry = || {
+            PartnerRegistry::from_config(&[partner()])
+                .expect("should build registry")
+                .with_stored_owner("example-provider", &["ssp.example.com"], Some(9999))
+        };
         let ordinary = default_registry();
         let mut vendor = default_registry();
         assert!(
@@ -1349,6 +1359,36 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn handle_identify_denies_a_partner_whose_own_vendor_lacks_consent() {
+        // Arrange: no provider claims the source; only the partner's own
+        // vendor gates it. Both consents grant Purposes 1 and 4.
+        let mut partner = make_test_partner("ssp.example.com", VALID_API_TOKEN);
+        partner.tcf_vendor_id = NonZeroU16::new(9999);
+        let registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
+        let record = || KvPartnerId::single("partner-uid".to_owned());
+        let mut entry = KvEntry::minimal("other.example.com", "other-uid", 1);
+        entry.ids.insert("ssp.example.com".to_owned(), record());
+
+        // Act
+        let denied =
+            identify_entry_response_with(&entry, &registry, consent_granting_vendors(vec![1]), &[])
+                .await;
+        let granted =
+            identify_body_with(record(), &registry, consent_granting_vendors(vec![9999])).await;
+
+        // Assert
+        assert_withheld(denied, StatusCode::FORBIDDEN);
+        assert!(
+            granted.get("ec").is_some(),
+            "should return the EC with the partner's vendor consent"
+        );
+        assert_eq!(
+            granted["uid"], "partner-uid",
+            "should return the partner's UID with its vendor consent"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn handle_identify_denies_the_sharedid_partner_after_pubcid_optout() {
         // Arrange
         let registry =
@@ -1438,6 +1478,32 @@ mod tests {
         assert_eq!(
             body["eid"]["uids"][0]["atype"], 1,
             "should use the provider atype"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn identify_does_not_export_a_removed_owners_uid_or_eid() {
+        // Arrange
+        let registry =
+            PartnerRegistry::from_config(&[make_test_partner("ssp.example.com", VALID_API_TOKEN)])
+                .expect("should build registry without providers");
+
+        // Act
+        let body = identify_body_with(
+            provider_record("removed-owner-uid", Expiry::Never),
+            &registry,
+            ConsentContext {
+                jurisdiction: Jurisdiction::NonRegulated,
+                source: ConsentSource::Cookie,
+                ..ConsentContext::default()
+            },
+        )
+        .await;
+
+        // Assert
+        assert!(
+            body.get("uid").is_none() && body.get("eid").is_none(),
+            "should withhold both UID representations after owner removal"
         );
     }
 }

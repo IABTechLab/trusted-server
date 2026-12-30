@@ -37,7 +37,7 @@ use super::sharedid::{
     SharedIdRequest, SharedIdWriteBackTime, apply_sharedid_write_back, created_sharedid_update,
     drop_opted_out_sharedid_updates, expire_sharedid_on_denied_consent, is_sharedid_source,
 };
-use super::write_plan::{WritePlanInput, plan_write};
+use super::write_plan::{ConsentRefresh, WritePlanInput, plan_write};
 use super::{EcKvSnapshot, checked_current_timestamp, log_id};
 
 // The EID mirror keeps its independent one-year lifetime.
@@ -540,7 +540,8 @@ struct PageLoadCommit<'a> {
 }
 
 impl PageLoadCommit<'_> {
-    /// Plans the row change for `ec_id` against `snapshot`.
+    /// Plans the row change for `ec_id` against `snapshot`, refreshing the
+    /// row's stored consent strings from the request.
     fn plan(
         &self,
         ec_context: &EcContext,
@@ -548,6 +549,28 @@ impl PageLoadCommit<'_> {
         snapshot: &EcKvSnapshot,
         new_entry: Option<&KvEntry>,
     ) -> Option<RowChange> {
+        self.plan_with_refresh(ec_context, ec_id, snapshot, new_entry, true)
+    }
+
+    /// Plans the row change, refreshing the stored consent only when
+    /// `refresh` is set.
+    fn plan_with_refresh(
+        &self,
+        ec_context: &EcContext,
+        ec_id: &str,
+        snapshot: &EcKvSnapshot,
+        new_entry: Option<&KvEntry>,
+        refresh: bool,
+    ) -> Option<RowChange> {
+        let consent_refresh = refresh
+            .then(|| {
+                ConsentRefresh::from_request(
+                    ec_context.consent().raw_tc_string.as_deref(),
+                    ec_context.consent().raw_gpp_string.as_deref(),
+                    ec_context.consent().applicable_sections.as_deref(),
+                )
+            })
+            .flatten();
         plan_write(&WritePlanInput {
             ec_id,
             snapshot,
@@ -556,6 +579,7 @@ impl PageLoadCommit<'_> {
             lookups: ec_context.lookup_results(),
             registry: self.registry,
             now: self.now,
+            consent_refresh,
         })
     }
 }
@@ -713,7 +737,19 @@ async fn update_returning(
                 log_id(commit.ec_id),
                 report.current_context()
             );
-            false
+            // A write that only refreshes the stored consent is best effort:
+            // its failure counts as nothing to write, so the EC renewal and
+            // the follow-up write are not lost to it. The snapshot is the
+            // one this write was planned against.
+            commit
+                .plan_with_refresh(
+                    ec_context,
+                    commit.ec_id,
+                    ec_context.kv_snapshot(),
+                    None,
+                    false,
+                )
+                .is_none()
         }
     }
 }
@@ -994,7 +1030,7 @@ mod tests {
     use crate::consent::types::{ConsentContext, ConsentSource};
     use crate::ec::EidSyncSource;
     use crate::ec::coordinator::results::{
-        DropCounts, LookupResults, LookupStatus, OptOutMemory, ProviderLookup,
+        DropCounts, LookupResults, LookupStatus, OptOutMemory, ProviderLookup, RetryAction,
     };
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, SourceDomain, UidValue};
     use crate::ec::kv::MAX_CREATE_ATTEMPTS;
@@ -1004,6 +1040,7 @@ mod tests {
     };
     use crate::ec::kv_types::KvPartnerId;
     use crate::ec::kv_types::{KvEid, KvUid};
+    use crate::ec::mirror::MirrorValue;
     use crate::ec::page_load::NavigationPermit;
     use crate::ec::sharedid::SharedIdStorage;
     use crate::error::TrustedServerError;
@@ -1106,6 +1143,7 @@ mod tests {
             pull_sync_ttl_sec: EcPartner::default_pull_sync_ttl_sec(),
             pull_sync_rate_limit: EcPartner::default_pull_sync_rate_limit(),
             ts_pull_token: None,
+            tcf_vendor_id: None,
         }
     }
 
@@ -1518,6 +1556,102 @@ mod tests {
         );
     }
 
+    /// A returning navigation whose request carries the TC string `new-tc`,
+    /// against a live row that stored `old-tc`, with `ingest` as its client
+    /// EIDs. Returns the row afterwards and the KV reads finalize made.
+    async fn finalize_with_new_consent(ingest: Vec<Eid>) -> (KvEntry, usize) {
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("rfrsh1");
+        let mut consent = consent_granting_vendors(Vec::new());
+        consent.raw_tc_string = Some("new-tc".to_owned());
+        consent.raw_gpp_string = Some("new-gpp".to_owned());
+        consent.applicable_sections = Some(vec![7]);
+        let mut ec_context = EcContext::new_for_test(Some(ec_id.clone()), consent);
+        ec_context.set_eid_sync_source(EidSyncSource::Navigation);
+        ec_context.set_client_eids(ingest);
+        ec_context.set_navigation_permit(NavigationPermit::for_test());
+        let registry = PartnerRegistry::from_config(&[make_partner("ids.example.com")])
+            .expect("should build registry");
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let graph = KvIdentityGraph::counting("refresh", std::sync::Arc::clone(&reads));
+        let mut row = KvEntry::minimal("other.example.com", "other-uid", 1);
+        row.consent.tcf = Some("old-tc".to_owned());
+        graph.create(&ec_id, &row).await.expect("should seed row");
+        reads.store(0, std::sync::atomic::Ordering::SeqCst);
+        let mut response = empty_response();
+
+        ec_finalize_response(
+            &settings,
+            &mut ec_context,
+            Some(&graph),
+            &registry,
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &SharedIdRequest::default(),
+                now: NOW,
+            },
+            &mut response,
+        )
+        .await;
+
+        let finalize_reads = reads.load(std::sync::atomic::Ordering::SeqCst);
+        let (stored, _) = graph
+            .get(&ec_id)
+            .await
+            .expect("should read row")
+            .expect("should keep row");
+        (stored, finalize_reads)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_refreshes_stored_consent_on_a_navigation_that_writes() {
+        let ingest = vec![Eid::new(
+            "ids.example.com".to_owned(),
+            vec![Uid {
+                id: "browser-uid".to_owned(),
+                atype: Some(3),
+                ext: None,
+            }],
+        )];
+
+        let (stored, reads) = finalize_with_new_consent(ingest).await;
+
+        assert!(
+            reads > 0,
+            "should count the read a writing navigation makes"
+        );
+
+        assert!(
+            stored.ids.contains_key("ids.example.com"),
+            "should write the navigation's ingest"
+        );
+        assert_eq!(
+            stored.consent.tcf.as_deref(),
+            Some("new-tc"),
+            "should store the request's current TC string with the write"
+        );
+        assert_eq!(
+            stored.consent.gpp_sid.as_deref(),
+            Some(&[7][..]),
+            "should store the request's applicable GPP sections with the write"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_adds_no_kv_read_to_refresh_consent_alone() {
+        let (stored, reads) = finalize_with_new_consent(Vec::new()).await;
+
+        assert_eq!(
+            reads, 0,
+            "should not read the row for a navigation with nothing else to write"
+        );
+        assert_eq!(
+            stored.consent.tcf.as_deref(),
+            Some("old-tc"),
+            "should leave the stored TC string until a navigation writes"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn finalize_persists_returning_user_eid_updates_only_on_navigation() {
         // `/_ts/page-bids` belongs to a page load whose navigation already
@@ -1925,7 +2059,8 @@ mod tests {
             ec_context.set_kv_snapshot(graph.load_snapshot(&ec_id).await);
         }
         let registry = PartnerRegistry::from_config(&[make_partner("pubcid.org")])
-            .expect("should build registry");
+            .expect("should build registry")
+            .with_stored_owner("sharedid", &["pubcid.org"], None);
         let mut response = empty_response();
 
         ec_finalize_response(
@@ -2030,6 +2165,7 @@ mod tests {
                     kept: 1,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![(
                     SourceDomain::try_from("pubcid.org").expect("should build source"),
                     vec![KvEid::new(EidFields::default(), vec![generated])],
@@ -2859,6 +2995,7 @@ mod tests {
                     kept: 1,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![(
                     SourceDomain::try_from(source).expect("should build source"),
                     vec![KvEid::new(EidFields::default(), vec![uid])],
@@ -2918,7 +3055,8 @@ mod tests {
         CookieOptedOut,
     }
 
-    /// Runs a mirror request with the source withheld as `gate` says.
+    /// Runs a mirror request with the source withheld as `gate` says, with a
+    /// request time only on a navigation, as production reads it.
     async fn run_mirror_request_with_owner(
         lookups: LookupResults,
         mirror: Option<&str>,
@@ -2926,7 +3064,8 @@ mod tests {
         navigation: bool,
         gate: MirrorGate,
     ) -> Response<EdgeBody> {
-        run_mirror_request_at(lookups, mirror, kv_read_failed, navigation, gate, NOW)
+        let now = if navigation { NOW } else { None };
+        run_mirror_request_at(lookups, mirror, kv_read_failed, navigation, gate, now)
             .await
             .0
     }
@@ -2964,33 +3103,51 @@ mod tests {
         let mut ec_context = returning_user_context(&ec_id, snapshot, navigation);
         ec_context.set_mirror_cookie_for_test(mirror);
         ec_context.set_lookup_results(lookups);
-        let mut partner = make_partner("ids.example.com");
-        partner.mirror_enabled = true;
-        let mut registry = PartnerRegistry::from_config(&[partner]).expect("should build registry");
         let owner_vendor = match gate {
-            MirrorGate::Open => None,
-            MirrorGate::VendorDenied => {
-                *ec_context.consent_mut() = consent_granting_vendors(Vec::new());
-                NonZeroU16::new(9999)
-            }
-            MirrorGate::RegionExcluded => {
-                *ec_context.consent_mut() = consent_granting_vendors(Vec::new());
-                assert!(
-                    registry.exclude_where_gdpr_applies("ids.example.com"),
-                    "should exclude the source"
-                );
-                None
-            }
+            MirrorGate::Open | MirrorGate::RegionExcluded => None,
+            MirrorGate::VendorDenied => NonZeroU16::new(9999),
             MirrorGate::CookieOptedOut => {
                 ec_context.set_cookie_opted_out_sources(vec!["ids.example.com".to_owned()]);
                 None
             }
         };
-        registry.mark_provider_owned(
-            "ids.example.com",
-            crate::ec::eid_types::ProviderId::new("example-provider"),
-            owner_vendor,
-        );
+        if matches!(gate, MirrorGate::VendorDenied | MirrorGate::RegionExcluded) {
+            *ec_context.consent_mut() = consent_granting_vendors(Vec::new());
+        }
+        // `example-provider` owns `ids.example.com`. `pull.example.com` runs
+        // pull sync, so the registry configures its generated
+        // `pull-sync:pull.example.com` owner as it does in production.
+        // Startup rejects a provider source that a pull-sync partner also
+        // claims, so the two stay on separate partners.
+        let mut partner = make_partner("ids.example.com");
+        partner.mirror_enabled = true;
+        let mut pull_partner = make_partner("pull.example.com");
+        pull_partner.mirror_enabled = true;
+        pull_partner.pull_sync_enabled = true;
+        pull_partner.pull_sync_url = Some("https://sync.example.com/pull".to_owned());
+        pull_partner.pull_sync_allowed_domains = vec!["sync.example.com".to_owned()];
+        pull_partner.ts_pull_token = Some(Redacted::new(
+            "example-pull-token-32-bytes-minimum".to_owned(),
+        ));
+        let mut ec = settings.ec.clone();
+        ec.partners = vec![partner, pull_partner];
+        ec.identity_providers = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "example-provider",
+                "kind": "example",
+                "sources": ["ids.example.com"],
+                "tcf_vendor_id": owner_vendor
+            }))
+            .expect("should parse the provider"),
+        ];
+        let mut registry =
+            PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry");
+        if matches!(gate, MirrorGate::RegionExcluded) {
+            assert!(
+                registry.exclude_where_gdpr_applies("ids.example.com"),
+                "should exclude the source"
+            );
+        }
         let mut response = empty_response();
 
         let decision = ec_finalize_response(
@@ -3028,16 +3185,22 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn pull_sync_result_is_mirrored_with_its_owner() {
         let response = run_mirror_navigation(
-            provider_found_by("ids.example.com", "pull-sync:ids.example.com"),
+            provider_found_by("pull.example.com", "pull-sync:pull.example.com"),
             None,
             false,
         )
         .await;
 
+        let cookies = mirror_cookies(&response);
         assert_eq!(
-            mirror_cookies(&response).len(),
+            cookies.len(),
             1,
             "should mirror a provider-owned pull-sync UID"
+        );
+        assert_eq!(
+            mirror_sources(mirror_value(&cookies[0])),
+            Some(vec!["pull.example.com".to_owned()]),
+            "should mirror the UID under the pull-sync partner's source"
         );
     }
 
@@ -3896,6 +4059,7 @@ mod tests {
                     kept: 2,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![entry("a.example.com"), entry("b.example.com")],
                 cleared: Vec::new(),
                 opt_out: OptOutMemory::Unchanged,
@@ -3917,6 +4081,9 @@ mod tests {
             crate::ec::eid_types::ProviderId::new("example-provider"),
             NonZeroU16::new(9999),
         );
+        let registry = registry
+            .with_stored_owner("example-provider", &["a.example.com"], Some(1111))
+            .with_stored_owner("example-provider", &["b.example.com"], Some(9999));
         let mut response = empty_response();
 
         ec_finalize_response(
@@ -3927,7 +4094,7 @@ mod tests {
             &FinalizeRequest {
                 eids_cookie: None,
                 sharedid: &SharedIdRequest::default(),
-                now: NOW,
+                now: if navigation { NOW } else { None },
             },
             &mut response,
         )
@@ -4076,6 +4243,166 @@ mod tests {
         assert!(
             mirror_cookies(&response).is_empty(),
             "should neither set nor expire the mirror outside a navigation"
+        );
+    }
+
+    /// A row holding an `example-provider` UID and an `old-provider` UID.
+    fn removed_owner_row(settings: &Settings) -> KvEntry {
+        let uid = |id: &str, owner: &str| {
+            KvUid::new(
+                UidValue::try_from(id).expect("should build uid"),
+                AgentType::try_from(1).expect("should build atype"),
+                None,
+                Some(ProviderId::new(owner)),
+                Expiry::At(UnixSeconds::new(NOW_SECS + 10 * 24 * 60 * 60)),
+            )
+        };
+        let mut entry = KvEntry::new(
+            &granting_consent(),
+            None,
+            NOW_SECS,
+            &settings.publisher.domain,
+        );
+        entry.ids.insert(
+            "ids.example.com".to_owned(),
+            KvPartnerId::from_eids(
+                vec![KvEid::new(
+                    EidFields::default(),
+                    vec![
+                        uid("kept-uid", "example-provider"),
+                        uid("removed-uid", "old-provider"),
+                    ],
+                )],
+                UnixSeconds::new(NOW_SECS),
+            )
+            .expect("should keep the live UIDs"),
+        );
+        entry
+    }
+
+    /// The mirrored partner's registry, with disabled `old-provider` still
+    /// configured or already removed.
+    fn removed_owner_registry(old_provider_configured: bool) -> PartnerRegistry {
+        let mut ec = create_test_settings().ec;
+        let mut partner = make_partner("ids.example.com");
+        partner.mirror_enabled = true;
+        ec.partners = vec![partner];
+        ec.identity_providers = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "example-provider",
+                "kind": "example",
+                "sources": ["ids.example.com"]
+            }))
+            .expect("should parse the enabled provider"),
+        ];
+        if old_provider_configured {
+            ec.identity_providers.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "old-provider",
+                    "kind": "example",
+                    "enabled": false,
+                    "sources": ["ids.example.com"]
+                }))
+                .expect("should parse the disabled provider"),
+            );
+        }
+        PartnerRegistry::from_ec_with_kinds(&ec, |_| true).expect("should build registry")
+    }
+
+    /// Finalizes a request carrying the mirror `carried`, with a request
+    /// time only on a navigation, as production reads it.
+    async fn finalize_with_carried_mirror(
+        graph: &KvIdentityGraph,
+        ec_id: &str,
+        registry: &PartnerRegistry,
+        carried: &str,
+        navigation: bool,
+    ) -> (Response<EdgeBody>, Option<MirrorCookie>) {
+        let settings = create_test_settings();
+        let mut ec_context =
+            returning_user_context(ec_id, graph.load_snapshot(ec_id).await, navigation);
+        ec_context.set_mirror_cookie_for_test(Some(carried));
+        let mut response = empty_response();
+        let decision = ec_finalize_response(
+            &settings,
+            &mut ec_context,
+            Some(graph),
+            registry,
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &SharedIdRequest::default(),
+                now: if navigation { NOW } else { None },
+            },
+            &mut response,
+        )
+        .await;
+        (response, decision)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn carried_mirror_keeps_a_removed_owners_uid_until_a_navigation_rebuilds_it() {
+        // Arrange: a navigation mirrored both UIDs while `old-provider` was
+        // configured, then the operator removed it. A carried mirror holds
+        // no owners, so off a navigation nothing can tell that one of its
+        // UIDs lost its owner. The graph applies no provider policy, so the
+        // row still holds that UID and only the mirror's own per-UID check
+        // can leave it out of the rebuilt value.
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("mirr01");
+        let graph = KvIdentityGraph::in_memory("mirror_store");
+        let row = removed_owner_row(&settings);
+        graph
+            .create(&ec_id, &row)
+            .await
+            .expect("should seed the row");
+        let MirrorCookie::Set(carried) = build_mirror(
+            Some(&row),
+            &returning_user_context(&ec_id, EcKvSnapshot::NotRead, true),
+            &removed_owner_registry(true),
+            UnixSeconds::new(NOW_SECS),
+        ) else {
+            panic!("should mirror both UIDs while both owners are configured");
+        };
+        let registry = removed_owner_registry(false);
+
+        // Act
+        let (subresource, untouched) =
+            finalize_with_carried_mirror(&graph, &ec_id, &registry, carried.as_str(), false).await;
+        let (navigation, rebuilt) =
+            finalize_with_carried_mirror(&graph, &ec_id, &registry, carried.as_str(), true).await;
+
+        // Assert
+        let ids = |value: &MirrorValue| {
+            let json: serde_json::Value =
+                serde_json::from_str(value.json()).expect("should parse the mirror");
+            json["eids"][0]["uids"]
+                .as_array()
+                .expect("should hold UIDs")
+                .iter()
+                .map(|uid| uid["id"].as_str().expect("should hold an id").to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&carried),
+            vec!["kept-uid".to_owned(), "removed-uid".to_owned()],
+            "should carry the removed owner's UID from before the removal"
+        );
+        assert!(
+            untouched.is_none() && mirror_cookies(&subresource).is_empty(),
+            "should leave the carried mirror untouched off a navigation"
+        );
+        let Some(MirrorCookie::Set(value)) = rebuilt else {
+            panic!("should rebuild the mirror on the navigation");
+        };
+        assert_eq!(
+            ids(&value),
+            vec!["kept-uid".to_owned()],
+            "should rebuild the mirror without the removed owner's UID"
+        );
+        assert_eq!(
+            mirror_cookies(&navigation).len(),
+            1,
+            "should replace the carried mirror on the navigation"
         );
     }
 
@@ -5337,6 +5664,7 @@ mod tests {
                     kept: 1,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![(
                     SourceDomain::try_from("provider.example.com").expect("should build source"),
                     vec![KvEid::new(EidFields::default(), vec![uid])],
@@ -5631,6 +5959,80 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn finalize_keeps_after_response_lookups_when_only_a_consent_refresh_fails() {
+        // Arrange: the row stored an older TC string, the request carries a
+        // new one and nothing else to write, and every write fails.
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("after4");
+        let mut row = crate::ec::kv_types::KvEntry::minimal("p.example", "uid", 1);
+        row.consent.tcf = Some("old-tc".to_owned());
+        let graph = KvIdentityGraph::write_failing_with(&ec_id, &row).await;
+        let mut ec_context =
+            returning_user_context(&ec_id, graph.load_snapshot(&ec_id).await, true);
+        ec_context.consent_mut().raw_tc_string = Some("new-tc".to_owned());
+        let mut response = empty_response();
+
+        // Act
+        ec_finalize_response(
+            &settings,
+            &mut ec_context,
+            Some(&graph),
+            &PartnerRegistry::empty(),
+            &FinalizeRequest {
+                eids_cookie: None,
+                sharedid: &SharedIdRequest::default(),
+                now: NOW,
+            },
+            &mut response,
+        )
+        .await;
+
+        // Assert
+        assert!(
+            ec_context.take_after_response_permit().is_some(),
+            "should treat a failed consent-only refresh as nothing to write"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_withholds_after_response_lookups_when_a_refresh_with_a_real_change_fails() {
+        // Arrange: as above, but the navigation also ingests a browser UID,
+        // so the failed write carried a real change.
+        let settings = create_test_settings();
+        let ec_id = sample_ec_id("after5");
+        let mut row = crate::ec::kv_types::KvEntry::minimal("p.example", "uid", 1);
+        row.consent.tcf = Some("old-tc".to_owned());
+        let graph = KvIdentityGraph::write_failing_with(&ec_id, &row).await;
+        let mut ec_context =
+            returning_user_context(&ec_id, graph.load_snapshot(&ec_id).await, true);
+        ec_context.consent_mut().raw_tc_string = Some("new-tc".to_owned());
+        ec_context.set_eid_sync_source(EidSyncSource::Navigation);
+        let cookie = eids_cookie("partner.example.com", "u-1");
+        let mut response = empty_response();
+
+        // Act
+        ec_finalize_response(
+            &settings,
+            &mut ec_context,
+            Some(&graph),
+            &registry_for("partner.example.com"),
+            &FinalizeRequest {
+                eids_cookie: Some(&cookie),
+                sharedid: &SharedIdRequest::default(),
+                now: NOW,
+            },
+            &mut response,
+        )
+        .await;
+
+        // Assert
+        assert!(
+            ec_context.take_after_response_permit().is_none(),
+            "should still count a failed write with a real change as a failure"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn finalize_adopted_row_keeps_a_concurrent_provider_opt_out() {
         // Arrange: the preload missed the row; meanwhile another request
         // recorded provider P's opt-out on it, and P's lookup found a UID.
@@ -5666,6 +6068,7 @@ mod tests {
                     kept: 1,
                     dropped: DropCounts::default(),
                 },
+                retry: RetryAction::Clear,
                 entries: vec![(
                     SourceDomain::try_from("provider.example.com").expect("should build source"),
                     vec![KvEid::new(EidFields::default(), vec![uid])],

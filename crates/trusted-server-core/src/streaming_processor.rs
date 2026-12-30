@@ -536,7 +536,7 @@ struct GzipStreamDecoder {
 
 enum GzipStreamState {
     /// Decoding a gzip member (header, deflate stream, or trailer).
-    Member(flate2::write::GzDecoder<BoundedDecodeSink>),
+    Member(Box<flate2::write::GzDecoder<BoundedDecodeSink>>),
     /// A member fully decoded and validated; sniffing whether the next bytes
     /// start another member. `magic_prefix_seen` records that the first magic
     /// byte (`0x1f`) arrived, possibly at the end of an earlier chunk.
@@ -556,9 +556,8 @@ enum GzipStreamState {
 impl GzipStreamDecoder {
     fn new(decoded_bytes: Rc<Cell<usize>>, max_decoded_bytes: usize) -> Self {
         Self {
-            state: GzipStreamState::Member(flate2::write::GzDecoder::new(BoundedDecodeSink::new(
-                Rc::clone(&decoded_bytes),
-                max_decoded_bytes,
+            state: GzipStreamState::Member(Box::new(flate2::write::GzDecoder::new(
+                BoundedDecodeSink::new(Rc::clone(&decoded_bytes), max_decoded_bytes),
             ))),
             decoded_bytes,
         }
@@ -630,7 +629,7 @@ impl GzipStreamDecoder {
                     else {
                         unreachable!("state was matched as Boundary above");
                     };
-                    let mut decoder = flate2::write::GzDecoder::new(sink);
+                    let mut decoder = Box::new(flate2::write::GzDecoder::new(sink));
                     decoder.write_all(&GZIP_MAGIC)?;
                     self.state = GzipStreamState::Member(decoder);
                 }
