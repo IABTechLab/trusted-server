@@ -6,7 +6,9 @@
 // Note: std::io::{Read, Write} were previously used by stream_process function
 // which has been removed in favor of StreamingPipeline
 
-use crate::host_rewrite::{is_host_char, replace_at_host_end, rewrite_bare_host_at_boundaries};
+use crate::host_rewrite::{
+    HOST_LEFT_CONTEXT_LENGTH, is_host_char, replace_at_host_end, rewrite_bare_host_after,
+};
 
 /// Longest `host:port`: a 253-byte DNS name, a colon and a five-digit port
 const MAX_AUTHORITY_LENGTH: usize = 259;
@@ -31,6 +33,9 @@ pub struct StreamingReplacer {
     // Host to rewrite after the replacements. When set, every pass matches only
     // whole hosts.
     bare_host: Option<Replacement>,
+    // Last bytes already released, so a bare host at the start of the next pass
+    // is checked against the text before it.
+    left_context: Vec<u8>,
 }
 
 impl StreamingReplacer {
@@ -49,6 +54,7 @@ impl StreamingReplacer {
             overlap_buffer: Vec::with_capacity(max_pattern_length),
             max_pattern_length,
             bare_host: None,
+            left_context: Vec::new(),
         }
     }
 
@@ -131,17 +137,28 @@ impl StreamingReplacer {
                     };
                 }
                 if let Some(bare_host) = &self.bare_host {
-                    processed = rewrite_bare_host_at_boundaries(
+                    let rewritten = rewrite_bare_host_after(
+                        &self.left_context,
                         &processed,
                         &bare_host.find,
                         &bare_host.replace_with,
-                    )
-                    .unwrap_or(processed);
+                    );
+
+                    let tail = processed.len().saturating_sub(HOST_LEFT_CONTEXT_LENGTH);
+                    self.left_context
+                        .extend_from_slice(&processed.as_bytes()[tail..]);
+                    let excess = self
+                        .left_context
+                        .len()
+                        .saturating_sub(HOST_LEFT_CONTEXT_LENGTH);
+                    self.left_context.drain(..excess);
+
+                    processed = rewritten.unwrap_or(processed);
                 }
 
                 // Save the overlap for the next chunk
                 if is_last_chunk {
-                    self.overlap_buffer.clear();
+                    self.reset();
                 } else {
                     self.overlap_buffer = combined[adjusted_end_bytes..].to_vec();
                 }
@@ -177,9 +194,10 @@ impl StreamingReplacer {
         }
     }
 
-    /// Reset the internal buffer (useful when reusing the replacer)
+    /// Reset the internal buffers (useful when reusing the replacer)
     pub fn reset(&mut self) {
         self.overlap_buffer.clear();
+        self.left_context.clear();
     }
 }
 
@@ -532,6 +550,31 @@ mod tests {
                 "https://example.com-test.example/x",
             ),
             (
+                "underscored longer host URL",
+                "https://example.com_assets.example/x",
+                "https://example.com_assets.example/x",
+            ),
+            (
+                "percent-encoded origin URL",
+                "https%3A%2F%2Fexample.com%2Fa.jpg",
+                "https%3A%2F%2Fwww.example.com%2Fa.jpg",
+            ),
+            (
+                "unicode-escaped origin URL",
+                r"https:\u002F\u002Fexample.com\u002Fa.jpg",
+                r"https:\u002F\u002Fwww.example.com\u002Fa.jpg",
+            ),
+            (
+                "hex-escaped origin URL",
+                r"https:\x2f\x2fexample.com\x2fa.jpg",
+                r"https:\x2f\x2fwww.example.com\x2fa.jpg",
+            ),
+            (
+                "percent-encoded sibling host URL",
+                "https%3A%2F%2Fcdn.example.com%2Fa.jpg",
+                "https%3A%2F%2Fcdn.example.com%2Fa.jpg",
+            ),
+            (
                 "letter after the origin host",
                 "https://example.community.test/x",
                 "https://example.community.test/x",
@@ -595,6 +638,50 @@ mod tests {
             output.strip_prefix(&run),
             Some(" https://www.example.com/x"),
             "should keep the run and rewrite the origin URL after it"
+        );
+    }
+
+    #[test]
+    fn url_replacer_keeps_left_context_when_it_splits_a_long_run() {
+        let input = format!("{}.example.com/image.png", "a".repeat(260));
+        for split in 1..input.len() {
+            let replacer = create_url_replacer(
+                "example.com",
+                "https://example.com",
+                "www.example.com",
+                "https",
+            );
+            assert_eq!(
+                process_with_explicit_splits(replacer, input.as_bytes(), &[split, input.len()]),
+                input,
+                "should leave the longer host unchanged when split at byte {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_replacer_drops_left_context_between_bodies() {
+        let mut replacer = create_url_replacer(
+            "example.com",
+            "https://example.com",
+            "www.example.com",
+            "https",
+        );
+        let run = "a".repeat(400);
+
+        replacer.process_chunk(run.as_bytes(), false);
+        replacer.reset();
+        assert_eq!(
+            replacer.process_chunk(b"example.com", true),
+            b"www.example.com",
+            "should start a new body without context after a reset"
+        );
+
+        replacer.process_chunk(run.as_bytes(), true);
+        assert_eq!(
+            replacer.process_chunk(b"example.com", true),
+            b"www.example.com",
+            "should start a new body without context after the last chunk"
         );
     }
 
