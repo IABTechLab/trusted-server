@@ -67,9 +67,9 @@ A verifier can rebuild either macOS CLI binary from the reviewed commit and comp
 
 Both macOS jobs and the verifier must create a fresh private `/private/tmp/ts-release` directory in one exclusive operation and stop if it exists. Use `source` for the checkout at the exact commit, `cargo-home` for Cargo, `rustup` for the compiler and standard library, and `temp` for the release script's working files and target directory. Source remapping alone cannot normalize all linker inputs. Build the release producer separately. Upload the assets from the selected checkout. Only remove a directory created by the current verifier.
 
-Published CLI binaries for all targets must locate the Prebid project from the working directory or its ancestors. Outside a checkout, `ts prebid client` must fail before running npm. The build machine's checkout is unsuitable as a runtime source of scripts. Keep that fallback for development builds, including local optimized builds. Use the existing compile-time `TRUSTED_SERVER__RELEASE_BUILD` control so launch-time settings cannot change the decision.
+`ts prebid client` needs no release-specific behavior. Since #1744 it packages a publisher-built Prebid.js with the installer embedded in the CLI, and it neither looks for a Trusted Server checkout nor runs npm.
 
-Check the workflow outputs, their use by the clean build and the upload path. Exercise the compiled CLI inside and outside a checkout in both build modes. Before claiming reproduction for a revision, rebuild both macOS targets and compare them with that revision's verified release assets. Earlier rehearsals cover only their recorded inputs.
+Check the workflow outputs, their use by the clean build and the upload path. Before claiming reproduction for a revision, rebuild both macOS targets and compare them with that revision's verified release assets. Earlier rehearsals cover only their recorded inputs.
 
 ## Verification and readiness
 
@@ -87,3 +87,4 @@ The [Phase 2 design review log](https://github.com/IABTechLab/trusted-server/pul
 
 - macOS amendment, round 1 (Codex). Confirmed the build paths and release flag on both native and container builds. Added the Prebid lookup cases to the PR verification plan and called out the change to published binaries.
 - macOS amendment, round 2 (Codex). Confirmed exclusive directory creation, development-only fallback and the distinction between manual reproduction and Fastly's automated gate. No blocking findings.
+- Merge with #1744. Removed the Prebid project lookup requirement and its verification cases, which rounds 1 and 2 reviewed, because the lookup no longer exists. The fixed build paths and rebuild procedure are unchanged. This edit has not had a review round.

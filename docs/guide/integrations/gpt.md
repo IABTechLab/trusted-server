@@ -133,8 +133,8 @@ calls an unbounded `refresh()` that could refresh publisher-owned inventory.
 
 `adInit` owns the initial document only. Server-side targeting and the Trusted
 Server render bridge own the initial bid handoff and proven win/billing beacon
-path. After load, the slim Prebid module owns scroll-triggered and refresh
-auctions. SPA navigation obtains page bids through `GET /_ts/page-bids` (the
+path. After load, the Prebid installer in the packaged Prebid artifact owns
+scroll-triggered and refresh auctions. SPA navigation obtains page bids through `GET /_ts/page-bids` (the
 legacy `GET /__ts/page-bids` alias remains available); it does not use
 `POST /auction` for that navigation flow.
 
