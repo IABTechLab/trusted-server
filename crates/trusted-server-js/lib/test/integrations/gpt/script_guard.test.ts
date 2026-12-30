@@ -223,53 +223,62 @@ describe('GPT script guard', () => {
     }
   });
 
-  it('blocks GPT HTML when DOMParser fails but passes through unrelated HTML', () => {
-    const gptHtml = `<script src="https://${gptHost}/pagead/a.js"></script>`;
-    const unrelatedHtml = '<p>Hello, world!</p>';
-    const cases = [
-      { label: 'GPT HTML with no DOMParser', html: gptHtml, parser: 'missing', expected: '' },
-      {
-        label: 'GPT HTML with a throwing DOMParser',
-        html: gptHtml,
-        parser: 'throws',
-        expected: '',
-      },
-      {
-        label: 'unrelated HTML with no DOMParser',
-        html: unrelatedHtml,
-        parser: 'missing',
-        expected: unrelatedHtml,
-      },
-    ] as const;
+  it('changes only GPT sources in a table fragment, including encoded and mixed-case hosts', () => {
+    const nativeWrite = vi.fn<typeof document.write>();
+    document.write = nativeWrite;
+    installGptGuard();
 
-    for (const { label, html, parser, expected } of cases) {
-      const nativeWrite = vi.fn<(...args: string[]) => void>();
-      document.write = nativeWrite;
-      const originalDOMParser = globalThis.DOMParser;
+    const encoded = gptHost.replace('.', '&#46;');
+    const prefix = "<td class='slot'>Publisher</td><!-- keep -->";
+    const proxy = `${window.location.origin}/integrations/gpt`;
+    document.write(
+      prefix +
+        `<SCRIPT SRC='https://${encoded}/a.js?x=1&amp;y=2'async></SCRIPT>` +
+        `<script src=//${gptHost.toUpperCase()}/b.js></script>`
+    );
 
-      if (parser === 'missing') {
-        Reflect.deleteProperty(globalThis, 'DOMParser');
-      } else {
-        Reflect.set(
-          globalThis,
-          'DOMParser',
-          class {
-            parseFromString() {
-              throw new Error('boom');
-            }
+    expect(nativeWrite).toHaveBeenCalledWith(
+      prefix +
+        `<SCRIPT SRC="${proxy}/a.js?x=1&amp;y=2"async></SCRIPT>` +
+        `<script src="${proxy}/b.js"></script>`
+    );
+  });
+
+  it.each(['missing', 'rejecting'])('preserves ordinary writes with a %s DOMParser', (mode) => {
+    const nativeWrite = vi.fn<typeof document.write>();
+    document.write = nativeWrite;
+    const parseFromString = vi.fn(() => {
+      throw new TypeError('parser rejected');
+    });
+    vi.stubGlobal(
+      'DOMParser',
+      mode === 'missing'
+        ? undefined
+        : class {
+            parseFromString = parseFromString;
           }
-        );
-      }
+    );
+    try {
+      installGptGuard();
+      const source = `https://${gptHost}/a.js`;
+      const writes = [
+        '<p>Hello, world!</p>',
+        '<script src="https://example.com/tracker.js"></script>',
+        `<script-panel src="${source}"></script-panel>`,
+        `<!-- <script src="${source}"></script> -->`,
+        `<script>const text = '<script src="${source}">';</script>`,
+        `<script src="/first.js" src="${source}"></script>`,
+      ];
+      for (const html of writes) document.write(html);
+      document.write(`<script src="${source}"></script>`);
 
-      try {
-        installGptGuard();
-        document.write(html);
-        expect(nativeWrite, label).toHaveBeenCalledTimes(1);
-        expect(nativeWrite, label).toHaveBeenCalledWith(expected);
-      } finally {
-        globalThis.DOMParser = originalDOMParser;
-        resetGuardState();
-      }
+      expect(nativeWrite.mock.calls).toEqual([
+        ...writes.map((html) => [html]),
+        [`<script src="${window.location.origin}/integrations/gpt/a.js"></script>`],
+      ]);
+      expect(parseFromString).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
     }
   });
 });

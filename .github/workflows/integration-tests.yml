@@ -311,6 +311,10 @@ jobs:
       - name: Build browser config generator
         run: cargo build --package trusted-server-integration-tests --bin generate-viceroy-config
 
+      - name: Test GPT writes under Trusted Types
+        working-directory: crates/trusted-server-integration-tests/browser
+        run: node --test gpt-script-guard.test.cjs
+
       - name: Test packaged Prebid queue, routing, and integrity
         working-directory: crates/trusted-server-integration-tests/browser
         run: node --test prebid-rehost.test.cjs

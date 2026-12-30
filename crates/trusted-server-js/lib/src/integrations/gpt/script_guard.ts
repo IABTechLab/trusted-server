@@ -1,3 +1,5 @@
+import { parseFragment } from 'parse5';
+
 import { log } from '../../core/log';
 import {
   DEFAULT_DOM_INSERTION_HANDLER_PRIORITY,
@@ -200,68 +202,45 @@ function rewriteLinkHref(
 // ---------------------------------------------------------------------------
 
 /**
- * Rewrite GPT domain URLs inside raw HTML strings passed to
- * `document.write` / `document.writeln`.
- *
- * Uses `DOMParser` for robust HTML parsing instead of regex so that
- * edge-cases (unquoted attributes, unusual spacing, mixed quote styles,
- * HTML-entity-encoded query parameters) are handled by the browser's
- * native parser. GPT script `src` attributes are mutated in the parsed
- * DOM and the result is serialized back to HTML.
- *
- * If the GPT domain is present in the HTML but `DOMParser` is
- * unavailable or throws, the function **fails closed** (returns an
- * empty string) rather than passing the unproxied URL through.
- *
- * Non-GPT HTML is always passed through unchanged regardless of
- * `DOMParser` availability.
+ * Inspect complete script tags within one write argument. Parsing a fragment
+ * in JS avoids a second Trusted Types sink. Keep the publisher's original
+ * bytes outside the matched values, since only the live parser knows the
+ * surrounding context (for example, an open table row).
  */
 function rewriteHtmlString(html: string): string {
-  // Fast-path: if the HTML does not reference the GPT domain at all,
-  // pass it through unchanged.  This avoids unnecessary DOMParser
-  // overhead and, critically, prevents non-GPT document.write calls
-  // from being silently dropped when DOMParser is unavailable.
-  if (!html.includes(GPT_DOMAIN)) return html;
+  if (!/<script[\t\n\f\r />]/i.test(html)) return html;
 
-  if (typeof DOMParser === 'undefined') {
-    log.warn(
-      `${LOG_PREFIX}: DOMParser unavailable, blocking document.write HTML that references GPT domain`
-    );
-    return '';
+  const { childNodes } = parseFragment(html, { sourceCodeLocationInfo: true });
+  const pending = [...childNodes];
+  const edits: { start: number; end: number; value: string }[] = [];
+  while (pending.length) {
+    const node = pending.pop();
+    if (!node || !('tagName' in node)) continue;
+    for (const child of node.childNodes) pending.push(child);
+    if (node.tagName !== 'script') continue;
+
+    const src = node.attrs.find((attr) => attr.name === 'src');
+    const location = node.sourceCodeLocation?.attrs?.src;
+    if (!src || !location) continue;
+    const { url, didRewrite } = maybeRewrite(src.value);
+    if (!didRewrite) continue;
+
+    // parse5 can end the range at the attribute name if the next attribute
+    // immediately follows a quote. Read the value at the known src offset.
+    const assignment = /src[\t\n\f\r ]*=[\t\n\f\r ]*("[^"]*"|'[^']*'|[^\t\n\f\r >]+)/iy;
+    assignment.lastIndex = location.startOffset;
+    const match = assignment.exec(html);
+    if (!match) continue;
+    const end = assignment.lastIndex;
+    const value = url.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    edits.push({ start: end - match[1].length, end, value: `"${value}"` });
   }
 
-  try {
-    const doc = new DOMParser().parseFromString(html, 'text/html');
-    const scripts = doc.querySelectorAll('script[src]');
-    let didRewriteAny = false;
-
-    for (const script of scripts) {
-      const rawSrc = script.getAttribute('src') ?? '';
-      const { url: rewrittenUrl, didRewrite } = maybeRewrite(rawSrc);
-      if (!didRewrite) continue;
-
-      log.info(`${LOG_PREFIX}: rewriting document.write script src`, {
-        original: rawSrc,
-        rewritten: rewrittenUrl,
-      });
-      // Mutate the parsed DOM so that HTML-entity-encoded attribute
-      // values (e.g. `&amp;`) are handled correctly.  Serializing the
-      // DOM back to HTML avoids the mismatch between decoded
-      // `getAttribute()` values and the raw HTML string.
-      script.setAttribute('src', rewrittenUrl);
-      didRewriteAny = true;
-    }
-
-    // DOMParser wraps input in <html><head>…</head><body>…</body></html>.
-    // Bare <script> tags land in <head>, so we serialize from both.
-    return didRewriteAny ? (doc.head?.innerHTML ?? '') + (doc.body?.innerHTML ?? '') : html;
-  } catch (err) {
-    log.warn(
-      `${LOG_PREFIX}: failed to parse document.write HTML containing GPT domain, blocking`,
-      err
-    );
-    return '';
+  // Tree order can differ from source order. Work backwards to keep offsets valid.
+  for (const { start, end, value } of edits.sort((a, b) => b.start - a.start)) {
+    html = html.slice(0, start) + value + html.slice(end);
   }
+  return html;
 }
 
 function installDocumentWritePatch(): void {
