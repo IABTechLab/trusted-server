@@ -43,6 +43,16 @@ const CSP_HEADERS: &[HeaderName] = &[
 /// Adding a serving-host endpoint would duplicate every violation report.
 const CSP_NON_SOURCE_DIRECTIVES: &[&str] = &["report-uri", "report-to"];
 
+/// Character references for `&` that [`rewrite_origin_urls_in_meta`] recognizes.
+const AMPERSAND_REFERENCES: &[&str] = &["&amp;", "&AMP;", "&#38;", "&#x26;", "&#X26;"];
+
+/// Stands for an escaped `&` while a meta tag's `content` is parsed.
+///
+/// It keeps an escaped `&` apart from a literal one, so each is written back
+/// with its original meaning. U+FFFF is a noncharacter, so no URL or policy
+/// contains it.
+const ESCAPED_AMPERSAND: &str = "\u{FFFF}";
+
 /// The origin-to-serving-host mapping applied to response headers.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OriginHeaderRewrite<'a> {
@@ -126,9 +136,8 @@ impl OriginHeaderRewrite<'_> {
     /// Rewrite `url` as [`Self::rewrite_navigation_url`] does, running the
     /// loop guard on `guard_url`, the URL the browser will follow.
     ///
-    /// They differ for a meta tag's `content`, whose text may hold HTML
-    /// entities: the raw text is rewritten in place, and the decoded URL is
-    /// compared with the current request.
+    /// They differ for a meta tag's `content`, where [`ESCAPED_AMPERSAND`]
+    /// stands for an escaped `&` in the text being rewritten.
     fn rewrite_navigation_target(&self, url: &str, guard_url: &str) -> Option<String> {
         let rewritten = self.rewrite_url(url)?;
         if self.is_scheme_change_to_current_request(guard_url) {
@@ -285,6 +294,12 @@ pub(crate) fn rewrite_origin_urls_in_headers(
 /// Covers `refresh`, `Content-Security-Policy`, and
 /// `Content-Security-Policy-Report-Only`, matched case-insensitively. Returns
 /// [`None`] for any other `http-equiv` value or when nothing changes.
+///
+/// `content` is the raw attribute text. Its HTML entities are decoded before
+/// parsing, because the `;` that ends one would otherwise end a CSP directive.
+/// References without a `;` are kept as written. The result is attribute text
+/// in which only `"` still needs escaping, which `lol_html` does when it
+/// writes the attribute.
 pub(crate) fn rewrite_origin_urls_in_meta(
     http_equiv: &str,
     content: &str,
@@ -294,14 +309,26 @@ pub(crate) fn rewrite_origin_urls_in_meta(
         return None;
     }
     let http_equiv = http_equiv.trim();
-    if http_equiv.eq_ignore_ascii_case(header::REFRESH.as_str()) {
-        return rewrite_refresh(content, rewrite, RefreshSource::MetaAttribute);
-    }
-    CSP_HEADERS
+    let is_refresh = http_equiv.eq_ignore_ascii_case(header::REFRESH.as_str());
+    let is_csp = CSP_HEADERS
         .iter()
-        .any(|name| http_equiv.eq_ignore_ascii_case(name.as_str()))
-        .then(|| rewrite_csp(content, rewrite))
-        .flatten()
+        .any(|name| http_equiv.eq_ignore_ascii_case(name.as_str()));
+    if !(is_refresh || is_csp) || content.contains(ESCAPED_AMPERSAND) {
+        return None;
+    }
+
+    let content = AMPERSAND_REFERENCES
+        .iter()
+        .fold(content.to_owned(), |content, reference| {
+            content.replace(reference, ESCAPED_AMPERSAND)
+        });
+    let content = decode_html_entities(&content);
+    let rewritten = if is_refresh {
+        rewrite_refresh(&content, rewrite, RefreshSource::MetaAttribute)
+    } else {
+        rewrite_csp(&content, rewrite)
+    }?;
+    Some(rewritten.replace(ESCAPED_AMPERSAND, "&amp;"))
 }
 
 fn rewrite_header_values(
@@ -345,7 +372,7 @@ fn rewrite_header_values(
 enum RefreshSource {
     /// A response header, whose text is the URL itself.
     Header,
-    /// A meta tag's raw `content` attribute, whose text may hold HTML entities.
+    /// A meta tag's decoded `content`, which may hold [`ESCAPED_AMPERSAND`].
     MetaAttribute,
 }
 
@@ -408,7 +435,7 @@ fn rewrite_refresh(
     let rewritten = match source {
         RefreshSource::Header => rewrite.rewrite_navigation_url(target)?,
         RefreshSource::MetaAttribute => {
-            rewrite.rewrite_navigation_target(target, &decode_html_entities(target))?
+            rewrite.rewrite_navigation_target(target, &target.replace(ESCAPED_AMPERSAND, "&"))?
         }
     };
     Some(format!("{}{rewritten}{}", &value[..start], &value[end..]))
@@ -689,6 +716,61 @@ mod tests {
             None,
             "should ignore http-equiv values that are not refresh or CSP"
         );
+    }
+
+    #[test]
+    fn meta_tags_are_parsed_after_decoding_entities() {
+        for (http_equiv, content, expected) in [
+            (
+                "Content-Security-Policy",
+                "script-src &#39;unsafe-inline&#39; https://origin.example.com; img-src &apos;self&apos;",
+                Some(
+                    "script-src 'unsafe-inline' https://origin.example.com https://www.example.com; img-src 'self'",
+                ),
+            ),
+            (
+                "Content-Security-Policy",
+                "script-src https://cdn.example.com/a&amp;b.js https://origin.example.com",
+                Some(
+                    "script-src https://cdn.example.com/a&amp;b.js https://origin.example.com https://www.example.com",
+                ),
+            ),
+            (
+                "refresh",
+                "0;url=&quot;https://origin.example.com/next?a=1&amp;b=2&quot;",
+                Some("0;url=\"https://www.example.com/next?a=1&amp;b=2\""),
+            ),
+            // `&amp;lt;` is the text `&lt;`, which must not become `<`.
+            (
+                "refresh",
+                "0;url=https://origin.example.com/?a=&#38;lt;&amp;lt;",
+                Some("0;url=https://www.example.com/?a=&amp;lt;&amp;lt;"),
+            ),
+            // Browsers decode `&#39` without a `;`, so it must stay as written.
+            (
+                "Content-Security-Policy",
+                "script-src &#39unsafe-inline&#39 https://origin.example.com",
+                Some(
+                    "script-src &#39unsafe-inline&#39 https://origin.example.com https://www.example.com",
+                ),
+            ),
+            (
+                "refresh",
+                "0;url=&quot;https://origin.example.com/current?page&#61;1&quot;",
+                None,
+            ),
+            (
+                "Content-Security-Policy",
+                "script-src &#39;self&#39; https://cdn.example.com",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                rewrite_origin_urls_in_meta(http_equiv, content, &REWRITE).as_deref(),
+                expected,
+                "should rewrite `{content}` as the browser reads it"
+            );
+        }
     }
 
     #[test]

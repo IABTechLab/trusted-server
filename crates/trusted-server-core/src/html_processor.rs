@@ -1209,6 +1209,24 @@ mod tests {
     }
 
     #[test]
+    fn meta_content_with_entity_encoded_quotes_is_rewritten() {
+        let html = r#"<html><head><meta http-equiv="Content-Security-Policy" content="script-src &#39;unsafe-inline&#39; https://origin.example.com"><meta http-equiv="refresh" content="0;url=&quot;https://origin.example.com/next&quot;"></head><body></body></html>"#;
+
+        let processed = process_with_config(create_test_config(), html);
+
+        assert!(
+            processed.contains(
+                r#"content="script-src 'unsafe-inline' https://origin.example.com https://test.example.com""#
+            ),
+            "should not end the directive at an entity's semicolon: {processed}"
+        );
+        assert!(
+            processed.contains(r#"content="0;url=&quot;https://test.example.com/next&quot;""#),
+            "should rewrite an entity-quoted refresh target and keep its quotes escaped: {processed}"
+        );
+    }
+
+    #[test]
     fn meta_refresh_rewrites_same_scheme_reload_of_current_request() {
         let html = r#"<html><head><meta http-equiv="refresh" content="30; url=https://origin.example.com/current?page=1"></head><body></body></html>"#;
         let config = create_test_config().with_request_path_and_query("/current?page=1");
