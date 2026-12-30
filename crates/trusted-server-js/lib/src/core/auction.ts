@@ -49,6 +49,11 @@ export interface AdRequest {
   adUnits: AdRequestUnit[];
   config?: Record<string, unknown>;
   eids?: AuctionEid[];
+  /**
+   * Auction first-party EIDs, such as an RTD provider's, that `eids` lacks.
+   * The server forwards them to bidders on this auction and never stores them.
+   */
+  forwardOnlyEids?: AuctionEid[];
 }
 
 /** A parsed bid from an OpenRTB seatbid response. */
@@ -89,7 +94,11 @@ export interface AuctionBid {
 export function buildAdRequest(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   units: any[],
-  options?: { eids?: AuctionEid[]; floors?: ReadonlyMap<string, number> }
+  options?: {
+    eids?: AuctionEid[];
+    floors?: ReadonlyMap<string, number>;
+    forwardOnlyEids?: AuctionEid[];
+  }
 ): AdRequest {
   const unitMap = new Map<string, AdRequestUnit>();
 
@@ -132,6 +141,9 @@ export function buildAdRequest(
   const request: AdRequest = { adUnits: [...unitMap.values()] };
   if (options?.eids && options.eids.length > 0) {
     request.eids = options.eids;
+  }
+  if (options?.forwardOnlyEids && options.forwardOnlyEids.length > 0) {
+    request.forwardOnlyEids = options.forwardOnlyEids;
   }
   return request;
 }
