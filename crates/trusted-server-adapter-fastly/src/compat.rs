@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 
-use edgezero_core::http::{HeaderMap, HeaderName, HeaderValue};
+use edgezero_core::http::{HeaderMap, HeaderName};
 use trusted_server_core::forwarder::ForwarderPreparation;
 use trusted_server_core::http_util::SPOOFABLE_FORWARDED_HEADERS;
 use trusted_server_core::settings::Settings;
@@ -55,32 +55,22 @@ pub(crate) fn capture_fastly_forwarder(
         return ForwarderPreparation::default();
     };
     let mut headers = HeaderMap::new();
-    let mut valid = true;
     for name in [
         config.auth_header.as_str(),
         "x-forwarded-host",
         "x-forwarded-proto",
     ] {
+        let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
+            continue;
+        };
+        // `capture` validates every value, including bytes the host did not check,
+        // so it can name why an unreadable credential or field was declined.
         for value in req.get_header_all(name) {
-            match (
-                HeaderName::from_bytes(name.as_bytes()),
-                HeaderValue::from_bytes(value.as_bytes()),
-            ) {
-                (Ok(name), Ok(value)) => {
-                    headers.append(name, value);
-                }
-                _ => {
-                    valid = false;
-                }
-            }
+            headers.append(header_name.clone(), value.clone());
         }
     }
     req.remove_header(config.auth_header.as_str());
-    if valid {
-        ForwarderPreparation::capture(&headers, settings)
-    } else {
-        ForwarderPreparation::default()
-    }
+    ForwarderPreparation::capture(&headers, settings)
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@ use crate::commands::config::ad_templates::{AdTemplatesCommand, run_ad_templates
 use crate::commands::config::init::{ConfigInitArgs, run_config_init};
 use crate::commands::config::proxy::{ProxyCommand, run_proxy};
 use crate::commands::pbs::{self, PbsArgs};
-use crate::prebid_bundle::{NpmPrebidBundleGenerator, PrebidBundleArgs, run_bundle};
+use crate::prebid_bundle::{PrebidBundleArgs, run_bundle};
 
 // Labels the fields so the package version is not read as the release tag.
 static VERSION_TEXT: LazyLock<String> = LazyLock::new(|| version_text(TS_GIT_VERSION));
@@ -123,7 +123,7 @@ struct PrebidArgs {
 
 #[derive(Debug, Subcommand)]
 enum PrebidCommand {
-    /// Generate a local external Prebid client bundle and update config metadata.
+    /// Package a publisher's existing Prebid.js file with the Trusted Server installer.
     Client(PrebidBundleArgs),
     /// Configure and operate a self-hosted Prebid Server deployment.
     Server(PbsArgs),
@@ -157,6 +157,40 @@ impl RunOutcome {
 /// delegation, audit collection, config initialization, or Prebid bundle generation fails.
 pub fn run_from_env() -> Result<RunOutcome, String> {
     dispatch(Args::parse())
+}
+
+/// Deploy and rollback read the actual linked envelope, not the CLI's local
+/// TOML. Project only the two non-secret sections so older documents and
+/// unrelated provider credentials never have to be resolved by this command.
+fn event_projection(adapter: &str) -> Option<edgezero_cli::EventConfigProjection> {
+    adapter
+        .eq_ignore_ascii_case("fastly")
+        .then_some(edgezero_cli::EventConfigProjection {
+            store_alias: trusted_server_core::config_payload::DEFAULT_CONFIG_STORE_ID,
+            project: fastly_event_endpoints,
+        })
+}
+
+fn fastly_event_endpoints(data: &serde_json::Value) -> Result<Vec<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Selection {
+        #[serde(default)]
+        events: edgezero_core::events::EventBindings,
+        #[serde(default)]
+        telemetry: trusted_server_core::settings::TelemetrySettings,
+    }
+
+    let Selection { events, telemetry } = serde::Deserialize::deserialize(data)
+        .map_err(|_| "invalid event bindings or telemetry configuration".to_owned())?;
+    events
+        .resolve_fastly(&telemetry.auction.destinations)
+        .map(|targets| {
+            targets
+                .into_iter()
+                .map(|target| target.as_str().to_owned())
+                .collect()
+        })
+        .map_err(|error| format!("telemetry.auction.destinations: {error}"))
 }
 
 fn dispatch(args: Args) -> Result<RunOutcome, String> {
@@ -196,7 +230,8 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
         }
         Command::Config(ConfigCommand::Push(args)) => match adapter_support(&args.adapter) {
             AdapterSupport::ProvidersAndMtls => {
-                edgezero_cli::run_config_push_typed::<CheckedAppConfig>(&args)
+                let events = event_projection(&args.adapter);
+                edgezero_cli::run_config_push_with_events::<CheckedAppConfig>(&args, events)
             }
             AdapterSupport::ProvidersOnly => {
                 edgezero_cli::run_config_push_typed::<NoMtlsAppConfig>(&args)
@@ -210,17 +245,16 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
             edgezero_cli::run_config_validate_typed::<CheckedAppConfig>(&args)
                 .map(|()| RunOutcome::Success)
         }
-        Command::Deploy(args) => edgezero_cli::run_deploy(&args).map(|()| RunOutcome::Success),
+        Command::Deploy(args) => {
+            edgezero_cli::run_deploy_with_events(&args, event_projection(&args.adapter))
+                .map(|()| RunOutcome::Success)
+        }
         Command::Healthcheck(args) => {
             edgezero_cli::run_healthcheck(&args).map(|()| RunOutcome::Success)
         }
         Command::Prebid(prebid) => match prebid.command {
             PrebidCommand::Client(args) => {
-                let mut generator = NpmPrebidBundleGenerator;
-                let mut stdout = std::io::stdout();
-                let mut stderr = std::io::stderr();
-                run_bundle(&args, &mut generator, &mut stdout, &mut stderr)
-                    .map(|()| RunOutcome::Success)
+                run_bundle(&args, &mut std::io::stdout()).map(|()| RunOutcome::Success)
             }
             PrebidCommand::Server(args) => pbs::run(&args)
                 .map(|()| RunOutcome::Success)
@@ -229,7 +263,10 @@ fn dispatch(args: Args) -> Result<RunOutcome, String> {
         Command::Provision(args) => {
             edgezero_cli::run_provision(&args).map(|()| RunOutcome::Success)
         }
-        Command::Rollback(args) => edgezero_cli::run_rollback(&args).map(|()| RunOutcome::Success),
+        Command::Rollback(args) => {
+            edgezero_cli::run_rollback_with_events(&args, event_projection(&args.adapter))
+                .map(|()| RunOutcome::Success)
+        }
         Command::Serve(args) => edgezero_cli::run_serve(&args).map(|()| RunOutcome::Success),
         Command::Dev(command) => crate::commands::dev::run(command).map(|()| RunOutcome::Success),
         Command::Cache(command) => {
@@ -270,6 +307,41 @@ mod tests {
 
     fn parse(args: &[&str]) -> Args {
         Args::try_parse_from(args).expect("should parse args")
+    }
+
+    #[test]
+    fn event_projection_checks_only_the_linked_documents_active_destinations() {
+        let mut data = serde_json::json!({
+            "publisher": {"unrelated_old_field": true},
+            "events": {"destinations": {
+                "archive": {"fastly": {"endpoint": "Archive"}},
+                "warehouse": {"fastly": {"endpoint": "Warehouse"}}
+            }}
+        });
+        let projection = event_projection("fastly").expect("should opt into Fastly checks");
+        assert!(event_projection("Fastly").is_some());
+        assert!(event_projection("axum").is_none());
+        assert!(
+            (projection.project)(&data)
+                .expect("should ignore unused bindings")
+                .is_empty()
+        );
+        data["telemetry"] = serde_json::json!({"auction":{"destinations":["warehouse"]}});
+        assert_eq!(
+            (projection.project)(&data).expect("should project only warehouse"),
+            ["Warehouse"]
+        );
+        data["events"]["destinations"]["warehouse"] = serde_json::json!({});
+        assert!((projection.project)(&data).is_err());
+        data["telemetry"] = serde_json::json!({"auction":{"destinations":[]}});
+        assert!(
+            (projection.project)(&data)
+                .expect("should allow disabling")
+                .is_empty()
+        );
+        data["telemetry"] = serde_json::json!({"auction":{"destinations":"private-value"}});
+        let error = (projection.project)(&data).expect_err("malformed is not disabled");
+        assert!(!error.contains("private-value"));
     }
 
     #[test]
@@ -369,7 +441,7 @@ mod tests {
             .is_ok()
         );
         assert!(
-            Args::try_parse_from(["ts", "prebid", "client", "--config", "trusted-server.toml"])
+            Args::try_parse_from(["ts", "prebid", "client", "--from-bundle", "publisher.js"])
                 .is_ok()
         );
     }
@@ -397,7 +469,7 @@ mod tests {
         let Command::Auth(auth) = args.command else {
             panic!("should parse the auth command");
         };
-        let edgezero_cli::args::AuthSub::Status { adapter } = auth.sub else {
+        let edgezero_cli::args::AuthSub::Status { adapter, .. } = auth.sub else {
             panic!("should parse the auth status subcommand");
         };
         assert_eq!(adapter, "fastly", "should keep the adapter");
@@ -1224,12 +1296,22 @@ mod tests {
 
     #[test]
     fn prebid_client_resolves_default_and_explicit_paths() {
-        for (case, flags, config, out) in [
-            ("defaults", &[][..], "trusted-server.toml", "dist/prebid"),
+        for (case, flags, from_bundle, out) in [
+            (
+                "defaults",
+                &["--from-bundle", "publisher.js"][..],
+                "publisher.js",
+                "dist/prebid",
+            ),
             (
                 "explicit",
-                &["--config", "publisher.toml", "--out", "build/prebid"],
-                "publisher.toml",
+                &[
+                    "--from-bundle",
+                    "assets/publisher.js",
+                    "--out",
+                    "build/prebid",
+                ],
+                "assets/publisher.js",
                 "build/prebid",
             ),
         ] {
@@ -1244,9 +1326,9 @@ mod tests {
                 panic!("{case}: should parse the client command");
             };
             assert_eq!(
-                client.config,
-                PathBuf::from(config),
-                "{case}: should select the config file"
+                client.from_bundle,
+                PathBuf::from(from_bundle),
+                "{case}: should select the publisher bundle"
             );
             assert_eq!(
                 client.out,
@@ -1254,6 +1336,24 @@ mod tests {
                 "{case}: should select the output directory"
             );
         }
+    }
+
+    #[test]
+    fn prebid_client_requires_input_and_rejects_config_option() {
+        let error = Args::try_parse_from(["ts", "prebid", "client"])
+            .expect_err("should require the publisher file");
+        assert!(error.to_string().contains("--from-bundle"));
+        let error = Args::try_parse_from([
+            "ts",
+            "prebid",
+            "client",
+            "--from-bundle",
+            "publisher.js",
+            "--config",
+            "publisher.toml",
+        ])
+        .expect_err("should reject legacy config option");
+        assert!(error.to_string().contains("unexpected argument"));
     }
 
     #[test]

@@ -96,9 +96,11 @@ use std::sync::Arc;
 use crate::ec_record_store::open_ec_records;
 use crate::rate_limiter::{FastlyRateLimiter, RATE_COUNTER_NAME};
 use edgezero_adapter_fastly::FASTLY_PLATFORM;
+use edgezero_adapter_fastly::events::event_registry;
 use edgezero_core::app::{App, Hooks, StoreMetadata, StoresMetadata};
 use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
+use edgezero_core::events::EventRegistry;
 use edgezero_core::http::{
     HandlerFuture, HeaderValue, Method, Request, RequestParts, Response, StatusCode, header,
 };
@@ -166,7 +168,7 @@ use crate::platform::{
     FastlyPlatformConfigStore, FastlyPlatformSecretStore, RequestGeo, UnavailableKvStore,
 };
 use crate::sandbox::RetainedApp;
-use crate::tinybird::{QueueingTelemetrySink, TelemetryQueue};
+use crate::telemetry::{QueueingTelemetrySink, TelemetryQueue};
 
 // ---------------------------------------------------------------------------
 // AppState
@@ -205,6 +207,8 @@ impl RuntimeStoreConfig {
 /// shared services live here; request-specific state must remain request-local.
 pub(crate) struct AppState {
     pub(crate) settings: Arc<Settings>,
+    /// Retain bindings only. Each callback opens its own endpoint handles.
+    pub(crate) event_registry: EventRegistry,
     pub(crate) orchestrator: Arc<AuctionOrchestrator>,
     pub(crate) registry: Arc<IntegrationRegistry>,
     pub(crate) default_kv_store: Arc<dyn PlatformKvStore>,
@@ -230,6 +234,12 @@ pub(crate) fn build_state_from_settings(
     mut settings: Settings,
 ) -> Result<Arc<AppState>, Report<TrustedServerError>> {
     settings.proxy.prepare_runtime()?;
+    settings.validate_fastly_events()?;
+    let event_registry = event_registry(&settings.events).map_err(|error| {
+        Report::new(TrustedServerError::Configuration {
+            message: error.to_string(),
+        })
+    })?;
     let plan = Arc::new(compile_auction_plan(&settings)?);
     validate_fastly_backend_bound(&plan)?;
     // Each request's synthesized set leaves these entries out at debug, so
@@ -245,6 +255,7 @@ pub(crate) fn build_state_from_settings(
 
     Ok(Arc::new(AppState {
         settings,
+        event_registry,
         orchestrator: Arc::new(orchestrator),
         registry: Arc::new(registry),
         default_kv_store,
@@ -336,15 +347,15 @@ pub(crate) fn open_identity_record_store(
 /// clock is the context's monotonic clock. Geo answers from the request's
 /// [`RequestGeo`], the lookup the entry point ran once.
 ///
-/// With Tinybird enabled, the auction telemetry sink queues NDJSON on the
-/// request's [`TelemetryQueue`], which the entry point inserts and sends after
-/// delivery. Otherwise the sink is the no-op default.
+/// With Tinybird or a platform destination enabled, the auction sink collects
+/// JSON records on the request's [`TelemetryQueue`]. The entry point drains it
+/// after delivery. Otherwise the sink is the no-op default.
 ///
 /// # Errors
 ///
 /// Returns an internal [`EdgeError`] when the request carries no outbound
 /// client, no [`RequestGeo`], no [`ClientInfo`], or no telemetry queue while
-/// Tinybird is enabled.
+/// auction telemetry is enabled.
 fn build_per_request_services(
     state: &AppState,
     ctx: &RequestContext,
@@ -364,7 +375,8 @@ fn build_per_request_services(
         .ok_or_else(|| EdgeError::internal(std::io::Error::other("request has no client info")))?;
 
     let mut services = RuntimeServices::builder();
-    if state.settings.tinybird.enabled {
+    let platform_enabled = !state.settings.auction_event_destinations().is_empty();
+    if state.settings.tinybird.enabled || platform_enabled {
         let queue = ctx
             .extensions()
             .get::<TelemetryQueue>()
@@ -372,10 +384,12 @@ fn build_per_request_services(
             .ok_or_else(|| {
                 EdgeError::internal(std::io::Error::other("request has no telemetry queue"))
             })?;
-        services = services.auction_telemetry_sink(Arc::new(QueueingTelemetrySink::new(
-            &state.settings.tinybird,
-            queue,
-        )));
+        let sink = if platform_enabled {
+            QueueingTelemetrySink::new(queue)
+        } else {
+            QueueingTelemetrySink::tinybird_only(queue)
+        };
+        services = services.auction_telemetry_sink(Arc::new(sink));
     }
 
     Ok(services
@@ -1376,6 +1390,7 @@ impl TrustedServerApp {
         // lookups. Their other methods reach the catch-all fallback, which
         // denies admin diagnostics locally.
         router = state.identity.mount(router);
+        router = trusted_server_core::ja4_debug::mount(router, &state.settings.debug);
         for method in trusted_server_core::ec::app::EC_ROUTE_METHODS {
             let ec_state = Arc::clone(state);
             router = router.route(
@@ -1556,18 +1571,29 @@ mod tests {
     use base64::Engine as _;
     use bytes::Bytes;
     use edgezero_adapter_fastly::FastlyLogging;
-    use edgezero_core::app::Hooks as _;
+    use edgezero_core::app::{FrameworkErrorDetail, Hooks as _};
     use edgezero_core::body::Body;
+    use edgezero_core::client_info::{
+        Capture, ClientInfo as IngressClientInfo, UnavailableReason, ViewerTlsSource,
+        ViewerTlsValue,
+    };
     use edgezero_core::context::RequestContext;
+    use edgezero_core::geo::GeoOutcome;
     use edgezero_core::http::{
         HeaderValue, Method, Request, Response, StatusCode, header, request_builder,
     };
-    use edgezero_core::ingress::RequestIngress;
+    use edgezero_core::ingress::{
+        CapturedTarget, HeaderFidelity, InboundOrigin, OriginSource, RequestIngress,
+        TargetUnavailable,
+    };
     use edgezero_core::ja4::Ja4Source;
     use edgezero_core::key_value_store::NoopKvStore;
     use edgezero_core::outbound::ResponseDecoding;
     use edgezero_core::params::PathParams;
     use edgezero_core::router::RouterService;
+    use edgezero_core::{
+        IngressBeginOutcome, IngressFraming, IngressHeadAccounting, IngressHeadParts,
+    };
     use std::net::{IpAddr, Ipv4Addr};
 
     use error_stack::Report;
@@ -1591,6 +1617,7 @@ mod tests {
     };
     use trusted_server_core::ec::registry::PartnerRegistry;
     use trusted_server_core::error::TrustedServerError;
+    use trusted_server_core::forwarder::{FORWARDER_AUTH_HEADER, ForwarderPreparation};
     use trusted_server_core::integrations::{
         HeaderMutation, IntegrationRegistry, IntegrationRequestFilter, RequestFilterDecision,
         RequestFilterEffects, RequestFilterInput,
@@ -1601,8 +1628,11 @@ mod tests {
         TemplateCacheLookup, TemplateCacheMiss, TemplateCacheReservation, TemplateEntry,
         TemplateMetadata,
     };
+    use trusted_server_core::redacted::Redacted;
     use trusted_server_core::response_privacy::TerminalPrivateResponse;
-    use trusted_server_core::settings::{EcPartner, IdentityProviderConfig, Settings};
+    use trusted_server_core::settings::{
+        EcPartner, IdentityProviderConfig, Settings, TrustedForwarderConfig,
+    };
     use trusted_server_core::test_support::identity_conformance::RecordingStore;
     use trusted_server_core::test_support::ja4::{
         CHROME_USER_AGENT, CHROMIUM_JA4, PYTHON_JA4, captured_ja4, insert_browser_signals,
@@ -1612,10 +1642,29 @@ mod tests {
     use trusted_server_core::test_support::scripted_client::{
         RecordedRequest, ScriptedHttpClient, ScriptedReply, TestClock,
     };
-    use trusted_server_core::test_support::{insert_outbound_client, nextjs_auction};
+    use trusted_server_core::test_support::{
+        FirstPartyEndpoint, insert_outbound_client, nextjs_auction, sign_first_party_url,
+    };
 
+    use crate::events::tests::select_destinations;
     use crate::platform::RequestGeo;
-    use crate::tinybird::TelemetryQueue;
+    use crate::telemetry::TelemetryQueue;
+
+    #[test]
+    fn named_sign_route_buffers_guarded_streamed_json_under_its_existing_cap() {
+        let settings = trusted_server_core::test_support::named_route_inputs::sign_settings();
+        let state = build_state_from_settings(settings).expect("should build streamed-input state");
+        let router = TrustedServerApp::routes_for_state(&state);
+        futures::executor::block_on(
+            trusted_server_core::test_support::named_route_inputs::assert_sign_inputs_with(
+                &router,
+                |request| {
+                    request.extensions_mut().insert(ClientInfo::default());
+                    request.extensions_mut().insert(RequestGeo::default());
+                },
+            ),
+        );
+    }
 
     #[test]
     fn hooks_store_metadata_matches_edgezero_manifest() {
@@ -1801,6 +1850,8 @@ mod tests {
             [integrations.prebid]
             enabled = true
             external_bundle_url = "https://assets.example/prebid/trusted-prebid.js"
+            external_bundle_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            external_bundle_sri = "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
             [auction]
             enabled = true
@@ -1812,6 +1863,87 @@ mod tests {
             "#,
         )
         .expect("should parse test settings")
+    }
+
+    #[test]
+    fn ja4_debug_route() {
+        block_on(trusted_server_core::test_support::ja4::assert_debug_route(
+            |enabled| {
+                let mut settings = test_settings();
+                settings.debug.ja4_endpoint_enabled = enabled;
+                settings.response_headers = [
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("vary".to_owned(), "Accept-Encoding".to_owned()),
+                ]
+                .into();
+                TrustedServerApp::routes_for_state(&app_state_for_settings(settings))
+            },
+        ));
+    }
+
+    #[test]
+    fn ja4_debug_uses_ingress_for_tls_and_fastly_extension_only_for_h2() {
+        let mut settings = test_settings();
+        settings.debug.ja4_endpoint_enabled = true;
+        let app = App::new(TrustedServerApp::routes_for_state(&app_state_for_settings(
+            settings,
+        )));
+        let mut request = empty_request(Method::GET, "/_ts/debug/ja4");
+        insert_browser_signals(&mut request);
+        request
+            .headers_mut()
+            .insert("sec-ch-ua-mobile", HeaderValue::from_static("?0"));
+        request
+            .headers_mut()
+            .insert("sec-ch-ua-platform", HeaderValue::from_static("\"macOS\""));
+        request.extensions_mut().insert(ClientInfo {
+            h2_fingerprint: Some("1:65536;2:0".to_owned()),
+            tls_ja4: Some(PYTHON_JA4.to_owned()),
+            ..ClientInfo::default()
+        });
+        let head = IngressHeadParts::from_request(
+            &request,
+            IngressHeadAccounting::HostManaged,
+            IngressFraming::HostManaged,
+        );
+        let IngressBeginOutcome::Admitted(prepared) = app
+            .begin_ingress(head, app.monotonic_now())
+            .expect("should begin debug request")
+        else {
+            panic!("should admit debug request");
+        };
+        let client = IngressClientInfo::new(
+            Capture::Unavailable(UnavailableReason::NotExposed),
+            Capture::Unavailable(UnavailableReason::NotExposed),
+            ViewerTlsValue::capture_utf8(Ok(Some("TLSv1.3")), ViewerTlsSource::Fastly),
+            ViewerTlsValue::capture_utf8(
+                Ok(Some("TLS_AES_128_GCM_SHA256")),
+                ViewerTlsSource::Fastly,
+            ),
+        );
+
+        let envelope = block_on(app.dispatch_admitted_with_client_info(
+            prepared,
+            request,
+            FrameworkErrorDetail::Default,
+            GeoOutcome::NoSelection,
+            client,
+        ));
+
+        let expected = format!(
+            "ja4:         {CHROMIUM_JA4}\n\
+             h2_fp:       1:65536;2:0\n\
+             cipher:      TLS_AES_128_GCM_SHA256\n\
+             tls_version: TLSv1.3\n\
+             user-agent:  {CHROME_USER_AGENT}\n\
+             ch-mobile:   ?0\n\
+             ch-platform: \"macOS\"\n"
+        );
+        assert_eq!(
+            delivered_response(envelope).body().as_bytes(),
+            Some(expected.as_bytes()),
+            "should preserve Fastly's seven lines using the trusted ingress capture"
+        );
     }
 
     fn test_router() -> RouterService {
@@ -2002,15 +2134,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn per_request_services_queue_telemetry_only_when_tinybird_is_enabled() {
-        for (case, enabled) in [("Tinybird disabled", false), ("Tinybird enabled", true)] {
+    async fn per_request_services_collect_once_when_either_delivery_path_is_enabled() {
+        for (tinybird, destinations) in [
+            (false, [].as_slice()),
+            (true, [].as_slice()),
+            (false, ["warehouse"].as_slice()),
+            (true, ["warehouse", "archive"].as_slice()),
+        ] {
+            let enabled = tinybird || !destinations.is_empty();
+            let case = format!("Tinybird={tinybird}, platform={destinations:?}");
             let mut settings = test_settings();
             let mut request = empty_request(Method::GET, "/article");
             let queue = TelemetryQueue::default();
             request.extensions_mut().insert(queue.clone());
-            if enabled {
+            if tinybird {
                 settings.tinybird = crate::tinybird::tests::enabled_config();
             }
+            select_destinations(&mut settings, destinations);
             let state = build_state_from_settings(settings).expect("should build test state");
             let client = ScriptedHttpClient::forbidding();
             let context = context_with_client(request, client.http_client());
@@ -2032,9 +2172,54 @@ mod tests {
             );
             client.assert_no_requests();
             assert_eq!(
-                queue.take().len(),
+                queue.take().auctions.len(),
                 usize::from(enabled),
                 "{case}: should queue only through the enabled sink"
+            );
+
+            let marked = trusted_server_core::test_support::telemetry::launch_failure_batch(
+                "ExampleBrowser",
+                &["provider"; 512],
+            );
+            let ordinary = AuctionEventBatch::new(marked.rows().to_vec());
+            for batch in [ordinary, marked] {
+                sink.emit_auction_events(&services, batch)
+                    .await
+                    .expect("should collect or account for the oversized batch");
+            }
+            let queued = queue.take();
+            let excluded = usize::from(tinybird && destinations.is_empty());
+            assert_eq!(
+                queued.over_limit_auctions, excluded,
+                "{case}: only Tinybird alone can omit the ordinary batch"
+            );
+            assert_eq!(
+                queued.over_limit_rows,
+                excluded * 513,
+                "{case}: count every excluded row"
+            );
+            let markers: Vec<_> = queued
+                .auctions
+                .iter()
+                .map(|auction| {
+                    assert_eq!(
+                        auction.row_count(),
+                        513,
+                        "{case}: do not truncate retained auctions"
+                    );
+                    auction.synchronous_launch_failure
+                })
+                .collect();
+            let expected = if !enabled {
+                vec![]
+            } else if destinations.is_empty() {
+                vec![true]
+            } else {
+                vec![false, true]
+            };
+            assert_eq!(
+                markers, expected,
+                "{case}: keep marked failures eligible for splitting"
             );
         }
     }
@@ -2120,6 +2305,7 @@ mod tests {
             super::build_identity_app(Arc::clone(&settings)).expect("should build identity app");
         let state = Arc::new(super::AppState {
             settings,
+            event_registry: super::EventRegistry::default(),
             orchestrator: Arc::new(orchestrator),
             registry: Arc::new(registry),
             default_kv_store,
@@ -5296,7 +5482,8 @@ mod tests {
                 &serde_json::json!({
                     "enabled": true,
                     "external_bundle_url": "https://assets.example/prebid/trusted-prebid.js",
-                    "bundle": { "modules": { "bidder": ["exampleBidderBidAdapter"] } },
+                    "external_bundle_sha256": "a".repeat(64),
+                    "external_bundle_sri": format!("sha384-{}", "A".repeat(64)),
                     "managed_user_ids": [
                         { "name": "sharedId", "storage": { "type": "cookie", "name": "_pubcid" } }
                     ],
@@ -5571,12 +5758,7 @@ mod tests {
             .insert("etag".to_owned(), "operator-validator".to_owned());
         let identity = format!("{}.Pd1234", "9".repeat(64));
         let target = "https://measurement.example.com/events/impression.gif";
-        let token =
-            trusted_server_core::http_util::compute_encrypted_sha256_token(&settings, target);
-        let path = format!(
-            "/first-party/proxy?tsurl={}&tstoken={token}",
-            urlencoding::encode(target)
-        );
+        let path = sign_first_party_url(&settings, FirstPartyEndpoint::Proxy, "", target, &[]);
         let expected = format!("{target}?ts-ec={identity}");
         let clock = TestClock::new();
         let origin = ScriptedHttpClient::new(&clock);
@@ -5617,29 +5799,7 @@ mod tests {
         request.extensions_mut().insert(ClientInfo::default());
         // Admission must use the scripted client's clock: its deliberate
         // process-clock offset rejects deadlines from unadmitted oneshot calls.
-        let mut app = edgezero_core::app::App::new(router.clone());
-        app.set_monotonic_clock(clock.monotonic_clock());
-        let resolved = router.resolve(request.method(), request.uri().path());
-        let head = edgezero_core::IngressHead::from_request(
-            &request,
-            app.monotonic_now(),
-            resolved.resolution().clone(),
-            edgezero_core::IngressHeadAccounting::HostManaged,
-            edgezero_core::IngressFraming::HostManaged,
-        );
-        let edgezero_core::IngressAdmissionOutcome::Admitted {
-            completion: _completion,
-            ingress,
-        } = app
-            .admit_ingress(&head)
-            .expect("should admit the signed creative request")
-        else {
-            panic!("should admit the signed creative request");
-        };
-        let mut response = router
-            .dispatch_resolved(resolved, request, ingress)
-            .await
-            .expect("should route signed creative request on the scripted clock");
+        let mut response = dispatch_on_scripted_clock(&router, &clock, request).await;
         assert_eq!(
             response.status(),
             StatusCode::OK,
@@ -5694,6 +5854,127 @@ mod tests {
                 "should remove shared-cache directives and validators"
             );
         }
+    }
+
+    /// Dispatches `request` through `router` using `clock` for ingress admission.
+    async fn dispatch_on_scripted_clock(
+        router: &RouterService,
+        clock: &TestClock,
+        request: Request,
+    ) -> Response {
+        let mut app = edgezero_core::app::App::new(router.clone());
+        app.set_monotonic_clock(clock.monotonic_clock());
+        let resolved = router.resolve(request.method(), request.uri().path());
+        let head = edgezero_core::IngressHead::from_request(
+            &request,
+            app.monotonic_now(),
+            resolved.resolution().clone(),
+            edgezero_core::IngressHeadAccounting::HostManaged,
+            edgezero_core::IngressFraming::HostManaged,
+        );
+        let edgezero_core::IngressAdmissionOutcome::Admitted {
+            completion: _completion,
+            ingress,
+        } = app
+            .admit_ingress(&head)
+            .expect("should admit the signed creative request")
+        else {
+            panic!("should admit the signed creative request");
+        };
+        router
+            .dispatch_resolved(resolved, request, ingress)
+            .await
+            .expect("should route signed creative request on the scripted clock")
+    }
+
+    #[tokio::test]
+    async fn first_party_proxy_keeps_document_isolation_after_operator_headers_and_filters() {
+        let operator_policy = "default-src 'self'";
+        let filter_policy = "default-src *";
+        let sandbox = trusted_server_core::response_privacy::CREATIVE_DOCUMENT_SANDBOX;
+        let mut settings = test_settings();
+        settings.response_headers.insert(
+            "content-security-policy".to_owned(),
+            operator_policy.to_owned(),
+        );
+        settings
+            .response_headers
+            .insert("x-content-type-options".to_owned(), "sniff".to_owned());
+        let target = "https://cdn.example.com/creative.html";
+        let path = sign_first_party_url(&settings, FirstPartyEndpoint::Proxy, "", target, &[]);
+        let clock = TestClock::new();
+        let origin = ScriptedHttpClient::new(&clock);
+        origin.respond_to(
+            Method::GET,
+            target,
+            ScriptedReply::status(StatusCode::OK)
+                .header("content-type", "text/html")
+                .body("<html><body><p>creative</p></body></html>"),
+        );
+        let state = app_state_for_settings(settings);
+        let router = TrustedServerApp::routes_for_state(&state);
+        let mut request = empty_request(Method::GET, &path);
+        insert_outbound_client(&mut request, HttpClient::with_client(origin.clone()));
+        request.extensions_mut().insert(RequestGeo::new(None, None));
+        request.extensions_mut().insert(ClientInfo::default());
+        let mut response = dispatch_on_scripted_clock(&router, &clock, request).await;
+
+        fn header_values(resp: &Response, name: header::HeaderName) -> Vec<&str> {
+            resp.headers()
+                .get_all(name)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .collect()
+        }
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "should proxy the creative"
+        );
+        assert_eq!(origin.requests().len(), 1, "should fetch the creative once");
+        assert_eq!(
+            header_values(&response, header::CONTENT_SECURITY_POLICY),
+            [operator_policy, sandbox],
+            "should keep the sandbox beside the operator policy"
+        );
+        assert_eq!(
+            header_values(&response, header::X_CONTENT_TYPE_OPTIONS),
+            ["nosniff"],
+            "should not let the operator weaken nosniff"
+        );
+
+        response.extensions_mut().insert(RequestFilterEffects {
+            request_headers: Vec::new(),
+            response_headers: vec![
+                HeaderMutation::set("content-security-policy", filter_policy),
+                HeaderMutation::set("x-content-type-options", "sniff"),
+            ],
+        });
+        let counters = crate::sandbox::SandboxCounters {
+            ordinal: 1,
+            builds: 1,
+            request_id: "request-example".to_owned(),
+        };
+        crate::finalize_response(
+            &mut response,
+            &crate::FinalizeInputs {
+                state: &state,
+                geo: None,
+                counters: &counters,
+            },
+        );
+
+        assert_eq!(
+            header_values(&response, header::CONTENT_SECURITY_POLICY),
+            [filter_policy, sandbox],
+            "should restore the sandbox beside late request-filter policies"
+        );
+        assert_eq!(
+            header_values(&response, header::X_CONTENT_TYPE_OPTIONS),
+            ["nosniff"],
+            "should restore nosniff after late request-filter effects"
+        );
     }
 
     #[tokio::test]
@@ -7141,6 +7422,272 @@ mod tests {
             !recovery_eligible_of(&response),
             "an origin-start failure must not authorize orphan recovery"
         );
+    }
+
+    /// Synthetic US opt-out snapshot shared with the core consent-update tests.
+    const CONSENT_OPT_OUT_GPP: &str = "DBABRg~BVVVVVVVVWA.AA";
+    const CONSENT_PAGE_HOST: &str = "www.publisher.example";
+    const CONSENT_PAGE_ORIGIN: &str = "https://www.publisher.example";
+    const CONSENT_EDGE_HOST: &str = "edge.publisher.example";
+    const CONSENT_FORWARDER_SECRET: &str = "fictional-forwarder-secret-0123456789";
+
+    /// What a fronting service sends about the browser-facing origin.
+    #[derive(Clone, Copy, Debug)]
+    enum ConsentForwarding {
+        /// No forwarding fields.
+        Absent,
+        /// `X-Forwarded-Host`/`-Proto` for the page with the shared credential.
+        Authenticated,
+        /// The same forwarding fields without the credential.
+        Unauthenticated,
+    }
+
+    fn consent_origin_settings(forwarder: bool) -> Settings {
+        let mut settings = test_settings();
+        settings.ec.ec_store = Some("trusted_server_kv".to_owned());
+        settings.publisher.domain = CONSENT_PAGE_HOST.to_owned();
+        settings.publisher.cookie_domain = ".publisher.example".to_owned();
+        if forwarder {
+            settings.trusted_forwarder = Some(TrustedForwarderConfig {
+                auth_header: FORWARDER_AUTH_HEADER.to_owned(),
+                shared_secret: Redacted::new(CONSENT_FORWARDER_SECRET.to_owned()),
+            });
+        }
+        settings
+    }
+
+    /// Runs the entry point's native forwarder capture and sanitation in order.
+    fn native_forwarder_decision(
+        settings: &Settings,
+        forwarding: ConsentForwarding,
+    ) -> ForwarderPreparation {
+        let mut native = fastly::Request::post(format!("https://{CONSENT_EDGE_HOST}/_ts/consent"));
+        if !matches!(forwarding, ConsentForwarding::Absent) {
+            native.set_header("x-forwarded-host", CONSENT_PAGE_HOST);
+            native.set_header("x-forwarded-proto", "https");
+        }
+        if matches!(forwarding, ConsentForwarding::Authenticated) {
+            native.set_header(FORWARDER_AUTH_HEADER, CONSENT_FORWARDER_SECRET);
+        }
+        let prepared = crate::compat::capture_fastly_forwarder(&mut native, settings);
+        crate::compat::sanitize_fastly_forwarded_headers(&mut native, None);
+        for name in [
+            FORWARDER_AUTH_HEADER,
+            "x-forwarded-host",
+            "x-forwarded-proto",
+        ] {
+            assert!(
+                native.get_header(name).is_none(),
+                "should remove {name} before conversion"
+            );
+        }
+        prepared
+    }
+
+    fn seed_consented_row(state: &AppState, ec_id: &str) {
+        let graph =
+            crate::require_identity_graph(&state.identity).expect("should open identity graph");
+        let mut entry = KvEntry::tombstone(1_700_000_000);
+        entry.consent.ok = true;
+        block_on(graph.create(ec_id, &entry)).expect("should seed a live test identity");
+    }
+
+    fn consent_row_is_live(state: &AppState, ec_id: &str) -> bool {
+        let graph =
+            crate::require_identity_graph(&state.identity).expect("should open identity graph");
+        block_on(graph.get(ec_id))
+            .expect("should read the identity row")
+            .expect("should keep the identity row")
+            .0
+            .consent
+            .ok
+    }
+
+    /// Sends `POST /_ts/consent` as Fastly would hand it to the router, then
+    /// runs the entry point's finalizer.
+    fn route_consent_update(
+        state: &Arc<AppState>,
+        ingress_host: &str,
+        origin: &str,
+        forwarding: ConsentForwarding,
+        ec_id: &str,
+    ) -> Response {
+        let prepared = native_forwarder_decision(&state.settings, forwarding);
+        let body = serde_json::json!({
+            "gppString": CONSENT_OPT_OUT_GPP,
+            "applicableSections": [9],
+        });
+        let mut request = request_builder()
+            .method(Method::POST)
+            .uri(format!("https://{ingress_host}/_ts/consent"))
+            .header(header::HOST, ingress_host)
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::COOKIE, format!("ts-ec={ec_id}"))
+            .body(Body::from(body.to_string()))
+            .expect("should build the consent request");
+        request.extensions_mut().insert(RequestIngress::new(
+            CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+            Some(
+                InboundOrigin::parse("https", ingress_host, OriginSource::RuntimeUri)
+                    .expect("should validate the fixture runtime origin"),
+            ),
+            HeaderFidelity::default(),
+        ));
+        request.extensions_mut().insert(prepared);
+        insert_outbound_client(
+            &mut request,
+            HttpClient::with_client(ScriptedHttpClient::forbidding()),
+        );
+        request.extensions_mut().insert(ClientInfo::default());
+        // The geo the entry point's lookup would hold for a US privacy state.
+        request.extensions_mut().insert(RequestGeo::new(
+            None,
+            Some(GeoInfo {
+                country: "US".to_owned(),
+                region: Some("CA".to_owned()),
+                city: None,
+                continent: Some("NA".to_owned()),
+                coordinates: None,
+                metro_code: None,
+                asn: None,
+            }),
+        ));
+        let router = TrustedServerApp::routes_for_state(state);
+        let mut response = block_on(router.oneshot(request)).expect("should route request");
+        let counters = crate::sandbox::SandboxCounters {
+            ordinal: 1,
+            builds: 1,
+            request_id: "request-example".to_owned(),
+        };
+        crate::finalize_response(
+            &mut response,
+            &crate::FinalizeInputs {
+                state,
+                geo: None,
+                counters: &counters,
+            },
+        );
+        response
+    }
+
+    fn ec_cookie_expired(response: &Response) -> bool {
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|value| {
+                value
+                    .to_str()
+                    .is_ok_and(|value| value.starts_with("ts-ec=") && value.contains("Max-Age=0"))
+            })
+    }
+
+    #[test]
+    fn consent_update_withdraws_through_direct_and_authenticated_fronted_origins() {
+        for (name, forwarder, ingress_host, forwarding, ec_id) in [
+            (
+                "direct page host",
+                false,
+                CONSENT_PAGE_HOST,
+                ConsentForwarding::Absent,
+                format!("{}.Cu0001", "c".repeat(64)),
+            ),
+            (
+                "fronted with authenticated forwarder",
+                true,
+                CONSENT_EDGE_HOST,
+                ConsentForwarding::Authenticated,
+                format!("{}.Cu0002", "c".repeat(64)),
+            ),
+        ] {
+            let state = app_state_for_settings(consent_origin_settings(forwarder));
+            seed_consented_row(&state, &ec_id);
+
+            let response = route_consent_update(
+                &state,
+                ingress_host,
+                CONSENT_PAGE_ORIGIN,
+                forwarding,
+                &ec_id,
+            );
+
+            assert_eq!(
+                response.status(),
+                StatusCode::NO_CONTENT,
+                "{name}: should acknowledge the withdrawal"
+            );
+            assert!(
+                ec_cookie_expired(&response),
+                "{name}: should expire the browser's ts-ec cookie on the response"
+            );
+            assert!(
+                !consent_row_is_live(&state, &ec_id),
+                "{name}: should persist the withdrawal as a tombstone"
+            );
+        }
+    }
+
+    #[test]
+    fn consent_update_rejects_untrusted_or_cross_origin_requests() {
+        for (name, forwarder, origin, forwarding, ec_id) in [
+            (
+                "fronted without forwarder",
+                false,
+                CONSENT_PAGE_ORIGIN,
+                ConsentForwarding::Absent,
+                format!("{}.Cu0003", "c".repeat(64)),
+            ),
+            (
+                "raw forwarded headers without credential",
+                true,
+                CONSENT_PAGE_ORIGIN,
+                ConsentForwarding::Unauthenticated,
+                format!("{}.Cu0004", "c".repeat(64)),
+            ),
+            (
+                "cross origin with authenticated forwarder",
+                true,
+                "https://cross-site.example",
+                ConsentForwarding::Authenticated,
+                format!("{}.Cu0005", "c".repeat(64)),
+            ),
+            (
+                // Authenticated forwarding replaces the transport origin, so
+                // a page on the Compute domain no longer passes.
+                "transport origin with authenticated forwarder",
+                true,
+                "https://edge.publisher.example",
+                ConsentForwarding::Authenticated,
+                format!("{}.Cu0006", "c".repeat(64)),
+            ),
+        ] {
+            let state = app_state_for_settings(consent_origin_settings(forwarder));
+            seed_consented_row(&state, &ec_id);
+
+            let response =
+                route_consent_update(&state, CONSENT_EDGE_HOST, origin, forwarding, &ec_id);
+
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{name}: should reject the origin"
+            );
+            assert!(
+                response.headers().get(header::SET_COOKIE).is_none(),
+                "{name}: should set no cookie"
+            );
+            assert!(
+                block_on(response.into_body().into_bytes_bounded(1024))
+                    .expect("should read the rejection body")
+                    .is_empty(),
+                "{name}: should return an empty body"
+            );
+            assert!(
+                consent_row_is_live(&state, &ec_id),
+                "{name}: should leave the identity row live"
+            );
+        }
     }
 }
 #[cfg(test)]
