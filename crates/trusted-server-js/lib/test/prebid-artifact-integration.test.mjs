@@ -33,6 +33,7 @@ let serverArtifact;
 let floorsArtifact;
 let shimCode;
 let coreCode;
+let permutiveCode;
 
 beforeAll(async () => {
   outputDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'trusted-server-prebid-artifacts-'));
@@ -66,6 +67,14 @@ beforeAll(async () => {
     })
   );
   shimCode = fs.readFileSync(path.join(outputDirectory, 'tsjs-prebid.js'), 'utf8');
+  await build(
+    moduleBuildOptions({
+      name: 'permutive',
+      entryPath: path.join(libDir, 'src', 'integrations', 'permutive', 'index.ts'),
+      outDir: outputDirectory,
+    })
+  );
+  permutiveCode = fs.readFileSync(path.join(outputDirectory, 'tsjs-permutive.js'), 'utf8');
   await build({
     configFile: false,
     root: libDir,
@@ -313,6 +322,7 @@ async function runAuction(pageWindow, fetchSpy) {
   expect(trustedServerBid.params).not.toHaveProperty('storedRequest');
   const generated = payload.adUnits.find((unit) => unit.code === 'ad-slot-2');
   expect(generated.bids[0].params).toEqual({ bidderParams: {}, storedRequest: false });
+  return payload;
 }
 
 // Run one auction whose ad unit carries a trustedServer bid and a bid from a
@@ -644,8 +654,9 @@ describe('tsjs-prebid production artifacts', () => {
     expect(shimCode).not.toContain(prebidVersion);
     expect(shimCode).not.toContain('_pbjsGlobals');
     // The minified rehost + identity shim, with Relay consent handling, the GPP
-    // US refusal rule and auction floors, measures 75,745 bytes. Leave about
-    // 1 KB for small changes without letting Prebid itself slip into the shim.
+    // US refusal rule, auction floors and auction context, measures 76,059
+    // bytes. Leave about 1 KB for small changes without letting Prebid itself
+    // slip into the shim.
     expect(Buffer.byteLength(shimCode)).toBeLessThan(77_000);
     expect(shimCode).toContain('markWinningBidAsUsed');
   });
@@ -825,6 +836,34 @@ describe('tsjs-prebid production artifacts', () => {
       loadBundle(pageWindow, noAnalyticsArtifact);
       expect(pageWindow.pbjs.installedModules).not.toContain('atsAnalyticsAdapter');
       await runAuction(pageWindow, stubs.fetchSpy);
+      expectNoUnexpectedNetworkActivity(stubs);
+    } finally {
+      dom.window.close();
+    }
+  }, 60_000);
+
+  it('sends Permutive context registered by a separate bundle to /auction', async () => {
+    const dom = createPage();
+    try {
+      const pageWindow = dom.window;
+      const stubs = installNetworkAndConsoleStubs(pageWindow);
+      installServerState(pageWindow);
+      // A present SDK global stops the Permutive bundle from polling for it.
+      pageWindow.permutive = { config: {} };
+      pageWindow.localStorage.setItem(
+        'permutive-app',
+        JSON.stringify({ core: { cohorts: { all: ['111', '222'] } } })
+      );
+
+      // Core and Permutive are separate IIFEs from the deferred Prebid
+      // artifact, so each carries its own copy of the context registry code.
+      pageWindow.pbjs.yield = false;
+      pageWindow.eval(coreCode);
+      pageWindow.eval(permutiveCode);
+      pageWindow.eval(wrapPublisherFixture(noAnalyticsArtifact, shimCode, null));
+      const payload = await runAuction(pageWindow, stubs.fetchSpy);
+
+      expect(payload.config).toEqual({ permutive_segments: ['111', '222'] });
       expectNoUnexpectedNetworkActivity(stubs);
     } finally {
       dom.window.close();
