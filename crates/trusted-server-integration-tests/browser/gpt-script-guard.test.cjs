@@ -24,7 +24,7 @@ test('GPT writes preserve publisher scripts and table cells under Trusted Types'
     <script src="/bundle.js"></script>
     <body><table><tr><script>
       document.write('<script>window.inlineRan = true;<\\/script>');
-      document.writeln('<td>publisher</td><script src="${src}"><\\/script>');
+      document.writeln('<td>publisher</td><script src="${src}?x=1&amp;y=3"><\\/script>');
     </script></tr></table>`
 
   await page.route('**/*', (route) => {
@@ -37,10 +37,11 @@ test('GPT writes preserve publisher scripts and table cells under Trusted Types'
         })
       case origin + '/bundle.js':
         return route.fulfill({
-          contentType: 'application/javascript',
+          // Match serve_tsjs_static so the HTML entity table is decoded as UTF-8.
+          contentType: 'application/javascript; charset=utf-8',
           path: join(__dirname, '../../trusted-server-js/dist/tsjs-gpt.js'),
         })
-      case origin + '/integrations/gpt/tag/js/gpt.js':
+      case origin + '/integrations/gpt/tag/js/gpt.js?x=1&y=3':
         return route.fulfill({
           contentType: 'application/javascript',
           body: 'window.proxyRan = true',
