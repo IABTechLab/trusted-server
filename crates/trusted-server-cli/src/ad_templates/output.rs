@@ -43,22 +43,29 @@ pub fn escape_terminal_text(value: &str) -> Cow<'_, str> {
     Cow::Owned(escaped)
 }
 
-/// Serializes service-supplied JSON so it stays valid JSON and is safe to print.
+/// Escapes service-supplied JSON text so it stays valid JSON and is safe to print.
 ///
-/// The output is compact, so whitespace between tokens (such as a carriage return)
-/// is dropped, and `serde_json` escapes every C0 control inside strings. The
-/// remaining characters that [`escape_terminal_text`] treats as controls (DEL, the
-/// C1 range, bidi, zero-width and invisible characters) can then only occur inside
-/// strings, where they are written as JSON `\uXXXX` escapes. A JSON parser reads
-/// them back as the same characters, and a terminal shows them as plain text.
+/// `json` must already have been validated as a JSON document. Raw C0 controls can
+/// then only be whitespace between tokens, which is dropped. The other characters that
+/// [`escape_terminal_text`] treats as controls (DEL, the C1 range, bidi, zero-width and
+/// invisible characters) can only occur inside strings, where they are written as JSON
+/// `\uXXXX` escapes. A JSON parser reads them back as the same characters, and a
+/// terminal shows them as plain text.
+///
+/// Working on the text rather than a parsed value keeps every field and number exactly
+/// as the service sent it.
+///
+/// Returns a borrowed `Cow` when the input needs no escaping.
 #[must_use]
-pub fn escape_terminal_json(value: &serde_json::Value) -> String {
-    let compact = value.to_string();
-    if !compact.chars().any(is_terminal_control) {
-        return compact;
+pub fn escape_terminal_json(json: &str) -> Cow<'_, str> {
+    if !json.chars().any(is_terminal_control) {
+        return Cow::Borrowed(json);
     }
-    let mut escaped = String::with_capacity(compact.len());
-    for ch in compact.chars() {
+    let mut escaped = String::with_capacity(json.len());
+    for ch in json.chars() {
+        if ch < ' ' {
+            continue;
+        }
         if is_terminal_control(ch) {
             // Every terminal control is in the Basic Multilingual Plane, so one
             // `\uXXXX` escape represents it without a surrogate pair.
@@ -67,7 +74,7 @@ pub fn escape_terminal_json(value: &serde_json::Value) -> String {
             escaped.push(ch);
         }
     }
-    escaped
+    Cow::Owned(escaped)
 }
 
 /// Whether `ch` can act as a terminal control code (C0, DEL, or C1) or change how
@@ -425,7 +432,9 @@ mod tests {
             "count": 1
         });
 
-        let rendered = escape_terminal_json(&value);
+        let pretty = serde_json::to_string_pretty(&value).expect("should serialize the fixture");
+
+        let rendered = escape_terminal_json(&pretty);
 
         assert!(
             !rendered.chars().any(is_terminal_control),

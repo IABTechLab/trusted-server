@@ -76,9 +76,9 @@ fn report_response(
     out: &mut impl std::io::Write,
 ) -> CliResult<()> {
     if status.is_success() {
-        let document: serde_json::Value = serde_json::from_str(response_body)
-            .map_err(|error| format!("invalid purge acknowledgment: {error}"))?;
-        let acknowledgment = PurgeAcknowledgment::deserialize(&document)
+        // Parsed straight from the body: going through `serde_json::Value` first would keep
+        // only the last of any duplicate fields, and would round or reject large numbers.
+        let acknowledgment: PurgeAcknowledgment = serde_json::from_str(response_body)
             .map_err(|error| format!("invalid purge acknowledgment: {error}"))?;
         let expected_scope = if all { "all" } else { "url" };
         if !acknowledgment.purged || acknowledgment.scope != expected_scope {
@@ -94,7 +94,7 @@ fn report_response(
         {
             return cli_error("URL purge acknowledgment is missing its surrogate key");
         }
-        writeln!(out, "{}", escape_terminal_json(&document))
+        writeln!(out, "{}", escape_terminal_json(response_body.trim()))
             .map_err(|error| format!("failed to write the purge result: {error}"))?;
         return Ok(());
     }
@@ -168,6 +168,41 @@ mod tests {
         let original: serde_json::Value =
             serde_json::from_str(body).expect("should parse the fixture");
         assert_eq!(reparsed, original, "should keep every service field");
+    }
+
+    #[test]
+    fn duplicate_acknowledgment_fields_are_rejected() {
+        for body in [
+            r#"{"purged":false,"purged":true,"scope":"all"}"#,
+            r#"{"purged":true,"scope":"url","scope":"all"}"#,
+        ] {
+            let mut out = Vec::new();
+
+            let error = report_response(true, reqwest::StatusCode::OK, body, &mut out)
+                .expect_err("should reject a contradictory acknowledgment");
+
+            assert!(
+                error.contains("duplicate field"),
+                "should name the duplicate field: {error:?}"
+            );
+            assert!(out.is_empty(), "should write nothing on failure");
+        }
+    }
+
+    #[test]
+    fn success_output_keeps_extra_numbers_exactly() {
+        let body = r#"{"purged":true,"scope":"all","big":18446744073709551617,"huge":1e400}"#;
+        let mut out = Vec::new();
+
+        report_response(true, reqwest::StatusCode::OK, body, &mut out)
+            .expect("should accept numbers outside the native ranges");
+
+        let rendered = String::from_utf8(out).expect("should write UTF-8");
+        assert_eq!(
+            rendered.trim_end(),
+            body,
+            "should not round or reject service numbers"
+        );
     }
 
     #[test]
