@@ -159,8 +159,8 @@ struct AdminEcLookupResponse {
     /// Store generation marker for the entry.
     generation: u64,
     /// `true` when the entry is a consent-withdrawal tombstone
-    /// (`consent.ok = false`). Absent when the body failed to parse as JSON or
-    /// deserialize as a [`KvEntry`].
+    /// (`consent.ok = false`). Absent when the body does not deserialize as a
+    /// [`KvEntry`], whether or not the `entry` display could parse it.
     #[serde(skip_serializing_if = "Option::is_none")]
     tombstone: Option<bool>,
     /// The stored JSON with provider IDs filtered, refresh state redacted,
@@ -180,8 +180,9 @@ struct AdminEcLookupResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     metadata_error: Option<String>,
     /// Derived auction view. Present only when the entry deserializes and
-    /// validates — the same precondition the auction read path applies, so
-    /// its absence means the auction would attach no KV-derived EIDs.
+    /// validates, even if the raw `entry` display could not be parsed. That is
+    /// the same precondition the auction read path applies, so its absence
+    /// means the auction would attach no KV-derived EIDs.
     /// Live requests additionally gate on per-request consent, which is not
     /// reproducible here.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -207,7 +208,9 @@ struct SkippedPartnerId {
     /// Why the auction resolution skips it: `empty_uid`, `expired` (no live
     /// provider UID or a legacy record in an owned source), `provider_opted_out`,
     /// `provider_policy` (the stored owner is no longer configured or withheld
-    /// by its own consent policy), `not_in_registry`, or `bidstream_disabled`.
+    /// by its own consent policy), `not_in_registry`, `bidstream_disabled`, or
+    /// `unreadable` (the stored record could not be read and the read dropped
+    /// it).
     reason: &'static str,
 }
 
@@ -345,6 +348,10 @@ fn build_lookup_response(
         auction: None,
     };
 
+    // The display parse and the typed read run independently: a value the
+    // display parse rejects (an over-deep `ext`, say) can still be skipped
+    // alone by the lenient typed read, which then decides the auction view.
+    let mut errors = Vec::new();
     match serde_json::from_slice::<JsonValue>(&lookup.body) {
         Ok(mut entry_json) => {
             // Preserve diagnostic fields, but never export an unchecked UID
@@ -353,30 +360,32 @@ fn build_lookup_response(
             add_iso_timestamp_companions(&mut entry_json);
             redact_refresh_state(&mut entry_json);
             payload.entry = Some(entry_json);
-
-            match serde_json::from_slice::<KvEntry>(&lookup.body) {
-                Ok(entry) => {
-                    payload.tombstone = Some(!entry.consent.ok);
-                    match entry.validate() {
-                        Ok(()) => payload.auction = Some(build_auction_view(registry, &entry)),
-                        Err(message) => {
-                            payload.entry_error = Some(format!(
-                                "entry failed validation (auction reads fail closed \
-                                 and attach no EIDs): {message}"
-                            ));
-                        }
-                    }
-                }
-                Err(error) => {
-                    payload.entry_error =
-                        Some(format!("failed to deserialize entry schema: {error}"));
-                }
-            }
         }
         Err(error) => {
-            payload.entry_error = Some(format!("failed to parse entry JSON: {error}"));
             // Opaque bytes cannot be filtered by owner; retain the parse error only.
+            errors.push(format!("failed to parse entry JSON: {error}"));
         }
+    }
+
+    match serde_json::from_slice::<KvEntry>(&lookup.body) {
+        Ok(mut entry) => {
+            payload.tombstone = Some(!entry.consent.ok);
+            // Matches the auction read, which leaves out what it cannot read.
+            let skips = entry.drop_unreadable_ids();
+            match entry.validate() {
+                Ok(()) => {
+                    payload.auction = Some(build_auction_view(registry, &entry, &skips.removed));
+                }
+                Err(message) => errors.push(format!(
+                    "entry failed validation (auction reads fail closed \
+                     and attach no EIDs): {message}"
+                )),
+            }
+        }
+        Err(error) => errors.push(format!("failed to deserialize entry schema: {error}")),
+    }
+    if !errors.is_empty() {
+        payload.entry_error = Some(errors.join("; "));
     }
 
     match &lookup.metadata {
@@ -451,6 +460,11 @@ fn sanitize_diagnostic_ids(value: &mut JsonValue, registry: &PartnerRegistry) {
         let Ok(mut record) = serde_json::from_value::<KvPartnerId>(raw.clone()) else {
             return false;
         };
+        // The lenient read cannot tell who owns the UIDs in an unreadable
+        // record, so it is withheld like one that does not decode.
+        if record.is_unreadable() {
+            return false;
+        }
         if !record.is_provider_written() {
             return true;
         }
@@ -513,7 +527,14 @@ fn iso_timestamp(unix_seconds: u64) -> Option<String> {
 ///
 /// Vendor consent belongs to the visitor's request, which this diagnostic
 /// does not have, so no source is withheld for it here.
-fn build_auction_view(registry: &PartnerRegistry, stored: &KvEntry) -> AuctionEidsView {
+///
+/// `removed` lists the source domains the read dropped as unreadable; each is
+/// reported as `unreadable`.
+fn build_auction_view(
+    registry: &PartnerRegistry,
+    stored: &KvEntry,
+    removed: &[String],
+) -> AuctionEidsView {
     let now = UnixSeconds::new(current_timestamp());
     // The live auction reads the row through the identity graph, which
     // applies the provider policy first.
@@ -556,6 +577,11 @@ fn build_auction_view(registry: &PartnerRegistry, stored: &KvEntry) -> AuctionEi
             reason,
         });
     }
+
+    skipped.extend(removed.iter().map(|source_domain| SkippedPartnerId {
+        source_domain: source_domain.clone(),
+        reason: "unreadable",
+    }));
 
     AuctionEidsView { eids, skipped }
 }
@@ -1131,6 +1157,88 @@ mod tests {
         assert_eq!(json["auction"]["eids"][0]["source"], "bidstream.example");
     }
 
+    /// Serializes [`sample_entry`] with `record` stored under `source`.
+    fn sample_body_with(source: &str, record: &JsonValue) -> String {
+        let mut body = serde_json::to_value(sample_entry()).expect("should serialize entry");
+        body["ids"][source] = record.clone();
+        body.to_string()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn auction_view_survives_a_display_parse_failure() {
+        let ec_id = test_ec_id();
+        // Deeper than the display parse's recursion limit; the typed read
+        // skips this `ext` alone and keeps the UID.
+        let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
+        let record = serde_json::json!({
+            "uid": "uid-live",
+            "eids": [{ "ext": "DEEP", "uids": [{ "id": "uid-live", "atype": 1 }] }]
+        });
+        let body = sample_body_with("bidstream.example", &record).replace("\"DEEP\"", &deep);
+        let kv = kv_with_raw_body(&ec_id, &body).await;
+        let req = get_request(&format!("/_ts/admin/ec/{ec_id}"));
+
+        let response = handle_admin_ec_lookup(Some(&kv), &test_registry(), &req)
+            .await
+            .expect("should handle lookup");
+        let json = response_json(response);
+
+        assert!(
+            json["entry_error"]
+                .as_str()
+                .expect("should report the display parse failure")
+                .contains("failed to parse entry JSON"),
+            "should keep the display error"
+        );
+        assert!(
+            json.get("raw_body").is_none(),
+            "should withhold raw bytes whose owners cannot be checked"
+        );
+        assert_eq!(
+            json["tombstone"], false,
+            "should report the tombstone state from the typed read"
+        );
+        assert_eq!(
+            json["auction"]["eids"][0]["uids"][0]["id"], "uid-live",
+            "should still preview the UID the typed read keeps"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn auction_view_reports_unreadable_partners() {
+        let ec_id = test_ec_id();
+        let body = sample_body_with(
+            "broken.example",
+            &serde_json::json!({
+                "uid": "orphan-provider-uid",
+                "eids": [{ "uids": [{
+                    "id": "orphan-provider-uid", "atype": -1, "owner": "removed-provider"
+                }] }]
+            }),
+        );
+        let kv = kv_with_raw_body(&ec_id, &body).await;
+        let req = get_request(&format!("/_ts/admin/ec/{ec_id}"));
+
+        let response = handle_admin_ec_lookup(Some(&kv), &test_registry(), &req)
+            .await
+            .expect("should handle lookup");
+        let json = response_json(response);
+
+        assert!(
+            !json.to_string().contains("orphan-provider-uid"),
+            "should withhold a record whose UID owners cannot be checked"
+        );
+        let skipped = json["auction"]["skipped"]
+            .as_array()
+            .expect("should have skipped list");
+        assert!(
+            skipped
+                .iter()
+                .any(|s| s["source_domain"] == "broken.example" && s["reason"] == "unreadable"),
+            "should report the unreadable partner"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn invalid_rows_remain_visible_without_auction_view() {
         let ec_id = test_ec_id();
@@ -1620,7 +1728,7 @@ mod tests {
             provider_record("new", Expiry::Never),
         );
 
-        let view = build_auction_view(&registry, &entry);
+        let view = build_auction_view(&registry, &entry, &[]);
 
         let view_json = serde_json::to_value(&view.eids).expect("should serialize view eids");
         let live: Vec<Eid> = entry
@@ -1682,7 +1790,7 @@ mod tests {
             .opt_outs
             .insert(ProviderId::new("example-provider"), u64::MAX);
 
-        let view = build_auction_view(&registry, &entry);
+        let view = build_auction_view(&registry, &entry, &[]);
 
         assert!(view.eids.is_empty(), "should withhold both owned sources");
         let reasons: Vec<_> = view
@@ -1720,7 +1828,7 @@ mod tests {
         entry.consent.ok = true;
         entry.ids.insert("ids.example.com".to_owned(), record);
 
-        build_auction_view(&registry, &entry)
+        build_auction_view(&registry, &entry, &[])
     }
 
     #[test]

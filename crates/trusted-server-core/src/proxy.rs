@@ -19,6 +19,7 @@ use std::time::Duration;
 use web_time::{SystemTime, UNIX_EPOCH};
 
 use crate::asset_image_optimizer::{image_optimizer_options, profile_for_asset_request};
+use crate::asset_path::{has_dot_segment, is_canonical_asset_path};
 use crate::cache_policy::{
     CachePolicy, EdgeCacheHeader, NO_STORE_PRIVATE_CACHE_CONTROL,
     apply_no_store_private_to_headers, cache_control_headers_are_private_or_no_store,
@@ -1236,7 +1237,22 @@ fn build_asset_proxy_target_url(
         }));
     }
 
+    // The route was matched on this path, so the upstream must receive the same one.
+    if !is_canonical_asset_path(path) {
+        return Err(Report::new(TrustedServerError::NotFound {
+            message: format!("asset path {path:?} is not canonical"),
+        }));
+    }
+
     let target_path = route.target_path_for(path)?;
+    // Joined captures can form a dot segment that leaves the target prefix.
+    if has_dot_segment(&target_path) {
+        return Err(Report::new(TrustedServerError::NotFound {
+            message: format!(
+                "asset path {path:?} rewrote to {target_path:?}, which is not canonical"
+            ),
+        }));
+    }
     target_url.set_path(&target_path);
     if query.is_empty() {
         target_url.set_query(None);
@@ -1454,6 +1470,10 @@ async fn preflight_s3_origin_for_image_optimizer(
 /// validation rules out, serves the asset unoptimized with a warning.
 ///
 /// # Errors
+///
+/// Returns [`TrustedServerError::NotFound`] before any upstream call if the
+/// request path is not canonical, meaning an upstream could resolve it to a
+/// different path, or if its rewrite holds a dot segment.
 ///
 /// Returns an error if the configured origin URL is invalid, the request names
 /// an unknown image profile in `reject` mode, signing fails, or the upstream
@@ -7259,6 +7279,88 @@ mod tests {
                 ),
                 (actual, expected) => panic!("{name}: expected {expected:?}, got {actual:?}"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_asset_proxy_request_refuses_non_canonical_paths_before_any_upstream_call() {
+        let settings = image_optimizer_settings(test_profile_set());
+        let plain_route = ProxyAssetRoute::new("/.images/", "https://assets.example.com");
+        // The signed route would send its preflight `HEAD` first.
+        let signed_route = test_s3_image_optimizer_route();
+        // Neither capture holds a dot segment, but joined they form one.
+        let mut joining_route = ProxyAssetRoute::new("/.images/", "https://assets.example.com");
+        joining_route.path_pattern = Some(r"^/\.images/(.)x(.*)$".to_string());
+        joining_route.target_path = Some("/public/$1$2".to_string());
+
+        for (route, path) in [
+            (&plain_route, "/.images/../private/foo.jpg"),
+            (&plain_route, "/.images/%2e%2E/private/foo.jpg"),
+            (&plain_route, "/.images/./foo.jpg"),
+            (&plain_route, "/.images/a/../foo.jpg"),
+            (&plain_route, r"/.images\..\private\foo.jpg"),
+            (&plain_route, "/.images/..%2Fprivate/foo.jpg"),
+            (&plain_route, "/.images/..%5cprivate/foo.jpg"),
+            (&plain_route, "/.images/%252e%252e/private/foo.jpg"),
+            (&plain_route, "/.images/..;/private/foo.jpg"),
+            (&plain_route, "/.images/{foo}.jpg"),
+            (&plain_route, "/x/../.images/foo.jpg"),
+            (&signed_route, "/.images/../private/foo.jpg"),
+            (&joining_route, "/.images/.x./private/foo.jpg"),
+        ] {
+            for method in [Method::GET, Method::HEAD] {
+                let (_clock, client, services) = scripted_services();
+                let req =
+                    build_http_request(method.clone(), format!("https://www.example.com{path}"));
+
+                let error = handle_asset_proxy_request(&settings, &services, req, route)
+                    .await
+                    .map(|_| ())
+                    .expect_err("should refuse a non-canonical asset path");
+
+                assert_eq!(
+                    error.current_context().status_code(),
+                    StatusCode::NOT_FOUND,
+                    "{method} {path}: should answer 404"
+                );
+                assert!(
+                    client.requests().is_empty(),
+                    "{method} {path}: should send no upstream request"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_asset_proxy_request_fetches_canonical_paths_as_sent() {
+        let settings = create_test_settings();
+        let route = ProxyAssetRoute::new("/.images/", "https://assets.example.com");
+
+        for path in [
+            "/.images/cat%20one.jpg",
+            "/.images/c_fit,w_1440;q=80/foo.jpg",
+            "/.images/fetch/https%3A%2F%2Fcdn.example.com%2Ffoo.jpg",
+            "/.images//foo..bar/...jpg",
+            "/.images/100%25-organic.jpg",
+        ] {
+            let (_clock, client, services) = scripted_services();
+            let target = format!("https://assets.example.com{path}");
+            client.respond_to(
+                Method::GET,
+                &target,
+                ScriptedReply::status(StatusCode::OK).body("ok"),
+            );
+            let req = build_http_request(Method::GET, format!("https://www.example.com{path}"));
+
+            handle_asset_proxy_request(&settings, &services, req, &route)
+                .await
+                .expect("should proxy a canonical asset path");
+
+            assert_eq!(
+                sent_uris(&client),
+                vec![target],
+                "{path}: should fetch the path the route was matched on"
+            );
         }
     }
 
