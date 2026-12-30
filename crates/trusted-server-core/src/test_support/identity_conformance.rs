@@ -896,6 +896,17 @@ pub fn configure_http_fixture(settings: &mut crate::settings::Settings) {
         }))
         .expect("should configure a disabled provider whose vendor gates stored UIDs"),
     );
+    settings.ec.identity_providers.push(
+        serde_json::from_value(serde_json::json!({
+            "id":"fixture-owner", "kind":"id5", "enabled":false,
+            "endpoint":"https://fixture.example.com/id",
+            "sources":[
+                "mirror.example.com", "expired.example.com",
+                "denied.example.com", "unmirrored.example.com"
+            ]
+        }))
+        .expect("should configure the disabled owner of the seeded provider UIDs"),
+    );
     settings.auction.enabled = true;
     settings.auction.providers.clear();
     settings.ec.partners = serde_json::from_value(serde_json::json!([
@@ -915,8 +926,10 @@ pub fn configure_http_fixture(settings: &mut crate::settings::Settings) {
 /// The Prebid integration fixture, with `SharedID` kept in `storage_type`.
 fn prebid_fixture(storage_type: &str) -> serde_json::Value {
     serde_json::json!({
-        "enabled": true, "external_bundle_url": "https://assets.example.com/prebid.js",
-        "bundle": {"modules":{"bidder":["exampleBidderBidAdapter"]}},
+        "enabled": true,
+        "external_bundle_url": "https://assets.example.com/prebid.js",
+        "external_bundle_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "external_bundle_sri": "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
         "managed_user_ids":[{"name":"sharedId","storage":{"type": storage_type, "name":"_pubcid"}}]
     })
 }
