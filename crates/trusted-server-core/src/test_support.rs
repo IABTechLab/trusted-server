@@ -19,6 +19,9 @@ pub mod scripted_client;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod telemetry;
 
+#[cfg(feature = "test-utils")]
+pub use crate::signed_url::{FirstPartyEndpoint, sign as sign_first_party_url};
+
 #[cfg(any(test, feature = "test-utils"))]
 use std::io::Write as _;
 
@@ -319,9 +322,8 @@ pub mod tests {
             [integrations.prebid]
             enabled = true
             external_bundle_url = "https://assets.example/prebid/trusted-prebid.js"
-
-            [integrations.prebid.bundle.modules]
-            bidder = ["exampleBidderBidAdapter"]
+            external_bundle_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            external_bundle_sri = "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
             [integrations.nextjs]
             enabled = false
