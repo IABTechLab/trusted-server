@@ -64,3 +64,54 @@ test('GPT writes preserve publisher scripts and table cells under Trusted Types'
     sinks: ['Document write', 'Document writeln'],
   })
 })
+
+test('relative GPT writes use the first effective base before the request starts', async (t) => {
+  const browser = await chromium.launch()
+  t.after(() => browser.close())
+  const origin = 'https://publisher.example.com'
+  const base = '<base href="https://securepubads.g.doubleclick.net/tag/">'
+  const script = '<script src="js/gpt.js?x=1&amp;y=3"></script>'
+  const proxy = origin + '/integrations/gpt/tag/js/gpt.js?x=1&y=3'
+  const local = origin + '/js/gpt.js?x=1&y=3'
+  const cases = [
+    { name: 'existing base', head: base, html: script, expected: [proxy] },
+    { name: 'written base', html: base + script, expected: [proxy] },
+    { name: 'source order', html: script + base + script, expected: [local, proxy] },
+    { name: 'earlier publisher base', head: '<base href="/">', html: base + script, expected: [local] },
+    { name: 'blocked base', policy: "base-uri 'self'", html: base + script, expected: [local] },
+  ]
+
+  for (const { name, head = '', html, policy = '', expected } of cases) {
+    await t.test(name, async (t) => {
+      const page = await browser.newPage()
+      t.after(() => page.close())
+      const requests = []
+      const body = `<!doctype html>${head}
+        <script>window.__tsjs_gpt_enabled = true; window.executed = 0;</script>
+        <script src="${origin}/bundle.js"></script>
+        <script>document.write(${JSON.stringify(html).replaceAll('<', '\\u003c')});</script>`
+      await page.route('**/*', (route) => {
+        const url = route.request().url()
+        if (url === origin + '/') {
+          return route.fulfill({
+            contentType: 'text/html',
+            headers: { 'Content-Security-Policy': policy },
+            body,
+          })
+        }
+        if (url === origin + '/bundle.js') {
+          return route.fulfill({
+            contentType: 'application/javascript; charset=utf-8',
+            path: join(__dirname, '../../trusted-server-js/dist/tsjs-gpt.js'),
+          })
+        }
+        // Mutation observers can change script.src after the browser starts the request.
+        requests.push(url)
+        return route.fulfill({ contentType: 'application/javascript', body: 'window.executed++' })
+      })
+      await page.goto(origin)
+      assert.deepEqual(requests, expected)
+      assert.equal(await page.evaluate(() => window.executed), expected.length)
+    })
+  }
+})

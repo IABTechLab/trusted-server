@@ -1,4 +1,4 @@
-import { parseFragment } from 'parse5';
+import { html as parse5Html, parseFragment } from 'parse5';
 
 import { log } from '../../core/log';
 import {
@@ -59,12 +59,12 @@ const PROXY_PREFIX = '/integrations/gpt';
 /**
  * Parse a URL string into a URL object, supporting protocol-relative URLs.
  */
-function parseUrl(url: string): URL | undefined {
+function parseUrl(url: string, base?: string): URL | undefined {
   if (!url) return undefined;
 
   try {
     if (typeof window !== 'undefined') {
-      return new URL(url, window.location.href);
+      return new URL(url, base ?? window.location.href);
     }
     return new URL(url);
   } catch {
@@ -81,14 +81,6 @@ function parseUrl(url: string): URL | undefined {
 }
 
 /**
- * Check if a URL belongs to the GPT domain we proxy.
- */
-function isGptDomainUrl(url: string): boolean {
-  const parsed = parseUrl(url);
-  return !!parsed && parsed.hostname.toLowerCase() === GPT_DOMAIN;
-}
-
-/**
  * Rewrite a GPT URL to the first-party proxy, preserving the path.
  *
  * ```
@@ -96,12 +88,7 @@ function isGptDomainUrl(url: string): boolean {
  * → https://publisher.com/integrations/gpt/pagead/managed/…
  * ```
  */
-function rewriteUrl(originalUrl: string): string {
-  const parsed = parseUrl(originalUrl);
-  if (!parsed || typeof window === 'undefined') {
-    return originalUrl;
-  }
-
+function rewriteUrl(parsed: URL): string {
   const protocol = window.location.protocol === 'https:' ? 'https' : 'http';
   const host = window.location.host;
   return `${protocol}://${host}${PROXY_PREFIX}${parsed.pathname}${parsed.search}${parsed.hash}`;
@@ -154,11 +141,12 @@ function applySrc(element: HTMLScriptElement, url: string): void {
  * If the URL is a GPT domain URL, rewrite it. Returns the (possibly
  * rewritten) URL and whether a rewrite was performed.
  */
-function maybeRewrite(url: string): { url: string; didRewrite: boolean } {
-  if (!isGptDomainUrl(url)) {
+function maybeRewrite(url: string, base?: string): { url: string; didRewrite: boolean } {
+  const parsed = parseUrl(url, base);
+  if (!parsed || parsed.hostname.toLowerCase() !== GPT_DOMAIN || typeof window === 'undefined') {
     return { url, didRewrite: false };
   }
-  return { url: rewriteUrl(url), didRewrite: true };
+  return { url: rewriteUrl(parsed), didRewrite: true };
 }
 
 /**
@@ -207,40 +195,65 @@ function rewriteLinkHref(
  * bytes outside the matched values, since only the live parser knows the
  * surrounding context (for example, an open table row).
  */
-function rewriteHtmlString(html: string): string {
-  if (!/<script[\t\n\f\r />]/i.test(html)) return html;
-
+function writeTargets(html: string) {
   const { childNodes } = parseFragment(html, { sourceCodeLocationInfo: true });
   const pending = [...childNodes];
-  const edits: { start: number; end: number; value: string }[] = [];
+  const targets: { tag: 'base' | 'script'; start: number; value: string }[] = [];
   while (pending.length) {
     const node = pending.pop();
     if (!node || !('tagName' in node)) continue;
     for (const child of node.childNodes) pending.push(child);
-    if (node.tagName !== 'script') continue;
+    const tag = node.tagName;
+    if (tag !== 'script' && tag !== 'base') continue;
+    if (tag === 'base' && node.namespaceURI !== parse5Html.NS.HTML) continue;
 
-    const src = node.attrs.find((attr) => attr.name === 'src');
-    const location = node.sourceCodeLocation?.attrs?.src;
-    if (!src || !location) continue;
-    const { url, didRewrite } = maybeRewrite(src.value);
-    if (!didRewrite) continue;
-
-    // parse5 can end the range at the attribute name if the next attribute
-    // immediately follows a quote. Read the value at the known src offset.
-    const assignment = /src[\t\n\f\r ]*=[\t\n\f\r ]*("[^"]*"|'[^']*'|[^\t\n\f\r >]+)/iy;
-    assignment.lastIndex = location.startOffset;
-    const match = assignment.exec(html);
-    if (!match) continue;
-    const end = assignment.lastIndex;
-    const value = url.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
-    edits.push({ start: end - match[1].length, end, value: `"${value}"` });
+    const name = tag === 'base' ? 'href' : 'src';
+    const attr = node.attrs.find((attr) => attr.name === name);
+    const location = node.sourceCodeLocation?.attrs?.[name];
+    if (attr && location) targets.push({ tag, start: location.startOffset, value: attr.value });
   }
+  // The HTML parser can move elements out of source order around tables.
+  return targets.sort((a, b) => a.start - b.start);
+}
 
-  // Tree order can differ from source order. Work backwards to keep offsets valid.
-  for (const { start, end, value } of edits.sort((a, b) => b.start - a.start)) {
-    html = html.slice(0, start) + value + html.slice(end);
-  }
-  return html;
+/** Resolve a written base under the document's URL and CSP without changing the live DOM. */
+function writtenBase(doc: Document, href: string): string {
+  const copy = doc.cloneNode(false) as Document;
+  const base = copy.createElement('base');
+  base.href = href;
+  copy.appendChild(base);
+  return copy.baseURI;
+}
+
+function rewriteWriteArgs(doc: Document, args: string[]): string[] {
+  let base: string | undefined;
+  return args.map((html) => {
+    if (typeof html !== 'string' || !/<(?:script|base)[\t\n\f\r />]/i.test(html)) return html;
+
+    let result = '';
+    let offset = 0;
+    for (const target of writeTargets(html)) {
+      if (target.tag === 'base') {
+        // Only the first base with an href applies, including across arguments.
+        base ??= doc.querySelector('base[href]') ? doc.baseURI : writtenBase(doc, target.value);
+        continue;
+      }
+      const { url, didRewrite } = maybeRewrite(target.value, base ?? doc.baseURI);
+      if (!didRewrite) continue;
+
+      // parse5 can end the range at the attribute name if the next attribute
+      // immediately follows a quote. Read the value at the known src offset.
+      const assignment = /src[\t\n\f\r ]*=[\t\n\f\r ]*("[^"]*"|'[^']*'|[^\t\n\f\r >]+)/iy;
+      assignment.lastIndex = target.start;
+      const match = assignment.exec(html);
+      if (!match) continue;
+      const end = assignment.lastIndex;
+      const value = url.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+      result += html.slice(offset, end - match[1].length) + `"${value}"`;
+      offset = end;
+    }
+    return offset ? result + html.slice(offset) : html;
+  });
 }
 
 function installDocumentWritePatch(): void {
@@ -250,16 +263,12 @@ function installDocumentWritePatch(): void {
   nativeDocWriteln = document.writeln;
 
   document.write = function patchedWrite(this: Document, ...args: string[]): void {
-    const rewrittenArgs = args.map((arg) =>
-      typeof arg === 'string' ? rewriteHtmlString(arg) : arg
-    );
+    const rewrittenArgs = rewriteWriteArgs(this, args);
     nativeDocWrite!.apply(this, rewrittenArgs);
   };
 
   document.writeln = function patchedWriteln(this: Document, ...args: string[]): void {
-    const rewrittenArgs = args.map((arg) =>
-      typeof arg === 'string' ? rewriteHtmlString(arg) : arg
-    );
+    const rewrittenArgs = rewriteWriteArgs(this, args);
     nativeDocWriteln!.apply(this, rewrittenArgs);
   };
 

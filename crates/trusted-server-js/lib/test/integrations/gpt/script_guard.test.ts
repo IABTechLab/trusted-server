@@ -244,6 +244,28 @@ describe('GPT script guard', () => {
     );
   });
 
+  it('uses the first base href across writeln arguments without changing the live document', () => {
+    const nativeWriteln = vi.fn<typeof document.writeln>();
+    document.writeln = nativeWriteln;
+    installGptGuard();
+
+    const initialBase = document.baseURI;
+    const base = `<base target="_blank"><base href="//${gptHost}/tag/"><base href="/">`;
+    const relative = '<script src="js/gpt.js?x=1&amp;y=2#part"></script>';
+    document.writeln(relative, base, relative);
+    document.writeln(relative);
+
+    expect(nativeWriteln.mock.calls).toEqual([
+      [
+        relative,
+        base,
+        `<script src="${window.location.origin}/integrations/gpt/tag/js/gpt.js?x=1&amp;y=2#part"></script>`,
+      ],
+      [relative],
+    ]);
+    expect(document.baseURI).toBe(initialBase);
+  });
+
   it.each(['missing', 'rejecting'])('preserves ordinary writes with a %s DOMParser', (mode) => {
     const nativeWrite = vi.fn<typeof document.write>();
     document.write = nativeWrite;
