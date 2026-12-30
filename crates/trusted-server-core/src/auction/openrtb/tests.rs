@@ -19,7 +19,7 @@ use crate::auction::test_support::{
     server_side_auction_request, user_eids,
 };
 use crate::auction::types::AuctionResponse;
-use crate::auction::types::{AdFormat, AdSlot, BidStatus, MediaType};
+use crate::auction::types::{AdFormat, AdSlot, BidStatus, FloorEnforcement, MediaType};
 use crate::consent::jurisdiction::Jurisdiction;
 use crate::consent::{ConsentContext, ConsentSource};
 use crate::platform::test_support::{
@@ -1297,6 +1297,7 @@ fn defensive_no_impression_outcome_does_not_build_transportable_request() {
             height: 480,
         }],
         floor_price: None,
+        floor_enforcement: FloorEnforcement::Enforced,
         targeting: HashMap::new(),
         bidders: HashMap::new(),
     }];

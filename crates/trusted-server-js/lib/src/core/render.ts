@@ -21,6 +21,8 @@ import IFRAME_TEMPLATE from './templates/iframe.html?raw';
 // boundary must not depend on server-side sanitization, which is optional
 // (`auction.sanitize_creatives`) and cannot run at all for renderer-based bids.
 // Matches APS_RENDERER_SANDBOX and ADM_IFRAME_SANDBOX, which already omit it.
+// `/first-party/proxy` serves the same tokens as a CSP `sandbox` header
+// (CREATIVE_DOCUMENT_SANDBOX in crates/trusted-server-core/src/response_privacy.rs); change both together.
 const CREATIVE_SANDBOX_TOKENS = [
   'allow-forms',
   'allow-popups',
