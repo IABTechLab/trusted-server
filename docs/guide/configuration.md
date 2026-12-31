@@ -3583,7 +3583,7 @@ timeout_ms = 500
 | `routing`             | No       | `explicit`      | `explicit`, or `all_eligible` for non-PBS profiles                                                      |
 | `profile_config`      | No       | `{}`            | Typed object owned by the selected profile                                                              |
 | `notifications`       | No       | No suppression  | Common `nurl`/`burl` suppression after response normalization                                           |
-| `mtls`                | No       | `false`         | Present the active `mtls_slot` client certificate (Fastly only)                                         |
+| `mtls`                | No       | `false`         | Present the active `mtls_slot` client certificate (Fastly or Cloudflare)                                |
 
 A local test bidder's `endpoint` may instead be plain HTTP to `127.0.0.1` or
 `[::1]`. Plain HTTP to any other host requires that provider's

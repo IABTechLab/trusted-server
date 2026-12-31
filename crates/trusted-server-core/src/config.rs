@@ -51,6 +51,10 @@ const fn deploy_diagnostic(code: &'static str, explanation: &'static str) -> App
     }
 }
 
+pub(crate) const INSECURE_AUCTION_MTLS: ApprovedDiagnostic = deploy_diagnostic(
+    "insecure_auction_mtls",
+    "An auction provider sets mtls but its endpoint is not https. Use an HTTPS endpoint.",
+);
 const DISABLED_TLS_CHECK: ApprovedDiagnostic = deploy_diagnostic(
     "disabled_tls_check",
     "Remove proxy.certificate_check = false. The adapter and platform control certificate verification.",
@@ -230,6 +234,17 @@ impl edgezero_core::app_config::AppConfigMeta for TrustedServerAppConfig {
             INVALID_INTEGRATION,
             PLACEHOLDER,
             INVALID_IDENTITY_ENDPOINT,
+            INSECURE_AUCTION_MTLS,
+            ApprovedDiagnostic {
+                path: &[ValidationPathSegment::Field("auction_providers")],
+                code: "trusted_server_adapter_auction_mtls",
+                explanation: "The target adapter does not support auction mTLS. Use Fastly or Cloudflare for providers that require client certificates.",
+            },
+            ApprovedDiagnostic {
+                path: &[ValidationPathSegment::Field("identity_providers")],
+                code: "trusted_server_adapter_providers",
+                explanation: "The target adapter does not run identity providers. Disable EC identity providers for this adapter.",
+            },
         ]
     }
 

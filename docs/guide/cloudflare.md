@@ -3,7 +3,7 @@
 The Cloudflare adapter runs the shared Trusted Server router in a Worker. The
 current runtime requires an explicit local or deployment-time bridge from the
 config that `ts config push` writes into KV to the nested
-`TRUSTED_SERVER_CONFIG` variable consumed at startup.
+`TRUSTED_SERVER_CONFIG` variable read when each request starts.
 
 ## Support status
 
@@ -24,6 +24,13 @@ from the `EDGEZERO__LOGGING__LEVEL` Worker variable and defaults to `info`, so
 the startup report and every warning are logged. EdgeZero's own startup
 warnings, under the `edgezero::boot` target, stay at `warn` whatever the level. Caught Trusted Server initialization errors use that boot
 target too, so they remain visible with ordinary logging Off.
+
+A running instance keeps the log level it started with. Do not change
+`EDGEZERO__LOGGING__LEVEL` in a deployment that changes only bindings, because
+Cloudflare may reuse running instances for it. An instance that receives a
+different level answers `500` on every route, including `/health`, until
+Cloudflare replaces it or the old level returns. Change the level in a
+deployment that also changes the Worker code.
 
 ## Verify the complete local handoff
 
@@ -74,8 +81,9 @@ handler_password`, `wrangler secret put publisher_proxy_secret`, and `wrangler
 secret put ec_passphrase`; do not commit them to a Wrangler manifest. Deploy
 only after all four bindings are present.
 
-A successful `ts config push` alone does not configure this runtime: startup
-reads only the `TRUSTED_SERVER_CONFIG` variable, never a KV namespace. The
+A successful `ts config push` alone does not configure this runtime. Each
+request reads `TRUSTED_SERVER_CONFIG` from its Worker bindings, even on a warm
+instance. The Worker does not load the app config from KV. The
 local smoke's isolated namespace is removed when it exits.
 
 ## Runtime stores

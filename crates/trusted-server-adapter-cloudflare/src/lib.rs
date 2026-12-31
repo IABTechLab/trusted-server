@@ -27,9 +27,6 @@ use worker::{Context, Env, Request, Response, Result, event};
 /// Returns a Workers runtime error when the fallback error response cannot be
 /// constructed.
 pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
-    if let Ok(config) = env.var("TRUSTED_SERVER_CONFIG") {
-        app::set_cloudflare_config_json(config.to_string());
-    }
     app::set_cloudflare_env(env.clone());
 
     match edgezero_adapter_cloudflare::run_app::<app::TrustedServerApp>(req, env, ctx).await {

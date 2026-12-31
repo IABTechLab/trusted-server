@@ -54,10 +54,10 @@ startup and operator validation. It validates:
 
 The Fastly state builder then calls `plan::validate_fastly_backend_bound`,
 which rejects an enabled plan that could need more than 160 Fastly backend
-configurations. Axum, Cloudflare and Spin call `plan::reject_auction_mtls`,
-which refuses any provider with `mtls = true`, enabled or not, because only
-Fastly presents a client certificate; the CLI's checked app config applies it
-to non-Fastly targets too.
+configurations. Fastly and Cloudflare present client certificates. Axum and
+Spin call `plan::reject_auction_mtls` at startup for any provider that sets
+`mtls = true`, even when the auction is disabled. The CLI applies the same
+restriction to those targets during config push and diff.
 
 A plan-backed orchestrator contains generic OpenRTB providers compiled from the
 plan. The `cfg(test)` `AuctionProvider` impls on the concrete Prebid and APS

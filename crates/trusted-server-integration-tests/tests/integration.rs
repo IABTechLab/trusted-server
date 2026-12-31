@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod cloudflare_auction_mtls;
 mod common;
 mod environments;
 mod frameworks;
