@@ -21,6 +21,7 @@ use url::Url;
 use validator::{Validate, ValidationError};
 
 use crate::asset_image_optimizer::image_optimizer_region;
+use crate::asset_path::{has_dot_segment, resolve_asset_path};
 use crate::auction_config_types::AuctionConfig;
 use crate::cache_policy::{CachePolicy, CacheVisibility};
 use crate::consent_config::ConsentConfig;
@@ -2698,7 +2699,8 @@ impl ProxyAssetRoute {
     /// # Errors
     ///
     /// Returns a configuration error if the asset-route prefix, origin URL, or
-    /// path rewrite settings are invalid.
+    /// path rewrite settings are invalid, including a `target_path` that holds a
+    /// `.` or `..` segment.
     pub fn prepare_runtime(&self) -> Result<(), Report<TrustedServerError>> {
         validate_asset_route_prefix(&self.prefix).map_err(|err| {
             Report::new(TrustedServerError::Configuration {
@@ -2738,7 +2740,18 @@ impl ProxyAssetRoute {
         }
 
         match (&self.path_pattern, &self.target_path) {
-            (None, None) | (Some(_), Some(_)) => {}
+            (None, None) => {}
+            (Some(_), Some(target_path)) => {
+                // Every rewrite would keep the segment, so the route could only answer 404.
+                if has_dot_segment(target_path) {
+                    return Err(Report::new(TrustedServerError::Configuration {
+                        message: format!(
+                            "proxy.asset_routes prefix `{}` target_path `{target_path}` must not hold a `.` or `..` segment",
+                            self.prefix
+                        ),
+                    }));
+                }
+            }
             _ => {
                 return Err(Report::new(TrustedServerError::Configuration {
                     message: format!(
@@ -2949,8 +2962,24 @@ impl Proxy {
     }
 
     /// Resolve the longest matching asset route for the given request path.
+    ///
+    /// A path that matches no prefix as sent is matched again in the form an
+    /// upstream fetch resolves it to, so `/x/../assets/a.png` belongs to the
+    /// `/assets/` route. [`handle_asset_proxy_request`] refuses every such
+    /// non-canonical path before any upstream call.
+    ///
+    /// [`handle_asset_proxy_request`]: crate::proxy::handle_asset_proxy_request
     #[must_use]
     pub fn asset_route_for_path(&self, path: &str) -> Option<&ProxyAssetRoute> {
+        if self.asset_routes.is_empty() {
+            return None;
+        }
+
+        self.longest_asset_route(path)
+            .or_else(|| self.longest_asset_route(&resolve_asset_path(path)))
+    }
+
+    fn longest_asset_route(&self, path: &str) -> Option<&ProxyAssetRoute> {
         let mut best_match: Option<&ProxyAssetRoute> = None;
 
         for route in &self.asset_routes {
@@ -10746,6 +10775,38 @@ source_domain = "partner.example.com"
     }
 
     #[test]
+    fn proxy_asset_route_validation_rejects_a_target_path_with_a_dot_segment() {
+        for (target_path, valid) in [
+            ("/public/../moved/$1", false),
+            ("/public/./$1", false),
+            ("/public/%2e%2E/$1", false),
+            ("/public/..%2F$1", false),
+            ("/public/.$1", true),
+            ("/public/$1..", true),
+        ] {
+            let mut route = ProxyAssetRoute::new("/.image/", "https://assets.example.com");
+            route.path_pattern = Some(r"^/\.image/(.*)$".to_string());
+            route.target_path = Some(target_path.to_string());
+
+            let result = route.prepare_runtime();
+
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "{target_path}: should be refused only when every rewrite holds a dot segment"
+            );
+            if let Err(err) = result {
+                assert!(
+                    format!("{err:?}").contains(&format!(
+                        "prefix `/.image/` target_path `{target_path}` must not hold"
+                    )),
+                    "{target_path}: should name the route and its target_path: {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn proxy_asset_route_for_path_prefers_longest_prefix() {
         let proxy = Proxy {
             certificate_check: true,
@@ -10772,6 +10833,33 @@ source_domain = "partner.example.com"
             route.origin_url, "https://b.example.com",
             "should prefer the most specific prefix"
         );
+    }
+
+    #[test]
+    fn proxy_asset_route_for_path_matches_paths_that_resolve_under_a_prefix() {
+        let proxy = Proxy {
+            asset_routes: vec![ProxyAssetRoute::new(
+                "/.images/",
+                "https://assets.example.com",
+            )],
+            ..Proxy::default()
+        };
+
+        for (path, expected) in [
+            ("/.images/banner.png", true),
+            ("/x/../.images/banner.png", true),
+            ("/x/%2e%2E/.images/banner.png", true),
+            (r"/.images\banner.png", true),
+            ("/.images/../articles/example", true),
+            ("/articles/example", false),
+            ("/articles/../example", false),
+        ] {
+            assert_eq!(
+                proxy.asset_route_for_path(path).is_some(),
+                expected,
+                "{path}: should match when the path as sent or as fetched is under the prefix"
+            );
+        }
     }
 
     #[test]

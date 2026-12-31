@@ -897,6 +897,7 @@ If you encounter an error not listed here:
 | **401** | Unauthorized                    | Missing/invalid auth                                                                   | Check credentials                                                               |
 | **403** | Forbidden                       | Invalid token, disabled feature                                                        | Verify token/config                                                             |
 | **404** | Not Found                       | Unknown endpoint, or the endpoint's switch is off (body `This endpoint is turned off`) | Check URL path; see [Route availability](./api-reference.md#route-availability) |
+| **404** | Not Found                       | Asset path that is [not canonical](./asset-routes.md#canonical-paths)                  | Request the resolved path                                                       |
 | **408** | Request Timeout                 | Request body still unread 30 s after the request arrived                               | Check the client's upload                                                       |
 | **413** | Payload Too Large               | Body over the endpoint's cap, or a publisher upload over 16 MiB                        | Reduce the body size                                                            |
 | **414** | URI Too Long                    | Request target over 8192 bytes                                                         | Shorten the URL or query                                                        |
