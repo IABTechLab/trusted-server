@@ -1734,7 +1734,7 @@ consent decision comes from its live signals.
 | `mode`                                         | String        | `"interpreter"`             | `interpreter` decodes signals; `proxy` forwards raw strings           |
 | `check_expiration`                             | Boolean       | `true`                      | Check TCF timestamps                                                  |
 | `max_consent_age_days`                         | Integer       | `395`                       | Clamped to `1..=3650`                                                 |
-| `gdpr.applies_in`                              | Array[String] | EU/EEA and UK codes         | Selects GDPR opt-in rules by country or territory code                |
+| `gdpr.applies_in`                              | Array[String] | EU/EEA, UK, 7 territories   | Selects GDPR opt-in rules by country or territory code                |
 | `us_states.all_states`                         | Boolean       | `false`                     | Apply US state rules to every US reader, including unresolved regions |
 | `us_states.privacy_states`                     | Array[String] | Checked built-in state list | Jurisdictions with active comprehensive privacy laws                  |
 | `us_privacy_defaults.notice_given`             | Boolean       | `true`                      | Publisher policy used for GPC-only requests                           |
