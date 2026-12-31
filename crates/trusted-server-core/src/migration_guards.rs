@@ -38,6 +38,7 @@ macro_rules! checked_sources {
 
 const CHECKED_SOURCES: &[(&str, &str)] = checked_sources![
     "asset_image_optimizer.rs",
+    "asset_path.rs",
     "auction/config.rs",
     "auction/context.rs",
     "auction/endpoints.rs",
