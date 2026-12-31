@@ -83,8 +83,10 @@ pub enum TrustedServerError {
     #[display("Forbidden: {message}")]
     Forbidden { message: String },
 
-    /// A proxy host was blocked by its host list, or, when that list is empty,
-    /// because it is an IP literal that is not publicly routable.
+    /// A proxy host was blocked by `proxy.allowed_domains`.
+    ///
+    /// This also covers a route-specific host list or, when the list is
+    /// empty, an IP literal in one of the blocked address ranges.
     #[display("Proxy host `{host}` blocked by the proxy host policy")]
     AllowlistViolation { host: String },
 

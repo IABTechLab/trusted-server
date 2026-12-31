@@ -295,8 +295,8 @@ pub struct ProxyRequestConfig<'a> {
     pub max_response_bytes: u64,
     /// Domains allowed for the initial request and any redirects.
     ///
-    /// **Open mode** (`&[]`): every host is permitted except an IP literal that is not
-    /// publicly routable; see `is_proxy_host_permitted`. Most integration proxies pass
+    /// **Open mode** (`&[]`): every host is permitted except IP literals in the
+    /// ranges blocked by `is_proxy_host_permitted`. Most integration proxies pass
     /// `&[]` because their target URLs originate from operator-controlled configuration
     /// (e.g. `trusted-server.toml` integration settings) and are therefore trusted at
     /// operator setup time rather than at request time.
@@ -1574,7 +1574,7 @@ pub(crate) fn is_host_permitted<S: AsRef<str>>(allowed_domains: &[S], host: &str
 /// Returns `true` when the creative proxy may sign or fetch `host`.
 ///
 /// Applies [`is_host_permitted`]. In open mode, where `allowed_domains` is
-/// empty, an IP-literal host that is not publicly routable (loopback,
+/// empty, an IP literal in a blocked range (loopback,
 /// private, link-local, unique-local, shared, unspecified or broadcast) is
 /// also refused, because the proxy would fetch it from the serving network.
 /// An operator who lists hosts in `allowed_domains` decides alone.
@@ -1594,7 +1594,7 @@ fn proxy_host_denial_reason<S: AsRef<str>>(allowed_domains: &[S]) -> &'static st
     }
 }
 
-/// Returns `true` when `host` is an IP literal that is not publicly routable.
+/// Returns `true` when `host` is an IP literal in a range blocked in open mode.
 fn is_non_public_ip_literal(host: &str) -> bool {
     let literal = host
         .strip_prefix('[')
@@ -1615,7 +1615,7 @@ fn is_non_public_ip_literal(host: &str) -> bool {
     }
 }
 
-/// Returns `true` when an IPv4 address is not publicly routable.
+/// Returns `true` when an IPv4 address falls in a range blocked in open mode.
 fn is_non_public_ipv4(address: Ipv4Addr) -> bool {
     let [first, second, ..] = address.octets();
     address.is_loopback()
