@@ -846,6 +846,21 @@ async fn execute_fallback(
     Ok(dispatch_fallback(&state, &services, req).await)
 }
 
+/// Resolve the asset selected by fallback dispatch, including for early auth responses.
+pub(crate) fn fallback_asset<'a>(
+    settings: &'a Settings,
+    registry: &IntegrationRegistry,
+    method: &Method,
+    path: &str,
+) -> Option<&'a ProxyAssetRoute> {
+    if !matches!(*method, Method::GET | Method::HEAD) || uses_dynamic_tsjs_fallback(method, path) {
+        return None;
+    }
+    settings
+        .asset_route_for_path(path)
+        .filter(|_| !registry.has_route(method, path))
+}
+
 async fn dispatch_fallback(state: &AppState, services: &RuntimeServices, req: Request) -> Response {
     if let Some(response) = deny_admin_diagnostic_fallback(&req) {
         return response;
@@ -853,14 +868,12 @@ async fn dispatch_fallback(state: &AppState, services: &RuntimeServices, req: Re
 
     // Resolve the asset fallback before filters can send a request or return
     // their own response. Keep dynamic scripts and integrations ahead of assets.
-    let path = req.uri().path();
-    let asset = matches!(*req.method(), Method::GET | Method::HEAD)
-        .then(|| state.settings.asset_route_for_path(path))
-        .flatten()
-        .filter(|_| {
-            !uses_dynamic_tsjs_fallback(req.method(), path)
-                && !state.registry.has_route(req.method(), path)
-        });
+    let asset = fallback_asset(
+        &state.settings,
+        &state.registry,
+        req.method(),
+        req.uri().path(),
+    );
     if asset.is_some()
         && let Some(response) =
             trusted_server_core::response_privacy::refuse_service_worker(req.headers())
@@ -1411,7 +1424,10 @@ impl TrustedServerApp {
                 ))),
             ))
             .middleware(FinalizeResponseMiddleware::new(Arc::clone(&state.settings)))
-            .middleware(AuthMiddleware::new(Arc::clone(&state.settings)));
+            .middleware(AuthMiddleware::new(
+                Arc::clone(&state.settings),
+                Arc::clone(&state.registry),
+            ));
 
         let fallback_handler = fallback_route_handler(Arc::clone(state));
 
@@ -6870,9 +6886,10 @@ mod tests {
             }
         };
         let router = RouterService::builder()
-            .middleware(crate::middleware::AuthMiddleware::new(Arc::clone(
-                &settings,
-            )))
+            .middleware(crate::middleware::AuthMiddleware::new(
+                Arc::clone(&settings),
+                Arc::clone(&registry),
+            ))
             .route("/secure/article", Method::GET, handler)
             .build();
         let authorized_request = || {
@@ -7173,6 +7190,64 @@ mod tests {
             Some(&b"blocked"[..]),
             "should return the filter's own response body"
         );
+    }
+
+    #[test]
+    fn service_worker_challenges_follow_integration_precedence() {
+        let mut settings = test_settings();
+        settings.handlers.push(
+            serde_json::from_value(serde_json::json!({
+                "path": "^/integrations/",
+                "username": "example",
+                "password": "example-password"
+            }))
+            .expect("should configure protected integration paths"),
+        );
+        settings
+            .proxy
+            .asset_routes
+            .push(super::ProxyAssetRoute::new(
+                "/integrations/",
+                "https://assets.example.com",
+            ));
+        settings
+            .response_headers
+            .insert("service-worker-allowed".to_owned(), "/".to_owned());
+        let state = app_state_for_settings(settings);
+        let router = TrustedServerApp::routes_for_state(&state);
+        for (path, asset) in [
+            ("/integrations/prebid/bundle.js", false),
+            ("/integrations/asset.js", true),
+        ] {
+            assert!(
+                state.settings.asset_route_for_path(path).is_some(),
+                "should match the asset prefix for {path}"
+            );
+            assert_eq!(
+                state.registry.has_route(&Method::GET, path),
+                !asset,
+                "should distinguish the registered route for {path}"
+            );
+            let response = route(&router, empty_request(Method::GET, path));
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "should challenge {path}"
+            );
+            assert_eq!(
+                response.headers().contains_key("service-worker-allowed"),
+                !asset,
+                "should strip scope only for assets on {path}"
+            );
+            let varies = response.headers().get_all("vary").iter().any(|value| {
+                value
+                    .to_str()
+                    .expect("should have a text Vary value")
+                    .split(',')
+                    .any(|name| name.trim().eq_ignore_ascii_case("service-worker"))
+            });
+            assert_eq!(varies, asset, "should vary only assets on {path}");
+        }
     }
 
     #[test]

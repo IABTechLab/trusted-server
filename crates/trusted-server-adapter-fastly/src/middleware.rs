@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use edgezero_core::body::Body;
 use edgezero_core::context::RequestContext;
 use edgezero_core::error::EdgeError;
-use edgezero_core::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
+use edgezero_core::http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use edgezero_core::middleware::{Middleware, Next};
 use edgezero_core::response_headers::{
     SynthesizedResponseHeaders, SynthesizedResponseHeadersError,
@@ -28,6 +28,7 @@ use trusted_server_core::constants::{
 use trusted_server_core::edge_app::synthesized_response_headers;
 use trusted_server_core::error::{handler_error_response, http_error};
 use trusted_server_core::geo::{GeoInfo, remove_geo_detail_headers};
+use trusted_server_core::integrations::IntegrationRegistry;
 use trusted_server_core::response_privacy::{
     apply_response_headers_with_cache_privacy, warn_skipped_operator_response_headers,
 };
@@ -124,12 +125,13 @@ impl Middleware for FinalizeResponseMiddleware {
 /// before the response reaches the client.
 pub struct AuthMiddleware {
     settings: Arc<Settings>,
+    registry: Arc<IntegrationRegistry>,
 }
 
 impl AuthMiddleware {
-    /// Creates a new [`AuthMiddleware`] with the given settings.
-    pub fn new(settings: Arc<Settings>) -> Self {
-        Self { settings }
+    /// Creates an [`AuthMiddleware`] with the same routes as fallback dispatch.
+    pub fn new(settings: Arc<Settings>, registry: Arc<IntegrationRegistry>) -> Self {
+        Self { settings, registry }
     }
 }
 
@@ -141,12 +143,13 @@ impl Middleware for AuthMiddleware {
             Ok(None) => return next.run(ctx).await,
             Err(report) => http_error(&report),
         };
-        // A challenge on an asset prefix returns before fallback dispatch.
-        if matches!(*ctx.method(), Method::GET | Method::HEAD)
-            && self
-                .settings
-                .asset_route_for_path(ctx.uri().path())
-                .is_some()
+        if crate::app::fallback_asset(
+            &self.settings,
+            &self.registry,
+            ctx.method(),
+            ctx.uri().path(),
+        )
+        .is_some()
         {
             trusted_server_core::response_privacy::protect_proxy_script(&mut response);
         }
@@ -797,7 +800,10 @@ mod tests {
     async fn auth_handle_logs_a_configuration_error_once() {
         let mut settings = settings_with_response_headers(vec![]);
         settings.handlers.clear();
-        let middleware = AuthMiddleware::new(Arc::new(settings));
+        let middleware = AuthMiddleware::new(
+            Arc::new(settings),
+            Arc::new(IntegrationRegistry::from_request_filters(vec![])),
+        );
         let handler =
             Arc::new(
                 |_ctx: RequestContext| async move { Ok::<Response, EdgeError>(empty_response()) },
@@ -892,7 +898,10 @@ mod tests {
     #[tokio::test]
     async fn auth_handle_passes_through_when_auth_not_configured() {
         let settings = test_settings();
-        let middleware = AuthMiddleware::new(Arc::new(settings));
+        let middleware = AuthMiddleware::new(
+            Arc::new(settings),
+            Arc::new(IntegrationRegistry::from_request_filters(vec![])),
+        );
         let handler =
             Arc::new(
                 |_ctx: RequestContext| async move { Ok::<Response, EdgeError>(empty_response()) },
