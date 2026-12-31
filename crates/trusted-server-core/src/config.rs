@@ -522,6 +522,15 @@ fn reject_hashed_email_endpoint_scope(
 /// validation.
 fn hashed_email_endpoint_problem(settings: &Settings) -> Option<&'static str> {
     let source = settings.ec.hashed_email.as_ref()?;
+    if source.is_origin_path() {
+        // The origin already receives these cookies with every page request.
+        return source
+            .origin_endpoint_url(&settings.publisher.origin_url)
+            .is_none()
+            .then_some(
+                "is a path, so publisher.origin_url must be https and the path must stay on it",
+            );
+    }
     let url = url::Url::parse(&source.endpoint).ok()?;
     if !url.username().is_empty() || url.password().is_some() {
         return Some("must not contain a username or password");
@@ -2488,6 +2497,40 @@ password = "production-admin-password-32-bytes"
             matches!(warnings.as_slice(), [record] if record.level == log::Level::Warn),
             "should warn once about the out-of-scope endpoint"
         );
+    }
+
+    #[test]
+    fn hashed_email_path_must_stay_on_an_https_origin() {
+        let with_origin = |endpoint: &str, origin_url: &str| {
+            let mut settings = with_hashed_email_endpoint(endpoint);
+            settings.publisher.origin_url = origin_url.to_owned();
+            settings
+        };
+
+        validate_settings_for_deploy(&with_origin(
+            "/api/user/status?v=1",
+            "https://origin.vendor.example",
+        ))
+        .expect("should accept a path on an https origin outside publisher.domain");
+
+        for (endpoint, origin_url) in [
+            ("/api/user/status", "http://origin.vendor.example"),
+            (
+                "//status.other.example/check",
+                "https://origin.vendor.example",
+            ),
+            (
+                "/\\status.other.example/check",
+                "https://origin.vendor.example",
+            ),
+        ] {
+            let error = validate_settings_for_deploy(&with_origin(endpoint, origin_url))
+                .expect_err("should reject a path that would not reach the https origin");
+            assert!(
+                format!("{error:?}").contains("ec.hashed_email.endpoint"),
+                "should name the rejected setting for {endpoint} on {origin_url}: {error:?}"
+            );
+        }
     }
 
     #[test]

@@ -1515,7 +1515,9 @@ top-level `hem`. The publisher operates TS and already knows whether the
 visitor is signed in, so TS asks the publisher rather than the page.
 
 **Configuration.** `[ec.hashed_email]` names one publisher status endpoint
-(`endpoint`, `https` only) and a `timeout_ms` (1–1000, default 100), and
+(`endpoint`, an `https` URL, or a path starting with `/` that TS calls on
+`publisher.origin_url` with the `Host` page requests send there) and a
+`timeout_ms` (1–1000, default 100), and
 optionally how to call it: `method` (`GET`, the default, or `POST`), `body`
 (only with `POST`) and `headers`, a table of extra request headers whose
 values are fixed strings or `{ cookie = "name" }`, and `query`, a table of

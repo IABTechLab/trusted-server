@@ -1118,10 +1118,13 @@ impl<'de> Deserialize<'de> for MaxAgeDays {
 #[serde(deny_unknown_fields)]
 #[validate(schema(function = validate_hashed_email_request, skip_on_field_errors = false))]
 pub struct HashedEmailSource {
-    /// Status endpoint; must be `https` with a host. Called with `method`,
-    /// the visitor's whole `Cookie` header and the configured `headers`, so
-    /// deploy validation also requires its host to be `publisher.domain` or a
-    /// subdomain, and the URL to carry no username or password.
+    /// Status endpoint: an `https` URL with a host, or a path that starts with
+    /// `/`. Called with `method`, the visitor's whole `Cookie` header and the
+    /// configured `headers`, so deploy validation also requires a URL's host
+    /// to be `publisher.domain` or a subdomain, and the URL to carry no
+    /// username or password. A path is called on `publisher.origin_url` with
+    /// the `Host` page requests send there, so it skips whatever sits in front
+    /// of the public site, such as bot protection.
     #[validate(custom(function = HashedEmailSource::validate_endpoint))]
     pub endpoint: String,
     /// HTTP method of the status call, `GET` (default) or `POST`.
@@ -1239,9 +1242,13 @@ impl HashedEmailSource {
                 _ => {}
             }
         }
-        let endpoint_query: Vec<String> = Url::parse(&self.endpoint)
-            .map(|url| {
-                url.query_pairs()
+        let endpoint_query: Vec<String> = self
+            .endpoint
+            .split_once('#')
+            .map_or(self.endpoint.as_str(), |(before, _)| before)
+            .split_once('?')
+            .map(|(_, query)| {
+                url::form_urlencoded::parse(query.as_bytes())
                     .map(|(name, _)| name.into_owned())
                     .collect()
             })
@@ -1271,7 +1278,9 @@ impl HashedEmailSource {
         100
     }
 
-    /// The parsed endpoint, when it is `https` with a host.
+    /// The parsed endpoint, when it is an `https` URL with a host.
+    ///
+    /// `None` for a path, which [`Self::origin_endpoint_url`] resolves.
     #[must_use]
     pub fn endpoint_url(&self) -> Option<Url> {
         Url::parse(&self.endpoint)
@@ -1279,15 +1288,42 @@ impl HashedEmailSource {
             .filter(|url| url.scheme() == "https" && url.host_str().is_some())
     }
 
-    fn validate_endpoint(endpoint: &str) -> Result<(), ValidationError> {
-        let valid = Url::parse(endpoint)
+    /// Whether the endpoint is a path on the publisher origin.
+    #[must_use]
+    pub fn is_origin_path(&self) -> bool {
+        self.endpoint.starts_with('/')
+    }
+
+    /// The URL of a path endpoint on `origin_url`.
+    ///
+    /// `None` when the endpoint is not a path, when `origin_url` is not
+    /// `https` with a host, or when the path would leave the origin, as
+    /// `//other.example.com` does.
+    #[must_use]
+    pub fn origin_endpoint_url(&self, origin_url: &str) -> Option<Url> {
+        if !self.is_origin_path() {
+            return None;
+        }
+        let origin = Url::parse(origin_url)
             .ok()
-            .is_some_and(|url| url.scheme() == "https" && url.host_str().is_some());
+            .filter(|url| url.scheme() == "https" && url.host_str().is_some())?;
+        origin
+            .join(&self.endpoint)
+            .ok()
+            .filter(|url| url.origin() == origin.origin())
+    }
+
+    fn validate_endpoint(endpoint: &str) -> Result<(), ValidationError> {
+        let valid = endpoint.starts_with('/')
+            || Url::parse(endpoint)
+                .ok()
+                .is_some_and(|url| url.scheme() == "https" && url.host_str().is_some());
         if valid {
             Ok(())
         } else {
-            Err(ValidationError::new("hashed_email_endpoint")
-                .with_message("must be an https URL with a host".into()))
+            Err(ValidationError::new("hashed_email_endpoint").with_message(
+                "must be an https URL with a host, or a path that starts with `/`".into(),
+            ))
         }
     }
 }

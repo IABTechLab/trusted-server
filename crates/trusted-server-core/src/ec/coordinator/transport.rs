@@ -264,6 +264,7 @@ fn lookup_request(
     let ProviderRequest {
         method,
         url,
+        host_authority,
         headers,
         body,
         context: _,
@@ -274,6 +275,9 @@ fn lookup_request(
         .map_err(|_| EdgeError::bad_request("lookup URL is not a valid URI"))?;
     let mut outbound = OutboundRequest::new(method, uri)?.body(body);
     *outbound.headers_mut() = headers;
+    if let Some(authority) = host_authority {
+        outbound = outbound.host_authority_override(&authority)?;
+    }
     Ok(buffered(
         outbound,
         budget,
@@ -347,6 +351,7 @@ mod tests {
         ProviderRequest {
             method: http::Method::GET,
             url: url::Url::parse(&format!("https://ids.example.com/{path}")).expect("should parse"),
+            host_authority: None,
             headers: http::HeaderMap::new(),
             body: bytes::Bytes::new(),
             context: None,
@@ -441,6 +446,44 @@ mod tests {
                 "should bypass the cache"
             );
         }
+    }
+
+    #[test]
+    fn a_request_sends_its_host_authority() {
+        let clock = TestClock::new();
+        let client = ScriptedHttpClient::new(&clock);
+        for path in ["a", "b"] {
+            client.respond_to(
+                http::Method::GET,
+                &format!("https://ids.example.com/{path}"),
+                ScriptedReply::status(http::StatusCode::OK),
+            );
+        }
+        let transport = OutboundLookupTransport::new(&client.http_client());
+        let mut overridden = tagged(0, "a");
+        overridden.value.host_authority = Some("www.example.com".to_owned());
+
+        let pending = transport.start(vec![overridden, tagged(1, "b")], BUDGET);
+        clock.drive(transport.gather(pending));
+
+        assert_eq!(
+            client
+                .requests()
+                .iter()
+                .map(|request| (request.uri.to_string(), request.host_authority.clone()))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    "https://ids.example.com/a".to_owned(),
+                    "www.example.com".to_owned()
+                ),
+                (
+                    "https://ids.example.com/b".to_owned(),
+                    "ids.example.com".to_owned()
+                ),
+            ],
+            "should override Host only where the request sets one"
+        );
     }
 
     #[test]

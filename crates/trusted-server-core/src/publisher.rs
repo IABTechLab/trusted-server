@@ -4434,7 +4434,7 @@ pub fn publisher_input_cap(settings: &Settings, platform_cap: u64) -> u64 {
 /// `Example.COM` and `example.com:443` both equal `https://example.com`. An
 /// override that does not parse as an authority counts as different, and the
 /// request builder then rejects it.
-fn host_override_differs(override_authority: &str, origin: &url::Url) -> bool {
+pub(crate) fn host_override_differs(override_authority: &str, origin: &url::Url) -> bool {
     let Ok(authority) = override_authority.parse::<http::uri::Authority>() else {
         return true;
     };

@@ -105,6 +105,7 @@ impl IdentityProvider for PullSyncProvider {
         Ok(ProviderRequest {
             method: http::Method::GET,
             url,
+            host_authority: None,
             headers,
             body: bytes::Bytes::new(),
             context: None,

@@ -483,6 +483,7 @@ impl IdentityProvider for Id5Provider {
         Ok(ProviderRequest {
             method: Method::POST,
             url: self.url.clone(),
+            host_authority: None,
             headers,
             body: Bytes::from(body),
             context: signature.map(str::to_owned),

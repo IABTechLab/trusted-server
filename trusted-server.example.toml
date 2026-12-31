@@ -233,6 +233,10 @@ store = "trusted_server_kv"
 # as is, as application/json unless a content-type header says otherwise) and
 # `headers`, each a fixed value or `{ cookie = "name" }` for the value of the
 # visitor's cookie `name`; without that cookie no call is made.
+# The endpoint can also be a path, such as "/api/user/status". Trusted
+# Server then calls it on `publisher.origin_url` with the `Host` page
+# requests send there, which skips bot protection in front of the public
+# site.
 # [ec.hashed_email]
 # endpoint = "https://www.example.com/api/user/status"
 # timeout_ms = 100
