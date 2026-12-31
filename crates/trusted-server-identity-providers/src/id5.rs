@@ -2,9 +2,8 @@
 //!
 //! Posts the request's consent and network signals to ID5's fetch endpoint.
 //! With the hashed-email capability enabled (`[settings.hashed_email]`) and a
-//! hashed email for the request, the body also carries it as partner data
-//! `pd`: the padded URL-safe base64 of `1=<percent-encoded hashed email>`,
-//! key 1 being ID5's SHA-256 email hash. ID5 returns complete EIDs
+//! hashed email for the request, the body also carries it as the top-level
+//! `hem`, the hex SHA-256 of the normalised email. ID5 returns complete EIDs
 //! under `ids`, or the legacy `universal_uid`, which is given to the first
 //! configured source with the reply's `ext.linkType` as UID `ext`, as
 //! Prebid's ID5 module does.
@@ -23,8 +22,9 @@
 //! a bare ID string becomes one UID on the first source with agent type 1
 //! and the default TTL. A reply's non-empty `signature` is kept as the
 //! UIDs' private refresh state, due 8 hours after the reply, and sent back
-//! as `s` in the next fetch so ID5 can return the same ID. A reply without a
-//! signature is not refreshed before its UIDs expire. A
+//! as `signature` in the next fetch so ID5 can return the same ID. A reply
+//! without a signature keeps the signature the fetch sent, as ID5 asks; with
+//! neither, its UIDs are not refreshed before they expire. A
 //! percent-encoded JSON cookie is decoded and its entries, `ext` objects
 //! included, are copied out of the decoded text. A cookie that yields no
 //! usable UID is ignored and the lookup runs as usual. A cookie holding
@@ -39,7 +39,7 @@
 //! `ipv6`, `ref` is the origin of the visitor's `Referer` and
 //! `accept_language` the visitor's `Accept-Language`. `gpp_sid` is sent
 //! comma-joined, `provider` names who operates the integration
-//! (`provider_name`, default the publisher domain) and `v` is the crate
+//! (`provider_name`, default `trusted-server-<partner_id>`) and `v` is the crate
 //! version, without which ID5 rejects the fetch.
 
 use std::borrow::Cow;
@@ -48,8 +48,6 @@ use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE;
 use bytes::Bytes;
 use chrono::{DateTime, SecondsFormat, Utc};
 use error_stack::{Report, ResultExt as _};
@@ -59,9 +57,9 @@ use serde::{Deserialize, Serialize};
 use trusted_server_core::consent::forwarded_gpp_fields;
 use trusted_server_core::ec::eid_types::{SourceDomain, UnixSeconds};
 use trusted_server_core::ec::provider::{
-    CookieRead, EidLevelFields, EidShape, HashedEmailPath, IdentityProvider, LookupInput,
-    LookupOutcome, ProviderCapabilities, ProviderCommon, ProviderConfigError, ProviderEid,
-    ProviderError, ProviderExpiry, ProviderKind, ProviderRefresh, ProviderRequest,
+    CookieRead, EidLevelFields, EidShape, HashedEmail, HashedEmailPath, IdentityProvider,
+    LookupInput, LookupOutcome, ProviderCapabilities, ProviderCommon, ProviderConfigError,
+    ProviderEid, ProviderError, ProviderExpiry, ProviderKind, ProviderRefresh, ProviderRequest,
     ProviderResponse, ProviderUid, RequestCookies, SourceCapability, SourceInput,
 };
 use url::Url;
@@ -118,7 +116,7 @@ pub struct Id5Settings {
     #[serde(default = "Id5Settings::default_cookie_names")]
     pub cookie_names: Vec<String>,
     /// Who operates this integration, sent to ID5 as `provider`. Defaults
-    /// to the publisher domain.
+    /// to `trusted-server-<partner_id>`.
     #[serde(default)]
     pub provider_name: Option<String>,
     /// The Lockr capability; see [`LockrSettings`].
@@ -141,10 +139,11 @@ pub struct Id5Provider {
     capabilities: ProviderCapabilities,
     url: Url,
     partner_id: u32,
-    provider_name: Option<String>,
+    /// Sent as `provider`: the configured name or `trusted-server-<partner_id>`.
+    provider_name: String,
     cookies: CookieReader,
     /// Where the hashed email sits in the status response; `None` sends no
-    /// `pd`.
+    /// `hem`.
     hashed_email_path: Option<HashedEmailPath>,
 }
 
@@ -197,7 +196,9 @@ impl ProviderKind for Id5 {
             },
             url,
             partner_id: settings.partner_id,
-            provider_name: settings.provider_name,
+            provider_name: settings
+                .provider_name
+                .unwrap_or_else(|| format!("trusted-server-{}", settings.partner_id)),
             cookies: CookieReader::with_lockr::<Self>(
                 common,
                 settings.cookie_names,
@@ -238,10 +239,10 @@ struct FetchBody<'a> {
     ipv6: Option<String>,
     /// The previous reply's `signature`, which lets ID5 return the same ID.
     #[serde(skip_serializing_if = "Option::is_none")]
-    s: Option<&'a str>,
-    /// Partner data carrying the hashed email; see [`partner_data`].
+    signature: Option<&'a str>,
+    /// The hashed email: the hex SHA-256 of the normalised email.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pd: Option<String>,
+    hem: Option<&'a str>,
 }
 
 /// The origin of a `Referer`, which ID5 takes as `ref` without path or query.
@@ -250,13 +251,6 @@ fn referer_origin(referer: &str) -> Option<String> {
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.host().is_some())
         .map(|url| url.origin().ascii_serialization())
-}
-
-/// ID5 partner data for a hashed email: the padded URL-safe base64 of
-/// `1=<percent-encoded value>`, key 1 being the SHA-256 email hash. ID5's
-/// server-side fetch documentation requires the URL-safe alphabet.
-fn partner_data(hashed_email: &str) -> String {
-    URL_SAFE.encode(format!("1={}", urlencoding::encode(hashed_email)))
 }
 
 /// The top-level reply; each field is parsed separately so one bad shape
@@ -310,16 +304,25 @@ impl Id5Provider {
     }
 
     /// Parses an ID5 fetch reply into its kept EIDs.
+    ///
+    /// A reply without a signature keeps `sent_signature`, the one the fetch
+    /// carried, as the UIDs' refresh state.
     fn parse_reply<'body>(
         &self,
         body: &'body [u8],
+        sent_signature: Option<&'body str>,
     ) -> Result<Vec<ProviderEid<'body>>, serde_json::Error> {
         let reply: FetchReply<'body> = serde_json::from_slice(body)?;
         let expiry = ProviderExpiry::After(REPLY_TTL);
         let signature = reply
             .signature
             .and_then(|raw| serde_json::from_str::<Cow<'body, str>>(raw.get()).ok())
-            .filter(|signature| !signature.is_empty());
+            .filter(|signature| !signature.is_empty())
+            .or_else(|| {
+                sent_signature
+                    .filter(|signature| !signature.is_empty())
+                    .map(Cow::Borrowed)
+            });
         let refresh = || {
             signature.as_ref().map(|signature| ProviderRefresh {
                 state: signature.clone(),
@@ -385,9 +388,9 @@ impl Id5Provider {
         let decoded = percent_decoded(value);
         let eids = if decoded.trim_start().starts_with('{') {
             match partner_reply(decoded, self.partner_id)? {
-                Cow::Borrowed(reply) => self.parse_reply(reply.as_bytes()).ok()?,
+                Cow::Borrowed(reply) => self.parse_reply(reply.as_bytes(), None).ok()?,
                 Cow::Owned(reply) => self
-                    .parse_reply(reply.as_bytes())
+                    .parse_reply(reply.as_bytes(), None)
                     .ok()?
                     .into_iter()
                     .map(owned)
@@ -440,12 +443,15 @@ impl IdentityProvider for Id5Provider {
         let origin = format!("https://{}", lookup.publisher_domain);
         let routable_ip = lookup.client.ip.filter(|ip| is_routable_ip(*ip));
         let (gpp_string, gpp_sid) = forwarded_gpp_fields(consent);
+        let signature = lookup
+            .current
+            .iter()
+            .flat_map(|(_, eid)| eid.uids())
+            .find_map(|uid| uid.refresh())
+            .map(|refresh| refresh.state.as_str());
         let body = FetchBody {
             partner: self.partner_id,
-            provider: self
-                .provider_name
-                .as_deref()
-                .unwrap_or(lookup.publisher_domain),
+            provider: &self.provider_name,
             o: FETCH_ORIGIN,
             u: &origin,
             top: 1,
@@ -461,15 +467,8 @@ impl IdentityProvider for Id5Provider {
             accept_language: lookup.client.accept_language,
             ipv4: routable_ip.filter(IpAddr::is_ipv4).map(|ip| ip.to_string()),
             ipv6: routable_ip.filter(IpAddr::is_ipv6).map(|ip| ip.to_string()),
-            s: lookup
-                .current
-                .iter()
-                .flat_map(|(_, eid)| eid.uids())
-                .find_map(|uid| uid.refresh())
-                .map(|refresh| refresh.state.as_str()),
-            pd: lookup
-                .hashed_email
-                .map(|hashed_email| partner_data(hashed_email.as_str())),
+            signature,
+            hem: lookup.hashed_email.map(HashedEmail::as_str),
         };
         let body = serde_json::to_vec(&body).change_context(ProviderError::Request)?;
         let mut headers = HeaderMap::new();
@@ -486,7 +485,7 @@ impl IdentityProvider for Id5Provider {
             url: self.url.clone(),
             headers,
             body: Bytes::from(body),
-            context: None,
+            context: signature.map(str::to_owned),
         })
     }
 
@@ -505,7 +504,7 @@ impl IdentityProvider for Id5Provider {
             return Ok(LookupOutcome::OptedOut);
         }
         let eids = self
-            .parse_reply(response.body)
+            .parse_reply(response.body, response.context)
             .change_context(ProviderError::InvalidResponse)?;
         Ok(if eids.is_empty() {
             LookupOutcome::NoMatch
@@ -646,58 +645,106 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_reply_signature_as_refresh_state() {
+    fn reply_refresh_state_uses_the_reply_or_the_sent_signature() {
         let provider = provider();
         let headers = HeaderMap::new();
-        let body = json!({
-            "universal_uid": "id5-example",
-            "signature": "signature-example",
-            "cache_control": { "max_age_sec": 36_000 },
-        })
-        .to_string();
+        let shapes = [
+            (
+                "universal_uid",
+                json!({ "universal_uid": "id5-example" }),
+                1,
+            ),
+            (
+                "complete ids",
+                json!({
+                    "ids": {
+                        "id5": { "eid": { "source": "id5.example.com", "uids": [{ "id": "id5-example", "atype": 1 }, { "id": "id5-second", "atype": 1 }] } },
+                        "link": { "eid": { "source": "id5-link.example.com", "uids": [{ "id": "link-example", "atype": 1 }] } },
+                    },
+                }),
+                3,
+            ),
+        ];
+        for (shape, reply, uid_count) in shapes {
+            for (case, reply_signature, sent_signature, expected) in [
+                (
+                    "reply signature",
+                    Some("signature-reply"),
+                    None,
+                    Some("signature-reply"),
+                ),
+                ("empty reply signature", Some(""), None, None),
+                ("no signature", None, None, None),
+                (
+                    "sent signature only",
+                    None,
+                    Some("signature-sent"),
+                    Some("signature-sent"),
+                ),
+                (
+                    "reply and sent signatures",
+                    Some("signature-reply"),
+                    Some("signature-sent"),
+                    Some("signature-reply"),
+                ),
+                (
+                    "empty reply signature and a sent one",
+                    Some(""),
+                    Some("signature-sent"),
+                    Some("signature-sent"),
+                ),
+            ] {
+                let mut payload = reply.clone();
+                payload["cache_control"] = json!({ "max_age_sec": 36_000 });
+                if let Some(signature) = reply_signature {
+                    payload["signature"] = json!(signature);
+                }
+                let body = payload.to_string();
 
-        let outcome = respond(&*provider, &headers, body.as_bytes());
+                let outcome = provider
+                    .parse_response(ProviderResponse {
+                        status: StatusCode::OK,
+                        headers: &headers,
+                        body: body.as_bytes(),
+                        context: sent_signature,
+                    })
+                    .unwrap_or_else(|error| {
+                        panic!("{shape}, {case}: should parse the reply: {error:?}")
+                    });
 
-        let LookupOutcome::Found(eids) = outcome else {
-            panic!("should find the ID5 ID");
-        };
-        let refresh = eids[0].uids[0]
-            .refresh
-            .as_ref()
-            .expect("should keep the signature as refresh state");
-        assert_eq!(
-            refresh.state, "signature-example",
-            "should store the signature"
-        );
-        assert!(
-            matches!(refresh.from, ProviderExpiry::After(after) if after == REFRESH_AFTER),
-            "should refresh 8 hours after the reply"
-        );
-        assert!(
-            matches!(eids[0].uids[0].expiry, ProviderExpiry::After(ttl) if ttl == REPLY_TTL),
-            "should keep the UID for 30 days"
-        );
+                let LookupOutcome::Found(eids) = outcome else {
+                    panic!("{shape}, {case}: should find the ID5 IDs");
+                };
+                let uids: Vec<_> = eids.iter().flat_map(|eid| &eid.uids).collect();
+                assert_eq!(
+                    uids.len(),
+                    uid_count,
+                    "{shape}, {case}: should keep every UID"
+                );
+                for uid in uids {
+                    assert_eq!(
+                        uid.refresh.as_ref().map(|refresh| refresh.state.as_ref()),
+                        expected,
+                        "{shape}, {case}: should keep the expected signature on {}",
+                        uid.id
+                    );
+                    if let Some(refresh) = &uid.refresh {
+                        assert!(
+                            matches!(refresh.from, ProviderExpiry::After(after) if after == REFRESH_AFTER),
+                            "{shape}, {case}: should refresh 8 hours after the reply"
+                        );
+                    }
+                    assert!(
+                        matches!(uid.expiry, ProviderExpiry::After(ttl) if ttl == REPLY_TTL),
+                        "{shape}, {case}: should keep the UID for 30 days"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
-    fn keeps_no_refresh_state_without_a_signature() {
-        let provider = provider();
-        let headers = HeaderMap::new();
-        let body = json!({ "universal_uid": "id5-example", "signature": "" }).to_string();
-
-        let outcome = respond(&*provider, &headers, body.as_bytes());
-
-        let LookupOutcome::Found(eids) = outcome else {
-            panic!("should find the ID5 ID");
-        };
-        assert!(
-            eids[0].uids[0].refresh.is_none(),
-            "should keep no refresh state for an empty signature"
-        );
-    }
-
-    #[test]
-    fn sends_the_stored_signature_as_s() {
+    fn sends_the_stored_signature() {
         // Arrange
         let uid = KvUid::new(
             UidValue::try_from("id5-example".to_owned()).expect("should build uid"),
@@ -747,9 +794,15 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_slice(&request.body).expect("should send JSON");
         assert_eq!(
-            body.get("s"),
+            body.get("signature"),
             Some(&json!("signature-example")),
-            "should send the previous signature as s"
+            "should send the previous signature as signature"
+        );
+        assert!(body.get("s").is_none(), "should not send the legacy s");
+        assert_eq!(
+            request.context.as_deref(),
+            Some("signature-example"),
+            "should pass the sent signature to the response"
         );
     }
 
@@ -797,47 +850,53 @@ mod tests {
     }
 
     #[test]
-    fn sends_a_hashed_email_as_partner_data() {
+    fn sends_a_hashed_email_as_hem() {
         // Arrange
         let provider = hashed_email_provider();
-        let hashed_email = HashedEmail::new("ab+c/=d").expect("should accept the hashed email");
+        let hashed_email =
+            HashedEmail::new("hash-example").expect("should accept the hashed email");
 
         // Act
         let body = fetch_body(&*provider, Some(&hashed_email));
 
         // Assert
-        let pd = body["pd"].as_str().expect("should send pd");
-        let decoded = URL_SAFE
-            .decode(pd)
-            .expect("should be padded URL-safe base64");
-        assert_eq!(
-            String::from_utf8(decoded).expect("should be UTF-8"),
-            "1=ab%2Bc%2F%3Dd",
-            "should percent-encode the value under key 1"
+        assert_eq!(body["hem"], "hash-example", "should send the value as hem");
+        assert!(
+            body.get("pd").is_none(),
+            "should not send the deprecated pd"
         );
     }
 
     #[test]
-    fn encodes_partner_data_with_the_url_safe_alphabet() {
-        // Arrange: `1=~~` is `MT1+fg==` in the standard alphabet.
-        let provider = hashed_email_provider();
-        let hashed_email = HashedEmail::new("~~").expect("should accept the hashed email");
-
-        // Act
-        let body = fetch_body(&*provider, Some(&hashed_email));
-
-        // Assert
-        assert_eq!(
-            body["pd"], "MT1-fg==",
-            "should use `-` and `_` instead of `+` and `/`"
-        );
-    }
-
-    #[test]
-    fn sends_no_partner_data_without_a_hashed_email() {
+    fn sends_no_hem_without_a_hashed_email() {
         let body = fetch_body(&*hashed_email_provider(), None);
 
-        assert!(body.get("pd").is_none(), "should omit pd");
+        assert!(body.get("hem").is_none(), "should omit hem");
+    }
+
+    #[test]
+    fn sends_a_configured_provider_name_instead_of_the_default() {
+        // Arrange
+        let config: IdentityProviderConfig = serde_json::from_value(json!({
+            "id": "id5",
+            "kind": "id5",
+            "endpoint": "https://id5.example.com/gs/v2",
+            "allowed_domains": ["id5.example.com"],
+            "sources": ["id5.example.com"],
+            "settings": { "partner_id": 1234, "provider_name": "publisher.example.com" },
+        }))
+        .expect("should parse provider config");
+        let provider =
+            build_kind::<Id5>(&config, &ProviderSecrets::default()).expect("should build provider");
+
+        // Act
+        let body = fetch_body(&*provider, None);
+
+        // Assert
+        assert_eq!(
+            body["provider"], "publisher.example.com",
+            "should send the configured provider_name"
+        );
     }
 
     #[test]
@@ -859,56 +918,6 @@ mod tests {
     }
 
     #[test]
-    fn omits_gpp_fields_that_exclude_tcf_eu_next_to_gdpr() {
-        // Arrange: GDPR applies, but the governing GPP sections leave out
-        // EU TCF, which a receiver reading gpp_sid as authoritative takes as
-        // "GDPR does not apply".
-        let provider = provider();
-        let consent = ConsentContext {
-            jurisdiction: trusted_server_core::consent::jurisdiction::Jurisdiction::Gdpr,
-            gdpr_applies: true,
-            raw_tc_string: Some("CP_example".to_owned()),
-            raw_gpp_string: Some("DBA_example".to_owned()),
-            gpp_section_ids: Some(vec![7]),
-            ..ConsentContext::default()
-        };
-        let lookup = LookupInput {
-            ec_id: "ec-example",
-            consent: &consent,
-            client: ClientSignals {
-                ip: None,
-                user_agent: None,
-                referer: None,
-                accept_language: None,
-            },
-            publisher_domain: "www.example.com",
-            due_sources: &[],
-            current: OwnedEntries::empty(),
-            cookies: RequestCookies::default(),
-            hashed_email: None,
-            now: trusted_server_core::ec::eid_types::UnixSeconds::new(1_700_000_000),
-        };
-
-        // Act
-        let request = provider
-            .build_request(&lookup)
-            .expect("should build request");
-        let body: serde_json::Value =
-            serde_json::from_slice(&request.body).expect("should send JSON");
-
-        // Assert
-        assert_eq!(body["gdpr"], 1, "should send gdpr=1");
-        assert_eq!(
-            body["gdpr_consent"], "CP_example",
-            "should send the TC string"
-        );
-        assert!(
-            body.get("gpp_string").is_none() && body.get("gpp_sid").is_none(),
-            "should omit GPP fields that exclude TCF EU, as the auction does, got {body}"
-        );
-    }
-
-    #[test]
     fn posts_consent_and_network_signals_to_the_partner_url() {
         let provider = provider();
         let consent = ConsentContext {
@@ -916,153 +925,145 @@ mod tests {
             gpp_section_ids: Some(vec![7, 8]),
             ..ConsentContext::default()
         };
-        let lookup = LookupInput {
-            ec_id: "ec-example",
-            consent: &consent,
-            client: ClientSignals {
-                ip: Some("11.22.33.44".parse().expect("should parse ip")),
-                user_agent: Some("ExampleBrowser/1.0"),
-                referer: Some("https://search.example.org/results?q=news#top"),
-                accept_language: Some("de-DE,de;q=0.9,en;q=0.8"),
-            },
-            publisher_domain: "www.example.com",
-            due_sources: &[],
-            current: OwnedEntries::empty(),
-            cookies: RequestCookies::default(),
-            hashed_email: None,
-            now: trusted_server_core::ec::eid_types::UnixSeconds::new(1_700_000_000),
+        let gdpr = ConsentContext {
+            jurisdiction: trusted_server_core::consent::jurisdiction::Jurisdiction::Gdpr,
+            gdpr_applies: true,
+            raw_tc_string: Some("CP_example".to_owned()),
+            raw_gpp_string: Some("DBA_example".to_owned()),
+            gpp_section_ids: Some(vec![7]),
+            ..ConsentContext::default()
         };
+        let default = ConsentContext::default();
+        for (case, consent, ip, metadata, ipv4, ipv6) in [
+            (
+                "IPv4 and US privacy",
+                &consent,
+                Some("11.22.33.44"),
+                true,
+                Some("11.22.33.44"),
+                None,
+            ),
+            (
+                "GDPR with conflicting GPP SID",
+                &gdpr,
+                None,
+                false,
+                None,
+                None,
+            ),
+            ("private IP", &default, Some("10.1.2.3"), false, None, None),
+            (
+                "IPv6",
+                &default,
+                Some("2001:4860::1"),
+                false,
+                None,
+                Some("2001:4860::1"),
+            ),
+        ] {
+            let lookup = LookupInput {
+                ec_id: "ec-example",
+                consent,
+                client: ClientSignals {
+                    ip: ip.map(|ip| {
+                        ip.parse::<IpAddr>()
+                            .unwrap_or_else(|error| panic!("{case}: should parse IP: {error:?}"))
+                    }),
+                    user_agent: metadata.then_some("ExampleBrowser/1.0"),
+                    referer: metadata.then_some("https://search.example.org/results?q=news#top"),
+                    accept_language: metadata.then_some("de-DE,de;q=0.9,en;q=0.8"),
+                },
+                publisher_domain: "www.example.com",
+                due_sources: &[],
+                current: OwnedEntries::empty(),
+                cookies: RequestCookies::default(),
+                hashed_email: None,
+                now: trusted_server_core::ec::eid_types::UnixSeconds::new(1_700_000_000),
+            };
 
-        let request = provider
-            .build_request(&lookup)
-            .expect("should build request");
-        let body: serde_json::Value =
-            serde_json::from_slice(&request.body).expect("should send JSON");
+            let request = provider
+                .build_request(&lookup)
+                .unwrap_or_else(|error| panic!("{case}: should build request: {error:?}"));
+            let body: serde_json::Value = serde_json::from_slice(&request.body)
+                .unwrap_or_else(|error| panic!("{case}: should send JSON: {error:?}"));
 
-        assert_eq!(request.method, Method::POST, "should post");
-        assert_eq!(
-            request.url.as_str(),
-            "https://id5.example.com/gs/v2/1234.json",
-            "should call the partner's fetch URL"
-        );
-        assert_eq!(
-            request.headers.get(ORIGIN).map(HeaderValue::as_bytes),
-            Some(&b"https://www.example.com"[..]),
-            "should send the publisher origin"
-        );
-        assert_eq!(
-            request.headers.get(CONTENT_TYPE).map(HeaderValue::as_bytes),
-            Some(&b"application/json; charset=UTF-8"[..]),
-            "should send the documented content type"
-        );
-        assert_eq!(body["partner"], 1234, "should send the partner");
-        assert_eq!(
-            body["provider"], "www.example.com",
-            "should name the publisher as operator by default"
-        );
-        assert_eq!(
-            body["o"], "server-side-fetch-api",
-            "should name the server-side fetch caller"
-        );
-        assert_eq!(
-            body["u"], "https://www.example.com",
-            "should send the publisher origin as the page URL"
-        );
-        assert_eq!(body["top"], 1, "should report the top window");
-        assert_eq!(
-            body["ref"], "https://search.example.org",
-            "should send only the referrer origin"
-        );
-        assert_eq!(
-            body["accept_language"], "de-DE,de;q=0.9,en;q=0.8",
-            "should send the visitor's languages"
-        );
-        assert_eq!(
-            body["v"],
-            env!("CARGO_PKG_VERSION"),
-            "should send the integration version ID5 requires"
-        );
-        for legacy in ["origin", "domain", "ip", "tml", "nbPage"] {
-            assert!(body.get(legacy).is_none(), "should not send `{legacy}`");
+            assert_eq!(request.method, Method::POST, "{case}: should post");
+            assert_eq!(
+                request.url.as_str(),
+                "https://id5.example.com/gs/v2/1234.json",
+                "{case}: should call the partner's fetch URL"
+            );
+            assert_eq!(
+                request.headers.get(ORIGIN).map(HeaderValue::as_bytes),
+                Some(&b"https://www.example.com"[..]),
+                "{case}: should send the publisher origin"
+            );
+            assert_eq!(
+                request.headers.get(CONTENT_TYPE).map(HeaderValue::as_bytes),
+                Some(&b"application/json; charset=UTF-8"[..]),
+                "{case}: should send the documented content type"
+            );
+            assert_eq!(body["partner"], 1234, "{case}: should send the partner");
+            assert_eq!(
+                body["provider"], "trusted-server-1234",
+                "{case}: should name Trusted Server and the partner by default"
+            );
+            assert_eq!(
+                body["o"], "server-side-fetch-api",
+                "{case}: should name the server-side fetch caller"
+            );
+            assert_eq!(
+                body["u"], "https://www.example.com",
+                "{case}: should send the publisher origin as the page URL"
+            );
+            assert_eq!(body["top"], 1, "{case}: should report the top window");
+
+            assert_eq!(
+                body["v"],
+                env!("CARGO_PKG_VERSION"),
+                "{case}: should send the integration version ID5 requires"
+            );
+            for legacy in ["origin", "domain", "ip", "tml", "nbPage"] {
+                assert!(
+                    body.get(legacy).is_none(),
+                    "{case}: should not send `{legacy}`"
+                );
+            }
+            let ts = body["ts"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{case}: should send a ts string: {body}"));
+            DateTime::parse_from_rfc3339(ts).unwrap_or_else(|error| {
+                panic!("{case}: should send ts as an RFC 3339 timestamp: {error:?}")
+            });
+
+            let check = |key, value| {
+                assert_eq!(
+                    body.get(key).and_then(serde_json::Value::as_str),
+                    value,
+                    "{case}: should send {key} only when applicable"
+                );
+                if value.is_none() {
+                    assert!(body.get(key).is_none(), "{case}: should omit {key}");
+                }
+            };
+            assert_eq!(
+                body["gdpr"],
+                u8::from(consent.gdpr_applies),
+                "{case}: should send GDPR signal"
+            );
+            check("gdpr_consent", consent.raw_tc_string.as_deref());
+            check("us_privacy", metadata.then_some("1YNN"));
+            check("gpp_sid", metadata.then_some("7,8"));
+            check("gpp_string", None);
+            check("ipv4", ipv4);
+            check("ipv6", ipv6);
+            check("ua", metadata.then_some("ExampleBrowser/1.0"));
+            check("ref", metadata.then_some("https://search.example.org"));
+            check(
+                "accept_language",
+                metadata.then_some("de-DE,de;q=0.9,en;q=0.8"),
+            );
         }
-        let ts = body["ts"].as_str().expect("should send a ts string");
-        DateTime::parse_from_rfc3339(ts).expect("should send ts as an RFC 3339 timestamp");
-        assert_eq!(body["gdpr"], 0, "should send that GDPR does not apply");
-        assert_eq!(body["us_privacy"], "1YNN", "should send US privacy");
-        assert_eq!(
-            body["gpp_sid"], "7,8",
-            "should send GPP section IDs comma-joined"
-        );
-        assert_eq!(body["ipv4"], "11.22.33.44", "should send the client IPv4");
-        assert_eq!(
-            body["ua"], "ExampleBrowser/1.0",
-            "should send the user agent"
-        );
-    }
-
-    #[test]
-    fn drops_a_private_client_ip() {
-        let provider = provider();
-        let consent = ConsentContext::default();
-        let lookup = LookupInput {
-            ec_id: "ec-example",
-            consent: &consent,
-            client: ClientSignals {
-                ip: Some("10.1.2.3".parse().expect("should parse ip")),
-                user_agent: None,
-                referer: None,
-                accept_language: None,
-            },
-            publisher_domain: "www.example.com",
-            due_sources: &[],
-            current: OwnedEntries::empty(),
-            cookies: RequestCookies::default(),
-            hashed_email: None,
-            now: trusted_server_core::ec::eid_types::UnixSeconds::new(1_700_000_000),
-        };
-
-        let request = provider
-            .build_request(&lookup)
-            .expect("should build request");
-        let body: serde_json::Value =
-            serde_json::from_slice(&request.body).expect("should send JSON");
-
-        assert!(body.get("ipv4").is_none(), "should not send a private IP");
-        assert!(
-            body.get("ref").is_none() && body.get("accept_language").is_none(),
-            "should omit headers the visitor did not send"
-        );
-    }
-
-    #[test]
-    fn sends_an_ipv6_address_as_ipv6() {
-        let provider = provider();
-        let consent = ConsentContext::default();
-        let lookup = LookupInput {
-            ec_id: "ec-example",
-            consent: &consent,
-            client: ClientSignals {
-                ip: Some("2001:4860::1".parse().expect("should parse ip")),
-                user_agent: None,
-                referer: None,
-                accept_language: None,
-            },
-            publisher_domain: "www.example.com",
-            due_sources: &[],
-            current: OwnedEntries::empty(),
-            cookies: RequestCookies::default(),
-            hashed_email: None,
-            now: trusted_server_core::ec::eid_types::UnixSeconds::new(1_700_000_000),
-        };
-
-        let request = provider
-            .build_request(&lookup)
-            .expect("should build request");
-        let body: serde_json::Value =
-            serde_json::from_slice(&request.body).expect("should send JSON");
-
-        assert!(body.get("ipv4").is_none(), "should not send IPv6 as ipv4");
-        assert_eq!(body["ipv6"], "2001:4860::1", "should send ipv6");
     }
 
     #[test]
@@ -1085,145 +1086,112 @@ mod tests {
     }
 
     #[test]
-    fn parses_complete_eids_for_configured_sources() {
+    fn reply_parsing_selects_eligible_eids_or_a_legacy_fallback() {
         let provider = provider();
         let headers = HeaderMap::new();
-        let body = serde_json::to_vec(&json!({
-            "ids": {
-                "id5": { "eid": { "source": "id5.example.com", "uids": [{ "id": "id5-example", "atype": 1, "ext": { "linkType": 2 } }] } },
-                "other": { "eid": { "source": "unknown.example.com", "uids": [{ "id": "x" }] } },
-            },
-            "cache_control": { "max_age_sec": 3600 },
-        }))
-        .expect("should encode body");
-
-        let LookupOutcome::Found(eids) = respond(&*provider, &headers, &body) else {
-            panic!("should find an EID");
-        };
-
-        assert_eq!(eids.len(), 1, "should drop unconfigured sources");
-        assert_eq!(eids[0].source, "id5.example.com", "should keep the source");
-        assert_eq!(eids[0].uids[0].id, "id5-example", "should keep the UID");
-        assert!(eids[0].uids[0].ext.is_some(), "should keep the UID ext");
-        assert!(
-            matches!(eids[0].uids[0].expiry, ProviderExpiry::After(d) if d == REPLY_TTL),
-            "should keep the UID for 30 days, ignoring cache_control"
-        );
+        for (case, payload, expected, ext) in [
+            (
+                "configured source with ext",
+                json!({
+                    "ids": {
+                        "id5": { "eid": { "source": "id5.example.com", "uids": [{ "id": "id5-example", "atype": 1, "ext": { "linkType": 2 } }] } },
+                        "other": { "eid": { "source": "unknown.example.com", "uids": [{ "id": "x" }] } },
+                    },
+                    "cache_control": { "max_age_sec": 3600 },
+                }),
+                Some("id5-example"),
+                Some(r#"{"linkType":2}"#),
+            ),
+            (
+                "fallback to universal UID",
+                json!({
+                    "universal_uid": "legacy-example",
+                    "ext": { "linkType": 2 },
+                    "ids": {
+                        "id5": { "eid": { "source": "id5.example.com", "uids": [{ "id": "0" }] } },
+                        "broken": { "eid": "not an object" },
+                    },
+                    "cache_control": "not an object",
+                }),
+                Some("legacy-example"),
+                Some(r#"{"linkType":2}"#),
+            ),
+            (
+                "normalize source and skip malformed and opted-out EIDs",
+                json!({
+                    "ids": {
+                        "a": { "eid": { "source": "ID5.Example.com.", "uids": [{ "id": "id5-example" }, { "id": "0" }] } },
+                        "b": { "eid": { "source": 7 } },
+                        "c": { "eid": { "source": "id5-link.example.com", "uids": [{ "id": "0" }] } },
+                    },
+                    "cache_control": { "max_age_sec": 0 },
+                }),
+                Some("id5-example"),
+                None,
+            ),
+            ("empty reply", json!({}), None, None),
+        ] {
+            let body = serde_json::to_vec(&payload).expect("should encode reply");
+            let outcome = respond(&*provider, &headers, &body);
+            if let Some(expected) = expected {
+                let LookupOutcome::Found(eids) = outcome else {
+                    panic!("{case}: should find an EID");
+                };
+                assert_eq!(
+                    eids.len(),
+                    1,
+                    "{case}: should preserve only the configured EID"
+                );
+                assert_eq!(
+                    eids[0].source, "id5.example.com",
+                    "{case}: should use configured source"
+                );
+                assert_eq!(
+                    eids[0].uids.len(),
+                    1,
+                    "{case}: should keep only the eligible UID"
+                );
+                let uid = &eids[0].uids[0];
+                assert_eq!(uid.id, expected, "{case}: should keep the expected UID");
+                assert_eq!(
+                    uid.ext.as_deref().map(RawValue::get),
+                    ext,
+                    "{case}: should preserve exact UID extension"
+                );
+                assert!(
+                    matches!(uid.expiry, ProviderExpiry::After(d) if d == REPLY_TTL),
+                    "{case}: should use the configured reply TTL"
+                );
+            } else {
+                assert!(
+                    matches!(outcome, LookupOutcome::NoMatch),
+                    "{case}: should report no match"
+                );
+            }
+        }
     }
 
     #[test]
-    fn falls_back_to_the_legacy_universal_uid() {
+    fn reports_an_opt_out_reply_without_percent_decoding_the_body() {
         let provider = provider();
         let headers = HeaderMap::new();
-        let body = serde_json::to_vec(&json!({
-            "universal_uid": "legacy-example",
-            "ext": { "linkType": 2 },
-            "ids": {
-                "id5": { "eid": { "source": "id5.example.com", "uids": [{ "id": "0" }] } },
-                "broken": { "eid": "not an object" },
-            },
-            "cache_control": "not an object",
-        }))
-        .expect("should encode body");
-
-        let LookupOutcome::Found(eids) = respond(&*provider, &headers, &body) else {
-            panic!("should find an EID");
-        };
-
-        assert_eq!(
-            eids[0].source, "id5.example.com",
-            "should use the first source"
-        );
-        assert_eq!(eids.len(), 1, "should drop the opted-out EID");
-        assert_eq!(eids[0].uids[0].id, "legacy-example", "should keep the UID");
-        assert_eq!(
-            eids[0].uids[0].ext.as_deref().map(RawValue::get),
-            Some(r#"{"linkType":2}"#),
-            "should carry the reply linkType as UID ext"
-        );
-        assert!(
-            matches!(eids[0].uids[0].expiry, ProviderExpiry::After(d) if d == REPLY_TTL),
-            "should keep the UID for 30 days"
-        );
-    }
-
-    #[test]
-    fn normalizes_sources_and_skips_bad_entries() {
-        let provider = provider();
-        let headers = HeaderMap::new();
-        let body = serde_json::to_vec(&json!({
-            "ids": {
-                "a": { "eid": { "source": "ID5.Example.com.", "uids": [{ "id": "id5-example" }, { "id": "0" }] } },
-                "b": { "eid": { "source": 7 } },
-                "c": { "eid": { "source": "id5-link.example.com", "uids": [{ "id": "0" }] } },
-            },
-            "cache_control": { "max_age_sec": 0 },
-        }))
-        .expect("should encode body");
-
-        let LookupOutcome::Found(eids) = respond(&*provider, &headers, &body) else {
-            panic!("should find an EID");
-        };
-
-        assert_eq!(eids.len(), 1, "should skip bad and opted-out entries");
-        assert_eq!(
-            eids[0].source, "id5.example.com",
-            "should store the configured source"
-        );
-        assert_eq!(eids[0].uids.len(), 1, "should drop the opt-out UID");
-        assert_eq!(eids[0].uids[0].id, "id5-example", "should keep the UID");
-        assert!(
-            matches!(eids[0].uids[0].expiry, ProviderExpiry::After(d) if d == REPLY_TTL),
-            "should ignore a zero cache max age"
-        );
-    }
-
-    #[test]
-    fn reports_no_match_for_an_empty_reply() {
-        let provider = provider();
-        let headers = HeaderMap::new();
-        let body = serde_json::to_vec(&json!({})).expect("should encode body");
-
-        assert!(
-            matches!(respond(&*provider, &headers, &body), LookupOutcome::NoMatch),
-            "should report no match"
-        );
-    }
-
-    #[test]
-    fn reports_an_opt_out_reply() {
-        let provider = provider();
-        let headers = HeaderMap::new();
-        let body = serde_json::to_vec(&json!({
-            "universal_uid": "0",
-            "cache_control": { "max_age_sec": 7200 },
-        }))
-        .expect("should encode body");
-
-        let outcome = respond(&*provider, &headers, &body);
-
-        assert!(
-            matches!(outcome, LookupOutcome::OptedOut),
-            "should report an opt-out for a universal_uid of 0"
-        );
-    }
-
-    #[test]
-    fn does_not_percent_decode_an_opt_out_reply() {
-        let provider = provider();
-        let headers = HeaderMap::new();
-        let body = serde_json::to_vec(&json!({
-            "universal_uid": "0",
-            "ext": { "note": "a%22b" },
-        }))
-        .expect("should encode body");
-
-        let outcome = respond(&*provider, &headers, &body);
-
-        assert!(
-            matches!(outcome, LookupOutcome::OptedOut),
-            "should read the reply as sent"
-        );
+        for (case, payload) in [
+            (
+                "ordinary response",
+                json!({"universal_uid": "0", "cache_control": { "max_age_sec": 7200 }}),
+            ),
+            (
+                "percent-encoded text within JSON",
+                json!({"universal_uid": "0", "ext": {"note": "a%22b"}}),
+            ),
+        ] {
+            let body = serde_json::to_vec(&payload).expect("should encode body");
+            let outcome = respond(&*provider, &headers, &body);
+            assert!(
+                matches!(outcome, LookupOutcome::OptedOut),
+                "{case}: should honor the reply's explicit opt-out"
+            );
+        }
     }
 
     #[test]
@@ -1290,47 +1258,8 @@ mod tests {
     }
 
     #[test]
-    fn reads_a_plain_json_reply_cookie() {
-        let provider = provider();
-        let header = format!("other=1; id5id={}", reply_cookie());
-
-        let uids = read(&*provider, &header).expect("should read the cookie");
-
-        assert_eq!(
-            uids,
-            vec![(
-                "id5.example.com".to_owned(),
-                "id5-example".to_owned(),
-                Some(1),
-                true,
-                REPLY_TTL
-            )],
-            "should parse the reply like a lookup response"
-        );
-    }
-
-    #[test]
-    fn reads_a_percent_encoded_json_reply_cookie() {
-        let provider = provider();
-        let header = format!("id5id={}", urlencoding::encode(&reply_cookie().to_string()));
-
-        let uids = read(&*provider, &header).expect("should read the cookie");
-
-        assert_eq!(
-            uids,
-            vec![(
-                "id5.example.com".to_owned(),
-                "id5-example".to_owned(),
-                Some(1),
-                true,
-                REPLY_TTL
-            )],
-            "should decode the reply and keep ext objects"
-        );
-    }
-
-    #[test]
-    fn reads_a_bare_id_cookie_from_a_configured_name() {
+    fn reads_id5_plain_and_encoded_replies_or_configured_bare_id() {
+        let default = provider();
         let config: IdentityProviderConfig = serde_json::from_value(json!({
             "id": "id5",
             "kind": "id5",
@@ -1340,23 +1269,48 @@ mod tests {
             "settings": { "partner_id": 1234, "cookie_names": ["example_lockr_id5", "id5id"] },
         }))
         .expect("should parse provider config");
-        let provider =
+        let custom =
             build_kind::<Id5>(&config, &ProviderSecrets::default()).expect("should build provider");
-
-        let uids = read(&provider, "id5id=%7Bbroken; example_lockr_id5=bare-example")
-            .expect("should read the bare ID");
-
-        assert_eq!(
-            uids,
-            vec![(
-                "id5.example.com".to_owned(),
-                "bare-example".to_owned(),
-                Some(1),
+        for (case, provider, cookie, uid, ext, ttl) in [
+            (
+                "plain JSON",
+                &*default as &dyn IdentityProvider,
+                format!("other=1; id5id={}", reply_cookie()),
+                "id5-example",
+                true,
+                REPLY_TTL,
+            ),
+            (
+                "percent-encoded JSON",
+                &*default,
+                format!("id5id={}", urlencoding::encode(&reply_cookie().to_string())),
+                "id5-example",
+                true,
+                REPLY_TTL,
+            ),
+            (
+                "configured bare ID",
+                &custom,
+                "id5id=%7Bbroken; example_lockr_id5=bare-example".to_owned(),
+                "bare-example",
                 false,
-                crate::common::DEFAULT_TTL
-            )],
-            "should store the bare ID on the first source with the default TTL"
-        );
+                crate::common::DEFAULT_TTL,
+            ),
+        ] {
+            let uids = read(provider, &cookie)
+                .unwrap_or_else(|| panic!("{case}: should read the ID5 cookie"));
+            assert_eq!(
+                uids,
+                vec![(
+                    "id5.example.com".to_owned(),
+                    uid.to_owned(),
+                    Some(1),
+                    ext,
+                    ttl
+                )],
+                "{case}: should preserve source, UID, device type, extension presence and TTL"
+            );
+        }
     }
 
     #[test]
@@ -1443,50 +1397,42 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_configured_partner_reply_from_a_shared_cookie() {
+    fn reads_only_the_configured_partner_reply_from_a_shared_cookie() {
         let provider = provider();
-
-        let uids = read(&*provider, &shared_cookie(&reply_cookie()))
-            .expect("should read the partner's reply");
-
-        assert_eq!(
-            uids.iter().map(|uid| uid.1.as_str()).collect::<Vec<_>>(),
-            vec!["id5-example"],
-            "should read partner 1234's ID, not the top-level reply"
-        );
-    }
-
-    #[test]
-    fn ignores_a_shared_cookie_without_the_configured_partner() {
-        let provider = provider();
-        let cookie = json!({
+        let other = json!({
             "universal_uid": "0",
             "ids": {},
             "pbjs": { "5678": { "universal_uid": "0", "ids": {} } },
         });
-        let header = format!("id5id={cookie}");
-
-        assert!(
-            matches!(
-                provider.read_request_cookies(RequestCookies::new(&header)),
-                CookieRead::Absent
-            ),
-            "should neither read another partner's reply nor its opt-out"
+        let header = shared_cookie(&reply_cookie());
+        let uids = read(&*provider, &header).expect("should read partner 1234's reply");
+        assert_eq!(
+            uids.iter().map(|uid| uid.1.as_str()).collect::<Vec<_>>(),
+            vec!["id5-example"],
+            "matching partner: should ignore the top-level reply"
         );
-    }
 
-    #[test]
-    fn reports_the_configured_partner_opt_out_from_a_shared_cookie() {
-        let provider = provider();
-        let header = shared_cookie(&json!({ "universal_uid": "0", "ids": {} }));
-
-        assert!(
-            matches!(
-                provider.read_request_cookies(RequestCookies::new(&header)),
-                CookieRead::OptedOut
+        for (case, header, opted_out) in [
+            ("other partner opted out", format!("id5id={other}"), false),
+            (
+                "configured partner opted out",
+                shared_cookie(&json!({ "universal_uid": "0", "ids": {} })),
+                true,
             ),
-            "should report partner 1234's opt-out"
-        );
+        ] {
+            let result = provider.read_request_cookies(RequestCookies::new(&header));
+            if opted_out {
+                assert!(
+                    matches!(result, CookieRead::OptedOut),
+                    "{case}: should report the opt-out"
+                );
+            } else {
+                assert!(
+                    matches!(result, CookieRead::Absent),
+                    "{case}: should ignore other partner"
+                );
+            }
+        }
     }
 
     #[test]

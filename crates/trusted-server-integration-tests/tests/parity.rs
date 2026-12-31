@@ -191,13 +191,35 @@ async fn send_with(
         HttpClient::with_client(ScriptedHttpClient::forbidding()),
     ))
     .await;
-    // No proxy and no redirect following: the tests assert on exactly what
-    // the listener sends.
-    let client = reqwest::Client::builder()
+    let client = listener_client();
+    let response = send_to(&server, &client, method, uri, headers, body).await;
+    server
+        .shutdown()
+        .await
+        .expect("should stop the Axum test server");
+    response
+}
+
+/// Builds the test HTTP client.
+///
+/// No proxy and no redirect following: the tests assert on exactly what the
+/// listener sends.
+fn listener_client() -> reqwest::Client {
+    reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .expect("should build the test HTTP client");
+        .expect("should build the test HTTP client")
+}
+
+async fn send_to(
+    server: &AxumTestServer,
+    client: &reqwest::Client,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, HeaderMap, bytes::Bytes) {
     let method =
         reqwest::Method::from_bytes(method.as_bytes()).expect("should parse the test method");
     let mut request = client.request(method, format!("http://{}{uri}", server.address()));
@@ -217,10 +239,6 @@ async fn send_with(
         .bytes()
         .await
         .expect("should read the response body");
-    server
-        .shutdown()
-        .await
-        .expect("should stop the Axum test server");
     (status, response_headers, response_body)
 }
 
@@ -372,21 +390,6 @@ async fn spin_options(uri: &str) -> (u16, HeaderMap) {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn discovery_route_status_parity() {
-    let (axum_status, _) = axum_get("/.well-known/trusted-server.json").await;
-    let (cf_status, _) = cf_get("/.well-known/trusted-server.json").await;
-    let (spin_status, _) = spin_get("/.well-known/trusted-server.json").await;
-    assert_eq!(
-        axum_status, cf_status,
-        "/.well-known/trusted-server.json must return same status: axum={axum_status} cf={cf_status}"
-    );
-    assert_eq!(
-        cf_status, spin_status,
-        "/.well-known/trusted-server.json must return same status: cf={cf_status} spin={spin_status}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn discovery_route_body_is_json_parity() {
     // known divergence: without real signing-key configuration both adapters may
     // return an error body. Assert that whichever body type each returns (JSON or
@@ -397,6 +400,15 @@ async fn discovery_route_body_is_json_parity() {
     let (axum_status, _, axum_body_bytes) = axum_get_body("/.well-known/trusted-server.json").await;
     let (cf_status, _, cf_body_bytes) = cf_get_body("/.well-known/trusted-server.json").await;
     let (spin_status, _, spin_body_bytes) = spin_get_body("/.well-known/trusted-server.json").await;
+
+    assert_eq!(
+        axum_status, cf_status,
+        "/.well-known/trusted-server.json must return same status: axum={axum_status} cf={cf_status}"
+    );
+    assert_eq!(
+        cf_status, spin_status,
+        "/.well-known/trusted-server.json must return same status: cf={cf_status} spin={spin_status}"
+    );
 
     // This endpoint serves a static config document, so the bodies must be
     // identical across adapters — not merely both parsable (or both unparsable)
@@ -507,155 +519,65 @@ async fn verify_signature_route_parity() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_rotate_unauthenticated_parity() {
-    // Both adapters must return 401 for unauthenticated admin requests on the
-    // canonical `/_ts/admin/keys/*` path that production config auth-gates.
-    // The authenticated-path divergence (Axum→501 no-KV, CF→4xx no-KV)
-    // is separate and not covered here.
-    let (axum_status, axum_headers) = axum_post_headers("/_ts/admin/keys/rotate", "{}").await;
-    let (cf_status, cf_headers) = cf_post_headers("/_ts/admin/keys/rotate", "{}").await;
-    let (spin_status, spin_headers) = spin_post_headers("/_ts/admin/keys/rotate", "{}").await;
+async fn admin_key_auth_challenge_parity() {
+    let client = listener_client();
+    let mut servers = Vec::new();
+    for (name, adapter) in [
+        ("Axum", Adapter::Axum),
+        ("Cloudflare", Adapter::Cloudflare),
+        ("Spin", Adapter::Spin),
+    ] {
+        let outbound = ScriptedHttpClient::forbidding();
+        let server = serve(adapter.app(test_settings(), outbound.http_client())).await;
+        servers.push((name, server, outbound));
+    }
 
-    assert_eq!(
-        axum_status, 401,
-        "Axum must return 401 for unauthenticated admin route"
-    );
-    assert_eq!(
-        cf_status, 401,
-        "Cloudflare must return 401 for unauthenticated admin route"
-    );
-    assert_eq!(
-        spin_status, 401,
-        "Spin must return 401 for unauthenticated admin route"
-    );
-    assert_eq!(
-        axum_status, cf_status,
-        "Axum and Cloudflare must return the same status for unauthenticated admin route"
-    );
-    assert_eq!(
-        cf_status, spin_status,
-        "Cloudflare and Spin must return the same status for unauthenticated admin route"
-    );
+    for path in ["/_ts/admin/keys/rotate", "/_ts/admin/keys/deactivate"] {
+        let mut expected_challenge = None;
+        for (adapter, server, outbound) in &servers {
+            let (status, headers, _) = send_to(
+                server,
+                &client,
+                "POST",
+                path,
+                &[JSON_CONTENT_TYPE],
+                Some("{}"),
+            )
+            .await;
 
-    let axum_www_auth = axum_headers
-        .get("www-authenticate")
-        .expect("Axum 401 must include WWW-Authenticate")
-        .to_str()
-        .expect("should be valid UTF-8");
-    let cf_www_auth = cf_headers
-        .get("www-authenticate")
-        .expect("Cloudflare 401 must include WWW-Authenticate")
-        .to_str()
-        .expect("should be valid UTF-8");
-    assert_eq!(
-        axum_www_auth, cf_www_auth,
-        "WWW-Authenticate header value must match across adapters for /admin/keys/rotate"
-    );
-    assert!(
-        axum_www_auth.starts_with("Basic"),
-        "WWW-Authenticate must use Basic scheme: {axum_www_auth:?}"
-    );
-    let spin_www_auth = spin_headers
-        .get("www-authenticate")
-        .expect("Spin 401 must include WWW-Authenticate")
-        .to_str()
-        .expect("should be valid UTF-8");
-    assert_eq!(
-        cf_www_auth, spin_www_auth,
-        "WWW-Authenticate value must match: cf={cf_www_auth:?} spin={spin_www_auth:?}"
-    );
-    assert!(
-        spin_www_auth.starts_with("Basic"),
-        "Spin WWW-Authenticate must use Basic scheme: {spin_www_auth:?}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_deactivate_unauthenticated_parity() {
-    // Mirror of admin_rotate_unauthenticated_parity for the deactivate endpoint.
-    let (axum_status, axum_headers) = axum_post_headers("/_ts/admin/keys/deactivate", "{}").await;
-    let (cf_status, cf_headers) = cf_post_headers("/_ts/admin/keys/deactivate", "{}").await;
-    let (spin_status, spin_headers) = spin_post_headers("/_ts/admin/keys/deactivate", "{}").await;
-
-    assert_eq!(
-        axum_status, 401,
-        "Axum must return 401 for unauthenticated admin/keys/deactivate"
-    );
-    assert_eq!(
-        cf_status, 401,
-        "Cloudflare must return 401 for unauthenticated admin/keys/deactivate"
-    );
-    assert_eq!(
-        spin_status, 401,
-        "Spin must return 401 for unauthenticated admin/keys/deactivate"
-    );
-    assert_eq!(
-        axum_status, cf_status,
-        "Axum and Cloudflare must return the same status for unauthenticated admin/keys/deactivate"
-    );
-    assert_eq!(
-        cf_status, spin_status,
-        "Cloudflare and Spin must return the same status for unauthenticated admin/keys/deactivate"
-    );
-
-    let axum_www_auth = axum_headers
-        .get("www-authenticate")
-        .expect("Axum 401 on admin/keys/deactivate must include WWW-Authenticate")
-        .to_str()
-        .expect("should be valid UTF-8");
-    let cf_www_auth = cf_headers
-        .get("www-authenticate")
-        .expect("Cloudflare 401 on admin/keys/deactivate must include WWW-Authenticate")
-        .to_str()
-        .expect("should be valid UTF-8");
-    assert_eq!(
-        axum_www_auth, cf_www_auth,
-        "WWW-Authenticate header value must match across adapters for /admin/keys/deactivate"
-    );
-    assert!(
-        axum_www_auth.starts_with("Basic"),
-        "WWW-Authenticate must use Basic scheme: {axum_www_auth:?}"
-    );
-    let spin_www_auth = spin_headers
-        .get("www-authenticate")
-        .expect("Spin 401 on admin/keys/deactivate must include WWW-Authenticate")
-        .to_str()
-        .expect("should be valid UTF-8");
-    assert_eq!(
-        cf_www_auth, spin_www_auth,
-        "WWW-Authenticate value must match: cf={cf_www_auth:?} spin={spin_www_auth:?}"
-    );
-    assert!(
-        spin_www_auth.starts_with("Basic"),
-        "Spin WWW-Authenticate must use Basic scheme: {spin_www_auth:?}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn spin_legacy_admin_aliases_are_denied_locally_not_proxied() {
-    // The production handler regex `^/_ts/admin` only matches the canonical
-    // `/_ts/admin/keys/*` paths. Legacy aliases must therefore fail closed with a
-    // local 404 instead of reaching either the admin handlers or the publisher
-    // fallback.
-    for alias in ["/admin/keys/rotate", "/admin/keys/deactivate"] {
-        let (canonical_status, _) = spin_post_headers(&format!("/_ts{alias}"), "{}").await;
-        assert_eq!(
-            canonical_status, 401,
-            "canonical /_ts{alias} must challenge unauthenticated callers"
-        );
-
-        for method in ["POST", "GET"] {
-            let (alias_status, alias_headers) =
-                spin_authorized_json(method, alias, r#"{"key_id":"leak-me"}"#).await;
             assert_eq!(
-                alias_status, 404,
-                "Spin legacy {method} {alias} must be denied locally with 404"
+                status, 401,
+                "{adapter} {path}: should reject missing credentials"
+            );
+            let challenge = headers
+                .get("www-authenticate")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_else(|| {
+                    panic!("{adapter} {path}: should send a valid WWW-Authenticate")
+                });
+            assert!(
+                challenge.starts_with("Basic"),
+                "{adapter} {path}: should send a Basic challenge: {challenge:?}"
+            );
+            assert_eq!(
+                challenge,
+                expected_challenge
+                    .get_or_insert_with(|| challenge.to_owned())
+                    .as_str(),
+                "{adapter} {path}: should send the same challenge as Axum"
             );
             assert!(
-                !alias_headers.contains_key("www-authenticate"),
-                "Spin legacy {method} {alias} must not issue an admin auth challenge"
+                outbound.requests().is_empty(),
+                "{adapter} {path}: should not reach outbound transport"
             );
         }
+    }
+
+    for (_, server, _) in servers {
+        server
+            .shutdown()
+            .await
+            .expect("should stop the Axum test server");
     }
 }
 
@@ -1059,59 +981,60 @@ async fn legacy_admin_aliases_are_denied_locally_not_proxied() {
         }
     }
 
-    // Secondary guard: confirm runtime behavior. Canonical paths challenge
-    // unauthenticated callers (401). Legacy aliases are denied locally with 404
-    // and carry no auth challenge — a reintroduced key handler at these ungated
-    // paths would not return 404, and the publisher fallback would not either, so
-    // 404 proves the local deny ran.
-    for alias in ["/admin/keys/rotate", "/admin/keys/deactivate"] {
-        let (canonical_status, _) = cf_post_headers(&format!("/_ts{alias}"), "{}").await;
-        assert_eq!(
-            canonical_status, 401,
-            "Cloudflare canonical /_ts{alias} must challenge unauthenticated callers"
-        );
-        let (spin_canonical_status, _) = spin_post_headers(&format!("/_ts{alias}"), "{}").await;
-        assert_eq!(
-            spin_canonical_status, 401,
-            "Spin canonical /_ts{alias} must challenge unauthenticated callers"
-        );
+    let client = listener_client();
+    for (name, adapter) in [
+        ("Axum", Adapter::Axum),
+        ("Cloudflare", Adapter::Cloudflare),
+        ("Spin", Adapter::Spin),
+    ] {
+        let outbound = ScriptedHttpClient::forbidding();
+        let server = serve(adapter.app(test_settings(), outbound.http_client())).await;
 
-        for method in ["POST", "GET"] {
-            let (axum_status, axum_headers) =
-                axum_authorized_json(method, alias, r#"{"key_id":"leak-me"}"#).await;
-            let (cf_status, cf_headers) =
-                cf_authorized_json(method, alias, r#"{"key_id":"leak-me"}"#).await;
-            let (spin_status, spin_headers) =
-                spin_authorized_json(method, alias, r#"{"key_id":"leak-me"}"#).await;
+        for alias in ["/admin/keys/rotate", "/admin/keys/deactivate"] {
+            let canonical = format!("/_ts{alias}");
+            let (status, _, _) = send_to(
+                &server,
+                &client,
+                "POST",
+                &canonical,
+                &[JSON_CONTENT_TYPE],
+                Some("{}"),
+            )
+            .await;
             assert_eq!(
-                axum_status, 404,
-                "Axum legacy {method} {alias} must be denied locally with 404"
+                status, 401,
+                "{name} {canonical}: should require credentials"
             );
-            assert_eq!(
-                cf_status, 404,
-                "Cloudflare legacy {method} {alias} must be denied locally with 404"
-            );
-            assert_eq!(
-                axum_status, cf_status,
-                "legacy {method} {alias} status must match across adapters"
-            );
-            assert_eq!(
-                cf_status, spin_status,
-                "legacy {method} {alias} status must match across adapters"
-            );
-            assert!(
-                !axum_headers.contains_key("www-authenticate"),
-                "Axum legacy {method} {alias} must not issue an admin auth challenge"
-            );
-            assert!(
-                !cf_headers.contains_key("www-authenticate"),
-                "Cloudflare legacy {method} {alias} must not issue an admin auth challenge"
-            );
-            assert!(
-                !spin_headers.contains_key("www-authenticate"),
-                "Spin legacy {method} {alias} must not issue an admin auth challenge"
-            );
+
+            for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE"] {
+                let (status, headers, _) = send_to(
+                    &server,
+                    &client,
+                    method,
+                    alias,
+                    &[ADMIN_AUTHORIZATION, JSON_CONTENT_TYPE],
+                    Some(r#"{"key_id":"example"}"#),
+                )
+                .await;
+                assert_eq!(
+                    status, 404,
+                    "{name} {method} {alias}: should deny the alias locally"
+                );
+                assert!(
+                    !headers.contains_key("www-authenticate"),
+                    "{name} {method} {alias}: should not issue an admin challenge"
+                );
+                assert!(
+                    outbound.requests().is_empty(),
+                    "{name} {method} {alias}: should not reach the publisher"
+                );
+            }
         }
+
+        server
+            .shutdown()
+            .await
+            .expect("should stop the Axum test server");
     }
 }
 
@@ -2738,8 +2661,10 @@ mod trace_parity {
                 *request.method_mut() = Method::GET;
                 request.headers_mut().insert(
                     header::COOKIE,
-                    http::HeaderValue::from_str("__Host-ts-console=1; unrelated=\u{fffd}")
-                        .expect("should supply runtime-visible cookie marker"),
+                    http::HeaderValue::from_bytes(
+                        "__Host-ts-console=1; unrelated=\u{fffd}".as_bytes(),
+                    )
+                    .expect("should supply runtime-visible cookie marker"),
                 );
                 request.extensions_mut().insert(RequestIngress::new(
                     CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
@@ -3084,9 +3009,9 @@ async fn operational_probes_bypass_auth_and_response_overrides() {
 mod proxy_disclosure_parity {
     use edgezero_core::outbound::OutboundCachePolicy;
     use http::{StatusCode, header};
-    use trusted_server_core::http_util::compute_encrypted_sha256_token;
     use trusted_server_core::proxy_policy::ProxyIdentityEndpoint;
     use trusted_server_core::test_support::scripted_client::RecordedRequest;
+    use trusted_server_core::test_support::{FirstPartyEndpoint, sign_first_party_url};
 
     use super::*;
 
@@ -3170,13 +3095,26 @@ mod proxy_disclosure_parity {
         settings
     }
 
+    const PUBLIC_ORIGIN: &str = "https://test-publisher.example.com";
+
     fn signed(settings: &Settings, target: &str) -> String {
-        let token = compute_encrypted_sha256_token(settings, target);
-        let query = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("tsurl", target)
-            .append_pair("tstoken", &token)
-            .finish();
-        format!("https://test-publisher.example.com/first-party/proxy?{query}")
+        sign_first_party_url(
+            settings,
+            FirstPartyEndpoint::Proxy,
+            PUBLIC_ORIGIN,
+            target,
+            &[],
+        )
+    }
+
+    fn signed_click(settings: &Settings, target: &str) -> String {
+        sign_first_party_url(
+            settings,
+            FirstPartyEndpoint::Click,
+            PUBLIC_ORIGIN,
+            target,
+            &[],
+        )
     }
 
     fn routers(
@@ -3334,13 +3272,61 @@ mod proxy_disclosure_parity {
                     "{adapter} should classify the later hop"
                 );
             }
-            for href in [signed(&settings, "https://cdn.example.com/loop"), "https://test-publisher.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com&token=invalid".to_owned()] {
-                let request = request_builder().uri(href).body(edgezero_core::body::Body::empty()).expect("should build terminal request");
-                let response = RouterService::oneshot(&router, request).await.expect("should finalize proxy error");
-                assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "{adapter} should reject terminal redirects and bad signatures");
-                assert!(!response.headers().contains_key(header::LOCATION), "{adapter} should not expose terminal Location");
-                assert_eq!(response.headers().get(header::CACHE_CONTROL).expect("should mark error private"), "no-store, private", "{adapter} should protect error after middleware");
-                assert!(!response.headers().contains_key(header::ETAG), "{adapter} should not restore error validators");
+            let missing =
+                format!("{PUBLIC_ORIGIN}/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2F");
+            let expired = sign_first_party_url(
+                &settings,
+                FirstPartyEndpoint::Proxy,
+                PUBLIC_ORIGIN,
+                "https://cdn.example.com/",
+                &[("tsexp".to_owned(), "1".to_owned())],
+            );
+            for (href, expected) in [
+                (
+                    signed(&settings, "https://cdn.example.com/loop"),
+                    StatusCode::BAD_GATEWAY,
+                ),
+                (format!("{missing}&tstoken=invalid"), StatusCode::FORBIDDEN),
+                (missing, StatusCode::BAD_GATEWAY),
+                (expired, StatusCode::BAD_GATEWAY),
+            ] {
+                let request = request_builder()
+                    .uri(&href)
+                    .body(edgezero_core::body::Body::empty())
+                    .expect("should build terminal request");
+                let response = RouterService::oneshot(&router, request)
+                    .await
+                    .expect("should finalize proxy error");
+                assert_eq!(
+                    response.status(),
+                    expected,
+                    "{adapter} should reject {href}"
+                );
+                assert!(
+                    !response.headers().contains_key(header::LOCATION),
+                    "{adapter} should not expose terminal Location"
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::CACHE_CONTROL)
+                        .expect("should mark error private"),
+                    "no-store, private",
+                    "{adapter} should protect error after middleware"
+                );
+                assert!(
+                    !response.headers().contains_key(header::ETAG),
+                    "{adapter} should not restore error validators"
+                );
+                let body = response
+                    .into_body()
+                    .into_bytes()
+                    .expect("should read proxy error");
+                assert_eq!(
+                    body.as_ref(),
+                    b"An internal error occurred\n",
+                    "{adapter} should not expose internal errors"
+                );
             }
         }
     }
@@ -3473,6 +3459,110 @@ mod proxy_disclosure_parity {
                 target,
                 "{adapter} should not retain a stale compiled grant"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn first_party_signatures_are_bound_to_their_endpoint() {
+        let settings = settings();
+        let origin = policy_origin();
+        let asset = "https://cdn.example.com/pixel.gif";
+        let landing = "https://advertiser.example.com/landing";
+        let proxy_as_click =
+            signed(&settings, asset).replace("/first-party/proxy?", "/first-party/click?");
+        let click_as_proxy =
+            signed_click(&settings, landing).replace("/first-party/click?", "/first-party/proxy?");
+        for (adapter, router) in routers(&settings, &origin) {
+            let control = request_builder()
+                .uri(signed_click(&settings, landing))
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build click request");
+            let response = RouterService::oneshot(&router, control)
+                .await
+                .expect("should answer the click");
+            assert_eq!(
+                response.status(),
+                StatusCode::FOUND,
+                "{adapter} should redirect a click signed for the click endpoint"
+            );
+            for (label, href) in [
+                ("proxy signature on click", &proxy_as_click),
+                ("click signature on proxy", &click_as_proxy),
+            ] {
+                let request = request_builder()
+                    .uri(href)
+                    .body(edgezero_core::body::Body::empty())
+                    .expect("should build replay request");
+                let response = RouterService::oneshot(&router, request)
+                    .await
+                    .expect("should answer the replay");
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "{adapter} should reject a {label}"
+                );
+                assert!(
+                    !response.headers().contains_key(header::LOCATION),
+                    "{adapter} should not redirect a {label}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn click_ec_disclosure_requires_a_grant() {
+        let mut settings = settings();
+        // Operator headers that would make the redirect cacheable.
+        settings
+            .response_headers
+            .insert("surrogate-control".to_owned(), "max-age=600".to_owned());
+        let origin = policy_origin();
+        let identity = format!("{}.Ab1234", "a".repeat(64));
+        let granted = "https://measurement.example.com/events/impression.gif";
+        let ungranted = "https://advertiser.example.com/landing";
+        for (adapter, router) in routers(&settings, &origin) {
+            for (target, expected) in [
+                (granted, format!("{granted}?ts-ec={identity}")),
+                (ungranted, ungranted.to_owned()),
+            ] {
+                let mut request = request_builder()
+                    .uri(signed_click(&settings, target))
+                    .header(header::COOKIE, format!("ts-ec={identity}; us_privacy=1YNN"))
+                    .body(edgezero_core::body::Body::empty())
+                    .expect("should build click request");
+                request.headers_mut().insert(
+                    "x-ts-ec",
+                    http::HeaderValue::from_static("untrusted-header"),
+                );
+                let response = RouterService::oneshot(&router, request)
+                    .await
+                    .expect("should answer the click");
+                assert_eq!(response.status(), StatusCode::FOUND, "{adapter}");
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::LOCATION)
+                        .expect("should redirect")
+                        .to_str()
+                        .expect("should be ASCII"),
+                    expected,
+                    "{adapter} should disclose the cookie EC only to a granted target"
+                );
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::CACHE_CONTROL)
+                        .expect("should set a cache policy"),
+                    "no-store, private",
+                    "{adapter} should keep the click redirect private despite operator headers"
+                );
+                for name in [header::ETAG.as_str(), "surrogate-control"] {
+                    assert!(
+                        !response.headers().contains_key(name),
+                        "{adapter} should not let operator {name} reach a click redirect"
+                    );
+                }
+            }
         }
     }
 }

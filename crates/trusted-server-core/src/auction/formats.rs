@@ -31,21 +31,31 @@ use crate::trace::{TraceAuctionCarry, TraceAuctionTransportV1, TraceClientSlotRe
 
 use super::orchestrator::OrchestrationResult;
 use super::types::{
-    AdFormat, AdSlot, AuctionRequest, BidRenderer, DeviceInfo, MediaType, OrchestratorExt,
-    ProviderSummary, PublisherInfo, SiteInfo, UserInfo,
+    AdFormat, AdSlot, AuctionRequest, BidRenderer, DeviceInfo, FloorEnforcement, MediaType,
+    OrchestratorExt, ProviderSummary, PublisherInfo, SiteInfo, UserInfo, is_valid_floor_price,
 };
+
+/// The only floor currency `/auction` accepts; providers price in USD.
+const FLOOR_CURRENCY: &str = "USD";
 
 /// Request body for `POST /auction` (tsjs / Prebid.js wire format).
 ///
 /// `adUnits` lists the placements to bid on. `config` carries optional
 /// context values (e.g. audience segments) filtered through
 /// [`auction.allowed_context_keys`][`crate::settings::AuctionConfig::allowed_context_keys`].
+///
+/// `eids` carries the browser's persistent EIDs, which `/auction` may store in
+/// the EC's record. `forwardOnlyEids` carries EIDs present only in the
+/// auction's first-party data, such as a Prebid RTD provider's: they pass the
+/// same filters as `eids` and reach bidders on this auction, but are never
+/// stored.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdRequest {
     pub ad_units: Vec<AdUnit>,
     pub config: Option<JsonValue>,
     pub eids: Option<JsonValue>,
+    pub forward_only_eids: Option<JsonValue>,
 }
 
 /// A single ad placement in an [`AdRequest`].
@@ -65,6 +75,59 @@ pub struct AdUnit {
     pub code: String,
     pub media_types: Option<MediaTypes>,
     pub bids: Option<Vec<BidConfig>>,
+    /// Minimum CPM for this unit, which becomes [`AdSlot::floor_price`].
+    ///
+    /// Applied only when it is a JSON number that is finite, `>= 0`, and
+    /// priced in USD. Any other value is ignored with a debug log, and the unit
+    /// is auctioned without a floor. It is kept as raw JSON so that a floor of
+    /// the wrong type costs the floor, not the request. `null` means no floor.
+    #[serde(default)]
+    pub bidfloor: Option<JsonValue>,
+    /// Currency of [`bidfloor`](Self::bidfloor). Absent or `null` means USD,
+    /// as in `OpenRTB`. Any value other than the string `"USD"` makes the floor
+    /// ignored.
+    #[serde(default)]
+    pub bidfloorcur: Option<JsonValue>,
+}
+
+impl AdUnit {
+    /// Returns the unit's floor when it is a usable USD amount.
+    fn floor_price(&self) -> Option<f64> {
+        let floor = self.bidfloor.as_ref().filter(|value| !value.is_null())?;
+        let Some(floor) = floor.as_f64() else {
+            log::debug!(
+                "Auction ad unit '{}': ignoring bidfloor that is not a JSON number",
+                self.code
+            );
+            return None;
+        };
+        match &self.bidfloorcur {
+            None | Some(JsonValue::Null) => {}
+            Some(JsonValue::String(currency)) if currency == FLOOR_CURRENCY => {}
+            Some(JsonValue::String(_)) => {
+                log::debug!(
+                    "Auction ad unit '{}': ignoring floor in a currency other than {FLOOR_CURRENCY}",
+                    self.code
+                );
+                return None;
+            }
+            Some(_) => {
+                log::debug!(
+                    "Auction ad unit '{}': ignoring floor with a bidfloorcur that is not a string",
+                    self.code
+                );
+                return None;
+            }
+        }
+        if !is_valid_floor_price(floor) {
+            log::debug!(
+                "Auction ad unit '{}': ignoring floor {floor} that is not a finite value >= 0",
+                self.code
+            );
+            return None;
+        }
+        Some(floor)
+    }
 }
 
 /// Inline bidder params for one SSP within an [`AdUnit`].
@@ -167,7 +230,8 @@ fn publisher_page_url(req: &Request<EdgeBody>, publisher_domain: &str) -> String
 /// # Errors
 ///
 /// Returns an error if the request contains invalid banner sizes
-/// (must be `[width, height]`).
+/// (must be `[width, height]`). An invalid ad unit floor is not an error; see
+/// [`AdUnit::bidfloor`].
 pub fn convert_tsjs_to_auction_request(
     body: &AdRequest,
     settings: &Settings,
@@ -214,7 +278,10 @@ pub fn convert_tsjs_to_auction_request(
             slots.push(AdSlot {
                 id: unit.code.clone(),
                 formats,
-                floor_price: None,
+                floor_price: unit.floor_price(),
+                // The caller checks returned bids against its own floors. Without
+                // that check, the floor is only a signal to bidders.
+                floor_enforcement: FloorEnforcement::BiddersOnly,
                 targeting: HashMap::new(),
                 bidders,
             });
@@ -245,7 +312,7 @@ pub fn convert_tsjs_to_auction_request(
     {
         for (key, value) in obj {
             if settings.auction.allowed_context_keys.contains(key) {
-                match serde_json::from_value::<ContextValue>(value.clone()) {
+                match ContextValue::from_keyed_value(key, value.clone()) {
                     Ok(cv) => {
                         context.insert(key.clone(), cv);
                     }
@@ -278,7 +345,7 @@ pub fn convert_tsjs_to_auction_request(
             domain: settings.publisher.domain.clone(),
             page_url: Some(page_url.clone()),
         },
-        user: UserInfo::for_auction(ec_id, consent),
+        user: UserInfo::for_auction(ec_id, consent, settings.ec.send_to_bidders),
         device,
         site: Some(SiteInfo {
             domain: settings.publisher.domain.clone(),
@@ -596,6 +663,7 @@ mod tests {
     };
     use crate::openrtb::{Eid, Uid};
     use crate::platform::test_support::noop_services;
+    use crate::test_support::logging::RecordCapture;
     use crate::test_support::tests::create_test_settings;
     use http::Method;
     use serde_json::json;
@@ -651,6 +719,7 @@ mod tests {
                     height: 250,
                 }],
                 floor_price: None,
+                floor_enforcement: FloorEnforcement::Enforced,
                 targeting: HashMap::new(),
                 bidders: HashMap::new(),
             }],
@@ -733,13 +802,6 @@ mod tests {
             .expect("should parse JSON response")
     }
 
-    fn response_adm(response: Response<EdgeBody>) -> String {
-        response_json(response)["seatbid"][0]["bid"][0]["adm"]
-            .as_str()
-            .expect("should serialize adm as a string")
-            .to_string()
-    }
-
     fn make_banner_body(config: Option<JsonValue>) -> AdRequest {
         AdRequest {
             ad_units: vec![AdUnit {
@@ -759,9 +821,12 @@ mod tests {
                         params: json!({ "accountId": 456 }),
                     },
                 ]),
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config,
             eids: None,
+            forward_only_eids: None,
         }
     }
 
@@ -810,9 +875,12 @@ mod tests {
                     }),
                 }),
                 bids: None,
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
         let request = convert_body_to_auction_request(&body, &make_settings());
         let routed = route_auction(request, &make_request(), &single_prebid_plan(), None);
@@ -847,101 +915,59 @@ mod tests {
     }
 
     #[test]
-    fn response_includes_eid_headers_when_eids_present() {
-        let mut request = make_auction_request();
-        request.user.eids = Some(vec![Eid::new(
-            "ssp.com".to_owned(),
-            vec![Uid {
-                id: "uid-1".to_owned(),
-                atype: Some(3),
-                ext: None,
-            }],
-        )]);
-
+    fn response_identity_headers_follow_consent_and_available_ids() {
         let settings = make_settings();
         let result = make_empty_result();
+        let cases = [
+            ("EIDs present and EC allowed", true, true, true),
+            ("no EIDs and EC allowed", false, true, true),
+            ("EC not allowed", false, true, false),
+            ("no EC ID", false, false, false),
+        ];
 
-        let response = convert_to_openrtb_response(&result, &settings, &request, true)
-            .expect("should build response");
+        for (label, has_eids, has_ec_id, ec_allowed) in cases {
+            let mut request = make_auction_request();
+            if has_eids {
+                request.user.eids = Some(vec![Eid::new(
+                    "ssp.com".to_owned(),
+                    vec![Uid {
+                        id: "uid-1".to_owned(),
+                        atype: Some(3),
+                        ext: None,
+                    }],
+                )]);
+            }
+            if !has_ec_id {
+                request.user.id = None;
+            }
 
-        assert!(
-            response.headers().get(&HEADER_X_TS_EIDS).is_some(),
-            "should include x-ts-eids header when EIDs are present"
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get(&HEADER_X_TS_EC_CONSENT)
-                .and_then(|v| v.to_str().ok()),
-            Some("ok"),
-            "should include x-ts-ec-consent: ok when ec_allowed is true"
-        );
-        assert!(
-            response
-                .headers()
-                .get(&HEADER_X_TS_EIDS_TRUNCATED)
-                .is_none(),
-            "should not include truncated header for small payload"
-        );
-    }
+            let response = convert_to_openrtb_response(&result, &settings, &request, ec_allowed)
+                .unwrap_or_else(|err| panic!("{label}: should build response, got {err:?}"));
+            let headers = response.headers();
 
-    #[test]
-    fn response_sets_consent_header_even_without_eids() {
-        let request = make_auction_request();
-        let settings = make_settings();
-        let result = make_empty_result();
-
-        let response = convert_to_openrtb_response(&result, &settings, &request, true)
-            .expect("should build response");
-
-        assert_eq!(
-            response
-                .headers()
-                .get(&HEADER_X_TS_EC_CONSENT)
-                .and_then(|v| v.to_str().ok()),
-            Some("ok"),
-            "should set x-ts-ec-consent: ok based on consent, not EID presence"
-        );
-        assert!(
-            response.headers().get(&HEADER_X_TS_EIDS).is_none(),
-            "should omit x-ts-eids when no EIDs available"
-        );
-    }
-
-    #[test]
-    fn response_omits_consent_header_when_not_allowed() {
-        let request = make_auction_request();
-        let settings = make_settings();
-        let result = make_empty_result();
-
-        let response = convert_to_openrtb_response(&result, &settings, &request, false)
-            .expect("should build response");
-
-        assert!(
-            response.headers().get(&HEADER_X_TS_EC_CONSENT).is_none(),
-            "should omit x-ts-ec-consent when ec_allowed is false"
-        );
-        assert!(
-            response.headers().get(&HEADER_X_TS_EIDS).is_none(),
-            "should omit x-ts-eids when no EIDs available"
-        );
-    }
-
-    #[test]
-    fn response_omits_ec_header_when_ec_id_is_none() {
-        let mut request = make_auction_request();
-        request.user.id = None;
-
-        let settings = make_settings();
-        let result = make_empty_result();
-
-        let response = convert_to_openrtb_response(&result, &settings, &request, false)
-            .expect("should build response");
-
-        assert!(
-            response.headers().get("x-ts-ec").is_none(),
-            "should omit x-ts-ec when no EC ID is available"
-        );
+            assert_eq!(
+                headers.contains_key(&HEADER_X_TS_EIDS),
+                has_eids,
+                "{label}: should include x-ts-eids only when EIDs are present"
+            );
+            assert_eq!(
+                headers.get(&HEADER_X_TS_EC_CONSENT),
+                ec_allowed.then(|| HeaderValue::from_static("ok")).as_ref(),
+                "{label}: should set x-ts-ec-consent: ok only when EC is allowed"
+            );
+            if has_eids {
+                assert!(
+                    !headers.contains_key(&HEADER_X_TS_EIDS_TRUNCATED),
+                    "{label}: should not include the truncation header for small payloads"
+                );
+            }
+            if !has_ec_id {
+                assert!(
+                    !headers.contains_key("x-ts-ec"),
+                    "{label}: should omit x-ts-ec when no EC ID is available"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1028,6 +1054,145 @@ mod tests {
         );
     }
 
+    /// Deserializes a one-unit `/auction` body whose unit also carries `floor_fields`.
+    fn floored_wire_body(floor_fields: &JsonValue) -> AdRequest {
+        let mut unit = json!({
+            "code": "div-gpt-top",
+            "mediaTypes": { "banner": { "sizes": [[300, 250]] } },
+            "bids": [{ "bidder": "trustedServer", "params": {} }]
+        });
+        for (key, value) in floor_fields
+            .as_object()
+            .expect("should pass floor fields as an object")
+        {
+            unit[key] = value.clone();
+        }
+        serde_json::from_value(json!({ "adUnits": [unit] }))
+            .expect("should deserialize any floor field types")
+    }
+
+    #[test]
+    fn convert_tsjs_to_auction_request_maps_valid_floor_to_floor_price() {
+        let settings = make_settings();
+        for (floor_fields, expected) in [
+            (json!({ "bidfloor": 1.25, "bidfloorcur": "USD" }), 1.25),
+            (json!({ "bidfloor": 0.5 }), 0.5),
+            (json!({ "bidfloor": 2, "bidfloorcur": null }), 2.0),
+            (json!({ "bidfloor": 0.0, "bidfloorcur": "USD" }), 0.0),
+        ] {
+            let body = floored_wire_body(&floor_fields);
+
+            let auction_request = convert_body_to_auction_request(&body, &settings);
+
+            assert_eq!(
+                auction_request.slots[0].floor_price,
+                Some(expected),
+                "should map {floor_fields} to the slot floor price"
+            );
+            assert_eq!(
+                auction_request.slots[0].floor_enforcement,
+                FloorEnforcement::BiddersOnly,
+                "should leave {floor_fields} for Prebid.js to enforce"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_tsjs_to_auction_request_ignores_invalid_floors() {
+        let settings = make_settings();
+        for (floor_fields, expected_log) in [
+            (
+                json!({ "bidfloor": -0.01, "bidfloorcur": "USD" }),
+                "not a finite value >= 0",
+            ),
+            (
+                json!({ "bidfloor": 1.0, "bidfloorcur": "EUR" }),
+                "currency other than USD",
+            ),
+            (
+                json!({ "bidfloor": "1.0", "bidfloorcur": "USD" }),
+                "not a JSON number",
+            ),
+            (json!({ "bidfloor": true }), "not a JSON number"),
+            (json!({ "bidfloor": { "floor": 1.0 } }), "not a JSON number"),
+            (json!({ "bidfloor": [1.0] }), "not a JSON number"),
+            (
+                json!({ "bidfloor": 1.0, "bidfloorcur": 840 }),
+                "bidfloorcur that is not a string",
+            ),
+            (
+                json!({ "bidfloor": 1.0, "bidfloorcur": ["USD"] }),
+                "bidfloorcur that is not a string",
+            ),
+        ] {
+            let records = RecordCapture::start();
+            let body = floored_wire_body(&floor_fields);
+
+            let auction_request = convert_body_to_auction_request(&body, &settings);
+
+            assert_eq!(
+                auction_request.slots.len(),
+                1,
+                "should still auction the unit with {floor_fields}"
+            );
+            assert_eq!(
+                auction_request.slots[0].floor_price, None,
+                "should ignore the floor in {floor_fields}"
+            );
+            assert!(
+                records
+                    .take()
+                    .iter()
+                    .any(|record| record.level == log::Level::Debug
+                        && record.message.contains("div-gpt-top")
+                        && record.message.contains(expected_log)),
+                "should log the ignored floor in {floor_fields} at debug"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_tsjs_to_auction_request_leaves_floor_unset_without_bidfloor() {
+        let settings = make_settings();
+        for floor_fields in [
+            json!({}),
+            json!({ "bidfloor": null }),
+            json!({ "bidfloorcur": "USD" }),
+        ] {
+            let records = RecordCapture::start();
+            let body = floored_wire_body(&floor_fields);
+
+            let auction_request = convert_body_to_auction_request(&body, &settings);
+
+            assert_eq!(
+                auction_request.slots[0].floor_price, None,
+                "should leave the slot floor unset for {floor_fields}"
+            );
+            assert!(
+                !records
+                    .take()
+                    .iter()
+                    .any(|record| record.message.contains("ignoring")),
+                "should not report an ignored floor for {floor_fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn auction_body_rejects_a_floor_beyond_the_json_number_range() {
+        // `serde_json` rejects a number it cannot hold as `f64` while parsing,
+        // before any field type applies, as it would anywhere in the body.
+        // Browsers cannot produce one: `JSON.stringify` writes `Infinity` as `null`.
+        let result = serde_json::from_slice::<AdRequest>(
+            br#"{"adUnits":[{"code":"div-gpt-top","bidfloor":1e400}]}"#,
+        );
+
+        assert!(
+            result.is_err(),
+            "should fail JSON parsing for an out-of-range number"
+        );
+    }
+
     #[test]
     fn convert_tsjs_to_auction_request_preserves_bidder_params() {
         let settings = make_settings();
@@ -1049,7 +1214,8 @@ mod tests {
 
     #[test]
     fn convert_tsjs_to_auction_request_populates_publisher_user_device_and_site_metadata() {
-        let settings = make_settings();
+        let mut settings = make_settings();
+        settings.ec.send_to_bidders = true;
         let body = make_banner_body(None);
         let auction_request = convert_body_to_auction_request(&body, &settings);
 
@@ -1090,7 +1256,8 @@ mod tests {
 
     #[test]
     fn convert_tsjs_to_auction_request_propagates_missing_ec_id() {
-        let settings = make_settings();
+        let mut settings = make_settings();
+        settings.ec.send_to_bidders = true;
         let req = make_request();
         let services = noop_services();
         let auction_request = convert_tsjs_to_auction_request(
@@ -1112,7 +1279,8 @@ mod tests {
 
     #[test]
     fn convert_tsjs_to_auction_request_omits_ec_without_purpose_four_consent() {
-        let settings = make_settings();
+        let mut settings = make_settings();
+        settings.ec.send_to_bidders = true;
         let req = make_request();
         let services = noop_services();
         let auction_request = convert_tsjs_to_auction_request(
@@ -1184,6 +1352,96 @@ mod tests {
         );
     }
 
+    fn permutive_bidder_ortb2_config() -> JsonValue {
+        json!({
+            "permutive_segments": ["10000001", "10000002"],
+            "permutive_bidder_ortb2": {
+                "exampleBidder": {
+                    "user": {
+                        "data": [{"name": "permutive.com", "segment": [{"id": "20000001"}]}],
+                        "keywords": "p_standard=20000001",
+                        "id": "dropped-user-id"
+                    },
+                    "site": {"ext": {"permutive": {"p_standard": ["20000001"]}}},
+                    "device": {"ip": "192.0.2.1"}
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn convert_tsjs_to_auction_request_parses_allowed_bidder_ortb2() {
+        let mut settings = make_settings();
+        settings.auction.allowed_context_keys = BTreeSet::from([
+            "permutive_segments".to_string(),
+            "permutive_bidder_ortb2".to_string(),
+        ]);
+        let body = make_banner_body(Some(permutive_bidder_ortb2_config()));
+
+        let auction_request = convert_body_to_auction_request(&body, &settings);
+
+        let Some(ContextValue::BidderOrtb2(fragments)) =
+            auction_request.context.get("permutive_bidder_ortb2")
+        else {
+            panic!("should parse the allowed per-bidder value");
+        };
+        assert_eq!(
+            serde_json::to_value(fragments.get("exampleBidder"))
+                .expect("should serialize fragment"),
+            json!({
+                "user": {
+                    "data": [{"name": "permutive.com", "segment": [{"id": "20000001"}]}],
+                    "keywords": "p_standard=20000001"
+                },
+                "site": {"ext": {"permutive": {"p_standard": ["20000001"]}}}
+            }),
+            "should keep admitted paths and drop the rest"
+        );
+        assert_eq!(
+            auction_request.context.get("permutive_segments"),
+            Some(&ContextValue::StringList(vec![
+                "10000001".to_string(),
+                "10000002".to_string()
+            ])),
+            "should keep existing string-list values unchanged"
+        );
+    }
+
+    #[test]
+    fn convert_tsjs_to_auction_request_drops_bidder_ortb2_unless_allowed() {
+        let mut settings = make_settings();
+        settings.auction.allowed_context_keys = BTreeSet::from(["permutive_segments".to_string()]);
+        let body = make_banner_body(Some(permutive_bidder_ortb2_config()));
+
+        let auction_request = convert_body_to_auction_request(&body, &settings);
+
+        assert!(
+            !auction_request
+                .context
+                .contains_key("permutive_bidder_ortb2"),
+            "should drop per-bidder data when its key is not allowed"
+        );
+        assert!(
+            auction_request.context.contains_key("permutive_segments"),
+            "should keep the allowed key"
+        );
+    }
+
+    #[test]
+    fn convert_tsjs_to_auction_request_drops_objects_under_other_keys() {
+        let mut settings = make_settings();
+        settings.auction.allowed_context_keys = BTreeSet::from(["other_integration".to_string()]);
+        let fragments = permutive_bidder_ortb2_config()["permutive_bidder_ortb2"].clone();
+        let body = make_banner_body(Some(json!({ "other_integration": fragments })));
+
+        let auction_request = convert_body_to_auction_request(&body, &settings);
+
+        assert!(
+            auction_request.context.is_empty(),
+            "should drop an object under a key other than permutive_bidder_ortb2"
+        );
+    }
+
     #[test]
     fn convert_tsjs_to_auction_request_allows_empty_banner_sizes() {
         let settings = make_settings();
@@ -1196,9 +1454,12 @@ mod tests {
                     banner: Some(BannerUnit { sizes: vec![] }),
                 }),
                 bids: None,
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let auction_request = convert_tsjs_to_auction_request(
@@ -1233,9 +1494,12 @@ mod tests {
                     }),
                 }),
                 bids: None,
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let err = convert_tsjs_to_auction_request(
@@ -1266,15 +1530,20 @@ mod tests {
                     code: "no-media".to_string(),
                     media_types: None,
                     bids: None,
+                    bidfloor: None,
+                    bidfloorcur: None,
                 },
                 AdUnit {
                     code: "no-banner".to_string(),
                     media_types: Some(MediaTypes { banner: None }),
                     bids: None,
+                    bidfloor: None,
+                    bidfloorcur: None,
                 },
             ],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let auction_request = convert_tsjs_to_auction_request(
@@ -1391,209 +1660,154 @@ mod tests {
     }
 
     #[test]
-    fn convert_to_openrtb_response_rewrites_sanitized_creative_when_enabled() {
-        let mut settings = make_settings();
-        settings.auction.sanitize_creatives = true;
-        settings.auction.rewrite_creatives = true;
-        let auction_request = make_auction_request();
-        let result = make_result(make_complete_creative_bid());
+    fn convert_to_openrtb_response_creative_sanitize_and_rewrite_modes() {
+        enum Expected {
+            Original,
+            Markers {
+                required: &'static [&'static str],
+                forbidden: &'static [&'static str],
+                min_proxy_urls: usize,
+            },
+        }
 
-        let response = convert_to_openrtb_response(&result, &settings, &auction_request, false)
-            .expect("should convert creative with rewriting enabled");
-        let adm = response_adm(response);
+        const DIRECT_IMAGE: &str = r#"src="https://cdn.example.com/ad.png""#;
+        const DIRECT_CLICK: &str = r#"href="https://advertiser.example.com/landing""#;
+        const DIRECT_CSS: &str = "url(https://styles.example.com/bg.png)";
+        const PROXY_URL: &str = "/first-party/proxy?tsurl=";
+        const CLICK_URL: &str = "/first-party/click?tsurl=";
+        const CLICK_GUARD: &str = "data-tsclick";
+        const RUNTIME: &str = "tsjs-unified.min.js";
+        const SCRIPT_MARKER: &str = "auction-script-marker";
+        const HANDLER_MARKER: &str = "auction-handler-marker";
 
-        assert!(
-            adm.matches("/first-party/proxy?tsurl=").count() >= 2,
-            "should rewrite image and inline CSS URLs through the proxy: {adm}"
-        );
-        assert!(
-            adm.contains("/first-party/click?tsurl="),
-            "should rewrite click URLs: {adm}"
-        );
-        assert!(
-            adm.contains("data-tsclick"),
-            "should add the click guard attribute: {adm}"
-        );
-        assert!(
-            adm.contains("tsjs-unified.min.js"),
-            "should inject the unified creative runtime: {adm}"
-        );
-        assert!(
-            !adm.contains(r#"src="https://cdn.example.com/ad.png""#),
-            "should not retain the image URL as a direct attribute: {adm}"
-        );
-        assert!(
-            !adm.contains(r#"href="https://advertiser.example.com/landing""#),
-            "should not retain the click URL as a direct attribute: {adm}"
-        );
-        assert!(
-            !adm.contains("url(https://styles.example.com/bg.png)"),
-            "should not retain the CSS URL as a direct value: {adm}"
-        );
-        assert!(
-            !adm.contains("auction-script-marker"),
-            "should remove malicious script content before rewriting: {adm}"
-        );
-        assert!(
-            !adm.contains("auction-handler-marker") && !adm.contains("onerror"),
-            "should remove event handlers before rewriting: {adm}"
-        );
-    }
+        let cases = [
+            (
+                "sanitize and rewrite",
+                true,
+                true,
+                None,
+                Expected::Markers {
+                    required: &[CLICK_URL, CLICK_GUARD, RUNTIME],
+                    forbidden: &[
+                        DIRECT_IMAGE,
+                        DIRECT_CLICK,
+                        DIRECT_CSS,
+                        SCRIPT_MARKER,
+                        HANDLER_MARKER,
+                        "onerror",
+                    ],
+                    min_proxy_urls: 2,
+                },
+            ),
+            (
+                "neither sanitize nor rewrite",
+                false,
+                false,
+                None,
+                Expected::Original,
+            ),
+            (
+                "rewrite without sanitizing",
+                false,
+                true,
+                None,
+                Expected::Markers {
+                    required: &[CLICK_URL, SCRIPT_MARKER, HANDLER_MARKER],
+                    forbidden: &[],
+                    min_proxy_urls: 1,
+                },
+            ),
+            (
+                "rewrite clicks only",
+                false,
+                false,
+                Some(true),
+                Expected::Markers {
+                    required: &[CLICK_URL, CLICK_GUARD, DIRECT_IMAGE, RUNTIME],
+                    forbidden: &[PROXY_URL],
+                    min_proxy_urls: 0,
+                },
+            ),
+            (
+                "sanitize without rewriting",
+                true,
+                false,
+                None,
+                Expected::Markers {
+                    required: &[DIRECT_IMAGE, DIRECT_CLICK, DIRECT_CSS],
+                    forbidden: &[
+                        "/first-party/proxy",
+                        "/first-party/click",
+                        CLICK_GUARD,
+                        RUNTIME,
+                        SCRIPT_MARKER,
+                        HANDLER_MARKER,
+                        "onerror",
+                    ],
+                    min_proxy_urls: 0,
+                },
+            ),
+        ];
 
-    #[test]
-    fn convert_to_openrtb_response_can_skip_sanitization_when_disabled() {
-        // Sanitization strips every executable element with its inner content, which
-        // destroys script-based creatives (the majority of programmatic display).
-        // Publishers whose creatives render in a foreign-origin frame — where the
-        // markup cannot reach the publisher origin — can opt out and deliver the
-        // creative exactly as the bidder returned it.
-        let mut settings = make_settings();
-        settings.auction.sanitize_creatives = false;
-        settings.auction.rewrite_creatives = false;
-        let auction_request = make_auction_request();
-        let result = make_result(make_complete_creative_bid());
-
-        let original = make_complete_creative_bid()
+        let request = make_auction_request();
+        let bid = make_complete_creative_bid();
+        let original = bid
             .creative
+            .clone()
             .expect("should have a creative fixture");
+        let result = make_result(bid);
 
-        let response = convert_to_openrtb_response(&result, &settings, &auction_request, false)
-            .expect("should convert creative with sanitization disabled");
-        let adm = response_adm(response);
+        for (label, sanitize, rewrite, rewrite_clicks, expected) in cases {
+            let mut settings = make_settings();
+            settings.auction.sanitize_creatives = sanitize;
+            settings.auction.rewrite_creatives = rewrite;
+            if let Some(rewrite_clicks) = rewrite_clicks {
+                settings.auction.rewrite_clicks = Some(rewrite_clicks);
+            }
 
-        assert_eq!(
-            adm, original,
-            "should deliver the creative byte-for-byte as the bidder returned it"
-        );
-    }
+            let response = convert_to_openrtb_response(&result, &settings, &request, false)
+                .unwrap_or_else(|err| panic!("{label}: should convert creative, got {err:?}"));
+            let bytes = response
+                .into_body()
+                .into_bytes()
+                .unwrap_or_else(|| panic!("{label}: should read response"));
+            let json: JsonValue = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|err| panic!("{label}: should parse response JSON, got {err}"));
+            let adm = json["seatbid"][0]["bid"][0]["adm"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{label}: should serialize adm as a string"));
 
-    #[test]
-    fn convert_to_openrtb_response_rewrites_raw_markup_without_sanitizing() {
-        // The fourth mode: rewriting enabled while sanitization stays off. The
-        // rewriter converts eligible resource/click URLs on the raw bidder
-        // markup and preserves executable content.
-        let mut settings = make_settings();
-        settings.auction.sanitize_creatives = false;
-        settings.auction.rewrite_creatives = true;
-        let auction_request = make_auction_request();
-        let result = make_result(make_complete_creative_bid());
-
-        let response = convert_to_openrtb_response(&result, &settings, &auction_request, false)
-            .expect("should convert creative with rewriting only");
-        let adm = response_adm(response);
-
-        assert!(
-            adm.contains("/first-party/proxy?tsurl="),
-            "should rewrite accepted resource URLs: {adm}"
-        );
-        assert!(
-            adm.contains("/first-party/click?tsurl="),
-            "should rewrite accepted click URLs: {adm}"
-        );
-        assert!(
-            adm.contains("auction-script-marker"),
-            "should preserve script content when sanitization is disabled: {adm}"
-        );
-        assert!(
-            adm.contains("auction-handler-marker"),
-            "should preserve event handlers when sanitization is disabled: {adm}"
-        );
-    }
-
-    #[test]
-    fn convert_to_openrtb_response_wraps_clicks_without_rewriting_assets() {
-        let mut settings = make_settings();
-        settings.auction.sanitize_creatives = false;
-        settings.auction.rewrite_creatives = false;
-        settings.auction.rewrite_clicks = Some(true);
-        let auction_request = make_auction_request();
-        let result = make_result(make_complete_creative_bid());
-
-        let response = convert_to_openrtb_response(&result, &settings, &auction_request, false)
-            .expect("should convert creative with click rewriting only");
-        let adm = response_adm(response);
-
-        assert!(
-            adm.contains("/first-party/click?tsurl=") && adm.contains("data-tsclick"),
-            "should wrap the landing link: {adm}"
-        );
-        assert!(
-            !adm.contains("/first-party/proxy?tsurl="),
-            "should not proxy any asset: {adm}"
-        );
-        assert!(
-            adm.contains(r#"src="https://cdn.example.com/ad.png""#),
-            "should keep the image URL direct: {adm}"
-        );
-        assert!(
-            adm.contains("tsjs-unified.min.js"),
-            "should inject the creative runtime for the click guard: {adm}"
-        );
-    }
-
-    #[test]
-    fn sanitize_creatives_defaults_to_disabled() {
-        let config = crate::auction_config_types::AuctionConfig::default();
-        assert!(
-            !config.sanitize_creatives,
-            "sanitization is opt-in: it blanks script-based creatives"
-        );
-        assert!(
-            config.rewrite_creatives,
-            "creative URL rewriting stays enabled by default"
-        );
-    }
-
-    #[test]
-    fn convert_to_openrtb_response_can_skip_rewriting_while_sanitizing() {
-        // The two controls are independent: sanitization can stay on while URL
-        // rewriting is off.
-        let mut settings = make_settings();
-        settings.auction.rewrite_creatives = false;
-        settings.auction.sanitize_creatives = true;
-        let auction_request = make_auction_request();
-        let result = make_result(make_complete_creative_bid());
-
-        let response = convert_to_openrtb_response(&result, &settings, &auction_request, false)
-            .expect("should convert creative with rewriting disabled");
-        let adm = response_adm(response);
-
-        assert!(
-            adm.contains(r#"src="https://cdn.example.com/ad.png""#),
-            "should retain the sanitizer-accepted image URL: {adm}"
-        );
-        assert!(
-            adm.contains(r#"href="https://advertiser.example.com/landing""#),
-            "should retain the sanitizer-accepted click URL: {adm}"
-        );
-        assert!(
-            adm.contains("url(https://styles.example.com/bg.png)"),
-            "should retain the sanitizer-accepted CSS URL: {adm}"
-        );
-        assert!(
-            !adm.contains("/first-party/proxy"),
-            "should not rewrite resource URLs: {adm}"
-        );
-        assert!(
-            !adm.contains("/first-party/click"),
-            "should not rewrite click URLs: {adm}"
-        );
-        assert!(
-            !adm.contains("data-tsclick"),
-            "should not add the click guard attribute: {adm}"
-        );
-        assert!(
-            !adm.contains("tsjs-unified.min.js"),
-            "should not inject the unified creative runtime: {adm}"
-        );
-        assert!(
-            !adm.contains("auction-script-marker"),
-            "should still remove malicious script content: {adm}"
-        );
-        assert!(
-            !adm.contains("auction-handler-marker") && !adm.contains("onerror"),
-            "should still remove event handlers: {adm}"
-        );
+            match expected {
+                Expected::Original => assert_eq!(
+                    adm, original,
+                    "{label}: should deliver the creative byte-for-byte"
+                ),
+                Expected::Markers {
+                    required,
+                    forbidden,
+                    min_proxy_urls,
+                } => {
+                    for marker in required {
+                        assert!(
+                            adm.contains(marker),
+                            "{label}: should include {marker:?}: {adm}"
+                        );
+                    }
+                    for marker in forbidden {
+                        assert!(
+                            !adm.contains(marker),
+                            "{label}: should omit {marker:?}: {adm}"
+                        );
+                    }
+                    if min_proxy_urls > 0 {
+                        assert!(
+                            adm.matches(PROXY_URL).count() >= min_proxy_urls,
+                            "{label}: should include at least {min_proxy_urls} proxied URLs: {adm}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2249,9 +2463,12 @@ mod convert_tests {
                     }),
                 }),
                 bids: None,
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let auction_request = call_convert(&body);
@@ -2281,9 +2498,12 @@ mod convert_tests {
                     bidder: "kargo".to_string(),
                     params: serde_json::json!({ "placementId": "client_123" }),
                 }]),
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let auction_request = call_convert(&body);
@@ -2320,6 +2540,7 @@ mod convert_tests {
                 "disallowed_key": "should be dropped",
             })),
             eids: None,
+            forward_only_eids: None,
         };
 
         let auction_request = convert_tsjs_to_auction_request(
@@ -2355,9 +2576,12 @@ mod convert_tests {
                     }),
                 }),
                 bids: None,
+                bidfloor: None,
+                bidfloorcur: None,
             }],
             config: None,
             eids: None,
+            forward_only_eids: None,
         };
 
         let settings = make_settings();

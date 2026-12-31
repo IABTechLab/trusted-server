@@ -12,17 +12,19 @@ describe('creative/proxy_sign.ts', () => {
     global.fetch = ORIGINAL_FETCH;
   });
 
-  it('flags external http/https URLs for proxying', () => {
-    expect(shouldProxyExternalUrl('https://cdn.example/ad.js')).toBe(true);
-    expect(shouldProxyExternalUrl('http://cdn.example/pixel.gif')).toBe(true);
-  });
-
-  it('rejects data, javascript, same-origin URLs, and only the exact trusted proxy path', () => {
-    expect(shouldProxyExternalUrl('data:image/png;base64,AAAA')).toBe(false);
-    expect(shouldProxyExternalUrl('javascript:alert(1)')).toBe(false);
-    expect(shouldProxyExternalUrl('/first-party/proxy?foo=1')).toBe(false);
-    expect(shouldProxyExternalUrl(`${location.origin}/first-party/proxy?foo=1`)).toBe(false);
-    expect(shouldProxyExternalUrl('https://foreign.example/first-party/proxy?foo=1')).toBe(true);
+  it('only signs proxyable external HTTP resources', () => {
+    const cases = [
+      ['https://cdn.example/ad.js', true],
+      ['http://cdn.example/pixel.gif', true],
+      ['data:image/png;base64,AAAA', false],
+      ['javascript:alert(1)', false],
+      ['/first-party/proxy?foo=1', false],
+      [`${location.origin}/first-party/proxy?foo=1`, false],
+      ['https://foreign.example/first-party/proxy?foo=1', true],
+    ] as const;
+    for (const [url, expected] of cases) {
+      expect(shouldProxyExternalUrl(url), url).toBe(expected);
+    }
   });
 
   it('uses the captured endpoint rather than a different parent stamp for signing', async () => {
@@ -68,7 +70,7 @@ describe('creative/proxy_sign.ts', () => {
 
   it('posts to /first-party/sign and returns signed href', async () => {
     const signed =
-      'https://ads.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example%2Fasset.js&tstoken=tok&tsexp=1';
+      'https://ads.example.com/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example%2Fasset.js&tsexp=1&tstoken=tok';
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,
       json: async () => ({ href: signed }),
@@ -94,38 +96,24 @@ describe('creative/proxy_sign.ts', () => {
     expect(result).toEqual({ outcome: 'fallback' });
   });
 
-  it('returns blocked for a signing policy rejection', async () => {
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 403,
-    }) as unknown as typeof fetch;
-
-    const result = await signProxyUrl('https://blocked.example.com/asset.js');
-
-    expect(result).toEqual({ outcome: 'blocked' });
-  });
-
-  it('returns fallback for a non-policy HTTP failure', async () => {
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: false,
-      status: 500,
-    }) as unknown as typeof fetch;
-
-    const result = await signProxyUrl('https://cdn.example/asset.js');
-
-    expect(result).toEqual({ outcome: 'fallback' });
-  });
-
-  it('returns fallback when a successful response lacks an href', async () => {
-    global.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({}),
-    }) as unknown as typeof fetch;
-
-    const result = await signProxyUrl('https://cdn.example/asset.js');
-
-    expect(result).toEqual({ outcome: 'fallback' });
+  it('distinguishes signing policy denial from an unusable signing response', async () => {
+    const cases = [
+      {
+        name: 'policy rejection',
+        response: new Response(null, { status: 403 }),
+        outcome: 'blocked',
+      },
+      {
+        name: 'other HTTP failure',
+        response: new Response(null, { status: 500 }),
+        outcome: 'fallback',
+      },
+      { name: 'missing href', response: new Response('{}', { status: 200 }), outcome: 'fallback' },
+    ];
+    for (const { name, response, outcome } of cases) {
+      global.fetch = vi.fn().mockResolvedValue(response);
+      expect(await signProxyUrl('https://cdn.example/asset.js'), name).toEqual({ outcome });
+    }
   });
 
   it('skips the doomed POST in an opaque origin and returns fallback', async () => {

@@ -104,16 +104,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_partner_source_domain_lowercases_and_trims_trailing_dot() {
-        let normalized = normalize_partner_source_domain("SSP.Example.Com.")
-            .expect("should normalize source domain");
-
-        assert_eq!(normalized, "ssp.example.com");
-    }
-
-    #[test]
-    fn normalize_partner_source_domain_rejects_invalid_values() {
-        for source_domain in [
+    fn normalizes_only_valid_partner_source_domains() {
+        let invalid = [
             "",
             " ssp.example.com",
             "ssp.example.com ",
@@ -124,35 +116,35 @@ mod tests {
             "-bad.example.com",
             "bad-.example.com",
             "bad..example.com",
-        ] {
-            assert!(
-                normalize_partner_source_domain(source_domain).is_err(),
-                "should reject invalid source_domain {source_domain:?}"
+        ];
+        for (domain, expected) in std::iter::once(("SSP.Example.Com.", Some("ssp.example.com")))
+            .chain(invalid.into_iter().map(|domain| (domain, None)))
+        {
+            let result = normalize_partner_source_domain(domain);
+            assert_eq!(
+                result.as_deref().ok(),
+                expected,
+                "{domain:?}: should normalize valid bare domains only"
             );
         }
     }
 
     #[test]
-    fn hash_api_key_produces_hex_digest() {
-        let hash = hash_api_key("test-key");
-        assert_eq!(hash.len(), 64, "should produce 64-char hex digest");
-        assert!(
-            hash.chars().all(|c| c.is_ascii_hexdigit()),
-            "should only contain hex characters"
+    fn hash_api_key_produces_stable_distinct_digests() {
+        assert_eq!(
+            hash_api_key("test-key"),
+            "62af8704764faf8ea82fc61ce9c4c3908b6cb97d463a634e9e587d7c885db0ef",
+            "should produce the expected 64-character hex digest"
         );
-    }
-
-    #[test]
-    fn hash_api_key_is_deterministic() {
-        let hash1 = hash_api_key("same-key");
-        let hash2 = hash_api_key("same-key");
-        assert_eq!(hash1, hash2, "should produce same hash for same input");
-    }
-
-    #[test]
-    fn hash_api_key_differs_for_different_keys() {
-        let hash1 = hash_api_key("key1");
-        let hash2 = hash_api_key("key2");
-        assert_ne!(hash1, hash2, "should produce different hashes");
+        assert_eq!(
+            hash_api_key("same-key"),
+            hash_api_key("same-key"),
+            "should produce the same hash for the same input"
+        );
+        assert_ne!(
+            hash_api_key("key1"),
+            hash_api_key("key2"),
+            "should produce different hashes for different inputs"
+        );
     }
 }

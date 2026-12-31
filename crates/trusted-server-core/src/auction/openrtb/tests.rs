@@ -19,7 +19,7 @@ use crate::auction::test_support::{
     server_side_auction_request, user_eids,
 };
 use crate::auction::types::AuctionResponse;
-use crate::auction::types::{AdFormat, AdSlot, BidStatus, MediaType};
+use crate::auction::types::{AdFormat, AdSlot, BidStatus, FloorEnforcement, MediaType};
 use crate::consent::jurisdiction::Jurisdiction;
 use crate::consent::{ConsentContext, ConsentSource};
 use crate::platform::test_support::{
@@ -1297,6 +1297,7 @@ fn defensive_no_impression_outcome_does_not_build_transportable_request() {
             height: 480,
         }],
         floor_price: None,
+        floor_enforcement: FloorEnforcement::Enforced,
         targeting: HashMap::new(),
         bidders: HashMap::new(),
     }];
@@ -1780,224 +1781,177 @@ fn bid_reply() -> ScriptedReply {
     )
 }
 
-#[test]
-fn mtls_provider_presents_the_auction_identity_and_changes_nothing_else() {
-    futures::executor::block_on(async {
-        let (plain_plan, plain_routed) = standard_fixture_with_mtls(false);
-        let (plain, plain_client) = execute_through_provider_with(
-            &plain_plan,
-            &plain_routed,
-            bid_reply(),
-            ScriptedHttpClient::http_client_with_manifest_identities,
-        )
-        .await;
-        let (secured_plan, secured_routed) = standard_fixture_with_mtls(true);
-        let (secured, secured_client) = execute_through_provider_with(
-            &secured_plan,
-            &secured_routed,
-            bid_reply(),
-            ScriptedHttpClient::http_client_with_manifest_identities,
-        )
-        .await;
+#[tokio::test]
+async fn mtls_provider_presents_the_auction_identity_and_changes_nothing_else() {
+    let (plain_plan, plain_routed) = standard_fixture_with_mtls(false);
+    let (plain, plain_client) = execute_through_provider_with(
+        &plain_plan,
+        &plain_routed,
+        bid_reply(),
+        ScriptedHttpClient::http_client_with_manifest_identities,
+    )
+    .await;
+    let (secured_plan, secured_routed) = standard_fixture_with_mtls(true);
+    let (secured, secured_client) = execute_through_provider_with(
+        &secured_plan,
+        &secured_routed,
+        bid_reply(),
+        ScriptedHttpClient::http_client_with_manifest_identities,
+    )
+    .await;
 
-        let plain_sent = plain_client.requests();
-        let secured_sent = secured_client.requests();
-        assert_eq!(
-            (plain_sent.len(), secured_sent.len()),
-            (1, 1),
-            "should send one request each"
-        );
-        assert_eq!(
-            plain_sent[0].client_identity, None,
-            "should present no identity without mtls"
-        );
-        assert_eq!(
-            secured_sent[0].client_identity.as_deref(),
-            Some(crate::auction::plan::MtlsSlot::Blue.identity_name()),
-            "should present the auction identity with mtls"
-        );
-        let (plain_request, secured_request) = (&plain_sent[0], &secured_sent[0]);
-        assert_eq!(
-            (
-                &secured_request.method,
-                &secured_request.uri,
-                &secured_request.headers,
-                &secured_request.body,
-                &secured_request.timeout,
-                &secured_request.cache_policy,
-                &secured_request.max_decoded_response_bytes,
-            ),
-            (
-                &plain_request.method,
-                &plain_request.uri,
-                &plain_request.headers,
-                &plain_request.body,
-                &plain_request.timeout,
-                &plain_request.cache_policy,
-                &plain_request.max_decoded_response_bytes,
-            ),
-            "should change nothing else about the request"
-        );
-        assert_eq!(
-            (
-                &secured.status,
-                secured.bids.len(),
-                secured.provider.as_str()
-            ),
-            (&plain.status, plain.bids.len(), plain.provider.as_str()),
-            "should parse and attribute the response as without mtls"
-        );
-        assert_eq!(secured.status, BidStatus::Success);
-    });
+    let plain_sent = plain_client.requests();
+    let secured_sent = secured_client.requests();
+    assert_eq!(
+        (plain_sent.len(), secured_sent.len()),
+        (1, 1),
+        "should send one request each"
+    );
+    assert_eq!(
+        plain_sent[0].client_identity, None,
+        "should present no identity without mtls"
+    );
+    assert_eq!(
+        secured_sent[0].client_identity.as_deref(),
+        Some(crate::auction::plan::MtlsSlot::Blue.identity_name()),
+        "should present the auction identity with mtls"
+    );
+    let (plain_request, secured_request) = (&plain_sent[0], &secured_sent[0]);
+    assert_eq!(
+        (
+            &secured_request.method,
+            &secured_request.uri,
+            &secured_request.headers,
+            &secured_request.body,
+            &secured_request.timeout,
+            &secured_request.cache_policy,
+            &secured_request.max_decoded_response_bytes,
+        ),
+        (
+            &plain_request.method,
+            &plain_request.uri,
+            &plain_request.headers,
+            &plain_request.body,
+            &plain_request.timeout,
+            &plain_request.cache_policy,
+            &plain_request.max_decoded_response_bytes,
+        ),
+        "should change nothing else about the request"
+    );
+    assert_eq!(
+        (
+            &secured.status,
+            secured.bids.len(),
+            secured.provider.as_str()
+        ),
+        (&plain.status, plain.bids.len(), plain.provider.as_str()),
+        "should parse and attribute the response as without mtls"
+    );
+    assert_eq!(secured.status, BidStatus::Success);
 }
 
-#[test]
-fn standard_provider_covers_bid_no_bid_malformed_unused_and_redirect() {
-    futures::executor::block_on(async {
-        let (plan, routed, _request) = standard_fixture();
-        let endpoint = plan.providers()[0].endpoint.as_str().to_owned();
-        let (response, client) = execute_through_provider(
-            &plan,
-            &routed,
-            ScriptedReply::status(StatusCode::OK).body(
-                serde_json::to_vec(&json!({"id":"mismatch","seatbid":[{"seat":"fictional-seat","bid":[
-                    {"id":"good","impid":"fictional-slot","price":1.25,"adm":"<div>fictional</div>","w":300,"h":250},
-                    {"id":"bad","impid":"fictional-slot","price":null,"adm":"bad","w":300,"h":250}
-                ]}]})).expect("should serialize response"),
-            ),
-        )
-        .await;
-        assert_eq!(response.status, BidStatus::Success);
-        assert_eq!(response.bids.len(), 1, "should isolate malformed sibling");
-        assert_eq!(
-            response.metadata["routing"]["unused_bidder_params_count"],
-            1
-        );
-        let sent = client.requests();
-        assert_eq!(
-            sent.iter()
-                .map(|request| request.uri.to_string())
-                .collect::<Vec<_>>(),
-            vec![endpoint.clone()]
-        );
-        assert!(
-            !sent[0].headers.contains_key(header::AUTHORIZATION),
-            "should add no authentication"
-        );
-        let body: Value =
-            serde_json::from_slice(&sent[0].body).expect("should parse recorded body");
-        assert_eq!(body["ext"]["fixture"], true, "should send static extension");
+#[tokio::test]
+async fn standard_provider_covers_bid_no_bid_malformed_unused_and_redirect() {
+    let (plan, routed, _request) = standard_fixture();
+    let endpoint = plan.providers()[0].endpoint.as_str().to_owned();
+    let (response, client) = execute_through_provider(
+        &plan,
+        &routed,
+        ScriptedReply::status(StatusCode::OK).body(
+            serde_json::to_vec(&json!({"id":"mismatch","seatbid":[{"seat":"fictional-seat","bid":[
+                {"id":"good","impid":"fictional-slot","price":1.25,"adm":"<div>fictional</div>","w":300,"h":250},
+                {"id":"bad","impid":"fictional-slot","price":null,"adm":"bad","w":300,"h":250}
+            ]}]})).expect("should serialize response"),
+        ),
+    )
+    .await;
+    assert_eq!(response.status, BidStatus::Success);
+    assert_eq!(response.bids.len(), 1, "should isolate malformed sibling");
+    assert_eq!(
+        response.metadata["routing"]["unused_bidder_params_count"],
+        1
+    );
+    let sent = client.requests();
+    assert_eq!(
+        sent.iter()
+            .map(|request| request.uri.to_string())
+            .collect::<Vec<_>>(),
+        vec![endpoint.clone()]
+    );
+    assert!(
+        !sent[0].headers.contains_key(header::AUTHORIZATION),
+        "should add no authentication"
+    );
+    let body: Value = serde_json::from_slice(&sent[0].body).expect("should parse recorded body");
+    assert_eq!(body["ext"]["fixture"], true, "should send static extension");
 
-        let (response, _client) = execute_through_provider(
-            &plan,
-            &routed,
-            ScriptedReply::status(StatusCode::NO_CONTENT),
-        )
-        .await;
-        assert_eq!(response.status, BidStatus::NoBid);
+    let (response, _client) = execute_through_provider(
+        &plan,
+        &routed,
+        ScriptedReply::status(StatusCode::NO_CONTENT),
+    )
+    .await;
+    assert_eq!(response.status, BidStatus::NoBid);
 
-        let (response, _client) = execute_through_provider(
-            &plan,
-            &routed,
-            ScriptedReply::status(StatusCode::OK).body("not-json"),
-        )
-        .await;
-        assert_eq!(response.status, BidStatus::Error);
-        assert_eq!(response.metadata["error_type"], "parse_response");
+    let (response, _client) = execute_through_provider(
+        &plan,
+        &routed,
+        ScriptedReply::status(StatusCode::OK).body("not-json"),
+    )
+    .await;
+    assert_eq!(response.status, BidStatus::Error);
+    assert_eq!(response.metadata["error_type"], "parse_response");
 
-        let (response, redirect) = execute_through_provider(
-            &plan,
-            &routed,
-            ScriptedReply::status(StatusCode::FOUND)
-                .header("location", "https://redirect.example.test/openrtb"),
-        )
-        .await;
-        assert_eq!(response.status, BidStatus::Error);
-        assert_eq!(response.metadata["error_type"], "http_status");
-        assert_eq!(response.metadata["http_status"], 302);
-        let sent = redirect.requests();
-        assert_eq!(
-            sent.iter()
-                .map(|request| request.uri.to_string())
-                .collect::<Vec<_>>(),
-            vec![endpoint],
-            "a 3xx Location must not trigger a second HTTP request"
-        );
-        assert_eq!(
-            sent[0].host_authority, "exchange.example.test",
-            "should send the request to the provider's own authority"
-        );
-    });
+    let (response, redirect) = execute_through_provider(
+        &plan,
+        &routed,
+        ScriptedReply::status(StatusCode::FOUND)
+            .header("location", "https://redirect.example.test/openrtb"),
+    )
+    .await;
+    assert_eq!(response.status, BidStatus::Error);
+    assert_eq!(response.metadata["error_type"], "http_status");
+    assert_eq!(response.metadata["http_status"], 302);
+    let sent = redirect.requests();
+    assert_eq!(
+        sent.iter()
+            .map(|request| request.uri.to_string())
+            .collect::<Vec<_>>(),
+        vec![endpoint],
+        "a 3xx Location must not trigger a second HTTP request"
+    );
+    assert_eq!(
+        sent[0].host_authority, "exchange.example.test",
+        "should send the request to the provider's own authority"
+    );
 }
 
-#[test]
-fn prebid_endpoint_normalization_reaches_generic_execution_and_preserves_custom_paths() {
-    futures::executor::block_on(async {
-        for (configured_endpoint, expected_endpoint) in [
-            (
-                "https://pbs.example",
-                "https://pbs.example/openrtb2/auction",
-            ),
-            ("https://pbs.example/bid", "https://pbs.example/bid"),
-        ] {
-            let plan = AuctionPlan::compile(config_with_endpoint(
-                "prebid-server",
-                json!({}),
-                configured_endpoint,
-            ))
-            .expect("should compile Prebid Server endpoint");
-            let inbound = Request::builder()
-                .uri("https://publisher.example/auction")
-                .body(EdgeBody::empty())
-                .expect("should build inbound request");
-            let routed = route_auction(canonical_parity_auction_request(), &inbound, &plan, None);
-
-            let (response, client) = execute_through_provider(
-                &plan,
-                &routed,
-                ScriptedReply::status(StatusCode::NO_CONTENT),
-            )
-            .await;
-
-            let sent = client.requests();
-            assert_eq!(sent.len(), 1, "should send exactly one request");
-            assert_eq!(
-                response.provider, "fictional-provider",
-                "should parse the provider response"
-            );
-            assert_eq!(
-                (sent[0].method.as_str(), sent[0].uri.to_string()),
-                ("POST", expected_endpoint.to_owned())
-            );
-            assert_eq!(sent[0].host_authority, "pbs.example");
-            let body: Value =
-                serde_json::from_slice(&sent[0].body).expect("should parse recorded body");
-            assert!(
-                !body
-                    .as_object()
-                    .expect("should serialize an object")
-                    .is_empty()
-            );
-        }
-    });
-}
-
-#[test]
-fn opted_in_http_provider_is_sent_plain_http_on_its_configured_port() {
-    futures::executor::block_on(async {
-        let mut raw =
-            config_with_endpoint("prebid-server", json!({}), "http://pbs.example.com:8000");
-        raw.providers
-            .values_mut()
-            .for_each(|provider| provider.allow_insecure_http = true);
-        let plan = AuctionPlan::compile(raw).expect("should compile the opted-in HTTP provider");
+#[tokio::test]
+async fn prebid_endpoint_normalization_reaches_generic_execution_and_preserves_custom_paths() {
+    for (configured_endpoint, expected_endpoint) in [
+        (
+            "https://pbs.example",
+            "https://pbs.example/openrtb2/auction",
+        ),
+        ("https://pbs.example/bid", "https://pbs.example/bid"),
+    ] {
+        let plan = AuctionPlan::compile(config_with_endpoint(
+            "prebid-server",
+            json!({}),
+            configured_endpoint,
+        ))
+        .unwrap_or_else(|err| {
+            panic!("{configured_endpoint}: should compile Prebid Server endpoint, got {err:?}")
+        });
         let inbound = Request::builder()
             .uri("https://publisher.example/auction")
             .body(EdgeBody::empty())
-            .expect("should build inbound request");
+            .unwrap_or_else(|err| {
+                panic!("{configured_endpoint}: should build inbound request, got {err:?}")
+            });
         let routed = route_auction(canonical_parity_auction_request(), &inbound, &plan, None);
 
-        let (_response, client) = execute_through_provider(
+        let (response, client) = execute_through_provider(
             &plan,
             &routed,
             ScriptedReply::status(StatusCode::NO_CONTENT),
@@ -2005,21 +1959,72 @@ fn opted_in_http_provider_is_sent_plain_http_on_its_configured_port() {
         .await;
 
         let sent = client.requests();
-        assert_eq!(sent.len(), 1, "should send exactly one request");
         assert_eq!(
-            (
-                sent[0].uri.scheme_str(),
-                sent[0].uri.port_u16(),
-                sent[0].uri.to_string()
-            ),
-            (
-                Some("http"),
-                Some(8000),
-                "http://pbs.example.com:8000/openrtb2/auction".to_owned()
-            ),
-            "should target the opted-in provider without TLS on its configured port"
+            sent.len(),
+            1,
+            "{configured_endpoint}: should send exactly one request"
         );
-    });
+        assert_eq!(
+            response.provider, "fictional-provider",
+            "{configured_endpoint}: should parse the provider response"
+        );
+        assert_eq!(
+            (sent[0].method.as_str(), sent[0].uri.to_string()),
+            ("POST", expected_endpoint.to_owned()),
+            "{configured_endpoint}: should post to the expected endpoint"
+        );
+        assert_eq!(
+            sent[0].host_authority, "pbs.example",
+            "{configured_endpoint}: should send to the configured authority"
+        );
+        let body: Value = serde_json::from_slice(&sent[0].body).unwrap_or_else(|err| {
+            panic!("{configured_endpoint}: should parse recorded body, got {err:?}")
+        });
+        assert!(
+            !body
+                .as_object()
+                .unwrap_or_else(|| panic!("{configured_endpoint}: should serialize an object"))
+                .is_empty(),
+            "{configured_endpoint}: should send a nonempty request body"
+        );
+    }
+}
+
+#[tokio::test]
+async fn opted_in_http_provider_is_sent_plain_http_on_its_configured_port() {
+    let mut raw = config_with_endpoint("prebid-server", json!({}), "http://pbs.example.com:8000");
+    raw.providers
+        .values_mut()
+        .for_each(|provider| provider.allow_insecure_http = true);
+    let plan = AuctionPlan::compile(raw).expect("should compile the opted-in HTTP provider");
+    let inbound = Request::builder()
+        .uri("https://publisher.example/auction")
+        .body(EdgeBody::empty())
+        .expect("should build inbound request");
+    let routed = route_auction(canonical_parity_auction_request(), &inbound, &plan, None);
+
+    let (_response, client) = execute_through_provider(
+        &plan,
+        &routed,
+        ScriptedReply::status(StatusCode::NO_CONTENT),
+    )
+    .await;
+
+    let sent = client.requests();
+    assert_eq!(sent.len(), 1, "should send exactly one request");
+    assert_eq!(
+        (
+            sent[0].uri.scheme_str(),
+            sent[0].uri.port_u16(),
+            sent[0].uri.to_string()
+        ),
+        (
+            Some("http"),
+            Some(8000),
+            "http://pbs.example.com:8000/openrtb2/auction".to_owned()
+        ),
+        "should target the opted-in provider without TLS on its configured port"
+    );
 }
 
 #[test]
@@ -2029,4 +2034,309 @@ fn malformed_top_level_standard_response_is_error() {
         extract_standard_response("fictional-provider", &routed.inputs()[0], &json!([]), 0);
     assert_eq!(response.status, BidStatus::Error);
     assert_eq!(response.metadata["error_type"], "parse_response");
+}
+
+/// One fictional Permutive fragment for `bidder`'s cohorts.
+fn permutive_fragment(cohort: &str) -> Value {
+    json!({
+        "user": {
+            "data": [
+                {"name": "permutive.com", "segment": [{"id": cohort}]},
+                {"name": "permutive.com", "ext": {"segtax": 600}, "segment": [{"id": "101"}]}
+            ],
+            "keywords": format!("p_standard={cohort}"),
+            "ext": {"data": {"p_standard": [cohort]}}
+        },
+        "site": {"ext": {"permutive": {"p_standard": [cohort]}}}
+    })
+}
+
+/// Context carrying both Permutive keys, with fragments for routed and
+/// unrouted bidders.
+fn permutive_context() -> HashMap<String, crate::auction::context::ContextValue> {
+    let parse = |key: &str, value: Value| {
+        crate::auction::context::ContextValue::from_keyed_value(key, value)
+            .expect("should parse context value")
+    };
+    HashMap::from([
+        (
+            "permutive_segments".to_string(),
+            parse("permutive_segments", json!(["90000001", "90000002"])),
+        ),
+        (
+            "permutive_bidder_ortb2".to_string(),
+            parse(
+                "permutive_bidder_ortb2",
+                json!({
+                    "alphaBidder": permutive_fragment("20000001"),
+                    "betaBidder": permutive_fragment("20000002"),
+                    "directBidder": permutive_fragment("20000003"),
+                    "unroutedBidder": permutive_fragment("20000004")
+                }),
+            ),
+        ),
+    ])
+}
+
+/// Plan with a Prebid Server provider owning two bidders, a standard provider
+/// owning one, and an all-eligible APS provider.
+fn permutive_plan() -> AuctionPlan {
+    let provider = |profile: &str, routing: RoutingMode, profile_config: Value| ProviderConfig {
+        allow_insecure_http: false,
+        mtls: false,
+        protocol: "openrtb-2.6".to_string(),
+        profile: profile.to_string(),
+        endpoint: format!("https://{profile}.example.test/openrtb"),
+        timeout_ms: Some(321),
+        routing,
+        notifications: NotificationConfig::default(),
+        profile_config,
+    };
+    let route = |bidder: &str, provider: &str| {
+        (
+            BidderId::from_str(bidder).expect("should parse bidder"),
+            BidderRouteConfig {
+                provider: ProviderId::from_str(provider).expect("should parse provider"),
+            },
+        )
+    };
+    AuctionPlan::compile(AuctionPlanConfig {
+        timeout_ms: 321,
+        providers: BTreeMap::from([
+            (
+                ProviderId::from_str("fictional-aps").expect("should parse provider"),
+                provider(
+                    "aps",
+                    RoutingMode::AllEligible,
+                    json!({"account_id": "example-account-id"}),
+                ),
+            ),
+            (
+                ProviderId::from_str("fictional-direct").expect("should parse provider"),
+                provider("standard", RoutingMode::Explicit, json!({})),
+            ),
+            (
+                ProviderId::from_str("fictional-pbs").expect("should parse provider"),
+                provider(
+                    "prebid-server",
+                    RoutingMode::Explicit,
+                    json!({"debug": true}),
+                ),
+            ),
+        ]),
+        bidders: BTreeMap::from([
+            route("alphaBidder", "fictional-pbs"),
+            route("betaBidder", "fictional-pbs"),
+            route("directBidder", "fictional-direct"),
+        ]),
+        mediator: None,
+        request_signing: None,
+        mtls_slot: Default::default(),
+    })
+    .expect("should compile Permutive plan")
+}
+
+/// Build every provider's request for `bidder_params` and `context`, keyed by
+/// provider ID, for a reader who grants TCF Purposes 1 and 4.
+fn permutive_bodies(
+    bidder_params: &Value,
+    context: HashMap<String, crate::auction::context::ContextValue>,
+) -> BTreeMap<String, Value> {
+    permutive_bodies_with_consent(bidder_params, context, Some(purpose_one_and_four_consent()))
+}
+
+/// Build every provider's request for `bidder_params`, `context` and
+/// `consent`, keyed by provider ID.
+fn permutive_bodies_with_consent(
+    bidder_params: &Value,
+    context: HashMap<String, crate::auction::context::ContextValue>,
+    consent: Option<ConsentContext>,
+) -> BTreeMap<String, Value> {
+    let plan = permutive_plan();
+    let mut request = canonical_parity_auction_request();
+    request.slots[0].bidders = HashMap::from([(
+        "trustedServer".to_string(),
+        json!({"bidderParams": bidder_params}),
+    )]);
+    request.context = context;
+    request.user.consent = consent;
+    let inbound = Request::builder()
+        .uri("https://publisher.example/auction")
+        .body(EdgeBody::empty())
+        .expect("should build inbound request");
+    let routed = route_auction(request, &inbound, &plan, None);
+    routed
+        .inputs()
+        .iter()
+        .map(|input| {
+            let provider = plan
+                .providers()
+                .iter()
+                .find(|provider| provider.id == *input.provider_id())
+                .expect("should find routed provider");
+            let built = match build_request(input, &routed, provider, 321, &finalization(None))
+                .expect("should build request")
+            {
+                OpenRtbBuildOutcome::Ready(request) => request,
+                OpenRtbBuildOutcome::NoImpressions => panic!("should retain impression"),
+            };
+            (
+                input.provider_id().to_string(),
+                serde_json::to_value(built).expect("should serialize request"),
+            )
+        })
+        .collect()
+}
+
+fn all_bidder_params() -> Value {
+    json!({
+        "alphaBidder": {"placement": "alpha"},
+        "betaBidder": {"placement": "beta"},
+        "directBidder": {"placement": "direct"}
+    })
+}
+
+#[test]
+fn pbs_bidderconfig_carries_permutive_data_for_routed_bidders_only() {
+    let bodies = permutive_bodies(&all_bidder_params(), permutive_context());
+    let pbs = &bodies["fictional-pbs"];
+
+    assert_eq!(
+        pbs["ext"]["prebid"]["bidderconfig"],
+        json!([
+            {"bidders": ["alphaBidder"], "config": {"ortb2": permutive_fragment("20000001")}},
+            {"bidders": ["betaBidder"], "config": {"ortb2": permutive_fragment("20000002")}}
+        ]),
+        "should write one entry per routed Prebid Server bidder under its imp bidder name"
+    );
+    assert_eq!(
+        pbs["imp"][0]["ext"]["prebid"]["bidder"],
+        json!({"alphaBidder": {"placement": "alpha"}, "betaBidder": {"placement": "beta"}}),
+        "should name bidders in bidderconfig as the impressions do"
+    );
+    assert_eq!(
+        (
+            &pbs["ext"]["prebid"]["debug"],
+            &pbs["ext"]["prebid"]["returnallbidstatus"],
+            &pbs["ext"]["trusted_server"]["request_host"],
+        ),
+        (&json!(true), &json!(true), &json!("publisher.example")),
+        "should keep the existing ext.prebid fields and the trusted_server extension"
+    );
+    let serialized = pbs.to_string();
+    for absent in ["directBidder", "unroutedBidder", "20000003", "20000004"] {
+        assert!(
+            !serialized.contains(absent),
+            "should drop data for bidders outside this provider: {absent}"
+        );
+    }
+    for segment in ["90000001", "90000002"] {
+        assert!(
+            !serialized.contains(segment),
+            "should never send permutive_segments to bidders"
+        );
+    }
+}
+
+#[test]
+fn pbs_bidderconfig_omits_bidders_absent_from_the_auction() {
+    let bodies = permutive_bodies(
+        &json!({"alphaBidder": {"placement": "alpha"}}),
+        permutive_context(),
+    );
+
+    assert_eq!(
+        bodies["fictional-pbs"]["ext"]["prebid"]["bidderconfig"],
+        json!([{"bidders": ["alphaBidder"], "config": {"ortb2": permutive_fragment("20000001")}}]),
+        "should write entries only for bidders this auction routes"
+    );
+}
+
+#[test]
+fn pbs_request_has_no_bidderconfig_without_routed_permutive_data() {
+    let without_context = permutive_bodies(&all_bidder_params(), HashMap::new());
+    let mut only_segments = permutive_context();
+    only_segments.remove("permutive_bidder_ortb2");
+    let segments_only = permutive_bodies(&all_bidder_params(), only_segments);
+    let unrouted_only = permutive_bodies(
+        &all_bidder_params(),
+        HashMap::from([(
+            "permutive_bidder_ortb2".to_string(),
+            crate::auction::context::ContextValue::from_keyed_value(
+                "permutive_bidder_ortb2",
+                json!({"unroutedBidder": permutive_fragment("20000004")}),
+            )
+            .expect("should parse context value"),
+        )]),
+    );
+
+    for (case, bodies) in [
+        ("without context", without_context),
+        ("with only permutive_segments", segments_only),
+        ("with only unrouted bidders", unrouted_only),
+    ] {
+        assert_eq!(
+            bodies["fictional-pbs"]["ext"]["prebid"],
+            json!({"debug": true, "returnallbidstatus": true}),
+            "should leave ext.prebid unchanged {case}"
+        );
+    }
+}
+
+#[test]
+fn aps_and_standard_requests_carry_no_permutive_data() {
+    let bodies = permutive_bodies(&all_bidder_params(), permutive_context());
+
+    for provider in ["fictional-aps", "fictional-direct"] {
+        let serialized = bodies[provider].to_string();
+        for absent in [
+            "permutive",
+            "p_standard",
+            "bidderconfig",
+            "2000000",
+            "9000000",
+        ] {
+            assert!(
+                !serialized.contains(absent),
+                "{provider} should carry no Permutive data: found {absent}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pbs_bidderconfig_carries_no_permutive_data_without_consent() {
+    let us_opt_out = ConsentContext {
+        jurisdiction: Jurisdiction::UsState("CA".to_owned()),
+        gpc: true,
+        ..Default::default()
+    };
+    let gdpr_without_tcf = ConsentContext {
+        jurisdiction: Jurisdiction::Gdpr,
+        gdpr_applies: true,
+        ..Default::default()
+    };
+    for (case, consent) in [
+        ("without a consent context", None),
+        (
+            "with TCF Purpose 1 but not Purpose 4",
+            Some(purpose_one_only_consent()),
+        ),
+        ("when GDPR applies without TCF", Some(gdpr_without_tcf)),
+        ("with GPC in a US state", Some(us_opt_out)),
+    ] {
+        let bodies =
+            permutive_bodies_with_consent(&all_bidder_params(), permutive_context(), consent);
+        let pbs = &bodies["fictional-pbs"];
+
+        assert_eq!(
+            pbs["ext"]["prebid"],
+            json!({"debug": true, "returnallbidstatus": true}),
+            "should write no bidderconfig {case}"
+        );
+        assert!(
+            !pbs.to_string().contains("2000000"),
+            "should carry no Permutive cohort {case}"
+        );
+    }
 }

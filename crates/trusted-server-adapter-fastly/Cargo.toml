@@ -39,5 +39,6 @@ urlencoding = { workspace = true }
 bytes = { workspace = true }
 edgezero-adapter-fastly = { workspace = true, features = ["fastly", "test-utils"] }
 edgezero-core = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true }
 toml = { workspace = true }
 trusted-server-core = { workspace = true, features = ["test-utils"] }

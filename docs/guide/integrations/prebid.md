@@ -24,10 +24,11 @@ enabled = true
 mode = "identity"
 ```
 
-Keep your existing external bundle, module selection and managed User ID settings
-in that table. Do not add a second `[integrations.prebid]` table if one already
-exists. Publish the updated application configuration to activate the mode;
-deploying the application code alone does not select it.
+Keep the packaged artifact's URL, SHA-256 and SRI and your managed User ID
+settings in that table. If you still use a generated bundle, follow the
+[cutover instructions](#cut-over-from-the-old-generator) first. Do not add a
+second `[integrations.prebid]` table. Publish the updated configuration to
+activate the mode; deploying the application code alone does not select it.
 
 The default, `"auction"`, keeps the existing Trusted Server bidder and GPT refresh
 behavior. Unknown modes fail configuration parsing.
@@ -38,8 +39,8 @@ bidders, ad units and GPT refresh remain under publisher control: no
 `trustedServer` bidder is registered or added. Include the publisher's required
 bidder and User ID modules in the external bundle as usual. Identity mode leaves
 publisher auction timeout/debug and User Sync settings untouched; configure them
-through Prebid. The auction-mode User Sync preset is not applied in identity mode.
-Managed User ID consent setup still retries at load and during active sampling,
+through Prebid. Neither mode applies a User Sync preset. Managed User ID
+consent setup retries at load and, in identity mode, during active sampling,
 including when a silent CMP stub is replaced.
 
 After Prebid admits each publisher auction (including prerender activation), tsjs reads `__Host-ts-eids-mirror` and adds its live
@@ -119,10 +120,9 @@ When EC reporting is active, the route's mirrored IDs and separate `sharedId`
 publisher auctions in place
 of the mirror cookie while that cookie is unchanged. While a possible
 withdrawal is waiting or in flight, no mirrored or route IDs are merged; a
-TCF denial of Purpose 1 or 4 also deletes the mirror cookie at once. A merge
-happens when the publisher calls `requestBids`, so a withdrawal made while
-Prebid is still delaying that auction does not reach it. Auction mode merges
-nothing in the browser.
+TCF denial of Purpose 1 or 4 also deletes the mirror cookie at once. The
+shim reads the mirror when Prebid admits the auction, after any prerender
+delay. Auction mode does not merge the mirror in the browser.
 
 Each API's first applicable reading is treated as a possible withdrawal, even
 if it matches a current cookie: the CMP may have changed that cookie since
@@ -145,14 +145,55 @@ identify a publisher overwrite of a marked copy. While the cookie is present
 (including an empty value) or localStorage opt-out is active, identity mode
 drops `pubcid.org` and `sharedid.org` IDs, case-insensitively, from mirrored
 and route IDs. The copy runs at load, on visibility changes, before each route
-report and, in auction mode, before each `requestBids`; in identity mode it
-also runs once per second.
+report and before each `requestBids`. In identity mode it also runs once per
+second while the document is visible.
+
+### GPP US opt-out
+
+TSJS reads the publisher's GPP CMP through one listener, which the EC route
+client also uses when an EC route is configured. A ready reading refuses
+identifiers when a governing US section (IDs 7 to 23) has `SaleOptOut`,
+`SharingOptOut` or `TargetedAdvertisingOptOut` set to opted out, a known-child
+consent entry set to no consent (`KnownChildSensitiveDataConsents`, or
+Tennessee's singular `KnownChildSensitiveDataConsent`), or an asserted GPC
+subsection. Governing sections are the positive `applicableSections` IDs.
+`[-1]` names none. An empty list, `[0]` or `[-1, 0]` checks every US section
+the CMP parsed. TSJS reads the CMP's `parsedSections` because it does not
+decode GPP strings, and decides when the ready reading arrives, so later edits
+to that object do not change the decision.
+
+After a refusal, `/auction` requests still run but carry no `eids` or
+`forwardOnlyEids`, and TSJS deletes the `ts-eids` cookie and stops writing it in
+both modes. The deletion happens when the CMP reports the refusal, not at the
+next auction.
+
+A later reading without a refusal lifts only the GPP block; `_pbjs_id_optout`
+still withholds EIDs. Otherwise the next auction sends any EIDs Prebid has, and
+TSJS writes the cookie again when that auction's bids come back or, in identity
+mode, on the next capture tick.
+
+If the CMP API disappears after a refusal, TSJS keeps that refusal until a GPP
+CMP reports a new ready reading.
+
+Without a GPP API or before the CMP's first ready reading, TSJS sends EIDs as
+before. Missing or malformed parsed data for a governing US section does not
+withhold EIDs by itself, but a refusal in any other governing section still
+does. The server still applies its own consent checks to everything it
+receives. This does not change what Prebid.js sends to client-side bidders.
+
+One case is not covered. If another script, such as the Sourcepoint
+integration, installed its `window.__gpp` accessor first, and the CMP then
+replaces its API without a page load event and without carrying over existing
+listeners, TSJS keeps the previous reading. It checks for a replacement at the
+next resource `load` or `DOMContentLoaded` event. With an EC route it also
+checks on visibility changes, when the page is restored from the back-forward
+cache, and, in identity mode, once per second while the page is visible.
 
 ## Configuration
 
 Prebid configuration has two independent owners:
 
-- `[integrations.prebid]` owns browser Prebid.js behavior: bundle selection and
+- `[integrations.prebid]` owns browser Prebid.js behavior: bundle delivery and
   injection, browser timeout/debug, account injection, script interception,
   client-side bidders, and refresh exclusions.
 - `[auction.providers.<id>]`, its `profile_config`, `notifications`, and
@@ -173,8 +214,9 @@ client_side_bidders = ["example-browser"]
 excluded_gam_ad_unit_path_suffixes = ["/example-tracking-only"]
 script_patterns = ["/prebid.js", "/prebid.min.js"]
 external_bundle_url = "https://assets.example.com/prebid/trusted-prebid.js"
-# external_bundle_sha256 = "<fictional sha256>"
-# external_bundle_sri = "sha384-<fictional digest>"
+# Use the values generated for your exact artifact.
+external_bundle_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+external_bundle_sri = "sha384-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 
 # Optional operator-owned Prebid User ID modules, forwarded to Prebid verbatim.
 [[integrations.prebid.managed_user_ids]]
@@ -186,13 +228,6 @@ type = "cookie"
 name = "idl_env"
 expires = 15
 refresh_in_seconds = 1800
-
-# External bundle generation inputs used by `ts prebid client`.
-# Values are exact Prebid module stems without `.js`.
-[integrations.prebid.bundle.modules]
-bidder = ["rubiconBidAdapter"]
-user_id = ["sharedIdSystem", "identityLinkIdSystem"]
-analytics = ["atsAnalyticsAdapter"]
 
 [proxy]
 allowed_domains = ["assets.example.com"]
@@ -239,15 +274,13 @@ provider = "pbs-main"
 | `account_id`                                    | `None`                                                                 | Optional browser-injected account value                                             |
 | `timeout_ms`                                    | `1000`                                                                 | Browser Prebid.js timeout only                                                      |
 | `debug`                                         | `false`                                                                | Browser Prebid.js debug only                                                        |
+| `relay_soft_vendor_exception`                   | `false`                                                                | Testing opt-in for the relay basic-ads soft vendor exception                        |
 | `client_side_bidders`                           | `[]`                                                                   | Native browser adapters that are not folded into `trustedServer`                    |
 | `excluded_gam_ad_unit_path_suffixes`            | `[]`                                                                   | GAM suffixes omitted from Trusted Server refresh auctions                           |
 | `script_patterns`                               | `["/prebid.js", "/prebid.min.js", "/prebidjs.js", "/prebidjs.min.js"]` | Publisher Prebid scripts intercepted to prevent duplicate instances                 |
-| `external_bundle_url`                           | Required when enabled                                                  | HTTPS generated bundle URL; host and redirects must be in `proxy.allowed_domains`   |
-| `external_bundle_sha256`                        | `None`                                                                 | Optional content hash used for versioning, cache policy, and ETag                   |
-| `external_bundle_sri`                           | `None`                                                                 | Optional SRI metadata                                                               |
-| `bundle.modules.bidder`                         | Required and non-empty                                                 | Exact Prebid bidder module stems compiled into the external bundle                  |
-| `bundle.modules.user_id`                        | Curated preset when omitted                                            | Curated User ID module stems compiled into the external bundle                      |
-| `bundle.modules.analytics`                      | `[]`                                                                   | Analytics adapter module stems compiled into the external bundle                    |
+| `external_bundle_url`                           | Required when enabled                                                  | HTTPS packaged bundle URL; host and redirects must be in `proxy.allowed_domains`    |
+| `external_bundle_sha256`                        | Required when enabled                                                  | Content hash used for versioning, cache policy, and ETag                            |
+| `external_bundle_sri`                           | Required when enabled                                                  | Browser subresource integrity for the combined artifact                             |
 | `managed_user_ids[].name`                       | Required                                                               | Prebid `userSync.userIds` entry Trusted Server installs and keeps installed         |
 | `managed_user_ids[].params`                     | `{}`                                                                   | Module-specific parameters, forwarded to Prebid.js unchanged                        |
 | `managed_user_ids[].storage.type`               | `cookie`                                                               | Browser storage for the module's value: `cookie` or `html5`                         |
@@ -286,11 +319,10 @@ resolve such a handler before its hash is first read and leave the cached
 hash unset, so the combined hash joins an empty string for it. Prebid.js 11.54
 restored the hash of JSON `null`. Limits below apply to every format.
 
-The repository's package range is `^10.26.0`, and its lockfile resolves
-10.26.0. That range excludes 11.x, so the default matches the generated
-bundle. Choose a newer format explicitly when replacing the external bundle;
-the server does not infer a version from its URL or change the default when
-a dependency changes. Unknown format names are configuration errors.
+The default matches Prebid.js through 11.13, including the repository's
+10.26.0 test fixture. Choose the format that matches the publisher's build
+when packaging or replacing the external bundle. The server does not infer
+a version from the URL. Unknown format names are configuration errors.
 
 The newer COPPA contribution applies even without TCF data. All three newer
 formats assume the publisher's default `coppa = false`; pages configured with
@@ -377,6 +409,19 @@ the `404` until they are reloaded or the cache expires. After the auction is
 turned on, open tabs and cached copies of pages served while it was off send no
 `trustedServer` demand until they are reloaded or the cache expires.
 
+Each `POST /auction` from the `trustedServer` adapter carries the auction
+context that browser integrations register, as `config`, the same object
+`tsjs.requestAds()` sends. Integrations served as separate bundles, such as
+Permutive, register in a registry the Prebid artifact shares, so their keys
+(`permutive_segments` for Permutive) reach `/auction` from Prebid auctions too.
+The adapter leaves `config` out when no integration returns data. The server
+keeps only the keys listed in
+[`[auction].allowed_context_keys`](/guide/configuration#auction-configuration),
+which defaults to none, and drops the rest. Only the `adserver_mock` mediator
+reads the context, except `permutive_bidder_ortb2`, which a Prebid Server
+provider sends to the bidders it routes (see
+[Permutive data reaching bidders](#permutive-data-reaching-bidders)).
+
 `pbjs.requestBids` selects ad units as Prebid does: `adUnitCodes`, one code or
 a list, narrows the explicit `adUnits`, or else `pbjs.adUnits`. An absent or
 empty `adUnitCodes`, such as `pbjs.requestBids({ adUnitCodes: [] })`, selects
@@ -429,77 +474,70 @@ separate migration: inventory direct callers and server-generated opportunities,
 migrate them to explicit intent, account for cached clients, and approve a
 versioned contract change. There is no time-based expiry in this fix.
 
-## External Bundle Generation
+## Package the publisher's Prebid bundle
 
-Use `ts prebid client` to build the publisher-specific browser bundle from
-`[integrations.prebid.bundle.modules]` selections:
+Use the `ts` release that matches the server:
 
 ```bash
-ts prebid client
+ts prebid client --from-bundle ./publisher-prebid.min.js
 ```
 
-The command writes generated artifacts to `dist/prebid/` by default and updates
-`external_bundle_sha256` and `external_bundle_sri` in `trusted-server.toml` from
-the generated manifest. Upload the generated JavaScript file manually, set
-`external_bundle_url` to the hosted HTTPS asset URL, and include that host (plus
-any redirect targets) in `proxy.allowed_domains` before running
-`ts config validate` or `ts config push`.
+Trusted Server prepends an installer to the publisher's existing file. The
+installer runs first in `pbjs.que`; the publisher's Prebid still drains the queue.
+The file must be a single UTF-8 classic script using `window.pbjs`. It must
+preserve the existing queue and drain it before the first auction. A manual
+queue build without a caller, an alternate global, or a file that relies on a
+top-level directive prologue isn't a supported input. Check separate chunks and
+CSP at the first-party location.
 
-Each configured value is the exact filename stem from the pinned Prebid.js
-package. Do not add `.js`. Trusted Server checks the package lock, installed
-version, exact-case metadata type, and resolved package export before Vite runs.
-Local paths, URLs, package specifiers, and modules that are absent from the
-pinned package are rejected.
+Upload the combined `trusted-prebid-<sha256>.js` from `dist/prebid/`. Set its
+HTTPS URL, SHA-256 and SRI together from the output manifest. Allowlist the host
+and redirect targets in `proxy.allowed_domains`. The CLI does not edit config
+or require npm. Repackage when the installer or publisher file changes.
 
-Module stems are build-time names. Runtime APIs use the codes registered by
-those modules:
+### Cut over from the old generator
 
-| Module stem           | Runtime setting                                           |
-| --------------------- | --------------------------------------------------------- |
-| `rubiconBidAdapter`   | `client_side_bidders = ["rubicon"]`                       |
-| `atsAnalyticsAdapter` | `pbjs.enableAnalytics({ provider: "atsAnalytics", ... })` |
+> Do not deploy the new binary against config containing
+> `[integrations.prebid.bundle]`. It fails strict config validation, which can
+> take down all routes. The old bundle is not supported by the new binary.
 
-Omitting `user_id` selects the curated default preset. Set `user_id = []` to
-exclude all User ID modules. Omitted and empty `analytics` lists both select no
-analytics adapters. The generated schema-versioned manifest records the
-effective module lists and the bidder and analytics runtime codes. Regenerating
-a bundle changes its content-addressed filename, SHA-256, and SRI when its
-contents change.
+Stage and validate the new config and artifact on an isolated store. When the
+binary and config can switch together, move them as a pair. On a shared store,
+first push a config with the Prebid integration removed and verify the
+publisher's original script serves. Deploy and health-check the new binary
+before pushing the new Prebid config. Purge or expire HTML cached with the old
+artifact hash. If serving the original script isn't safe, use an isolated store
+or a maintenance window.
 
-The external artifact contains Prebid core, consent modules, and the selected
-modules. The separate deferred `tsjs-prebid` shim installs the `trustedServer`
-adapter on the same `window.pbjs` object and processes the publisher queue. A
-bundle generated before the shim split still carries a baked-in shim, so upgrade
-that bundle with the server and push its new hash and SRI. The sentinel
-`window.__tsjsPrebidShimInstalled` prevents duplicate shim installation.
+For rollback on a shared store, remove Prebid again before restoring the old
+binary. Once it's healthy, restore its matching config and bundle. Do not push
+the removed build table while the new binary is serving.
 
-### Upgrading from `bundle.adapters` and `bundle.user_id_modules`
+The `trustedServer` bidder is a first-party auction relay without its own GVL
+vendor ID. Set `integrations.prebid.relay_soft_vendor_exception = true` to opt
+into a testing exception. With `consentManagement.gdpr` configured, before each
+relay auction the shim adds `trustedServer` to the `basicAds` rule's
+`softVendorExceptions`. Purpose 2 enforcement remains active; unrelated bidders,
+storage, and User ID modules keep their existing rules. Publisher rules and
+existing exceptions are preserved. If the publisher supplies a
+`gvlMapping.trustedServer` identity, that identity's vendor consent is enforced
+instead. The relay forwards the original consent signals; downstream auction
+endpoints remain responsible for enforcing consent for their individual vendors.
+Legacy top-level TCF settings are left unchanged; use the namespaced
+`consentManagement.gdpr` configuration for relay consent handling. When the
+automatic managed-ID collector described below is active, the shim writes these
+rule updates through that collector: they do not count as a publisher taking
+GDPR ownership, and a later publisher GDPR configuration still takes over.
 
-Before deploying this server version, move the old bundle fields under
-`[integrations.prebid.bundle.modules]` and expand short bidder names to exact
-upstream stems. For example, `adapters = ["rubicon"]` becomes
-`bidder = ["rubiconBidAdapter"]`; `client_side_bidders` continues to use the
-runtime code `rubicon`.
+For production, omit `relay_soft_vendor_exception`; it defaults to false. The
+shim then leaves publisher consent rules unchanged. Binaries older than this
+setting reject the key, even when it is set to false, so remove it from the
+stored configuration before rolling back.
 
-`ts prebid client` rejects the removed `adapters`, `user_id_modules`, and
-`analytics_adapters` fields with the replacement path. Runtime config
-validation, `ts config push`, and server startup also reject the old bundle
-fields.
-
-Bundles with the old flat manifest shape are treated as unstamped. When relevant
-User ID or `client_side_bidders` configuration is present, the shim reports that
-it cannot verify those configured modules or adapters. Regenerate and deploy the
-external bundle to stamp the supported schema. Auction routing does not depend
-on these diagnostics.
-
-The consent modules include Prebid's `tcfControl`, so a regenerated bundle can
-enforce the TCF signal it collects rather than only reporting it. Its default
-rules are activity-specific and depend on which module a managed entry selects.
-For an `identityLink` entry, for example, Purpose 1 and LiveRamp's GVL vendor
-consent gate browser resolution and storage; Purpose 3 has no standalone default
-rule, and Purpose 4 controls user-provided-data activity rather than
-IdentityLink resolution. Validate a regenerated bundle against a live CMP before
-rolling it out broadly.
+Without a publisher-configured relay GVL identity or exception, Prebid's normal
+TCF vendor enforcement can still block relay auctions. Enabling this testing
+option is not a substitute for a production consent policy, and it does not set
+Prebid Server's `test_mode` or mark auction traffic as non-billable.
 
 When managed User IDs are configured and the page exposes a callable
 `window.__tcfapi`, the Trusted Server shim activates Prebid's standard IAB GDPR
@@ -671,12 +709,15 @@ Full OpenRTB protocol conversion:
 
 - Converts ad units to OpenRTB `imp` objects
 - Injects publisher domain and page URL
-- Injects EC ID into bid requests for user recognition
 - Supports banner formats (video and native are currently not emitted by the Prebid provider)
 
-### EC ID Injection
+### Edge Cookie forwarding
 
-Automatically injects EC ID into bid requests for user recognition via first-party context.
+Prebid Server requests omit OpenRTB `user.id` by default. Set
+`send_to_bidders = true` under `[ec]` to send an eligible EC when current
+consent permits it. When an EC store is configured, forwarding also requires
+a matching live, consented record. See
+[Sending the EC to bidders](/guide/configuration#sending-the-ec-to-bidders).
 
 ### Request Signing
 
@@ -833,12 +874,10 @@ Server fails open and runs the normal refresh auction. The option affects only t
 Trusted Server GPT-refresh wrapper; it does not block direct publisher Prebid,
 APS, or other auction flows.
 
-The filter runs in the server-served `tsjs-prebid` shim, and the server injects its
-suffix list into the same page. Deploy the updated Trusted Server application and
-configuration together; this option does not require regenerating the external Prebid
-bundle. Follow the [External Bundle Generation](#external-bundle-generation) migration
-note only when upgrading a bundle generated before the shim split, or when changing
-external Prebid bidder, User ID, or analytics modules.
+The installer reads the suffix list injected by the server. A config-only
+change to the list does not require repackaging the Prebid script. Follow the
+[cutover instructions](#cut-over-from-the-old-generator) when changing from the
+old generator.
 
 ## Client-Side Bidders
 
@@ -867,67 +906,102 @@ provider = "pbs-main"
 ```
 
 Do not route the same bidder through `[auction.bidders]` while also listing it in
-`client_side_bidders`; choose one owner. Include every client-side adapter in
-the generated external bundle.
+`client_side_bidders`. Use the native bidder code and verify its adapter is
+registered by the publisher's build. The installer preserves all unowned
+demand. Keeping a native adapter in the script does not send it a second bid
+request for a TS-owned code.
 
-### External bundle adapter selection
+## Price Floors
 
-Client-side bidders need their exact Prebid.js module stems in the generated
-bundle:
+In auction mode, the shim sends the publisher's Prebid.js floor with each ad
+unit it posts to `/auction`. For the ad unit's `trustedServer` bid:
 
-```toml
-[integrations.prebid]
-client_side_bidders = ["rubicon", "appnexus", "openx"]
+1. With the `priceFloors` module in the publisher's build, the shim calls
+   `bid.getFloor({ currency: 'USD', mediaType: 'banner', size })` once per
+   banner size. A size without its own rule gets the catch-all rule or the
+   floors `default`, as in Prebid.js. When every size has a floor, it sends
+   the lowest. When any size has none, it sends no floor, so no size is held
+   to a floor it doesn't have. Only when the unit has no usable banner size
+   does the shim query `size: '*'`. The shim doesn't query `'*'` alongside the
+   sizes, because `priceFloors` stores `default` as the all-`*` rule: that
+   query returns the `default` even when every size has a lower rule.
+2. Without `priceFloors`, it uses `ortb2Imp.bidfloor` when
+   `ortb2Imp.bidfloorcur` is absent or `USD`.
+3. It keeps only a USD floor that is finite and `>= 0`. If `getFloor` throws,
+   it logs at debug and sends no floor.
 
-[integrations.prebid.bundle.modules]
-bidder = ["rubiconBidAdapter", "appnexusBidAdapter", "openxBidAdapter"]
-user_id = ["sharedIdSystem", "uid2IdSystem"]
-```
+The floor travels as the ad unit's `bidfloor` and `bidfloorcur`. The server
+sends it to every provider as `imp.bidfloor` but doesn't drop winning bids
+below it. `priceFloors` enforces the publisher's floors on the bids that come
+back to the browser, using each bid's own size, the `enforcement` settings
+(`enforceJS`, `enforceBidders`, `floorDeals`) and bid adjustments, which a
+single server-side floor can't reproduce. Native browser bidders use the
+publisher's floors directly.
 
-Run `ts prebid client` after changing the module list. The generator resolves
-`prebid.js/modules/<stem>.js` through the pinned package and records both stems
-and registered bidder codes in `manifest.json`. At runtime, TSJS checks each
-`client_side_bidders` runtime code against that manifest.
+`ortb2Imp.bidfloor` is only a signal to bidders. Prebid.js doesn't enforce it,
+so a lower bid can still win. To have floors enforced, include `priceFloors` in
+the publisher's build and configure them there.
 
-::: warning
-A new client-side bidder requires its runtime code in `client_side_bidders` and
-its exact module stem in `bundle.modules.bidder`. Rebuild and upload the bundle
-after either change. Without the module, the bidder is dropped from both auction
-paths.
-:::
+Limits:
+
+- Floors are computed for the bidder `trustedServer`, because the shim folds
+  the server-side bidders into it. Floor rules keyed on a bidder code match
+  `trustedServer`, not the folded bidders, and per-bidder bid adjustments for
+  the folded codes don't change the floor.
+- One floor goes with each ad unit, for banner only. When sizes have different
+  floors, bidders receive the lowest, and a unit with an unfloored size sends
+  bidders no floor. Per-format floors (`imp.banner.format[].ext.bidfloor`) are
+  not sent.
+- The server returns one winning bid per ad unit. If that bid fails the
+  floor for its own size in Prebid.js, the unit gets no `trustedServer` bid,
+  even when a lower bid of another size would have met that size's floor.
+- `/auction` doesn't return a bid's deal ID, so Prebid.js floors deal bids
+  from `trustedServer` even when `floorDeals` is false.
+- The shim asks for USD. With floor data in another currency, Prebid.js
+  converts it only when its currency module can; otherwise it returns the
+  original currency, and the shim sends no floor.
+- `/auction` doesn't apply `floor_price` from a configured slot with the same
+  ID. See [Floor Prices](/guide/auction-orchestration#floor-prices).
+
+The shim is part of the packaged artifact, so repackage the publisher's bundle
+with a matching `ts` release to send floors.
 
 ## User ID Modules
 
-Prebid.js can expose publisher-configured User ID Module output via
-`pbjs.getUserIdsAsEids()`. The TSJS Prebid shim reads those current-request
-EIDs after auctions and forwards them to Trusted Server when they are available.
+The TSJS Prebid shim forwards EIDs from three places in Prebid.js:
 
-EIDs that a publisher or an identity SDK sets directly with
-`pbjs.setConfig({ ortb2: { user: { ext: { eids } } } })` are not User ID Module
-output, so `pbjs.getUserIdsAsEids()` does not return them. The shim also reads
-`ortb2.user.ext.eids` from the Prebid config and appends those EIDs after the
-User ID Module ones. A source present in both is forwarded once with its uids
-merged, and a uid already seen for that source is skipped.
+1. **User ID Module.** `pbjs.getUserIdsAsEids()` returns publisher-configured
+   User ID Module output. The shim sends these current-request EIDs in the
+   `/auction` body's `eids`.
+2. **Configured `ortb2`.** EIDs that a publisher or an identity SDK sets
+   directly with `pbjs.setConfig({ ortb2: { user: { ext: { eids } } } })` are not
+   User ID Module output, so `pbjs.getUserIdsAsEids()` does not return them.
+   The shim reads `ortb2.user.ext.eids` from the Prebid config and appends
+   those EIDs to `eids` after the User ID Module ones. A source present in both
+   is forwarded once with its uids merged, and a uid already seen for that
+   source is skipped.
+3. **Auction first-party data (RTD).** Prebid copies the global `ortb2` config
+   into each auction's `ortb2Fragments.global`, and RTD providers merge their
+   data, including EIDs, into that copy, which `pbjs.getConfig('ortb2')` never
+   shows. The `trustedServer` adapter reads them from its bid request
+   (`bidderRequest.ortb2.user.ext.eids`, or `user.eids`) and sends each uid
+   whose source and id are not already in `eids` in a separate `/auction` body
+   field, `forwardOnlyEids`, one entry per source.
 
-User ID submodule inclusion comes from `bundle.modules.user_id`. The available
-modules and default preset are checked in at
-`crates/trusted-server-js/lib/src/integrations/prebid/user_id_modules.json`.
-Omit `user_id` to use that preset, provide an explicit list for a publisher
-subset, or use `user_id = []` to include none.
+Trusted Server forwards `forwardOnlyEids` to bidders on that auction only and
+never stores them in the EC record. They pass the same consent, opt-out and
+provider-policy filters as `eids`. When an enabled identity provider owns a
+source and the EC record already holds its value, the stored value goes to
+bidders and the forward-only uid is dropped. Because the adapter reads its own
+bid request, Prebid's per-bidder `transmitEids` redaction for `trustedServer`
+applies to RTD EIDs. It does not apply to the first two sources, which the shim
+reads directly. A Prebid user ID opt-out (`_pbjs_id_optout`) or a
+[GPP US opt-out](#gpp-us-opt-out) clears both `eids` and `forwardOnlyEids`. RTD
+EIDs never enter the `ts-eids` cookie, and identity mode, which installs no
+`trustedServer` adapter, does not read them.
 
-This is deliberate: the external bundle is pure Prebid.js (core, consent and
-User ID modules, and client-side bid adapters) while the server-served TSJS
-prebid shim installs the `trustedServer` adapter onto `window.pbjs` and routes
-auctions through `/auction` — but publishers often need different User ID
-submodules. Moving that selection to the external bundle keeps
-publisher-specific Prebid choices out of the Trusted Server WASM artifact while
-preserving a manifest and bundle hash for auditing.
-
-The current preset includes common ID modules such as Yahoo ConnectID, Criteo,
-LiveIntent, SharedID, UID2, ID5, LiveRamp IdentityLink, PubProvidedID, and
-Unified ID / TDID. LiveIntent is imported through a local ESM shim because the
-public Prebid wrapper contains a CommonJS `require(...)` mode switch that is not
-safe for the TSJS IIFE bundle.
+User ID submodules come from the publisher's Prebid build. The installer does
+not add a preset or replace the publisher's `userSync` settings.
 
 Example EID source mapping:
 
@@ -942,19 +1016,10 @@ Example EID source mapping:
 | `id5-sync.com`                                                    | `id5IdSystem`          |
 | `liveramp.com`                                                    | `identityLinkIdSystem` |
 
-User ID and bidder selections are separate typed lists in the same `modules`
-table.
-
 ## Analytics adapters
 
-Add analytics modules by exact stem. When the pinned Prebid.js package includes
-ATS, use this build selection:
-
-```toml
-[integrations.prebid.bundle.modules]
-bidder = ["rubiconBidAdapter"]
-analytics = ["atsAnalyticsAdapter"]
-```
+The publisher's build registers its analytics adapters, including private ones.
+Trusted Server does not select or configure them.
 
 Publisher JavaScript still owns provider options and enablement:
 
@@ -967,14 +1032,8 @@ pbjs.que.push(() => {
 })
 ```
 
-`atsAnalyticsAdapter` is the module stem, while `atsAnalytics` is the registered
-runtime provider. Trusted Server imports the module but does not call
-`pbjs.enableAnalytics`.
-
-Only analytics modules shipped by the pinned Prebid package can be selected. If
-a configured stem is unavailable, the generator reports the installed pinned
-version and missing module path. Custom files, local paths, URLs, and automatic
-downloads are not supported.
+`atsAnalyticsAdapter` is the module stem; `atsAnalytics` is the registered
+provider. Verify the provider in the publisher's build before shipping it.
 
 ## Managed User ID modules
 
@@ -991,30 +1050,13 @@ vendor-specific code and names no identity vendor itself.
 
 ### Prerequisites
 
-The module must be present in the built bundle. Name it under
-`bundle.user_id_modules`, or omit that list to take the generator's default
-preset, which covers the commonly used modules.
-
-`ts prebid client` resolves every managed `name` through the checked-in
-`user_id_modules.json` registry. An unknown name, a name that maps to more than
-one module, or two managed names that resolve to the same module — `sharedId`
-and `pubCommonId` both select `sharedIdSystem`, for example — fail before bundle
-generation. Prebid registers one submodule for a module's name and each of its
-aliases and then selects the first matching entry, so a shared module would
-silently drop one managed configuration. After generation, the command
-reads the new manifest and confirms that every resolved module is present. A
-missing module reports both the managed name and required module and leaves the
-existing bundle hash and SRI unchanged.
-
-The browser-side diagnostic remains useful when a bundle is hosted externally,
-is stale, or was modified after generation. Core remains vendor-neutral: it
-forwards each managed entry's `params` to Prebid.js without interpreting them.
+The publisher's file must register `userId`, the configured provider stem,
+`consentManagementTcf` and `tcfControl`. Include any other consent modules the
+publisher requires. The installer checks the loaded inventory before enabling
+TS-managed entries, and the existing CMP policy still applies. Missing modules
+leave the affected entry unmanaged; the publisher can keep its own settings.
 
 ```toml
-[integrations.prebid.bundle]
-adapters = ["rubicon"]
-user_id_modules = ["identityLinkIdSystem"]
-
 [[integrations.prebid.managed_user_ids]]
 name = "identityLink"
 params = { pid = "999", notUse3P = false }
@@ -1026,9 +1068,7 @@ expires = 15
 refresh_in_seconds = 1800
 ```
 
-Run `ts prebid client`, upload the generated content-addressed bundle, copy its
-hash metadata into `[integrations.prebid]`, and validate the configuration
-before rollout.
+Package and stage the publisher's build with the actual CMP before rollout.
 
 ### Worked example: LiveRamp RampID
 
@@ -1047,8 +1087,8 @@ publisher's CMP and LiveRamp contract permit the intended recognition mode.
 Placement ID parameter; both are operator configuration here, not values Trusted
 Server supplies.
 
-The generated bundle carries Prebid's `tcfControl` module alongside the
-`consentManagement*` modules. That pairing is what makes the TCF signal
+The publisher's build must carry Prebid's `tcfControl` module alongside the
+`consentManagement*` modules it uses. That pairing is what makes the TCF signal
 enforceable: `consentManagement*` retrieves the consent data, while `tcfControl`
 registers activity controls that act on it. For managed User IDs, the shim
 activates the collector once CMP discovery concludes and the publisher has not
@@ -1064,7 +1104,7 @@ server-side step that requires TCF Purpose 1 and Purpose 4.
 
 Default EID transmission accepts a qualifying purpose and vendor basis from any
 of Purposes 2–10. Publishers can require Purpose 4 specifically by enabling
-Prebid's `eidsRequireP4Consent` setting. These are the generated bundle's TCF
+Prebid's `eidsRequireP4Consent` setting. These are Prebid's TCF
 defaults; equivalent GPP/US-state browser activity-control modules are not
 bundled. In configured US-state jurisdictions, Trusted Server enforces decoded
 GPP sale, sharing, targeted-advertising and known-child refusals, plus GPC
@@ -1199,11 +1239,11 @@ not passed by this implementation.
 
 Trusted Server uses a **hybrid EID forwarding model** for Prebid-routed auctions:
 
-1. **Current-request EIDs from Prebid.js** are read from `pbjs.getUserIdsAsEids()` and the `ortb2.user.ext.eids` Prebid config in the browser and sent in the `/auction` request body.
+1. **Current-request EIDs from Prebid.js** are read from `pbjs.getUserIdsAsEids()` and the `ortb2.user.ext.eids` Prebid config in the browser and sent in the `/auction` request body as `eids`. EIDs found only in the auction's first-party data, such as an RTD provider's, are sent as `forwardOnlyEids` (see [User ID Modules](#user-id-modules)). `_pbjs_id_optout` or a [GPP US opt-out](#gpp-us-opt-out) withholds both.
 2. **Server-side EIDs from the EC/KV identity graph** are resolved on the edge from the current EC ID.
 3. Trusted Server **merges and deduplicates** both sets before calling Prebid Server.
-4. The merged result is forwarded downstream as `user.eids` in the OpenRTB request.
-5. While `[auction].enabled` is on, explicit `/auction` body EIDs can fill missing partner UIDs in an existing live EC record under consent, ownership and opt-out rules. A turned-off `/auction` answers `404` before it reads the body and saves none. The operation never creates or revives an identity. Cookie ingestion occurs on an eligible document navigation or admitted EC POST, reading `ts-eids` and then the SharedID cookie named by the `sharedId` entry's `storage.name`. Auction cookie fallback remains read-only.
+4. The merged result is forwarded downstream as `user.eids` in the OpenRTB request. Forward-only EIDs merge last, after the KV-derived and body EIDs.
+5. While `[auction].enabled` is on, explicit `/auction` body `eids` can fill missing partner UIDs in an existing live EC record under consent, ownership and opt-out rules. A turned-off `/auction` answers `404` before it reads the body and saves none. The operation never creates or revives an identity. Cookie ingestion occurs on an eligible document navigation or admitted EC POST, reading `ts-eids` and then the SharedID cookie named by the `sharedId` entry's `storage.name`. Auction cookie fallback remains read-only.
 
 The `ts-eids` cookie also supplies the EID fallback for requests without an EID body, such as `GET /_ts/page-bids`. Identity-graph EID writes follow the same consent rule as bidstream forwarding: under GDPR, TCF Purpose 1 and Purpose 4 must both be consented.
 
@@ -1219,7 +1259,7 @@ sequenceDiagram
     participant P as Prebid Server
 
     B->>B: User ID modules resolve EIDs
-    B->>T: POST /auction\n(adUnits + current-request eids)
+    B->>T: POST /auction\n(adUnits + current-request eids,\nomitted after a GPP US refusal)
     T->>K: Resolve EC-backed source-domain IDs
     K-->>T: KV-derived EIDs
     T->>T: Merge + dedupe client + KV EIDs
@@ -1227,7 +1267,7 @@ sequenceDiagram
     T->>P: OpenRTB request\nuser.eids = merged set
     P-->>T: OpenRTB bid response
     T-->>B: Auction response
-    Note over B,K: /auction may save explicit body EIDs to an existing live row;\nts-eids and sharedId cookie ingestion waits for a document navigation or EC POST
+    Note over B,K: /auction may save explicit body eids (never forwardOnlyEids) to an existing live row;\nts-eids and sharedId cookie ingestion waits for a document navigation or EC POST
 ```
 
 ### Merge and deduplication rules
@@ -1242,14 +1282,37 @@ sequenceDiagram
 
 The downstream Prebid Server request includes:
 
-- `user.id` when EC forwarding is allowed
+- `user.id` only when `[ec].send_to_bidders` is enabled and the EC passes the consent and record checks
 - `user.eids` containing the merged, deduplicated EID set
 - only allowlisted consent cookies in `both` and `cookies_only`; no Cookie header in `openrtb_only`
+- `ext.prebid.bidderconfig` entries with each routed bidder's Permutive first-party data, when `auction.allowed_context_keys` lists `permutive_bidder_ortb2` (see [Permutive data reaching bidders](#permutive-data-reaching-bidders))
 
 In practice, this gives operators both:
 
 - **same-request identity transparency** for Prebid User ID Module output, and
 - **future-request continuity** through cookie ingestion and KV-backed partner resolution.
+
+### Permutive data reaching bidders
+
+On a page without Trusted Server, Permutive's Prebid RTD provider writes each
+bidder's own `ortb2` fragment. The Prebid shim folds the bidders Trusted Server
+routes into one `trustedServer` bid, and Prebid.js gives that adapter none of
+those fragments. The [Permutive integration](/guide/integrations/permutive#permutive-data-in-auctions)
+computes them itself and sends them to `/auction` as the `permutive_bidder_ortb2`
+context key, keyed by Prebid.js bidder code. The shim forwards context without
+knowing what it holds.
+
+With the key in `auction.allowed_context_keys`, a Prebid Server provider adds
+one `ext.prebid.bidderconfig` entry for each bidder it routes in that request:
+`{"bidders": ["<code>"], "config": {"ortb2": {...}}}`. The bidder name is the
+`[auction.bidders.<code>]` route key, as in `imp.ext.prebid.bidder`. Other
+`ext.prebid` fields such as `debug` stay as they were. Fragments for bidders
+the request doesn't route there are dropped, APS gets nothing, and
+`permutive_segments` never reaches a bidder. Without the key, the request is
+unchanged. The entries are written only when consent would also let the
+request's EIDs reach bidders: TCF Purposes 1 and 4 where GDPR applies, no GPC
+or US opt-out, and a known jurisdiction (see
+[Consent](/guide/integrations/permutive#consent)).
 
 ## Endpoints
 
@@ -1257,8 +1320,14 @@ In practice, this gives operators both:
 
 Browser and programmatic auction endpoint used by the Trusted Server Prebid adapter.
 
-**Request Body**: Ad units configuration
+**Request Body**: Ad units with any Prebid.js floor as `bidfloor` and
+`bidfloorcur`, current-request `eids`, EIDs found only in the auction's
+first-party data as `forwardOnlyEids`, and registered auction context as
+`config` when an integration returns any. The server keeps only the `config`
+keys in `[auction].allowed_context_keys`.
 **Response**: OpenRTB bid response with creatives
+
+See the [`/auction` reference](/guide/api-reference#post-auction) for the body.
 
 ### GET /integrations/prebid/bundle.js
 
@@ -1309,11 +1378,11 @@ and shared request construction uses
 The shared OpenRTB driver builds Prebid Server requests:
 
 - Converts ad slots to OpenRTB `imp` objects with bidder params
-- Sets bid floor and currency (`bidfloor`/`bidfloorcur`) from slot configuration
+- Sets bid floor and currency (`bidfloor`/`bidfloorcur`) from the slot floor: a configured slot's `floor_price` or an `/auction` ad unit's `bidfloor` (see [Price Floors](#price-floors))
 - Marks impressions as `secure: 1` (HTTPS-only creatives)
 - Sets `tagid` from the slot ID
 - Adds site metadata with publisher domain, a validated publisher-owned page URL with query and fragment removed, `site.publisher` from the domain, and the browser `Referer` as `site.ref`. Removing query and fragment data from `site.page` can reduce contextual targeting or per-page reporting for sites whose page identity depends on query parameters
-- Injects EC ID in the user object
+- Sends the EC as `user.id` only when `[ec].send_to_bidders` is enabled and the EC passes the consent and record checks
 - Merges current-request browser EIDs with KV-resolved EIDs and forwards the deduplicated result as `user.eids`
 - Forwards user consent string and sets the GDPR flag based on geo and consent presence
 - Translates the `Sec-GPC` header to a US Privacy string (`us_privacy`)
@@ -1321,6 +1390,7 @@ The shared OpenRTB driver builds Prebid Server requests:
 - Includes device info (user-agent, client IP) and geo (lat/lon/metro) when available
 - Sets `tmax` from the configured timeout and `cur` to `["USD"]`
 - Sets `ext.prebid.debug` and `ext.prebid.returnallbidstatus` when `debug` is enabled
+- Sets `ext.prebid.bidderconfig` from the admitted `permutive_bidder_ortb2` context for the bidders the request routes
 - Sets the top-level `test: 1` flag when `test_mode` is enabled
 - Appends `debug_query_params` to page URL when configured
 - Applies `bid_param_overrides`, `bid_param_zone_overrides`, and `bid_param_override_rules` via the unified override engine before request dispatch

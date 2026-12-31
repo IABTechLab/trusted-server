@@ -34,92 +34,71 @@ describe('Beacon Guard', () => {
     window.fetch = originalFetch;
   });
 
-  describe('createBeaconGuard', () => {
-    it('should return install/isInstalled/reset interface', () => {
-      const guard = createBeaconGuard(config);
-      expect(guard).toHaveProperty('install');
-      expect(guard).toHaveProperty('isInstalled');
-      expect(guard).toHaveProperty('reset');
-    });
+  it('installs and resets the same guard without double-patching', async () => {
+    const guard = createBeaconGuard(config);
+    expect(guard.isInstalled()).toBe(false);
 
-    it('should start as not installed', () => {
-      const guard = createBeaconGuard(config);
-      expect(guard.isInstalled()).toBe(false);
-    });
+    guard.install();
+    expect(guard.isInstalled()).toBe(true);
+    const patchedSendBeacon = navigator.sendBeacon;
+    const patchedFetch = window.fetch;
+    guard.install();
 
-    it('should mark as installed after install()', () => {
-      const guard = createBeaconGuard(config);
-      guard.install();
-      expect(guard.isInstalled()).toBe(true);
-    });
-
-    it('should be idempotent', () => {
-      const guard = createBeaconGuard(config);
-      guard.install();
-      const patchedSendBeacon = navigator.sendBeacon;
-      guard.install(); // second install
-      // Should not double-patch
-      expect(navigator.sendBeacon).toBe(patchedSendBeacon);
-    });
+    expect(navigator.sendBeacon).toBe(patchedSendBeacon);
+    expect(window.fetch).toBe(patchedFetch);
+    guard.reset();
+    expect(guard.isInstalled()).toBe(false);
+    const url = 'https://analytics.example.com/g/collect';
+    navigator.sendBeacon(url, 'data');
+    await window.fetch(url);
+    expect(sendBeaconSpy).toHaveBeenCalledExactlyOnceWith(url, 'data');
+    expect(fetchSpy).toHaveBeenCalledExactlyOnceWith(url);
   });
 
-  describe('sendBeacon interception', () => {
-    it('should rewrite matching sendBeacon URLs', () => {
-      const guard = createBeaconGuard(config);
-      guard.install();
-
-      navigator.sendBeacon('https://analytics.example.com/g/collect?v=2', '');
-
-      expect(sendBeaconSpy).toHaveBeenCalledWith('http://localhost/proxy/g/collect?v=2', '');
-    });
-
-    it('should pass through non-matching sendBeacon URLs', () => {
-      const guard = createBeaconGuard(config);
-      guard.install();
-
-      navigator.sendBeacon('https://other.example.com/track', 'data');
-
-      expect(sendBeaconSpy).toHaveBeenCalledWith('https://other.example.com/track', 'data');
-    });
-
-    it('should forward body data', () => {
-      const guard = createBeaconGuard(config);
-      guard.install();
-
-      const body = JSON.stringify({ event: 'page_view' });
-      navigator.sendBeacon('https://analytics.example.com/collect', body);
-
-      expect(sendBeaconSpy).toHaveBeenCalledWith('http://localhost/proxy/collect', body);
-    });
+  it('routes matching beacons and forwards both matching and unrelated payloads', () => {
+    const guard = createBeaconGuard(config);
+    guard.install();
+    const body = JSON.stringify({ event: 'page_view' });
+    const cases = [
+      {
+        url: 'https://analytics.example.com/g/collect?v=2',
+        expected: 'http://localhost/proxy/g/collect?v=2',
+        body,
+      },
+      {
+        url: 'https://other.example.com/track',
+        expected: 'https://other.example.com/track',
+        body: 'data',
+      },
+    ];
+    for (const row of cases) {
+      navigator.sendBeacon(row.url, row.body);
+      expect(sendBeaconSpy, row.url).toHaveBeenLastCalledWith(row.expected, row.body);
+    }
   });
 
   describe('fetch interception', () => {
-    it('should rewrite matching fetch URLs (string input)', async () => {
+    it('routes matching fetch strings and keeps caller request options', async () => {
       const guard = createBeaconGuard(config);
       guard.install();
-
-      await window.fetch('https://analytics.example.com/g/collect?v=2');
-
-      expect(fetchSpy).toHaveBeenCalledWith('http://localhost/proxy/g/collect?v=2', undefined);
-    });
-
-    it('should pass through non-matching fetch URLs', async () => {
-      const guard = createBeaconGuard(config);
-      guard.install();
-
-      await window.fetch('https://other.example.com/api');
-
-      expect(fetchSpy).toHaveBeenCalledWith('https://other.example.com/api', undefined);
-    });
-
-    it('should forward RequestInit options', async () => {
-      const guard = createBeaconGuard(config);
-      guard.install();
-
       const init: RequestInit = { method: 'POST', body: 'payload' };
-      await window.fetch('https://analytics.example.com/collect', init);
-
-      expect(fetchSpy).toHaveBeenCalledWith('http://localhost/proxy/collect', init);
+      const cases = [
+        {
+          url: 'https://analytics.example.com/g/collect?v=2',
+          expected: 'http://localhost/proxy/g/collect?v=2',
+          init,
+        },
+        {
+          url: 'https://other.example.com/api',
+          expected: 'https://other.example.com/api',
+          init: undefined,
+        },
+      ];
+      for (const row of cases) {
+        await window.fetch(row.url, row.init);
+        expect(fetchSpy, row.url).toHaveBeenLastCalledWith(row.expected, row.init);
+        expect(fetchSpy.mock.lastCall?.[1], row.url).toBe(row.init);
+      }
     });
 
     it('should handle Request object input', async () => {
@@ -150,8 +129,8 @@ describe('Beacon Guard', () => {
     it('should allow independent guards to coexist', () => {
       const config2: BeaconGuardConfig = {
         name: 'Other',
-        isTargetUrl: (url: string) => url.includes('other-tracker.com'),
-        rewriteUrl: (url: string) => url.replace(/https?:\/\/other-tracker\.com/, '/other-proxy'),
+        isTargetUrl: (url: string) => new URL(url).hostname === 'other.example.com',
+        rewriteUrl: (url: string) => `http://localhost/other-proxy${new URL(url).pathname}`,
       };
 
       const guard1 = createBeaconGuard(config);
@@ -162,6 +141,16 @@ describe('Beacon Guard', () => {
 
       expect(guard1.isInstalled()).toBe(true);
       expect(guard2.isInstalled()).toBe(true);
+      const cases = [
+        ['https://analytics.example.com/collect', 'http://localhost/proxy/collect'],
+        ['https://other.example.com/track', 'http://localhost/other-proxy/track'],
+        ['https://publisher.example/track', 'https://publisher.example/track'],
+      ];
+      for (const [url, expected] of cases) {
+        navigator.sendBeacon(url, 'payload');
+        expect(sendBeaconSpy, url).toHaveBeenLastCalledWith(expected, 'payload');
+      }
+      expect(sendBeaconSpy).toHaveBeenCalledTimes(cases.length);
     });
   });
 });

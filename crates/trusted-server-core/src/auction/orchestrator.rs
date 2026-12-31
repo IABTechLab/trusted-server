@@ -22,7 +22,9 @@ use super::provider::{
 };
 use super::routing::route_auction;
 use super::telemetry::AbandonedProviderCall;
-use super::types::{AuctionContext, AuctionRequest, AuctionResponse, Bid, BidStatus};
+use super::types::{
+    AuctionContext, AuctionRequest, AuctionResponse, Bid, BidStatus, FloorEnforcement,
+};
 use crate::request_signing::RequestSigner;
 use crate::trace::{
     TraceAuctionCarry, TraceAuctionTerminalReason, TraceAuctionTerminalStatus,
@@ -89,6 +91,16 @@ pub enum DispatchAuctionOutcome {
     },
     /// One or more providers produced an immediate response or started a request.
     Dispatched(DispatchedAuction),
+}
+
+/// Structured provider responses retained by a synchronous dispatch error.
+struct FailedDispatchResponses(Vec<AuctionResponse>);
+
+/// Return the provider responses carried by a synchronous auction error.
+pub(crate) fn failed_dispatch_responses(error: &Report<TrustedServerError>) -> &[AuctionResponse] {
+    error
+        .downcast_ref::<FailedDispatchResponses>()
+        .map_or(&[], |responses| responses.0.as_slice())
 }
 
 impl DispatchedAuction {
@@ -217,7 +229,10 @@ fn provider_error_response(
         .with_metadata("message", serde_json::json!(provider_error_message(error)))
 }
 
-fn provider_launch_failed_response(provider_name: &str, response_time_ms: u64) -> AuctionResponse {
+pub(crate) fn provider_launch_failed_response(
+    provider_name: &str,
+    response_time_ms: u64,
+) -> AuctionResponse {
     AuctionResponse::error(provider_name, response_time_ms)
         .with_metadata("error_type", serde_json::json!(ERROR_TYPE_LAUNCH_FAILED))
         .with_metadata("message", serde_json::json!("Provider launch failed"))
@@ -241,11 +256,20 @@ fn provider_timeout_response(provider_name: &str, response_time_ms: u64) -> Auct
         .with_metadata("message", serde_json::json!("Provider request timed out"))
 }
 
-fn provider_skipped_response(provider_name: &str) -> AuctionResponse {
+pub(crate) fn provider_skipped_response(provider_name: &str) -> AuctionResponse {
     AuctionResponse::no_bid(provider_name, 0).with_metadata(
         "routing",
         serde_json::json!({"skipped_no_eligible_slots": true}),
     )
+}
+
+/// Return whether `response` is a routing placeholder for a provider that was never called.
+pub(crate) fn is_routing_placeholder(response: &AuctionResponse) -> bool {
+    response
+        .metadata
+        .get("routing")
+        .and_then(|routing| routing.get("skipped_no_eligible_slots"))
+        .is_some_and(|skipped| skipped == &serde_json::json!(true))
 }
 
 /// Whether `error` failed the request before any byte of it left: a failed
@@ -390,20 +414,23 @@ impl AuctionOrchestrator {
                 .collect_dispatched_auction(dispatched, context.services, context)
                 .await),
             DispatchAuctionOutcome::DispatchFailed {
+                provider_responses,
                 fatal_admission_error,
                 ..
             } => {
                 if let Some(trace) = trace {
                     trace.finish_dispatch_failed(false);
                 }
-                if let Some(error) = fatal_admission_error {
-                    return Err(error.change_context(TrustedServerError::Auction {
+                let error = match fatal_admission_error {
+                    Some(error) => error.change_context(TrustedServerError::Auction {
                         message: "Planned auction admission failed".to_string(),
-                    }));
-                }
-                Err(Report::new(TrustedServerError::Auction {
-                    message: "All eligible planned provider requests failed to launch".to_string(),
-                }))
+                    }),
+                    None => Report::new(TrustedServerError::Auction {
+                        message: "All eligible planned provider requests failed to launch"
+                            .to_string(),
+                    }),
+                };
+                Err(error.attach_opaque(FailedDispatchResponses(provider_responses)))
             }
             DispatchAuctionOutcome::NotStarted => {
                 if self.planned_providers.is_empty() {
@@ -539,10 +566,13 @@ impl AuctionOrchestrator {
         winning_bids
     }
 
+    /// Floors the orchestrator enforces, by slot ID. Skips
+    /// [`FloorEnforcement::BiddersOnly`] floors, which only providers receive.
     fn floor_prices_by_slot(&self, request: &AuctionRequest) -> HashMap<String, f64> {
         request
             .slots
             .iter()
+            .filter(|slot| slot.floor_enforcement == FloorEnforcement::Enforced)
             .filter_map(|slot| slot.floor_price.map(|price| (slot.id.clone(), price)))
             .collect()
     }
@@ -1325,7 +1355,7 @@ mod tests {
     };
     use http::{Method, StatusCode};
 
-    use crate::auction::orchestrator::DispatchAuctionOutcome;
+    use crate::auction::orchestrator::{DispatchAuctionOutcome, failed_dispatch_responses};
     use crate::auction::plan::{
         AuctionPlan, AuctionPlanConfig, NotificationConfig, ProviderConfig, ProviderId, RoutingMode,
     };
@@ -1338,7 +1368,8 @@ mod tests {
     };
     use crate::auction::types::{
         AdFormat, AdSlot, ApsRendererV1, ApsTagType, AuctionContext, AuctionRequest,
-        AuctionResponse, Bid, BidRenderer, BidStatus, MediaType, PublisherInfo, UserInfo,
+        AuctionResponse, Bid, BidRenderer, BidStatus, FloorEnforcement, MediaType, PublisherInfo,
+        UserInfo,
     };
     use crate::consent::types::ConsentContext;
     use crate::ec::EcContext;
@@ -1693,9 +1724,12 @@ mod tests {
                 let bidders = ScriptedHttpClient::new(&clock);
                 failure.script(&bidders, 2);
                 let services = build_services_with_outbound_client(&bidders, &clock);
+                let mediator_launches = Arc::new(AtomicUsize::new(0));
                 let orchestrator = AuctionOrchestrator::from_plan(
                     launch_plan(&[("launch-fail", failure.endpoint())]),
-                    None,
+                    Some(Arc::new(CountingMediator {
+                        launches: Arc::clone(&mediator_launches),
+                    })),
                 );
                 let settings = create_test_settings();
                 let inbound = http::Request::new(edgezero_core::body::Body::empty());
@@ -1740,6 +1774,11 @@ mod tests {
                     bidders.requests().len(),
                     2 * failure.requests_per_auction(),
                     "{failure:?} should send no bid request beyond the failed registrations"
+                );
+                assert_eq!(
+                    mediator_launches.load(Ordering::Relaxed),
+                    0,
+                    "{failure:?} should bypass mediation when every bidder launch fails"
                 );
             }
         }
@@ -2074,6 +2113,7 @@ mod tests {
                     height: 250,
                 }],
                 floor_price: Some(1.0),
+                floor_enforcement: FloorEnforcement::Enforced,
                 targeting: HashMap::new(),
                 bidders: HashMap::new(),
             }],
@@ -4243,9 +4283,38 @@ mod tests {
     }
 
     #[test]
-    fn test_orchestrator_is_enabled() {
-        assert!(empty_orchestrator(true).is_enabled());
-        assert!(!empty_orchestrator(false).is_enabled());
+    fn enforces_only_floors_marked_enforced() {
+        let orchestrator = empty_orchestrator(false);
+        let mut request = planned_request();
+        let template = request.slots[0].clone();
+        request.slots = vec![
+            AdSlot {
+                id: "configured-slot".to_string(),
+                floor_price: Some(1.0),
+                floor_enforcement: FloorEnforcement::Enforced,
+                ..template.clone()
+            },
+            AdSlot {
+                id: "prebid-unit".to_string(),
+                floor_price: Some(2.0),
+                floor_enforcement: FloorEnforcement::BiddersOnly,
+                ..template.clone()
+            },
+            AdSlot {
+                id: "unfloored-slot".to_string(),
+                floor_price: None,
+                floor_enforcement: FloorEnforcement::Enforced,
+                ..template
+            },
+        ];
+
+        let floor_prices = orchestrator.floor_prices_by_slot(&request);
+
+        assert_eq!(
+            floor_prices,
+            HashMap::from([("configured-slot".to_string(), 1.0)]),
+            "should enforce the configured floor and skip the bidders-only floor"
+        );
     }
 
     #[tokio::test]
@@ -6797,6 +6866,14 @@ mod tests {
                 let report = format!("{error:?}");
                 assert!(report.contains("Planned auction admission failed"));
                 assert!(report.contains("current-kid"));
+                let [response] = failed_dispatch_responses(&error) else {
+                    panic!("should keep one planned provider response on admission failure");
+                };
+                assert_eq!(response.provider, "signed", "should identify the provider");
+                assert_eq!(
+                    response.metadata["error_type"], ERROR_TYPE_LAUNCH_FAILED,
+                    "should classify the admission failure as a launch failure"
+                );
             }
 
             assert_eq!(config_store.reads.load(Ordering::Relaxed), 1);

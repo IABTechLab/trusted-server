@@ -109,65 +109,61 @@ describe('APS renderer validation', () => {
     expect(validateApsRenderer(renderer)).toBeUndefined();
   });
 
-  it.each([
-    ['unknown root field', { ...envelope, id: 'forbidden' }],
-    ['sibling seat', { seatbid: [...envelope.seatbid, envelope.seatbid[0]] }],
-    [
-      'sibling bid',
-      { seatbid: [{ bid: [...envelope.seatbid[0].bid, envelope.seatbid[0].bid[0]] }] },
-    ],
-    [
-      'markup',
-      {
-        seatbid: [
-          { bid: [{ ...envelope.seatbid[0].bid[0], adm: '<script>forbidden()</script>' }] },
-        ],
-      },
-    ],
-    [
-      'notification',
-      { seatbid: [{ bid: [{ ...envelope.seatbid[0].bid[0], nurl: 'https://notify.example' }] }] },
-    ],
-    [
-      'unknown extension',
-      {
-        seatbid: [
-          {
-            bid: [
-              {
-                ...envelope.seatbid[0].bid[0],
-                ext: { ...envelope.seatbid[0].bid[0].ext, userSyncs: [] },
-              },
-            ],
-          },
-        ],
-      },
-    ],
-  ])('rejects an envelope containing %s', (_name, invalidEnvelope) => {
-    expect(
-      validateApsRenderer(descriptor({ aaxResponse: encodeEnvelope(invalidEnvelope) }))
-    ).toBeUndefined();
-  });
-
-  it.each([
-    ['bid ID', { bidId: 'another-bid' }],
-    ['width', { width: 728 }],
-    ['height', { height: 90 }],
-    ['creative URL', { creativeUrl: 'https://other.example/render' }],
-    ['tag type', { tagType: 'script' as const }],
-  ])('rejects a descriptor/envelope %s mismatch', (_name, override) => {
-    expect(validateApsRenderer(descriptor(override))).toBeUndefined();
-  });
-
-  it.each([
-    'not-base64',
-    'e30',
-    '====',
-    'Zh==',
-    btoa(String.fromCharCode(0xc3, 0x28)),
-    btoa('{not json}'),
-  ])('rejects invalid base64, UTF-8, JSON, or non-canonical padding', (aaxResponse) => {
-    expect(validateApsRenderer(descriptor({ aaxResponse }))).toBeUndefined();
+  it('rejects invalid APS envelopes, descriptor mismatches and encodings', () => {
+    const invalidEnvelopes = [
+      ['unknown root field', { ...envelope, id: 'forbidden' }],
+      ['sibling seat', { seatbid: [...envelope.seatbid, envelope.seatbid[0]] }],
+      [
+        'sibling bid',
+        { seatbid: [{ bid: [...envelope.seatbid[0].bid, envelope.seatbid[0].bid[0]] }] },
+      ],
+      [
+        'markup',
+        {
+          seatbid: [
+            { bid: [{ ...envelope.seatbid[0].bid[0], adm: '<script>forbidden()</script>' }] },
+          ],
+        },
+      ],
+      [
+        'notification',
+        { seatbid: [{ bid: [{ ...envelope.seatbid[0].bid[0], nurl: 'https://notify.example' }] }] },
+      ],
+      [
+        'unknown extension',
+        {
+          seatbid: [
+            {
+              bid: [
+                {
+                  ...envelope.seatbid[0].bid[0],
+                  ext: { ...envelope.seatbid[0].bid[0].ext, userSyncs: [] },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    ] as const;
+    const cases = [
+      ...invalidEnvelopes.map(
+        ([label, value]) => [`envelope: ${label}`, { aaxResponse: encodeEnvelope(value) }] as const
+      ),
+      ['bid ID mismatch', { bidId: 'another-bid' }],
+      ['width mismatch', { width: 728 }],
+      ['height mismatch', { height: 90 }],
+      ['creative URL mismatch', { creativeUrl: 'https://other.example/render' }],
+      ['tag type mismatch', { tagType: 'script' }],
+      ['invalid base64 alphabet', { aaxResponse: 'not-base64' }],
+      ['missing base64 padding', { aaxResponse: 'e30' }],
+      ['padding without data', { aaxResponse: '====' }],
+      ['non-canonical base64 trailing bits', { aaxResponse: 'Zh==' }],
+      ['invalid UTF-8', { aaxResponse: btoa(String.fromCharCode(0xc3, 0x28)) }],
+      ['invalid JSON', { aaxResponse: btoa('{not json}') }],
+    ] as const;
+    for (const [label, override] of cases) {
+      expect(validateApsRenderer(descriptor(override)), label).toBeUndefined();
+    }
   });
 
   it('rejects non-canonical trailing bits that decode to the valid envelope', () => {
@@ -998,6 +994,20 @@ describe('Universal Creative APS failure relay', () => {
     };
   }
 
+  function waitForQueuedWindowMessages(): Promise<void> {
+    // A marker on the same postMessage queue arrives after the failure relay, if any.
+    const marker = 'aps-test/window-message-barrier';
+    return new Promise((resolve) => {
+      function receive(event: MessageEvent): void {
+        if (event.data?.message !== marker) return;
+        window.removeEventListener('message', receive);
+        resolve();
+      }
+      window.addEventListener('message', receive);
+      window.postMessage({ message: marker }, '*');
+    });
+  }
+
   function captureRelays(): {
     relayed: Array<Record<string, unknown>>;
     stop: () => void;
@@ -1044,8 +1054,7 @@ describe('Universal Creative APS failure relay', () => {
       );
 
       await expect(rendered).rejects.toThrow();
-      // `postMessage` is delivered on a later task than the rejection microtask.
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await waitForQueuedWindowMessages();
       expect(relayed).toEqual([
         {
           message: APS_RENDER_FAILED_MESSAGE,
@@ -1110,7 +1119,7 @@ describe('Universal Creative APS failure relay', () => {
       };
       iframe.onerror?.();
 
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await waitForQueuedWindowMessages();
       expect(relayed.map((entry) => entry['reason'])).toEqual(['frame_load_error']);
     } finally {
       stop();
@@ -1138,7 +1147,7 @@ describe('Universal Creative APS failure relay', () => {
       };
       iframe.onerror?.();
 
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await waitForQueuedWindowMessages();
       // No helper means no relay, and the render still rejects rather than hanging.
       expect(relayed).toEqual([]);
       await expect(rendered).rejects.toThrow();

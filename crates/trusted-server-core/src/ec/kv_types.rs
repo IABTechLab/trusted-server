@@ -6,7 +6,6 @@
 //!
 //! The schema is versioned (`v: 1`) to allow future migrations.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -14,9 +13,10 @@ use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
 
 use super::eid_types::{
-    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MatchMethod, ProviderId, RawJson, UidValue,
-    UnixSeconds, optional_exp,
+    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MAX_EXPIRY_SECS, ProviderId, RawJson,
+    UidValue, UnixSeconds, optional_exp,
 };
+use super::registry::{PULL_SYNC_PROVIDER_ID_PREFIX, PartnerConfig, PartnerRegistry};
 use crate::consent::ConsentContext;
 use crate::geo::GeoInfo;
 
@@ -71,6 +71,17 @@ pub fn opt_out_uid_hash(uid: &str) -> String {
 /// seconds (one day): far longer than any lookup stays in flight.
 pub const REVOCATION_MEMORY_SECONDS: u64 = 24 * 60 * 60;
 
+/// Retry interval after a provider failure (five minutes).
+///
+/// Bounds repeated calls while allowing recovery from a transient outage.
+pub(crate) const FAILURE_RETRY_SECONDS: u64 = 5 * 60;
+
+/// Retry interval after a provider reports no matching ID (one hour).
+///
+/// A known miss is retried less often than a transient failure, at the cost
+/// of delaying discovery of a newly available ID by up to an hour.
+pub(crate) const NO_MATCH_RETRY_SECONDS: u64 = 60 * 60;
+
 /// Full KV entry stored as the body of an EC identity graph record.
 ///
 /// **KV key:** Full EC ID (`{64hex}.{6alnum}`).
@@ -104,7 +115,8 @@ pub struct KvEntry {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub opt_outs: BTreeMap<ProviderId, u64>,
     /// Provider ID → hashes ([`opt_out_uid_hash`]) of the UIDs known for the
-    /// provider when its server reported the remembered opt-out. Cookies
+    /// provider when its server reported the remembered opt-out, and, after a
+    /// newer report restarted it, those that report knew first. Cookies
     /// holding only these UIDs are not an opt-back-in.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub opt_out_uids: BTreeMap<ProviderId, Vec<String>>,
@@ -114,6 +126,11 @@ pub struct KvEntry {
     /// written over it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub revocations: BTreeMap<ProviderId, u64>,
+    /// Provider ID → Unix time before which a `NoMatch` or failed lookup is not retried.
+    ///
+    /// Older readers ignore this field and drop it on rewrite.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retry_after: BTreeMap<ProviderId, u64>,
 }
 
 /// Consent state within a KV entry.
@@ -125,10 +142,27 @@ pub struct KvConsent {
     /// Raw GPP consent string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpp: Option<String>,
+    /// GPP section IDs the CMP declared applicable (`__gpp_sid`), stored
+    /// with `gpp` so batch sync decodes it as a request does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpp_sid: Option<Vec<i32>>,
     /// `true` for a live entry, `false` for a withdrawal tombstone.
     pub ok: bool,
     /// Unix timestamp (seconds) of last consent state change.
     pub updated: u64,
+    /// Random marker that [`KvIdentityGraph::create_or_revive`] writes into
+    /// every row it writes, as when a withdrawn EC ID is granted consent
+    /// again; `None` on a row it never wrote.
+    ///
+    /// Every other write keeps it. Lookups record it at dispatch, and their
+    /// results are discarded when the row's marker has changed by the write,
+    /// so IDs from before the withdrawal are not restored. It is random
+    /// rather than a time, so a revival is told apart whatever clocks stamped
+    /// the rows, even within one second.
+    ///
+    /// [`KvIdentityGraph::create_or_revive`]: super::kv::KvIdentityGraph::create_or_revive
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revival: Option<u64>,
 }
 
 /// Geo location within a KV entry.
@@ -158,7 +192,15 @@ pub const MAX_ENTRY_BYTES: usize = 16 * 1024;
 /// `uid` is always present so older readers keep working. Records written by
 /// an identity provider also carry full-fidelity `eids`; new code reads
 /// `eids` whenever it is non-empty and treats `uid` as derived.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Deserialization is lenient (see [`ReadSkips`]): it never fails on the
+/// record's own content, and [`KvEntry::drop_unreadable_ids`] removes a
+/// record it could not read.
+///
+/// Equality also compares the read bookkeeping (what was unreadable or
+/// skipped), so a record fresh from a read equals another only after
+/// [`KvEntry::drop_unreadable_ids`] has taken that bookkeeping from both.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct KvPartnerId {
     /// First live UID of `eids`, or the single UID for records written by
     /// browser ingest, batch sync or older versions.
@@ -166,6 +208,223 @@ pub struct KvPartnerId {
     /// Full-fidelity entries written by a provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     eids: Vec<KvEid>,
+    /// Whether the stored record could not be read, or held provider entries
+    /// none of which could be read.
+    #[serde(skip)]
+    unreadable: bool,
+    /// Stored values the read left out of this record.
+    #[serde(skip)]
+    skipped: ReadSkips,
+}
+
+/// Stored values a lenient row read left out.
+///
+/// A row written by a later build, or kept across a rollback, can hold values
+/// this build rejects: an unknown `mm`, or a UID, `ext`, `inserter` or
+/// `matcher` over a limit this build lowered. The read skips each such value
+/// alone and keeps the rest of the row. [`KvEntry::drop_unreadable_ids`]
+/// returns the totals so the caller can log them.
+///
+/// The next write of the row persists it without the skipped values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadSkips {
+    /// Source domains of the partner records removed, in key order: each was
+    /// unreadable, or left without a UID this build can hold.
+    pub removed: Vec<String>,
+    /// Provider EID entries that could not be read or arrived with no UIDs.
+    /// An entry left empty because every UID in it was skipped is removed
+    /// too, but counted only in [`Self::uids`].
+    pub eids: usize,
+    /// UIDs that could not be read, including any over
+    /// [`MAX_STORED_UID_LENGTH`].
+    pub uids: usize,
+    /// Invalid `mm`, `ext`, `inserter`, `matcher` or `refresh` values read as
+    /// absent.
+    pub fields: usize,
+}
+
+impl ReadSkips {
+    /// Whether the read left nothing out.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Number of partner records removed.
+    #[must_use]
+    pub fn records(&self) -> usize {
+        self.removed.len()
+    }
+}
+
+impl<'de> Deserialize<'de> for KvPartnerId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        Ok(serde_json::from_str::<StoredPartnerId>(raw.get())
+            .map_or_else(|_| Self::unreadable(), StoredPartnerId::read))
+    }
+}
+
+/// Stored shape of [`KvPartnerId`], with each entry kept raw so one invalid
+/// entry is skipped alone.
+///
+/// `uid` is kept raw too: a provider record derives it from `eids`, so an
+/// invalid mirror there must not cost the record its provider UIDs.
+#[derive(Deserialize)]
+struct StoredPartnerId {
+    #[serde(default)]
+    uid: Option<Box<RawValue>>,
+    #[serde(default)]
+    eids: Vec<Box<RawValue>>,
+}
+
+impl StoredPartnerId {
+    fn read(self) -> KvPartnerId {
+        let mut skipped = ReadSkips::default();
+        let eids: Vec<KvEid> = self
+            .eids
+            .iter()
+            .filter_map(|raw| read_eid(raw, &mut skipped))
+            .collect();
+        // A provider record derives `uid` from its first surviving UID, so an
+        // invalid stored mirror never leaves it empty.
+        let uid = if self.eids.is_empty() {
+            self.uid
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+        } else {
+            eids.first()
+                .and_then(|eid| eid.uids.first())
+                .map(|uid| uid.id().as_str().to_owned())
+        };
+        // A legacy record without a valid `uid`, or a provider record whose
+        // entries all failed, is unreadable: the latter must not fall back to
+        // its stale stored mirror.
+        let unreadable = uid.is_none();
+        KvPartnerId {
+            uid: uid.unwrap_or_default(),
+            unreadable,
+            eids,
+            skipped,
+        }
+    }
+}
+
+/// Stored shape of [`KvEid`]: optional fields and UIDs kept raw so each
+/// invalid one is skipped alone.
+#[derive(Deserialize)]
+struct StoredEid {
+    #[serde(default)]
+    inserter: Option<Box<RawValue>>,
+    #[serde(default)]
+    matcher: Option<Box<RawValue>>,
+    #[serde(default)]
+    mm: Option<Box<RawValue>>,
+    #[serde(default)]
+    ext: Option<Box<RawValue>>,
+    uids: Vec<Box<RawValue>>,
+}
+
+/// Stored shape of [`KvUid`], with `ext` kept raw so an invalid one is read as
+/// absent. Any other invalid value skips the UID.
+#[derive(Deserialize)]
+struct StoredUid {
+    id: UidValue,
+    atype: AgentType,
+    #[serde(default)]
+    ext: Option<Box<RawValue>>,
+    #[serde(default)]
+    owner: Option<ProviderId>,
+    #[serde(
+        default,
+        rename = "exp",
+        deserialize_with = "optional_exp::deserialize"
+    )]
+    expiry: Expiry,
+    #[serde(default)]
+    refresh: Option<Box<RawValue>>,
+}
+
+/// Reads one stored EID entry, or `None` when it cannot be read or holds no
+/// readable UID.
+fn read_eid(raw: &RawValue, skipped: &mut ReadSkips) -> Option<KvEid> {
+    let Ok(stored) = serde_json::from_str::<StoredEid>(raw.get()) else {
+        skipped.eids += 1;
+        return None;
+    };
+    if stored.uids.is_empty() {
+        skipped.eids += 1;
+        return None;
+    }
+    let uids: Vec<KvUid> = stored
+        .uids
+        .iter()
+        .filter_map(|raw| read_uid(raw, skipped))
+        .collect();
+    if uids.is_empty() {
+        return None;
+    }
+    let fields = EidFields {
+        inserter: read_eid_field(stored.inserter.as_deref(), skipped),
+        matcher: read_eid_field(stored.matcher.as_deref(), skipped),
+        mm: read_optional(stored.mm.as_deref(), skipped),
+        ext: read_optional(stored.ext.as_deref(), skipped),
+    };
+    Some(KvEid::new(fields, uids))
+}
+
+/// Reads one stored UID, or `None` when it cannot be read.
+fn read_uid(raw: &RawValue, skipped: &mut ReadSkips) -> Option<KvUid> {
+    let Ok(stored) = serde_json::from_str::<StoredUid>(raw.get()) else {
+        skipped.uids += 1;
+        return None;
+    };
+    Some(KvUid {
+        id: stored.id,
+        atype: stored.atype,
+        ext: read_optional(stored.ext.as_deref(), skipped),
+        owner: stored.owner,
+        expiry: stored.expiry,
+        // An invalid refresh state drops only that state and keeps the UID
+        // (§6.3).
+        refresh: read_refresh(stored.refresh.as_deref(), skipped),
+        derived: None,
+    })
+}
+
+/// Reads an optional stored value, counting an invalid one and reading it as
+/// absent.
+fn read_optional<T: de::DeserializeOwned>(
+    raw: Option<&RawValue>,
+    skipped: &mut ReadSkips,
+) -> Option<T> {
+    let value = serde_json::from_str(raw?.get()).ok();
+    if value.is_none() {
+        skipped.fields += 1;
+    }
+    value
+}
+
+/// Reads stored refresh state, reading one whose state provider validation
+/// would not store as absent.
+fn read_refresh(raw: Option<&RawValue>, skipped: &mut ReadSkips) -> Option<KvRefresh> {
+    let refresh: KvRefresh = read_optional(raw, skipped)?;
+    if !KvRefresh::is_usable_state(&refresh.state) {
+        skipped.fields += 1;
+        return None;
+    }
+    Some(refresh)
+}
+
+/// Reads a stored `inserter` or `matcher`, reading one over
+/// [`MAX_EID_FIELD_BYTES`] as absent.
+fn read_eid_field(raw: Option<&RawValue>, skipped: &mut ReadSkips) -> Option<Box<str>> {
+    let value: Box<str> = read_optional(raw, skipped)?;
+    if value.len() > MAX_EID_FIELD_BYTES {
+        skipped.fields += 1;
+        return None;
+    }
+    Some(value)
 }
 
 impl KvPartnerId {
@@ -175,6 +434,16 @@ impl KvPartnerId {
         Self {
             uid: uid.into(),
             eids: Vec::new(),
+            unreadable: false,
+            skipped: ReadSkips::default(),
+        }
+    }
+
+    /// A record whose stored form could not be read.
+    fn unreadable() -> Self {
+        Self {
+            unreadable: true,
+            ..Self::single(String::new())
         }
     }
 
@@ -184,8 +453,8 @@ impl KvPartnerId {
     #[must_use]
     pub fn from_eids(eids: Vec<KvEid>, now: UnixSeconds) -> Option<Self> {
         let mut record = Self {
-            uid: String::new(),
             eids,
+            ..Self::single(String::new())
         };
         record.prune_expired(now);
         (!record.eids.is_empty()).then_some(record)
@@ -195,6 +464,11 @@ impl KvPartnerId {
     #[must_use]
     pub fn eids(&self) -> &[KvEid] {
         &self.eids
+    }
+
+    /// Whether the stored record could not be read, so it holds no usable UID.
+    pub(crate) fn is_unreadable(&self) -> bool {
+        self.unreadable
     }
 
     /// Whether this record was written by an identity provider.
@@ -215,6 +489,101 @@ impl KvPartnerId {
             .any(|uid| uid.owner() == Some(owner) && uid.refresh_due(now))
     }
 
+    /// Whether this owner has a live UID.
+    pub(crate) fn has_live_uid_for(&self, owner: &ProviderId, now: UnixSeconds) -> bool {
+        self.eids
+            .iter()
+            .flat_map(KvEid::uids)
+            .any(|uid| uid.owner() == Some(owner) && uid.is_live(now))
+    }
+
+    /// Applies `registry`'s provider policy to the UIDs stored for `source`
+    /// in a row created at `created`.
+    ///
+    /// Drops a UID whose recorded owner no longer claims `source`, then
+    /// resyncs `uid`. An owned UID stored with no expiry, which only a build
+    /// from before every provider UID had one wrote, expires at `created`
+    /// plus the source's lifetime, or [`MAX_EXPIRY_SECS`] without one: the
+    /// bound validation gives a new UID with no stated expiry. Legacy pulled
+    /// UIDs use the pulling partner's lifetime even after `SharedID` refiling.
+    /// `created` never moves, and a bound already derived is kept, so
+    /// applying the policy again never extends it. The bound is derived, not
+    /// stored: it costs the row no stored bytes until a write has room for
+    /// every bound its row derives ([`KvEntry::store_derived_expiries`]).
+    /// Ownerless UIDs are kept as they are.
+    pub(crate) fn apply_provider_policy(
+        &mut self,
+        source: &str,
+        registry: &PartnerRegistry,
+        created: UnixSeconds,
+    ) {
+        self.retain_uids(|uid| registry.uid_owner_configured(source, uid));
+        for uid in self.eids.iter_mut().flat_map(|eid| eid.uids.iter_mut()) {
+            let unbounded = uid.expiry.is_never() && uid.derived.is_none();
+            if let Some(owner) = uid.owner().filter(|_| unbounded) {
+                let lifetime_source = owner
+                    .as_str()
+                    .strip_prefix(PULL_SYNC_PROVIDER_ID_PREFIX)
+                    .unwrap_or(source);
+                let lifetime = registry
+                    .find_by_source_domain(lifetime_source)
+                    .and_then(PartnerConfig::uid_lifetime)
+                    .map_or(MAX_EXPIRY_SECS, |lifetime| lifetime.as_secs());
+                uid.derived = Some(created.saturating_add_secs(lifetime));
+            }
+        }
+    }
+
+    /// Whether any UID holds a lifetime bound the row has not stored yet.
+    fn has_derived_expiries(&self) -> bool {
+        self.eids
+            .iter()
+            .flat_map(KvEid::uids)
+            .any(|uid| uid.derived.is_some())
+    }
+
+    /// Stores every derived lifetime bound as its UID's `exp`.
+    pub(crate) fn store_derived_expiries(&mut self) {
+        for uid in self.eids.iter_mut().flat_map(|eid| eid.uids.iter_mut()) {
+            uid.store_derived_expiry();
+        }
+    }
+
+    /// Keeps the full-fidelity UIDs `keep` accepts, drops entries left
+    /// empty and resyncs `uid`.
+    ///
+    /// Returns whether anything changed. Single-UID records never change.
+    fn retain_uids(&mut self, mut keep: impl FnMut(&KvUid) -> bool) -> bool {
+        if self.eids.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for eid in &mut self.eids {
+            let held = eid.uids.len();
+            eid.uids.retain(&mut keep);
+            changed |= eid.uids.len() != held;
+        }
+        self.resync() || changed
+    }
+
+    /// Drops entries left without UIDs and points `uid` at the first UID
+    /// that remains, or empties it.
+    ///
+    /// Returns whether `uid` changed.
+    fn resync(&mut self) -> bool {
+        self.eids.retain(|eid| !eid.uids.is_empty());
+        let first = self
+            .eids
+            .first()
+            .and_then(|eid| eid.uids.first())
+            .map_or("", |uid| uid.id().as_str());
+        if self.uid == first {
+            return false;
+        }
+        self.uid = first.to_owned();
+        true
+    }
+
     /// Whether the record holds a UID that may be served at `now`.
     #[must_use]
     pub fn has_live_uid(&self, now: UnixSeconds) -> bool {
@@ -227,47 +596,41 @@ impl KvPartnerId {
             .any(|uid| uid.is_live(now))
     }
 
+    /// Whether the primary UID matches the submitted value and is still live.
+    ///
+    /// Without a clock, a provider record holding the value counts as a
+    /// match. Replacing it would leave an ownerless single UID with no
+    /// expiry, which escapes the owner and lifetime policy.
+    pub(crate) fn matches_live_uid(&self, value: &str, now: Option<UnixSeconds>) -> bool {
+        self.uid == value
+            && (self.eids.is_empty()
+                || now.is_none_or(|now| {
+                    self.eids
+                        .iter()
+                        .flat_map(KvEid::uids)
+                        .any(|uid| uid.id().as_str() == value && uid.is_live(now))
+                }))
+    }
+
     /// Drops expired UIDs and empty entries, then resyncs `uid`.
     ///
     /// Returns whether anything changed. Single-UID records never change.
     pub fn prune_expired(&mut self, now: UnixSeconds) -> bool {
-        if self.eids.is_empty() && !self.uid.is_empty() {
-            return false;
-        }
-        let mut changed = false;
-        for eid in &mut self.eids {
-            let held = eid.uids.len();
-            eid.uids.retain(|uid| uid.is_live(now));
-            changed |= eid.uids.len() != held;
-        }
-        self.eids.retain(|eid| !eid.uids.is_empty());
-        let first = self
-            .eids
-            .first()
-            .and_then(|eid| eid.uids.first())
-            .map_or("", |uid| uid.id().as_str());
-        if self.uid != first {
-            self.uid = first.to_owned();
-            changed = true;
-        }
-        changed
+        self.retain_uids(|uid| uid.is_live(now))
     }
 
     /// Drops entries left without UIDs and resyncs `uid`.
     ///
-    /// Returns whether the record still holds a UID within
+    /// Returns whether the record was read and still holds a UID within
     /// [`MAX_STORED_UID_LENGTH`].
     fn retain_readable(&mut self) -> bool {
+        if self.unreadable {
+            return false;
+        }
         if self.eids.is_empty() {
             return self.uid.len() <= MAX_STORED_UID_LENGTH;
         }
-        self.eids.retain(|eid| !eid.uids.is_empty());
-        self.uid = self
-            .eids
-            .first()
-            .and_then(|eid| eid.uids.first())
-            .map(|uid| uid.id().as_str().to_owned())
-            .unwrap_or_default();
+        self.resync();
         !self.eids.is_empty()
     }
 
@@ -277,92 +640,20 @@ impl KvPartnerId {
         if let Some(eid) = self.eids.last_mut() {
             eid.uids.pop();
         }
-        self.eids.retain(|eid| !eid.uids.is_empty());
-        self.uid = self
-            .eids
-            .first()
-            .and_then(|eid| eid.uids.first())
-            .map(|uid| uid.id().as_str().to_owned())
-            .unwrap_or_default();
+        self.resync();
     }
 }
 
 /// One stored EID entry with its EID-level fields.
 ///
 /// Stored flat (`{"inserter": .., "uids": [..]}`). Serialization flattens
-/// [`EidFields`]; deserialization goes through a flat private representation
-/// because serde's `flatten` cannot deserialize the `RawValue` behind `ext`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(from = "KvEidRepr")]
+/// [`EidFields`]; it is read only as part of a [`KvPartnerId`], through
+/// [`StoredEid`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct KvEid {
     #[serde(flatten)]
     fields: EidFields,
     uids: Vec<KvUid>,
-}
-
-/// Flat stored shape of [`KvEid`], used only to deserialize it.
-#[derive(Deserialize)]
-struct KvEidRepr {
-    #[serde(default)]
-    inserter: Option<Box<str>>,
-    #[serde(default)]
-    matcher: Option<Box<str>>,
-    #[serde(default)]
-    mm: Option<MatchMethod>,
-    #[serde(default)]
-    ext: Option<RawJson>,
-    #[serde(deserialize_with = "deserialize_readable_uids")]
-    uids: Vec<KvUid>,
-}
-
-/// The `id` of a stored UID, read without validating the rest of it.
-#[derive(Deserialize)]
-struct StoredId<'a> {
-    #[serde(borrow)]
-    id: Cow<'a, str>,
-}
-
-/// Deserializes stored UIDs, skipping any whose `id` exceeds
-/// [`MAX_STORED_UID_LENGTH`].
-///
-/// A row written under a higher limit then still loads; an entry left
-/// without UIDs is removed by [`KvEntry::drop_unreadable_ids`]. Any other
-/// invalid UID still fails the row.
-fn deserialize_readable_uids<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<KvUid>, D::Error> {
-    let raw = Vec::<Box<RawValue>>::deserialize(deserializer)?;
-    let mut uids = Vec::with_capacity(raw.len());
-    for value in &raw {
-        let oversized = serde_json::from_str::<StoredId<'_>>(value.get())
-            .is_ok_and(|stored| stored.id.len() > MAX_STORED_UID_LENGTH);
-        if oversized {
-            continue;
-        }
-        uids.push(serde_json::from_str(value.get()).map_err(de::Error::custom)?);
-    }
-    Ok(uids)
-}
-
-impl From<KvEidRepr> for KvEid {
-    fn from(repr: KvEidRepr) -> Self {
-        let KvEidRepr {
-            inserter,
-            matcher,
-            mm,
-            ext,
-            uids,
-        } = repr;
-        Self {
-            fields: EidFields {
-                inserter,
-                matcher,
-                mm,
-                ext,
-            },
-            uids,
-        }
-    }
 }
 
 impl KvEid {
@@ -385,8 +676,11 @@ impl KvEid {
     }
 }
 
-/// One stored UID with its owner and expiry.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One stored UID with its owner and expiry; read through [`StoredUid`].
+///
+/// Equality compares the effective expiry, so a lifetime bound counts the
+/// same whether the provider policy derived it or the row stored it.
+#[derive(Debug, Clone, Serialize)]
 pub struct KvUid {
     id: UidValue,
     atype: AgentType,
@@ -404,7 +698,28 @@ pub struct KvUid {
     /// Private refresh state; never served, mirrored or forwarded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refresh: Option<KvRefresh>,
+    /// The lifetime bound the provider policy derives for an owned UID stored
+    /// with no `exp`. It is never serialized, so it costs the row no stored
+    /// bytes: the identity graph stores it as `exp` only on a write whose row
+    /// has room for every bound it derives, and a read derives it again until
+    /// then.
+    #[serde(skip)]
+    derived: Option<UnixSeconds>,
 }
+
+impl PartialEq for KvUid {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.atype == other.atype
+            && self.ext == other.ext
+            && self.owner == other.owner
+            && self.expiry() == other.expiry()
+            && self.refresh == other.refresh
+    }
+}
+
+/// Largest private refresh state a provider may keep with one UID.
+pub(crate) const MAX_REFRESH_STATE_BYTES: usize = 2048;
 
 /// Refresh state a provider keeps with one of its UIDs.
 ///
@@ -416,6 +731,14 @@ pub struct KvRefresh {
     pub state: String,
     /// When the owning provider should be asked to refresh the UID.
     pub from: UnixSeconds,
+}
+
+impl KvRefresh {
+    /// Whether a row may hold `state`: 1 to [`MAX_REFRESH_STATE_BYTES`] bytes.
+    /// Provider validation and stored-row reads share this rule.
+    pub(crate) fn is_usable_state(state: &str) -> bool {
+        !state.is_empty() && state.len() <= MAX_REFRESH_STATE_BYTES
+    }
 }
 
 impl core::fmt::Debug for KvRefresh {
@@ -443,6 +766,7 @@ impl KvUid {
             owner,
             expiry,
             refresh: None,
+            derived: None,
         }
     }
 
@@ -496,16 +820,24 @@ impl KvUid {
         self.owner.as_ref()
     }
 
-    /// When the UID stops being served.
+    /// When the UID stops being served: its stored `exp`, or the lifetime
+    /// bound the provider policy derived for it.
     #[must_use]
     pub fn expiry(&self) -> Expiry {
-        self.expiry
+        self.derived.map_or(self.expiry, Expiry::At)
     }
 
     /// Whether the UID may be served at `now`.
     #[must_use]
     pub fn is_live(&self, now: UnixSeconds) -> bool {
-        self.expiry.is_live(now)
+        self.expiry().is_live(now)
+    }
+
+    /// Stores a derived lifetime bound as the UID's `exp`.
+    fn store_derived_expiry(&mut self) {
+        if let Some(bound) = self.derived.take() {
+            self.expiry = Expiry::At(bound);
+        }
     }
 }
 
@@ -668,15 +1000,58 @@ pub(crate) fn validated_stored_domain(domain: &str) -> Option<String> {
 }
 
 impl KvEntry {
-    /// Removes partner records holding no UID this build can serve.
+    /// Applies `registry`'s provider policy to every stored record
+    /// ([`KvPartnerId::apply_provider_policy`]) and drops records left empty.
     ///
-    /// Lets this build load rows written by one with a higher
-    /// [`MAX_STORED_UID_LENGTH`] instead of rejecting the whole row. Returns the
-    /// number of records removed.
-    pub fn drop_unreadable_ids(&mut self) -> usize {
-        let before = self.ids.len();
-        self.ids.retain(|_, record| record.retain_readable());
-        before - self.ids.len()
+    /// The identity graph runs it on every read and write, and the write
+    /// planner and admin view on the rows they handle, so no copy of the
+    /// policy can disagree with another. Running it again changes nothing.
+    pub(crate) fn apply_provider_policy(&mut self, registry: &PartnerRegistry) {
+        let created = UnixSeconds::new(self.created);
+        for (source, record) in &mut self.ids {
+            record.apply_provider_policy(source, registry, created);
+        }
+        self.ids.retain(|_, record| !record.uid.is_empty());
+    }
+
+    /// Whether any UID holds a lifetime bound the row has not stored yet.
+    pub(crate) fn has_derived_expiries(&self) -> bool {
+        self.ids.values().any(KvPartnerId::has_derived_expiries)
+    }
+
+    /// Stores every lifetime bound the provider policy derived as its UID's
+    /// `exp`.
+    ///
+    /// A derived bound is left out of the serialized row, so size checks
+    /// never count it and no stored ID is trimmed to make room for it. The
+    /// identity graph calls this only for a write whose whole row still fits
+    /// with the bounds; otherwise the next read derives the same bounds again.
+    pub(crate) fn store_derived_expiries(&mut self) {
+        for record in self.ids.values_mut() {
+            record.store_derived_expiries();
+        }
+    }
+
+    /// Removes partner records the read could not use and returns what the
+    /// read left out of the row.
+    ///
+    /// Removes records that could not be read and records holding no UID this
+    /// build can serve, so a row written by a build with other limits loads
+    /// instead of failing whole. Call it once after deserializing a row.
+    pub fn drop_unreadable_ids(&mut self) -> ReadSkips {
+        let mut skipped = ReadSkips::default();
+        self.ids.retain(|key, record| {
+            let held = core::mem::take(&mut record.skipped);
+            skipped.eids += held.eids;
+            skipped.uids += held.uids;
+            skipped.fields += held.fields;
+            let kept = record.retain_readable();
+            if !kept {
+                skipped.removed.push(key.clone());
+            }
+            kept
+        });
+        skipped
     }
 
     /// Creates a new live entry from the current request context.
@@ -701,8 +1076,13 @@ impl KvEntry {
             consent: KvConsent {
                 tcf: consent.raw_tc_string.clone(),
                 gpp: consent.raw_gpp_string.clone(),
+                gpp_sid: consent
+                    .raw_gpp_string
+                    .as_ref()
+                    .and(consent.applicable_sections.clone()),
                 ok: true,
                 updated: now,
+                revival: None,
             },
             geo: KvGeo::from_geo_info(geo),
             pub_properties,
@@ -712,7 +1092,30 @@ impl KvEntry {
             opt_outs: BTreeMap::new(),
             opt_out_uids: BTreeMap::new(),
             revocations: BTreeMap::new(),
+            retry_after: BTreeMap::new(),
         }
+    }
+
+    /// Whether a stored retry deadline still suppresses `provider`.
+    pub(crate) fn retry_pending(&self, provider: &ProviderId, now: UnixSeconds) -> bool {
+        self.retry_after
+            .get(provider)
+            .is_some_and(|until| *until > now.get())
+    }
+
+    /// Forgets retry deadlines at or before `now`.
+    pub(crate) fn prune_retry_after(&mut self, now: UnixSeconds) {
+        self.retry_after.retain(|_, until| *until > now.get());
+    }
+
+    /// Suppresses `provider` until `until`, replacing any earlier deadline.
+    pub(crate) fn set_retry_after(&mut self, provider: &ProviderId, until: UnixSeconds) {
+        self.retry_after.insert(provider.clone(), until.get());
+    }
+
+    /// Forgets `provider`'s retry deadline.
+    pub(crate) fn clear_retry_after(&mut self, provider: &ProviderId) {
+        self.retry_after.remove(provider);
     }
 
     /// Whether `provider` opted out and must not be called again by `now`.
@@ -728,26 +1131,59 @@ impl KvEntry {
     /// [`MAX_OPT_OUT_UID_HASHES`]).
     ///
     /// An opt-out already remembered keeps its end time and hashes, so a
-    /// provider skipped because of it is asked again once the time passes.
+    /// provider skipped because of it is asked again once the time passes,
+    /// unless `uid_hashes` holds a UID it did not know. That opt-out is a
+    /// newer one, such as one reported after the visitor opted back in with
+    /// a renewed UID, so the memory restarts with an end time that always
+    /// changes, even within one second, so a lookup dispatched before it is
+    /// still discarded. Its hashes go first and the earlier ones follow, at
+    /// most [`MAX_OPT_OUT_UID_HASHES`] in all, so the oldest drop first.
+    ///
+    /// Only the first [`MAX_OPT_OUT_UID_HASHES`] of `uid_hashes` count, as
+    /// only they are kept, so a report repeating more UIDs than that is still
+    /// a repeat.
     pub fn remember_opt_out(
         &mut self,
         provider: &ProviderId,
         now: UnixSeconds,
         uid_hashes: &[String],
     ) {
-        if self.opted_out(provider, now) {
+        let uid_hashes = &uid_hashes[..uid_hashes.len().min(MAX_OPT_OUT_UID_HASHES)];
+        let remembered = self
+            .opt_outs
+            .get(provider)
+            .copied()
+            .filter(|until| *until > now.get());
+        if remembered.is_some()
+            && (uid_hashes.is_empty() || self.repeats_opted_out_uids(provider, uid_hashes))
+        {
             return;
         }
+        let until = now.saturating_add_secs(OPT_OUT_MEMORY_SECONDS).get();
         self.opt_outs.insert(
             provider.clone(),
-            now.saturating_add_secs(OPT_OUT_MEMORY_SECONDS).get(),
+            remembered.map_or(until, |previous| until.max(previous.saturating_add(1))),
         );
-        if uid_hashes.is_empty() {
+        // A restarted opt-out still knows the UIDs the earlier one knew, so
+        // cookies repeating either identity stay opted out.
+        let earlier = if remembered.is_some() {
+            self.opt_out_uids.remove(provider).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut hashes: Vec<String> = Vec::new();
+        for hash in uid_hashes.iter().chain(&earlier) {
+            if hashes.len() == MAX_OPT_OUT_UID_HASHES {
+                break;
+            }
+            if !hashes.contains(hash) {
+                hashes.push(hash.clone());
+            }
+        }
+        if hashes.is_empty() {
             self.opt_out_uids.remove(provider);
         } else {
-            let kept = uid_hashes.len().min(MAX_OPT_OUT_UID_HASHES);
-            self.opt_out_uids
-                .insert(provider.clone(), uid_hashes[..kept].to_vec());
+            self.opt_out_uids.insert(provider.clone(), hashes);
         }
     }
 
@@ -810,8 +1246,10 @@ impl KvEntry {
             consent: KvConsent {
                 tcf: None,
                 gpp: None,
+                gpp_sid: None,
                 ok: true,
                 updated: now,
+                revival: None,
             },
             geo: KvGeo {
                 country: "ZZ".to_owned(),
@@ -826,6 +1264,7 @@ impl KvEntry {
             opt_outs: BTreeMap::new(),
             opt_out_uids: BTreeMap::new(),
             revocations: BTreeMap::new(),
+            retry_after: BTreeMap::new(),
         }
     }
 
@@ -845,8 +1284,10 @@ impl KvEntry {
             consent: KvConsent {
                 tcf: None,
                 gpp: None,
+                gpp_sid: None,
                 ok: false,
                 updated: now,
+                revival: None,
             },
             geo: KvGeo {
                 country: "ZZ".to_owned(),
@@ -861,6 +1302,7 @@ impl KvEntry {
             opt_outs: BTreeMap::new(),
             opt_out_uids: BTreeMap::new(),
             revocations: BTreeMap::new(),
+            retry_after: BTreeMap::new(),
         }
     }
 
@@ -882,6 +1324,11 @@ impl KvEntry {
         }
 
         for (partner_id, partner_uid) in &self.ids {
+            if partner_uid.unreadable {
+                return Err(format!(
+                    "partner ID '{partner_id}' could not be read; call drop_unreadable_ids first"
+                ));
+            }
             if partner_uid.uid.len() > MAX_STORED_UID_LENGTH {
                 return Err(format!(
                     "partner ID '{partner_id}' exceeds MAX_STORED_UID_LENGTH ({})",
@@ -990,6 +1437,7 @@ mod tests {
         ConsentContext {
             raw_tc_string: Some("CP_test_tc_string".to_owned()),
             raw_gpp_string: Some("DBA_test_gpp".to_owned()),
+            applicable_sections: Some(vec![7]),
             ..ConsentContext::default()
         }
     }
@@ -1007,6 +1455,30 @@ mod tests {
             region: Some("CA".to_owned()),
             asn: Some(7922),
         }
+    }
+
+    #[test]
+    fn retry_after_defaults_when_reading_an_older_row() {
+        // Arrange: a row from before retry-after existed.
+        let mut json = serde_json::to_value(KvEntry::minimal("ids.example.com", "p-1", 1000))
+            .expect("should serialize");
+        json.as_object_mut()
+            .expect("should hold an object")
+            .remove("retry_after");
+        // Act
+        let entry: KvEntry = serde_json::from_value(json).expect("should read older rows");
+        // Assert
+        assert!(
+            serde_json::to_value(&entry)
+                .expect("should serialize")
+                .get("retry_after")
+                .is_none(),
+            "should omit empty retry state"
+        );
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "p-1",
+            "should preserve older IDs"
+        );
     }
 
     #[test]
@@ -1030,6 +1502,11 @@ mod tests {
             Some("CP_test_tc_string")
         );
         assert_eq!(deserialized.consent.gpp.as_deref(), Some("DBA_test_gpp"));
+        assert_eq!(
+            deserialized.consent.gpp_sid.as_deref(),
+            Some(&[7][..]),
+            "should store the CMP's applicable GPP sections with the GPP string"
+        );
         assert!(deserialized.consent.ok, "should be a live entry");
         assert_eq!(deserialized.geo.country, "US");
         assert_eq!(deserialized.geo.region.as_deref(), Some("CA"));
@@ -1047,6 +1524,41 @@ mod tests {
                 && !json.contains("cluster_checked")
                 && !json.contains("visits"),
             "serialized entry should omit removed timestamp and visit fields: {json}"
+        );
+        let sparse = serde_json::to_string(&KvEntry::tombstone(1000))
+            .expect("should serialize sparse entry");
+        for key in [
+            "ids",
+            "tcf",
+            "gpp",
+            "gpp_sid",
+            "asn",
+            "dma",
+            "pub_properties",
+            "network",
+            "device",
+        ] {
+            assert!(
+                !sparse.contains(&format!("\"{key}\"")),
+                "sparse row: should omit {key} from JSON"
+            );
+        }
+        let legacy: KvEntry = serde_json::from_value(serde_json::json!({
+            "v": 1, "created": 1000, "last_seen": 1000,
+            "consent": {"ok": true, "updated": 1000}, "geo": {"country": "US"}
+        }))
+        .expect("should decode old row without optional fields");
+        assert!(
+            legacy.pub_properties.is_none(),
+            "legacy row: should default publisher properties to None"
+        );
+        assert!(
+            legacy.network.is_none(),
+            "legacy row: should default network to None"
+        );
+        assert!(
+            legacy.device.is_none(),
+            "legacy row: should default device to None"
         );
     }
 
@@ -1084,6 +1596,64 @@ mod tests {
         assert!(
             entry.opt_out_uids.is_empty() && lapsed.opt_out_uids.is_empty(),
             "should drop the hashes with a forgotten or lapsed opt-out"
+        );
+    }
+
+    #[test]
+    fn an_opt_out_reported_for_a_renewed_uid_restarts_the_memory() {
+        // Arrange
+        let provider = ProviderId::new("example-provider");
+        let mut entry = KvEntry::minimal("other.example.com", "other-uid", 1000);
+        let held = vec![opt_out_uid_hash("held-id")];
+        let renewed = vec![opt_out_uid_hash("renewed-id")];
+        entry.remember_opt_out(&provider, UnixSeconds::new(1000), &held);
+        let first_until = entry.opt_outs[&provider];
+
+        // Act: the same identity is reported again, then a renewed one in
+        // the same second.
+        entry.remember_opt_out(&provider, UnixSeconds::new(1000), &held);
+        let repeated_until = entry.opt_outs[&provider];
+        entry.remember_opt_out(&provider, UnixSeconds::new(1000), &renewed);
+
+        // Assert
+        assert_eq!(
+            repeated_until, first_until,
+            "should keep the end time when the same identity is reported again"
+        );
+        assert!(
+            entry.opt_outs[&provider] > first_until,
+            "should record a later end time for a renewed identity, even within one second"
+        );
+        assert!(
+            entry.repeats_opted_out_uids(&provider, &renewed)
+                && entry.repeats_opted_out_uids(&provider, &held),
+            "should know the UIDs of both the newer and the earlier opt-out"
+        );
+    }
+
+    #[test]
+    fn an_opt_out_reported_again_with_more_uids_than_kept_keeps_its_end_time() {
+        // Arrange: the provider knew more UIDs than the row keeps hashes for.
+        let provider = ProviderId::new("example-provider");
+        let mut entry = KvEntry::minimal("other.example.com", "other-uid", 1000);
+        let known: Vec<String> = (0..=MAX_OPT_OUT_UID_HASHES)
+            .map(|index| opt_out_uid_hash(&format!("held-id-{index}")))
+            .collect();
+        entry.remember_opt_out(&provider, UnixSeconds::new(1000), &known);
+        let first_until = entry.opt_outs[&provider];
+        let first_hashes = entry.opt_out_uids[&provider].clone();
+
+        // Act: the same identity is reported again later.
+        entry.remember_opt_out(&provider, UnixSeconds::new(1500), &known);
+
+        // Assert
+        assert_eq!(
+            entry.opt_outs[&provider], first_until,
+            "should not extend the memory for a repeated report of the same UIDs"
+        );
+        assert_eq!(
+            entry.opt_out_uids[&provider], first_hashes,
+            "should keep the hashes of the repeated report"
         );
     }
 
@@ -1196,8 +1766,9 @@ mod tests {
     }
 
     #[test]
-    fn metadata_serialization_roundtrip() {
-        let meta = KvMetadata {
+    fn metadata_roundtrips_enriched_and_legacy_shapes() {
+        let legacy = serde_json::json!({"ok": true, "country": "US", "v": 1});
+        let minimal = KvMetadata {
             ok: true,
             country: "US".to_owned(),
             v: 1,
@@ -1205,42 +1776,46 @@ mod tests {
             is_mobile: None,
             known_browser: None,
         };
-
-        let json = serde_json::to_string(&meta).expect("should serialize KvMetadata");
-        let deserialized: KvMetadata =
-            serde_json::from_str(&json).expect("should deserialize KvMetadata");
-
-        assert!(deserialized.ok, "should be ok=true");
-        assert_eq!(deserialized.country, "US");
-        assert_eq!(deserialized.v, 1);
-        assert!(deserialized.cluster_size.is_none());
-    }
-
-    #[test]
-    fn metadata_with_cluster_size_roundtrip() {
-        let meta = KvMetadata {
-            ok: true,
-            country: "US".to_owned(),
-            v: 1,
+        let enriched = KvMetadata {
             cluster_size: Some(3),
-            is_mobile: None,
-            known_browser: None,
+            is_mobile: Some(1),
+            known_browser: Some(true),
+            ..minimal.clone()
         };
-
-        let json = serde_json::to_string(&meta).expect("should serialize KvMetadata");
-        let deserialized: KvMetadata =
-            serde_json::from_str(&json).expect("should deserialize KvMetadata");
-
-        assert_eq!(deserialized.cluster_size, Some(3));
-    }
-
-    #[test]
-    fn metadata_without_cluster_size_deserializes() {
-        // Simulates metadata stored before cluster_size was added.
-        let json = r#"{"ok":true,"country":"US","v":1}"#;
-        let meta: KvMetadata = serde_json::from_str(json).expect("should deserialize old metadata");
-
-        assert!(meta.cluster_size.is_none(), "should default to None");
+        for (case, input, cluster, mobile, known) in [
+            (
+                "sparse roundtrip",
+                serde_json::to_value(minimal).expect("should serialize"),
+                None,
+                None,
+                None,
+            ),
+            (
+                "enriched roundtrip",
+                serde_json::to_value(enriched).expect("should serialize"),
+                Some(3),
+                Some(1),
+                Some(true),
+            ),
+            ("legacy shape", legacy, None, None, None),
+        ] {
+            let meta: KvMetadata = serde_json::from_value(input).expect("should decode metadata");
+            assert!(meta.ok, "{case}: should be consented");
+            assert_eq!(meta.country, "US", "{case}: should keep country");
+            assert_eq!(meta.v, 1, "{case}: should keep version");
+            assert_eq!(
+                meta.cluster_size, cluster,
+                "{case}: should keep optional cluster size"
+            );
+            assert_eq!(
+                meta.is_mobile, mobile,
+                "{case}: should keep optional mobile class"
+            );
+            assert_eq!(
+                meta.known_browser, known,
+                "{case}: should keep optional browser class"
+            );
+        }
     }
 
     #[test]
@@ -1263,134 +1838,198 @@ mod tests {
     }
 
     #[test]
-    fn new_entry_has_correct_initial_state() {
+    fn new_entry_initializes_geo_and_only_valid_publisher_properties() {
         let consent = sample_consent_context();
         let geo = sample_geo_info();
-        let entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
-
-        assert_eq!(entry.v, SCHEMA_VERSION);
-        assert_eq!(entry.created, 1000);
-        assert!(entry.consent.ok, "should be a live entry");
-        assert_eq!(entry.consent.updated, 1000);
-        assert_eq!(entry.geo.country, "US");
-        assert!(entry.ids.is_empty(), "should have no partner IDs initially");
-
-        let props = entry
-            .pub_properties
-            .as_ref()
-            .expect("should have pub_properties");
-        assert_eq!(props.origin_domain, "example.com");
-        assert_eq!(props.seen_domains.len(), 1);
-        assert!(
-            props.seen_domains.contains("example.com"),
-            "should have origin domain"
-        );
-    }
-
-    #[test]
-    fn new_entry_without_geo_uses_zz() {
-        let consent = ConsentContext::default();
-        let entry = KvEntry::new(&consent, None, 1000, "example.com");
-        assert_eq!(
-            entry.geo.country, "ZZ",
-            "should use ZZ when geo is unavailable"
-        );
-        assert!(entry.geo.region.is_none());
-        assert!(entry.geo.asn.is_none());
-        assert!(entry.geo.dma.is_none());
-    }
-
-    #[test]
-    fn validated_stored_domain_accepts_and_normalizes_ascii_hostnames() {
-        assert_eq!(
-            validated_stored_domain("Example.COM."),
-            Some("example.com".to_owned()),
-            "should lowercase and trim a trailing dot"
-        );
-    }
-
-    #[test]
-    fn validated_stored_domain_rejects_invalid_shapes() {
-        assert!(
-            validated_stored_domain("bad_domain").is_none(),
-            "underscores should be rejected"
-        );
-        assert!(
-            validated_stored_domain("-example.com").is_none(),
-            "labels should not start with hyphens"
-        );
-        assert!(
-            validated_stored_domain(&"a".repeat(MAX_STORED_DOMAIN_LENGTH + 1)).is_none(),
-            "overlong hostnames should be rejected"
-        );
-    }
-
-    #[test]
-    fn new_entry_skips_pub_properties_for_invalid_domain() {
-        let consent = sample_consent_context();
-        let geo = sample_geo_info();
-        let entry = KvEntry::new(&consent, Some(&geo), 1000, "bad_domain");
-
-        assert!(
-            entry.pub_properties.is_none(),
-            "invalid stored domains should not be persisted into pub_properties"
-        );
-    }
-
-    #[test]
-    fn validate_rejects_oversized_partner_uid() {
-        let mut entry = KvEntry::tombstone(1000);
-        entry.ids.insert(
-            "ssp_x".to_owned(),
-            KvPartnerId::single("x".repeat(MAX_STORED_UID_LENGTH + 1)),
-        );
-
-        let err = entry
-            .validate()
-            .expect_err("should reject oversized partner UIDs");
-        assert!(
-            err.contains("MAX_STORED_UID_LENGTH"),
-            "should describe the UID length validation failure"
-        );
-    }
-
-    #[test]
-    fn validate_rejects_unexpected_schema_version() {
-        let mut entry = KvEntry::tombstone(1000);
-        entry.v = SCHEMA_VERSION + 1;
-
-        let err = entry
-            .validate()
-            .expect_err("should reject unsupported schema versions");
-        assert!(
-            err.contains("unsupported KV entry schema version"),
-            "should describe the schema version validation failure"
-        );
-    }
-
-    #[test]
-    fn validate_rejects_seen_domains_over_cap() {
-        let consent = sample_consent_context();
-        let geo = sample_geo_info();
-        let mut entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
-        let pub_properties = entry
-            .pub_properties
-            .as_mut()
-            .expect("should initialize pub_properties");
-
-        for idx in 0..MAX_SEEN_DOMAINS {
-            pub_properties
-                .seen_domains
-                .insert(format!("extra-{idx}.example.com"));
+        let no_consent = ConsentContext::default();
+        for (case, consent, geo, domain, country, stored_domain) in [
+            (
+                "full geo and valid domain",
+                &consent,
+                Some(&geo),
+                "example.com",
+                "US",
+                Some("example.com"),
+            ),
+            (
+                "missing geo",
+                &no_consent,
+                None,
+                "example.com",
+                "ZZ",
+                Some("example.com"),
+            ),
+            (
+                "invalid domain",
+                &consent,
+                Some(&geo),
+                "bad_domain",
+                "US",
+                None,
+            ),
+        ] {
+            let entry = KvEntry::new(consent, geo, 1000, domain);
+            assert_eq!(entry.v, SCHEMA_VERSION, "{case}: should use current schema");
+            assert_eq!(
+                entry.created, 1000,
+                "{case}: should initialize creation time"
+            );
+            assert_eq!(
+                entry.consent.updated, 1000,
+                "{case}: should initialize consent update time"
+            );
+            assert!(entry.consent.ok, "{case}: should be live");
+            assert!(
+                entry.ids.is_empty(),
+                "{case}: should start without partner IDs"
+            );
+            assert_eq!(
+                entry.geo.country, country,
+                "{case}: should initialize country"
+            );
+            if geo.is_none() {
+                assert!(
+                    entry.geo.region.is_none()
+                        && entry.geo.asn.is_none()
+                        && entry.geo.dma.is_none(),
+                    "{case}: should not invent geo detail"
+                );
+            }
+            if let Some(domain) = stored_domain {
+                let props = entry
+                    .pub_properties
+                    .expect("should have publisher properties");
+                assert_eq!(
+                    props.origin_domain, domain,
+                    "{case}: should initialize origin"
+                );
+                assert_eq!(
+                    props.seen_domains.len(),
+                    1,
+                    "{case}: should initialize one seen domain"
+                );
+                assert!(
+                    props.seen_domains.contains(domain),
+                    "{case}: should include origin domain"
+                );
+            } else {
+                assert!(
+                    entry.pub_properties.is_none(),
+                    "{case}: should not store invalid publisher properties"
+                );
+            }
         }
+    }
 
-        let err = entry
-            .validate()
-            .expect_err("should reject entries with too many seen domains");
-        assert!(
-            err.contains("MAX_SEEN_DOMAINS"),
-            "should describe the seen_domains bound violation"
-        );
+    #[test]
+    fn validates_and_normalizes_stored_ascii_hostnames() {
+        let long = "a".repeat(MAX_STORED_DOMAIN_LENGTH + 1);
+        for (case, domain, expected) in [
+            (
+                "mixed case and trailing dot",
+                "Example.COM.",
+                Some("example.com"),
+            ),
+            ("underscore", "bad_domain", None),
+            ("leading hyphen", "-example.com", None),
+            ("overlong", long.as_str(), None),
+        ] {
+            assert_eq!(
+                validated_stored_domain(domain).as_deref(),
+                expected,
+                "{case}: should store only valid normalized hostnames"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_invalid_row_shapes_and_limits() {
+        let oversized_uid = {
+            let mut entry = KvEntry::tombstone(1000);
+            entry.ids.insert(
+                "ssp_x".to_owned(),
+                KvPartnerId::single("x".repeat(MAX_STORED_UID_LENGTH + 1)),
+            );
+
+            entry
+        };
+        let schema_version = {
+            let mut entry = KvEntry::tombstone(1000);
+            entry.v = SCHEMA_VERSION + 1;
+
+            entry
+        };
+        let consent = sample_consent_context();
+        let geo = sample_geo_info();
+        let domain_count = {
+            let mut entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
+            let pub_properties = entry
+                .pub_properties
+                .as_mut()
+                .expect("should initialize pub_properties");
+
+            for idx in 0..MAX_SEEN_DOMAINS {
+                pub_properties
+                    .seen_domains
+                    .insert(format!("extra-{idx}.example.com"));
+            }
+
+            entry
+        };
+        let invalid_origin = {
+            let mut entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
+            let pub_properties = entry
+                .pub_properties
+                .as_mut()
+                .expect("should initialize pub_properties");
+            pub_properties.origin_domain = "bad_domain".to_owned();
+
+            entry
+        };
+        let empty_eid = {
+            let mut entry = KvEntry::minimal("ids.example.com", "v", 1);
+            let record = KvPartnerId {
+                eids: vec![KvEid::new(EidFields::default(), Vec::new())],
+                ..KvPartnerId::single("v")
+            };
+            entry.ids.insert("ids.example.com".to_owned(), record);
+
+            entry
+        };
+        let cases = [
+            (
+                "oversized UID",
+                oversized_uid,
+                Some("MAX_STORED_UID_LENGTH"),
+            ),
+            (
+                "unsupported schema",
+                schema_version,
+                Some("unsupported KV entry schema version"),
+            ),
+            (
+                "too many seen domains",
+                domain_count,
+                Some("MAX_SEEN_DOMAINS"),
+            ),
+            (
+                "invalid origin domain",
+                invalid_origin,
+                Some("origin_domain"),
+            ),
+            ("empty provider EID", empty_eid, None),
+        ];
+        for (case, entry, reason) in cases {
+            let Err(error) = entry.validate() else {
+                panic!("{case}: should reject invalid row");
+            };
+            if let Some(reason) = reason {
+                assert!(
+                    error.contains(reason),
+                    "{case}: should describe {reason}, got {error}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1420,26 +2059,6 @@ mod tests {
         assert!(
             a_index < z_index,
             "should serialize seen_domains in lexical key order"
-        );
-    }
-
-    #[test]
-    fn validate_rejects_invalid_stored_domain_shapes() {
-        let consent = sample_consent_context();
-        let geo = sample_geo_info();
-        let mut entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
-        let pub_properties = entry
-            .pub_properties
-            .as_mut()
-            .expect("should initialize pub_properties");
-        pub_properties.origin_domain = "bad_domain".to_owned();
-
-        let err = entry
-            .validate()
-            .expect_err("should reject invalid stored origin domains");
-        assert!(
-            err.contains("origin_domain"),
-            "should report the invalid stored origin_domain"
         );
     }
 
@@ -1475,88 +2094,86 @@ mod tests {
     }
 
     #[test]
-    fn metadata_from_entry_mirrors_fields() {
+    fn projects_live_and_withdrawn_entries_into_metadata() {
         let consent = sample_consent_context();
         let geo = sample_geo_info();
-        let entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
-        let meta = KvMetadata::from_entry(&entry);
+        let mut live = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
+        live.network = Some(KvNetwork {
+            cluster_size: Some(5),
+        });
+        live.device = Some(KvDevice {
+            is_mobile: 1,
+            ja4_class: Some("t13d2013h2".to_owned()),
+            platform_class: Some("ios".to_owned()),
+            h2_fp_hash: None,
+            known_browser: Some(true),
+        });
 
-        assert_eq!(meta.ok, entry.consent.ok);
-        assert_eq!(meta.country, entry.geo.country);
-        assert_eq!(meta.v, entry.v);
+        for (case, entry, ok, cluster, mobile, known) in [
+            ("live", live, true, Some(5), Some(1), Some(true)),
+            (
+                "tombstone",
+                KvEntry::tombstone(1000),
+                false,
+                None,
+                None,
+                None,
+            ),
+        ] {
+            let meta = KvMetadata::from_entry(&entry);
+            assert_eq!(meta.ok, ok, "{case}: should record consent");
+            assert_eq!(
+                meta.country, entry.geo.country,
+                "{case}: should mirror country"
+            );
+            assert_eq!(meta.v, entry.v, "{case}: should mirror version");
+            assert_eq!(
+                meta.cluster_size, cluster,
+                "{case}: should mirror optional cluster size"
+            );
+            assert_eq!(
+                meta.is_mobile, mobile,
+                "{case}: should mirror optional mobile class"
+            );
+            assert_eq!(
+                meta.known_browser, known,
+                "{case}: should mirror optional browser class"
+            );
+        }
     }
 
     #[test]
-    fn tombstone_metadata_has_ok_false() {
-        let entry = KvEntry::tombstone(1000);
-        let meta = KvMetadata::from_entry(&entry);
-
-        assert!(!meta.ok, "tombstone metadata should have ok=false");
-    }
-
-    #[test]
-    fn empty_ids_omitted_from_json() {
-        let entry = KvEntry::tombstone(1000);
-        let json = serde_json::to_string(&entry).expect("should serialize");
-        assert!(
-            !json.contains("\"ids\""),
-            "empty ids should be omitted from JSON, got: {json}"
-        );
-    }
-
-    #[test]
-    fn none_consent_fields_omitted_from_json() {
-        let entry = KvEntry::tombstone(1000);
-        let json = serde_json::to_string(&entry).expect("should serialize");
-        assert!(
-            !json.contains("\"tcf\""),
-            "None tcf should be omitted from JSON"
-        );
-        assert!(
-            !json.contains("\"gpp\""),
-            "None gpp should be omitted from JSON"
-        );
-    }
-
-    #[test]
-    fn none_geo_fields_omitted_from_json() {
-        let entry = KvEntry::tombstone(1000);
-        let json = serde_json::to_string(&entry).expect("should serialize");
-        assert!(
-            !json.contains("\"asn\""),
-            "None asn should be omitted from JSON"
-        );
-        assert!(
-            !json.contains("\"dma\""),
-            "None dma should be omitted from JSON"
-        );
-    }
-
-    #[test]
-    fn geo_with_asn_and_dma_roundtrips() {
+    fn geo_preserves_asn_and_dma_and_reads_legacy_geo() {
         let geo = KvGeo {
             country: "US".to_owned(),
             region: Some("CA".to_owned()),
             asn: Some(7922),
             dma: Some(807),
         };
-        let json = serde_json::to_string(&geo).expect("should serialize KvGeo");
-        let deserialized: KvGeo = serde_json::from_str(&json).expect("should deserialize KvGeo");
-
-        assert_eq!(deserialized.asn, Some(7922));
-        assert_eq!(deserialized.dma, Some(807));
-    }
-
-    #[test]
-    fn geo_without_asn_deserializes_from_v1_json() {
-        // Simulates a KvGeo stored before asn/dma fields were added.
-        let v1_json = r#"{"country":"US","region":"CA"}"#;
-        let geo: KvGeo = serde_json::from_str(v1_json).expect("should deserialize v1 KvGeo");
-
-        assert_eq!(geo.country, "US");
-        assert_eq!(geo.region.as_deref(), Some("CA"));
-        assert!(geo.asn.is_none(), "asn should default to None");
-        assert!(geo.dma.is_none(), "dma should default to None");
+        for (case, value, asn, dma) in [
+            (
+                "full roundtrip",
+                serde_json::to_value(geo).expect("should serialize geo"),
+                Some(7922),
+                Some(807),
+            ),
+            (
+                "legacy geo",
+                serde_json::json!({"country": "US", "region": "CA"}),
+                None,
+                None,
+            ),
+        ] {
+            let geo: KvGeo = serde_json::from_value(value).expect("should decode geo");
+            assert_eq!(geo.country, "US", "{case}: should decode country");
+            assert_eq!(
+                geo.region.as_deref(),
+                Some("CA"),
+                "{case}: should decode region"
+            );
+            assert_eq!(geo.asn, asn, "{case}: should decode optional ASN");
+            assert_eq!(geo.dma, dma, "{case}: should decode optional DMA");
+        }
     }
 
     #[test]
@@ -1580,35 +2197,6 @@ mod tests {
     }
 
     #[test]
-    fn none_pub_properties_omitted_from_json() {
-        let entry = KvEntry::tombstone(1000);
-        let json = serde_json::to_string(&entry).expect("should serialize");
-        assert!(
-            !json.contains("\"pub_properties\""),
-            "None pub_properties should be omitted from JSON, got: {json}"
-        );
-    }
-
-    #[test]
-    fn entry_without_pub_properties_deserializes() {
-        // Simulates an entry stored before pub_properties was added.
-        let json = r#"{
-            "v": 1,
-            "created": 1000,
-            "last_seen": 1000,
-            "consent": { "ok": true, "updated": 1000 },
-            "geo": { "country": "US" }
-        }"#;
-        let entry: KvEntry =
-            serde_json::from_str(json).expect("should deserialize entry without pub_properties");
-
-        assert!(
-            entry.pub_properties.is_none(),
-            "missing pub_properties should deserialize as None"
-        );
-    }
-
-    #[test]
     fn pub_properties_deserializes_new_seen_domains_list_shape() {
         let json = r#"{
             "origin_domain": "example.com",
@@ -1627,187 +2215,64 @@ mod tests {
     }
 
     #[test]
-    fn network_roundtrip() {
-        let network = KvNetwork {
-            cluster_size: Some(3),
-        };
-        let json = serde_json::to_string(&network).expect("should serialize KvNetwork");
-        let deserialized: KvNetwork =
-            serde_json::from_str(&json).expect("should deserialize KvNetwork");
-
-        assert_eq!(deserialized.cluster_size, Some(3));
+    fn network_roundtrips_optional_cluster_size() {
+        for (case, cluster_size) in [("populated", Some(3)), ("absent", None)] {
+            let value =
+                serde_json::to_value(KvNetwork { cluster_size }).expect("should serialize network");
+            assert_eq!(
+                value
+                    .get("cluster_size")
+                    .and_then(serde_json::Value::as_u64),
+                cluster_size.map(u64::from),
+                "{case}: should encode cluster size as a number"
+            );
+            assert_eq!(
+                value.get("cluster_size").is_some(),
+                cluster_size.is_some(),
+                "{case}: should omit absent field"
+            );
+            let network: KvNetwork = serde_json::from_value(value).expect("should decode network");
+            assert_eq!(
+                network.cluster_size, cluster_size,
+                "{case}: should preserve optional cluster size"
+            );
+        }
     }
 
     #[test]
-    fn network_none_fields_omitted_from_json() {
-        let network = KvNetwork { cluster_size: None };
-        let json = serde_json::to_string(&network).expect("should serialize");
-        assert!(
-            !json.contains("\"cluster_size\""),
-            "None cluster_size should be omitted, got: {json}"
-        );
-    }
-
-    #[test]
-    fn none_network_omitted_from_entry_json() {
-        let entry = KvEntry::tombstone(1000);
-        let json = serde_json::to_string(&entry).expect("should serialize");
-        assert!(
-            !json.contains("\"network\""),
-            "None network should be omitted from JSON, got: {json}"
-        );
-    }
-
-    #[test]
-    fn entry_without_network_deserializes() {
-        // Simulates an entry stored before network was added.
-        let json = r#"{
-            "v": 1,
-            "created": 1000,
-            "last_seen": 1000,
-            "consent": { "ok": true, "updated": 1000 },
-            "geo": { "country": "US" }
-        }"#;
-        let entry: KvEntry =
-            serde_json::from_str(json).expect("should deserialize entry without network");
-
-        assert!(
-            entry.network.is_none(),
-            "missing network should deserialize as None"
-        );
-    }
-
-    #[test]
-    fn metadata_from_entry_mirrors_cluster_size() {
-        let consent = sample_consent_context();
-        let geo = sample_geo_info();
-        let mut entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
-        entry.network = Some(KvNetwork {
-            cluster_size: Some(5),
-        });
-
-        let meta = KvMetadata::from_entry(&entry);
-        assert_eq!(
-            meta.cluster_size,
-            Some(5),
-            "metadata should mirror entry network cluster_size"
-        );
-    }
-
-    #[test]
-    fn metadata_from_entry_without_network_has_none_cluster_size() {
-        let entry = KvEntry::tombstone(1000);
-        let meta = KvMetadata::from_entry(&entry);
-        assert!(
-            meta.cluster_size.is_none(),
-            "metadata should have None cluster_size when entry has no network"
-        );
-    }
-
-    #[test]
-    fn device_roundtrip() {
-        let device = KvDevice {
-            is_mobile: 0,
-            ja4_class: Some("t13d1516h2".to_owned()),
-            platform_class: Some("mac".to_owned()),
-            h2_fp_hash: Some("a3f9d21c8b04".to_owned()),
-            known_browser: Some(true),
-        };
-        let json = serde_json::to_string(&device).expect("should serialize KvDevice");
-        let deserialized: KvDevice =
-            serde_json::from_str(&json).expect("should deserialize KvDevice");
-
-        assert_eq!(deserialized.is_mobile, 0);
-        assert_eq!(deserialized.ja4_class.as_deref(), Some("t13d1516h2"));
-        assert_eq!(deserialized.platform_class.as_deref(), Some("mac"));
-        assert_eq!(deserialized.h2_fp_hash.as_deref(), Some("a3f9d21c8b04"));
-        assert_eq!(deserialized.known_browser, Some(true));
-    }
-
-    #[test]
-    fn device_none_fields_omitted_from_json() {
-        let device = KvDevice {
-            is_mobile: 2,
-            ja4_class: None,
-            platform_class: None,
-            h2_fp_hash: None,
-            known_browser: None,
-        };
-        let json = serde_json::to_string(&device).expect("should serialize");
-        assert!(
-            !json.contains("\"ja4_class\""),
-            "None ja4_class should be omitted, got: {json}"
-        );
-        assert!(
-            !json.contains("\"known_browser\""),
-            "None known_browser should be omitted, got: {json}"
-        );
-    }
-
-    #[test]
-    fn none_device_omitted_from_entry_json() {
-        let entry = KvEntry::tombstone(1000);
-        let json = serde_json::to_string(&entry).expect("should serialize");
-        assert!(
-            !json.contains("\"device\""),
-            "None device should be omitted from JSON, got: {json}"
-        );
-    }
-
-    #[test]
-    fn entry_without_device_deserializes() {
-        let json = r#"{
-            "v": 1,
-            "created": 1000,
-            "last_seen": 1000,
-            "consent": { "ok": true, "updated": 1000 },
-            "geo": { "country": "US" }
-        }"#;
-        let entry: KvEntry =
-            serde_json::from_str(json).expect("should deserialize entry without device");
-
-        assert!(
-            entry.device.is_none(),
-            "missing device should deserialize as None"
-        );
-    }
-
-    #[test]
-    fn metadata_from_entry_mirrors_device_fields() {
-        let consent = sample_consent_context();
-        let geo = sample_geo_info();
-        let mut entry = KvEntry::new(&consent, Some(&geo), 1000, "example.com");
-        entry.device = Some(KvDevice {
-            is_mobile: 1,
-            ja4_class: Some("t13d2013h2".to_owned()),
-            platform_class: Some("ios".to_owned()),
-            h2_fp_hash: None,
-            known_browser: Some(true),
-        });
-
-        let meta = KvMetadata::from_entry(&entry);
-        assert_eq!(
-            meta.is_mobile,
-            Some(1),
-            "metadata should mirror device is_mobile"
-        );
-        assert_eq!(
-            meta.known_browser,
-            Some(true),
-            "metadata should mirror device known_browser"
-        );
-    }
-
-    #[test]
-    fn metadata_without_device_fields_deserializes() {
-        let json = r#"{"ok":true,"country":"US","v":1}"#;
-        let meta: KvMetadata = serde_json::from_str(json).expect("should deserialize old metadata");
-
-        assert!(meta.is_mobile.is_none(), "is_mobile should default to None");
-        assert!(
-            meta.known_browser.is_none(),
-            "known_browser should default to None"
-        );
+    fn device_roundtrips_full_and_sparse_signals() {
+        for (case, is_mobile, ja4, platform, h2, known) in [
+            (
+                "populated",
+                0,
+                Some("t13d1516h2"),
+                Some("mac"),
+                Some("a3f9d21c8b04"),
+                Some(true),
+            ),
+            ("absent", 2, None, None, None, None),
+        ] {
+            let device = KvDevice {
+                is_mobile,
+                ja4_class: ja4.map(str::to_owned),
+                platform_class: platform.map(str::to_owned),
+                h2_fp_hash: h2.map(str::to_owned),
+                known_browser: known,
+            };
+            let value = serde_json::to_value(&device).expect("should serialize device");
+            assert_eq!(
+                value.get("ja4_class").is_some(),
+                ja4.is_some(),
+                "{case}: should omit absent JA4"
+            );
+            assert_eq!(
+                value.get("known_browser").is_some(),
+                known.is_some(),
+                "{case}: should omit absent browser class"
+            );
+            let decoded: KvDevice = serde_json::from_value(value).expect("should decode device");
+            assert_eq!(decoded, device, "{case}: should preserve exact device data");
+        }
     }
 
     fn provider_uid(id: &str, expiry: Expiry) -> KvUid {
@@ -1868,30 +2333,45 @@ mod tests {
     }
 
     #[test]
-    fn provider_record_round_trips_with_owner_and_exp() {
-        let eid = KvEid::new(
-            EidFields::default(),
-            vec![provider_uid("v", Expiry::At(UnixSeconds::new(500)))],
-        );
-        let record = KvPartnerId::from_eids(vec![eid], UnixSeconds::new(1)).expect("should build");
-        let json = serde_json::to_value(&record).expect("should serialize");
-        assert_eq!(
-            json,
-            serde_json::json!({ "uid": "v", "eids": [{ "uids": [{ "id": "v", "atype": 1, "owner": "example-provider", "exp": 500 }] }] }),
-            "should store owner and exp"
-        );
-        let back: KvPartnerId = serde_json::from_value(json).expect("should deserialize");
-        assert_eq!(back, record, "should round-trip");
-    }
+    fn provider_record_round_trips_expiry_and_eid_level_fields() {
+        let ext = serde_json::value::to_raw_value(&serde_json::json!({ "k": 1 }))
+            .expect("should encode ext");
+        let fields = EidFields {
+            inserter: Some("inserter.example.com".into()),
+            matcher: Some("matcher.example.com".into()),
+            mm: Some(MatchMethod::Authenticated),
+            ext: Some(RawJson::try_from(ext.as_ref()).expect("should accept ext")),
+        };
 
-    #[test]
-    fn validate_rejects_empty_provider_eid() {
-        let mut entry = KvEntry::minimal("ids.example.com", "v", 1);
-        let record: KvPartnerId =
-            serde_json::from_value(serde_json::json!({ "uid": "v", "eids": [{ "uids": [] }] }))
-                .expect("should parse");
-        entry.ids.insert("ids.example.com".to_owned(), record);
-        assert!(entry.validate().is_err(), "should reject EID with no UIDs");
+        for (case, fields, expiry, expected) in [
+            (
+                "owner and expiry",
+                EidFields::default(),
+                Expiry::At(UnixSeconds::new(500)),
+                serde_json::json!({"uid": "v", "eids": [{"uids": [{"id": "v", "atype": 1, "owner": "example-provider", "exp": 500}]}]}),
+            ),
+            (
+                "flat fields beside uids",
+                fields,
+                Expiry::Never,
+                serde_json::json!({ "uid": "v", "eids": [{
+                "inserter": "inserter.example.com",
+                "matcher": "matcher.example.com",
+                "mm": 3,
+                "ext": { "k": 1 },
+                "uids": [{ "id": "v", "atype": 1, "owner": "example-provider" }]
+            }] }),
+            ),
+        ] {
+            let eid = KvEid::new(fields, vec![provider_uid("v", expiry)]);
+            let record = KvPartnerId::from_eids(vec![eid], UnixSeconds::new(1))
+                .expect("should build record");
+            let json = serde_json::to_value(&record).expect("should serialize");
+            assert_eq!(json, expected, "{case}: should preserve exact wire shape");
+
+            let back: KvPartnerId = serde_json::from_value(json).expect("should deserialize");
+            assert_eq!(back, record, "{case}: should round-trip");
+        }
     }
 
     #[test]
@@ -1911,9 +2391,16 @@ mod tests {
             KvPartnerId::single("x".repeat(MAX_STORED_UID_LENGTH + 1)),
         );
 
-        let dropped = entry.drop_unreadable_ids();
+        let skipped = entry.drop_unreadable_ids();
 
-        assert_eq!(dropped, 1, "should drop the oversized record");
+        assert_eq!(
+            skipped,
+            ReadSkips {
+                removed: vec!["long.example.com".to_owned()],
+                ..ReadSkips::default()
+            },
+            "should count the dropped oversized record"
+        );
         assert_eq!(
             entry.ids.keys().collect::<Vec<_>>(),
             vec!["ids.example.com"],
@@ -1944,9 +2431,17 @@ mod tests {
         let mut entry: KvEntry =
             serde_json::from_str(&json).expect("should parse a row with oversized UIDs");
 
-        let dropped = entry.drop_unreadable_ids();
+        let skipped = entry.drop_unreadable_ids();
 
-        assert_eq!(dropped, 1, "should drop the record left without UIDs");
+        assert_eq!(
+            skipped,
+            ReadSkips {
+                removed: vec!["gone.example.com".to_owned()],
+                uids: 2,
+                ..ReadSkips::default()
+            },
+            "should count both skipped UIDs and the record left without UIDs"
+        );
         let partial = entry
             .ids
             .get("partial.example.com")
@@ -1956,69 +2451,391 @@ mod tests {
         assert!(entry.validate().is_ok(), "should validate after dropping");
     }
 
-    #[test]
-    fn provider_record_round_trips_eid_level_fields() {
-        let ext = serde_json::value::to_raw_value(&serde_json::json!({ "k": 1 }))
-            .expect("should encode ext");
-        let fields = EidFields {
-            inserter: Some("inserter.example.com".into()),
-            matcher: Some("matcher.example.com".into()),
-            mm: Some(MatchMethod::Authenticated),
-            ext: Some(RawJson::try_from(ext.as_ref()).expect("should accept ext")),
-        };
-        let eid = KvEid::new(fields, vec![provider_uid("v", Expiry::Never)]);
-        let record =
-            KvPartnerId::from_eids(vec![eid], UnixSeconds::new(1)).expect("should build record");
+    /// A row holding `record` under `bad.example.com` beside a valid
+    /// provider record under `good.example.com`.
+    fn row_beside_valid_record(record: &serde_json::Value) -> String {
+        serde_json::json!({
+            "v": SCHEMA_VERSION,
+            "created": 1,
+            "consent": { "ok": true, "updated": 1 },
+            "geo": { "country": "US" },
+            "ids": {
+                "bad.example.com": record,
+                "good.example.com": { "uid": "g", "eids": [{ "mm": 3, "uids": [
+                    { "id": "g", "atype": 1, "owner": "example-provider" }
+                ] }] }
+            }
+        })
+        .to_string()
+    }
 
-        let json = serde_json::to_string(&record).expect("should serialize");
-        let back: KvPartnerId = serde_json::from_str(&json).expect("should deserialize");
+    /// Reads `text` as a stored row, as the KV read path does.
+    fn read_row(text: &str) -> (KvEntry, ReadSkips) {
+        let mut entry: KvEntry = serde_json::from_str(text).expect("should parse the row");
+        let skipped = entry.drop_unreadable_ids();
+        entry.validate().expect("should validate the row read");
+        (entry, skipped)
+    }
 
+    fn assert_valid_record_kept(entry: &KvEntry) {
+        let good = entry
+            .ids
+            .get("good.example.com")
+            .expect("should keep the valid record");
+        assert_eq!(good.uid, "g", "should keep the valid record's UID");
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&json).expect("should parse"),
-            serde_json::json!({ "uid": "v", "eids": [{
-                "inserter": "inserter.example.com",
-                "matcher": "matcher.example.com",
-                "mm": 3,
-                "ext": { "k": 1 },
-                "uids": [{ "id": "v", "atype": 1, "owner": "example-provider" }]
-            }] }),
-            "should store EID-level fields flat beside uids"
+            good.eids()[0].fields().mm,
+            Some(MatchMethod::Authenticated),
+            "should keep the valid record's fields"
         );
-        assert_eq!(back, record, "should round-trip EID-level fields");
     }
 
     #[test]
-    fn provider_record_rejects_invalid_stored_ext() {
+    fn invalid_stored_field_is_read_as_absent() {
+        let long = "a".repeat(crate::ec::eid_types::MAX_EID_FIELD_BYTES + 1);
         let big = "x".repeat(crate::ec::eid_types::MAX_EXT_BYTES);
+        let uid = serde_json::json!({ "id": "v", "atype": 1 });
         let cases = [
-            serde_json::json!({ "uid": "v", "eids": [{ "ext": [1], "uids": [{ "id": "v", "atype": 1 }] }] }),
-            serde_json::json!({ "uid": "v", "eids": [{ "ext": { "k": big }, "uids": [{ "id": "v", "atype": 1 }] }] }),
-            serde_json::json!({ "uid": "v", "eids": [{ "uids": [{ "id": "v", "atype": 1, "ext": { "k": big } }] }] }),
-            serde_json::json!({ "uid": "v", "eids": [{ "uids": [{ "id": "v", "atype": 1, "ext": "text" }] }] }),
+            ("unknown mm", serde_json::json!({ "mm": 6, "uids": [uid] })),
+            (
+                "non-integer mm",
+                serde_json::json!({ "mm": "3", "uids": [uid] }),
+            ),
+            (
+                "oversized EID ext",
+                serde_json::json!({ "ext": { "k": big }, "uids": [uid] }),
+            ),
+            (
+                "non-object EID ext",
+                serde_json::json!({ "ext": [1], "uids": [uid] }),
+            ),
+            (
+                "oversized inserter",
+                serde_json::json!({ "inserter": long, "uids": [uid] }),
+            ),
+            (
+                "oversized matcher",
+                serde_json::json!({ "matcher": long, "uids": [uid] }),
+            ),
+            (
+                "non-string inserter",
+                serde_json::json!({ "inserter": 7, "uids": [uid] }),
+            ),
+            (
+                "oversized UID ext",
+                serde_json::json!({ "uids": [{ "id": "v", "atype": 1, "ext": { "k": big } }] }),
+            ),
+            (
+                "non-object UID ext",
+                serde_json::json!({ "uids": [{ "id": "v", "atype": 1, "ext": "text" }] }),
+            ),
         ];
 
-        for case in cases {
-            let text = serde_json::to_string(&case).expect("should encode case");
-            assert!(
-                serde_json::from_str::<KvPartnerId>(&text).is_err(),
-                "should reject invalid stored ext: {text}"
+        for (name, eid) in cases {
+            let (entry, skipped) = read_row(&row_beside_valid_record(
+                &serde_json::json!({ "uid": "v", "eids": [eid] }),
+            ));
+
+            assert_eq!(
+                skipped,
+                ReadSkips {
+                    fields: 1,
+                    ..ReadSkips::default()
+                },
+                "should count one skipped field for {name}"
             );
+            let bad = entry
+                .ids
+                .get("bad.example.com")
+                .unwrap_or_else(|| panic!("should keep the record with {name}"));
+            assert_eq!(bad.uid, "v", "should keep the UID beside {name}");
+            let eid = &bad.eids()[0];
+            assert_eq!(
+                eid.fields(),
+                &EidFields::default(),
+                "should read {name} as absent"
+            );
+            assert_eq!(eid.uids()[0].ext(), None, "should read {name} as absent");
+            assert_valid_record_kept(&entry);
         }
     }
 
     #[test]
+    fn invalid_stored_uid_is_skipped_alone() {
+        let kept = serde_json::json!({ "id": "kept", "atype": 1 });
+        let cases = [
+            ("empty id", serde_json::json!({ "id": " ", "atype": 1 })),
+            ("non-string id", serde_json::json!({ "id": 5, "atype": 1 })),
+            ("missing atype", serde_json::json!({ "id": "x" })),
+            (
+                "negative atype",
+                serde_json::json!({ "id": "x", "atype": -1 }),
+            ),
+            (
+                "non-string owner",
+                serde_json::json!({ "id": "x", "atype": 1, "owner": 2 }),
+            ),
+            (
+                "non-numeric exp",
+                serde_json::json!({ "id": "x", "atype": 1, "exp": "soon" }),
+            ),
+        ];
+
+        for (name, uid) in cases {
+            let (entry, skipped) = read_row(&row_beside_valid_record(&serde_json::json!({
+                "uid": "x",
+                "eids": [{ "uids": [uid, kept] }]
+            })));
+
+            assert_eq!(
+                skipped,
+                ReadSkips {
+                    uids: 1,
+                    ..ReadSkips::default()
+                },
+                "should count one skipped UID for {name}"
+            );
+            let bad = entry
+                .ids
+                .get("bad.example.com")
+                .unwrap_or_else(|| panic!("should keep the record beside {name}"));
+            assert_eq!(bad.uid, "kept", "should resync uid past {name}");
+            assert_eq!(bad.eids()[0].uids().len(), 1, "should skip only {name}");
+            assert_valid_record_kept(&entry);
+        }
+    }
+
+    #[test]
+    fn unreadable_stored_record_is_skipped_alone() {
+        let cases = [
+            ("non-string uid", serde_json::json!({ "uid": 5 }), 0),
+            ("missing uid", serde_json::json!({ "eids": [] }), 0),
+            ("non-object record", serde_json::json!("text"), 0),
+            (
+                "non-array eids",
+                serde_json::json!({ "uid": "x", "eids": {} }),
+                0,
+            ),
+            (
+                "EID without uids",
+                serde_json::json!({ "uid": "x", "eids": [{ "mm": 3 }] }),
+                1,
+            ),
+            (
+                "non-object EID",
+                serde_json::json!({ "uid": "x", "eids": [5] }),
+                1,
+            ),
+        ];
+
+        for (name, record, eids) in cases {
+            let (entry, skipped) = read_row(&row_beside_valid_record(&record));
+
+            assert_eq!(
+                skipped,
+                ReadSkips {
+                    removed: vec!["bad.example.com".to_owned()],
+                    eids,
+                    ..ReadSkips::default()
+                },
+                "should count the record skipped for {name}"
+            );
+            assert!(
+                !entry.ids.contains_key("bad.example.com"),
+                "should drop the record with {name}"
+            );
+            assert_valid_record_kept(&entry);
+        }
+    }
+
+    #[test]
+    fn invalid_refresh_state_drops_only_the_refresh() {
+        let cases = [
+            ("missing from", serde_json::json!({ "state": "s" })),
+            ("non-object refresh", serde_json::json!("s")),
+        ];
+
+        for (name, refresh) in cases {
+            let (entry, skipped) = read_row(&row_beside_valid_record(&serde_json::json!({
+                "uid": "x",
+                "eids": [{ "uids": [{ "id": "x", "atype": 1, "refresh": refresh }] }]
+            })));
+
+            assert_eq!(
+                skipped,
+                ReadSkips {
+                    fields: 1,
+                    ..ReadSkips::default()
+                },
+                "should count one skipped field for {name}"
+            );
+            let bad = entry
+                .ids
+                .get("bad.example.com")
+                .unwrap_or_else(|| panic!("should keep the record with {name}"));
+            let uid = &bad.eids()[0].uids()[0];
+            assert_eq!(uid.id().as_str(), "x", "should keep the UID with {name}");
+            assert!(
+                uid.refresh().is_none(),
+                "should drop the refresh with {name}"
+            );
+            assert_valid_record_kept(&entry);
+        }
+    }
+
+    #[test]
+    fn refresh_state_outside_the_write_limit_is_read_as_absent() {
+        let owner = ProviderId::new("example-provider");
+        let now = UnixSeconds::new(1000);
+
+        let read = [0, 1, 2048, 2049].map(|len| {
+            let (entry, skipped) = read_row(&row_beside_valid_record(&serde_json::json!({
+                "uid": "x",
+                "eids": [{ "uids": [{
+                    "id": "x", "atype": 1, "owner": "example-provider",
+                    "refresh": { "state": "s".repeat(len), "from": 1 }
+                }] }]
+            })));
+            assert_valid_record_kept(&entry);
+            let record = &entry.ids["bad.example.com"];
+            assert!(
+                record.has_live_uid(now),
+                "should keep the UID with {len}-byte refresh state"
+            );
+            (len, skipped.fields, record.refresh_due_for(&owner, now))
+        });
+
+        assert_eq!(
+            read,
+            [
+                (0, 1, false),
+                (1, 0, true),
+                (2048, 0, true),
+                (2049, 1, false)
+            ],
+            "should count and drop only empty or oversized refresh state"
+        );
+    }
+
+    #[test]
+    fn invalid_legacy_uid_mirror_keeps_provider_eids() {
+        let eids = serde_json::json!([{ "uids": [{ "id": "kept", "atype": 1 }] }]);
+        let cases = [
+            ("missing uid", serde_json::json!({ "eids": eids })),
+            (
+                "non-string uid",
+                serde_json::json!({ "uid": 5, "eids": eids }),
+            ),
+        ];
+
+        for (name, record) in cases {
+            let (entry, skipped) = read_row(&row_beside_valid_record(&record));
+
+            assert!(skipped.is_empty(), "should skip nothing for {name}");
+            let bad = entry
+                .ids
+                .get("bad.example.com")
+                .unwrap_or_else(|| panic!("should keep the provider record with {name}"));
+            assert_eq!(bad.uid, "kept", "should rebuild uid from eids with {name}");
+            assert!(entry.validate().is_ok(), "should write back with {name}");
+            assert_valid_record_kept(&entry);
+        }
+    }
+
+    #[test]
+    fn provider_record_rebuilds_uid_before_cleanup() {
+        let record: KvPartnerId = serde_json::from_value(serde_json::json!({
+            "eids": [{ "uids": [{ "id": "kept", "atype": 1 }] }]
+        }))
+        .expect("should read the record");
+
+        assert_eq!(record.uid, "kept", "should derive uid while reading");
+    }
+
+    #[test]
+    fn eid_with_empty_uids_is_counted() {
+        let (entry, skipped) = read_row(&row_beside_valid_record(&serde_json::json!({
+            "uid": "x",
+            "eids": [{ "uids": [] }, { "uids": [{ "id": "x", "atype": 1 }] }]
+        })));
+
+        assert_eq!(
+            skipped,
+            ReadSkips {
+                eids: 1,
+                ..ReadSkips::default()
+            },
+            "should count the EID that arrived with no UIDs"
+        );
+        let bad = entry
+            .ids
+            .get("bad.example.com")
+            .expect("should keep the record beside the empty EID");
+        assert_eq!(bad.eids().len(), 1, "should drop only the empty EID");
+        assert_valid_record_kept(&entry);
+    }
+
+    #[test]
+    fn unreadable_record_fails_validation_until_dropped() {
+        let text = row_beside_valid_record(&serde_json::json!({ "uid": 5 }));
+        let entry: KvEntry = serde_json::from_str(&text).expect("should parse the row");
+
+        assert!(
+            entry.validate().is_err(),
+            "should not write back a placeholder for an unreadable record"
+        );
+    }
+
+    #[test]
+    fn row_read_leniently_is_written_without_skipped_values() {
+        let text = row_beside_valid_record(&serde_json::json!({
+            "uid": "v",
+            "eids": [{ "mm": 6, "uids": [
+                { "id": "v", "atype": 1 },
+                { "id": "x", "atype": -1 }
+            ] }]
+        }));
+        let (mut entry, _) = read_row(&text);
+
+        let written = serde_json::to_value(&entry).expect("should serialize the row");
+
+        assert_eq!(
+            written["ids"]["bad.example.com"],
+            serde_json::json!({ "uid": "v", "eids": [{ "uids": [{ "id": "v", "atype": 1 }] }] }),
+            "should write the record without the skipped field and UID"
+        );
+        assert!(
+            entry.drop_unreadable_ids().is_empty(),
+            "should report nothing on a second pass"
+        );
+    }
+
+    #[test]
     fn validate_rejects_oversized_inserter_and_matcher() {
-        let long = "a".repeat(crate::ec::eid_types::MAX_EID_FIELD_BYTES + 1);
-        for field in ["inserter", "matcher"] {
-            let mut eid = serde_json::json!({ "uids": [{ "id": "v", "atype": 1 }] });
-            eid[field] = serde_json::Value::String(long.clone());
-            let record: KvPartnerId =
-                serde_json::from_value(serde_json::json!({ "uid": "v", "eids": [eid] }))
-                    .expect("should parse record");
+        let long: Box<str> = "a"
+            .repeat(crate::ec::eid_types::MAX_EID_FIELD_BYTES + 1)
+            .into();
+        let cases = [
+            EidFields {
+                inserter: Some(long.clone()),
+                ..EidFields::default()
+            },
+            EidFields {
+                matcher: Some(long),
+                ..EidFields::default()
+            },
+        ];
+        for fields in cases {
+            let eid = KvEid::new(fields, vec![provider_uid("v", Expiry::Never)]);
+            let record =
+                KvPartnerId::from_eids(vec![eid], UnixSeconds::new(1)).expect("should build");
             let mut entry = KvEntry::minimal("ids.example.com", "v", 1);
             entry.ids.insert("ids.example.com".to_owned(), record);
 
-            assert!(entry.validate().is_err(), "should reject oversized {field}");
+            assert!(
+                entry.validate().is_err(),
+                "should refuse to write an oversized inserter or matcher"
+            );
         }
     }
 
@@ -2048,5 +2865,32 @@ mod tests {
             !uid.refresh_due(UnixSeconds::new(5000)),
             "should stop refreshing once the UID expires"
         );
+    }
+
+    #[test]
+    fn matching_provider_record_is_kept_without_a_clock() {
+        // Arrange
+        let record: KvPartnerId = serde_json::from_value(json!({
+            "uid": "matching-uid",
+            "eids": [{"uids": [{
+                "id": "matching-uid", "atype": 1, "owner": "example-provider", "exp": 2000
+            }]}]
+        }))
+        .expect("should decode provider record");
+
+        // Act
+        let without_clock = record.matches_live_uid("matching-uid", None);
+        let while_live = record.matches_live_uid("matching-uid", Some(UnixSeconds::new(1999)));
+        let once_expired = record.matches_live_uid("matching-uid", Some(UnixSeconds::new(2000)));
+        let other_value = record.matches_live_uid("other-uid", None);
+
+        // Assert
+        assert!(
+            without_clock,
+            "should keep the owned record when expiry cannot be checked"
+        );
+        assert!(while_live, "should match a live UID");
+        assert!(!once_expired, "should replace an expired matching UID");
+        assert!(!other_value, "should not match a different value");
     }
 }

@@ -82,6 +82,28 @@ describe('Sourcepoint GPP cookie bridge', () => {
     expect(cookie('__gpp_sid')).toBe('7');
   });
 
+  it('keeps the API mirror when the __gpp accessor starts throwing', async () => {
+    target.__gpp = cmp(ready('synthetic-current-gpp')).api;
+    module = await import('../../../src/integrations/sourcepoint');
+    localStorage.setItem(
+      '_sp_user_consent_old',
+      JSON.stringify({ gppData: { gppString: 'synthetic-stale-gpp', applicableSections: [8] } })
+    );
+    Object.defineProperty(target, '__gpp', {
+      configurable: true,
+      get() {
+        throw new Error('synthetic unreadable accessor');
+      },
+    });
+
+    expect(() => module.mirrorSourcepointConsent(), 'should not throw').not.toThrow();
+    expect(cookie('__gpp'), 'should keep the API reading').toBe('synthetic-current-gpp');
+    expect(cookie('__gpp_sid'), 'should keep the API sections').toBe('7');
+    expect(postedSnapshots(), 'should post nothing new').toEqual([
+      { gppString: 'synthetic-current-gpp', applicableSections: [7] },
+    ]);
+  });
+
   it('writes actual restrictive updates immediately in the same tab', async () => {
     const vendor = cmp();
     target.__gpp = vendor.api;

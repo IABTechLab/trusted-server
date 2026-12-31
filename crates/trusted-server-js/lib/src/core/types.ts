@@ -468,6 +468,16 @@ export interface TsjsApi {
     debug(...args: unknown[]): void;
   };
 
+  /**
+   * Privacy decisions the edge exposes for the current document.
+   *
+   * `gpcHonored` is `true` only when this reader's `Sec-GPC: 1` was honored as an
+   * opt-out of sale/sharing; the object is absent otherwise.
+   */
+  privacy?: {
+    gpcHonored?: boolean;
+  };
+
   // ── Server-side auction runtime (populated by TS edge injection) ──────────
   /** Ad slot definitions injected at <head> open. */
   adSlots?: AuctionSlot[];
