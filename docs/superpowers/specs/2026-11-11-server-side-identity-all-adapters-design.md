@@ -1,6 +1,8 @@
 # Server-side identity on every adapter: design
 
-Status: draft, in review in #1559; the plan's GitHub tasks ran on 2026-11-13.
+Status: approved in #1559 and kept as the design record; the plan's GitHub tasks
+ran on 2026-11-13. The state described here is a snapshot (see [Where things
+stand](#where-things-stand)).
 Read at Trusted Server main `598a85170` and EdgeZero main `e11ea308` (crates at
 `v0.0.11`) on 2026-11-11 and 2026-11-12. [Integration
 branches](#integration-branches) and the State lines that cite it were read on
@@ -43,6 +45,41 @@ cap.
 
 ## Where things stand
 
+> **Snapshot as of 2026-11-17.** This section, [Platform
+> support](#platform-support), the `State:` lines and the open decisions
+> describe the code and plan as read from 2026-11-11 to 2026-11-17, apart from
+> notes that give a later date. They record what the requirements were written
+> against and are not kept up to date. [After the
+> snapshot](#after-the-snapshot) lists the main changes since. #1558 and
+> IABTechLab/edgezero#468 are the live trackers.
+
+### After the snapshot
+
+Read on 2026-12-30 at Trusted Server main `6d6e1feb6`:
+
+- **Both integration branches landed.** IABTechLab/edgezero#495 merged on
+  2026-12-07 and shipped in EdgeZero `v1.0.0`. #1608 merged on 2026-12-07
+  (DEC-20). Main now pins EdgeZero by released tag (`v1.1.0`), so the SHA pins
+  in AX-7 and EZI-6 are history.
+- **The record backend is shared.** `ec/record_backend.rs` in core implements
+  `EcKvStore` over EdgeZero's record store, and Fastly's `ec_kv.rs` is gone.
+- **The EC route is live** at `/_ts/api/v1/ec`, and SharedID is sent as
+  `pubcid.org`. #1535's `/_ts/consent` stays a separate core route (ID-9).
+- **Stable IDs outlast WB-4's 30 days.** #1733 keeps SharedID and pull-sync IDs
+  for up to 365 days in the record and the mirror cookie.
+- **Decisions that were open.** DEC-13 is decided ([EC lifetime and
+  renewal](2026-11-23-ec-sliding-expiration-proposal-design.md), #1655). The
+  rate limiting in DEC-15 and the portable providers in EZI-2p were dropped
+  (#1590, IABTechLab/edgezero#477 and IABTechLab/edgezero#474 closed as not
+  planned). #1549, the only ticket DEC-12 blocked, closed with #1640. For DEC-8,
+  EdgeZero's Cloudflare record store uses Durable Objects
+  (IABTechLab/edgezero#615, merged after `v1.1.0`), and Spin's store is still
+  open in IABTechLab/edgezero#484.
+- **Tickets still open from the plan.** A7 (#1578), T8 (#1588), T9 (#1589) and
+  T18 (#1597).
+
+### State at the snapshot
+
 Two lines of code carry Axum today.
 
 - **Main.** Axum is a dev server. It binds loopback, reads config and secrets
@@ -80,7 +117,7 @@ drain, trusted client IP, AWS config and secret stores, DynamoDB, geo, or
 concurrent outbound HTTP with deadlines. Open PRs IABTechLab/edgezero#275
 through IABTechLab/edgezero#439 add them. No EdgeZero PR adds a portable
 after-response hook, conditional writes on the `KvStore` trait
-(IABTechLab/edgezero#463's celld store has them on a separate API), a portable
+(IABTechLab/edgezero#422's celld store has them on a separate API), a portable
 client-IP accessor, geo
 on Fastly, Cloudflare or Spin, or a rate limiter. EdgeZero main has no geo
 module; `ctx.geo()` exists only on the IABTechLab/edgezero#439 stack, and only
@@ -97,8 +134,10 @@ Read on 2026-11-17. Each repository keeps an integration branch named
 history-preserving merges and moves only forward: a pull request whose head
 moves is merged again on top, and the branch is never force-pushed. Neither
 branch has tags or branch protection. Each included pull request keeps its own
-review and still lands on main by itself. Each branch carries every pull
-request that delivers an in-review issue under its epic and is not a draft.
+review. The intent on this date was that each would also land on main by itself;
+DEC-20 records how Trusted Server's branch landed instead. Each branch carries
+every pull request that delivers an in-review issue under its epic and is not a
+draft.
 
 | Branch                       | Pull request            | Head        | Carries                                                                                                                                                                                                                                                                                                   |
 | ---------------------------- | ----------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -110,8 +149,8 @@ IABTechLab/edgezero#275 through IABTechLab/edgezero#439, so it holds R1's
 content (EZI-6), and it becomes Trusted Server main's pin when #1506 merges.
 IABTechLab/edgezero#422 now carries the celld record operations that
 IABTechLab/edgezero#463 held until it closed on 2026-11-13.
-IABTechLab/edgezero#502 delivers EZI-4a and reports Fastly and Cloudflare geo
-through `ctx.geo()`.
+IABTechLab/edgezero#502 delivers EZI-4a. It also reports country and region
+through `ctx.geo()` on Fastly and on Cloudflare, which delivers EZI-4c.
 
 The provider stack now sends its lookups through EdgeZero's outbound client and
 keeps its records on #1526's async store. A lookup response first observed
@@ -162,7 +201,7 @@ follows DEC-4: Fastly, Axum, Cloudflare, Spin.
 | Record contract (generation read, create-if-absent, CAS, strong exists, list) | Supported. Fastly KV generations through EZI-2a; DynamoDB or celld through EZI-2p after the MVP | Supported. DynamoDB or celld through EZI-2b                          | DynamoDB or celld through EZI-2p and EZI-2c. Workers KV is eventually consistent with no CAS, and EdgeZero has no Durable Objects or D1 store on main, IABTechLab/edgezero#275 or the RC tags | DynamoDB or celld through EZI-2p and EZI-2s. Spin's own `spin-sdk` 7.0.0 `key_value` has get, set, delete, exists and get_keys only, with no prefix listing; the SDK exposes `wasi:keyvalue/atomics`, which defines a CAS resource, only as raw bindings in its doc-hidden `experimental` module |
 | After-response work                                                           | Supported (after send)                                                                          | EZI-1, drained on SIGTERM                                            | EZI-1 over `waitUntil`                                                                                                                                                                        | Unsupported; the work runs before the response (DEC-14)                                                                                                                                                                                                                                          |
 | Rate limiter                                                                  | Supported (Edge Rate Limiting)                                                                  | None in the MVP; the load balancer limits (DEC-11, DEC-15)           | EZI-5, backend per DEC-15                                                                                                                                                                     | EZI-5, backend per DEC-15                                                                                                                                                                                                                                                                        |
-| Geo with region                                                               | Supported                                                                                       | CloudFront headers (A4, IABTechLab/edgezero#439)                     | Country only today; region needs EZI-4                                                                                                                                                        | None; needs EZI-4                                                                                                                                                                                                                                                                                |
+| Geo with region                                                               | Supported                                                                                       | CloudFront headers (A4, IABTechLab/edgezero#439)                     | `ctx.geo()` gives country and region (EZI-4c, IABTechLab/edgezero#502); Trusted Server still reads country only, from `cf-ipcountry`                                                          | None; needs EZI-4                                                                                                                                                                                                                                                                                |
 | TLS fingerprint (JA4)                                                         | Runtime TLS through EdgeZero's `ctx.ja4()` (EZI-3)                                              | `ctx.ja4()` from a trusted proxy header such as CloudFront's (EZI-3) | `ctx.ja4()` from Bot Management, otherwise absent                                                                                                                                             | Absent (`NotExposed`)                                                                                                                                                                                                                                                                            |
 | Trusted client IP                                                             | Supported                                                                                       | IABTechLab/edgezero#409                                              | `cf-connecting-ip`; EZI-3 accessor                                                                                                                                                            | TCP peer; EZI-3 accessor                                                                                                                                                                                                                                                                         |
 
@@ -335,27 +374,37 @@ marks the record contract and geo as supported.
   (ID-10) on the next navigation or route call. A `POST` whose `Origin` matches the
   page mints the EC when the reader has none and consent allows, creates the
   record, runs the providers as a navigation does, and sets `ts-ec`, the
-  SharedID cookie and the mirror cookie on its own response. It carries the
-  consent strings the script reads from the CMP, the TCF string from `__tcfapi`
-  and the GPP string from `__gpp` (Sourcepoint's capture from #1535 where
-  present), which replace the consent cookies for that request; a withdrawal
-  expires `ts-ec`, the SharedID cookie and the mirror cookie and tombstones the
-  record in that response. The `POST` answers with JSON holding exactly what
-  WB-4 would put in the mirror cookie for that request, and the SharedID only
-  under SID-2 and SID-6; the script merges it into Prebid, and nothing else in
-  the record reaches the page. A plain `GET` answers Prebid's SharedID
-  `pixelUrl` with an empty 204: it never mints, calls a provider or changes
-  consent, and only re-sets an existing SharedID cookie from the record (WB-3).
+  SharedID cookie and the mirror cookie on its own response. It carries what the
+  script reads from the CMP: the TCF string from `__tcfapi`, and from `__gpp` the
+  GPP string together with its applicable sections, because the sections can
+  change while the string does not. The [EC route request
+  contract](2026-11-18-ec-route-consent-script-design.md#request-contract-for-t19)
+  defines the fields. Each field sent replaces its consent cookie for that
+  request, and the script always sends the GPP string and its sections as a pair.
+  An explicit EC withdrawal, such as Purpose 1 denied under GDPR, expires
+  `ts-ec`, the SharedID cookie and the mirror cookie and tombstones the record in
+  that response. Denying only Purpose 4 is not an EC withdrawal: `ts-ec` and the
+  record stay, and the mirror cookie expires (WB-3 covers SharedID). When the
+  tombstone write fails, the cookies still expire, but the route answers with an
+  error instead of acknowledging the withdrawal. The `POST` answers with JSON
+  holding exactly what WB-4 would put in the mirror cookie for that request, and
+  the SharedID only under SID-2 and SID-6; the script merges it into Prebid, and
+  nothing else in the record reaches the page. A plain `GET` answers Prebid's
+  SharedID `pixelUrl` with an empty 204: it never mints, calls a provider or
+  changes consent, and only re-sets an existing SharedID cookie from the record
+  (WB-3).
   The script sends consent changes in order with at most one call in flight.
   While a call is in flight, a newer change replaces a waiting one, except a
   waiting withdrawal, which is never replaced: later changes wait behind it. So
-  every withdrawal reaches the server, after any grant in progress and before
-  any later grant. The script discards a result that arrives while a newer
-  consent change is waiting, and a withdrawal removes the IDs it merged into
-  Prebid. Every response carries `Cache-Control: no-store`; a rate limit on the
-  route waits with ID-6 (DEC-15). The route is served from the page's own host,
-  which WebKit's cap on cookies from non-document responses exempts when the IP
-  matches the page's (read from WebKit's source; the Accept tests it). Accept:
+  a withdrawal is sent after any grant in progress and before any later grant.
+  The queue keeps that order while the page can send requests; it cannot
+  guarantee delivery once the tab closes. The script discards a result that
+  arrives while a newer consent change is waiting, and a withdrawal removes the
+  IDs it merged into Prebid. Every response carries `Cache-Control: no-store`; a
+  rate limit on the route waits with ID-6 (DEC-15). The route is served from the
+  page's own host, which WebKit's cap on cookies from non-document responses
+  exempts when the IP matches the page's (read from WebKit's source; the Accept
+  tests it). Accept:
   on Fastly and Axum, a consented same-origin `POST` with no `ts-ec` creates the
   record and sets `ts-ec` and the SharedID cookie in that response; its JSON
   omits a non-mirrored partner's ID, an ID whose vendor's TCF consent is denied
@@ -363,27 +412,42 @@ marks the record contract and geo as supported.
   delayed providers is in flight leaves no identity cookie, no live record and
   no ID in Prebid; with grant A in flight, a withdrawal B and then a grant C
   reach the server as A, B, C, so B expires the identity cookies and tombstones
-  A's record and C is handled as a first consent with no `ts-ec`; a cross-site
-  `Origin`, a `GET` and a client ID-7 refuses mint nothing and call no provider;
-  an unchanged returning reader gets no `Set-Cookie`; and in Safari, `ts-ec` and
-  the SharedID cookie set by the route keep their one-year `Max-Age` on Fastly
-  and on Axum behind CloudFront. State: on main only a real-browser navigation
-  through the publisher proxy mints an EC, and no such route exists. #1535 (RC
-  line) posts Sourcepoint's GPP string to a separate, non-minting `/_ts/consent`
-  route, wired into each adapter's router.
+  A's record and C is handled as a first consent with no `ts-ec`; a withdrawal
+  whose tombstone write fails expires the identity cookies and gets an error
+  status; a call whose GPP string is unchanged but whose applicable sections
+  differ is evaluated with the new sections; a cross-site `Origin`, a `GET` and a
+  client ID-7 refuses mint nothing and call no provider; an unchanged returning
+  reader gets no `Set-Cookie`; and in Safari, with default cookie lifetimes,
+  `ts-ec` and the SharedID cookie set by the route keep their one-year `Max-Age`
+  on Fastly and on Axum behind CloudFront. State: on main only a real-browser
+  navigation through the publisher proxy mints an EC, and no such route exists.
+  #1535 (RC line) posts Sourcepoint's GPP string to a separate, non-minting
+  `/_ts/consent` route, wired into each adapter's router. Update, 2026-12-30:
+  main keeps `/_ts/consent` on purpose. With Sourcepoint enabled it is the page's
+  only consent writer, so two queues never race, and that page does not mint an
+  EC until the next navigation (the [script
+  design](2026-11-18-ec-route-consent-script-design.md#activation)). The route
+  lives in core (`ec/consent_update.rs`), so DEC-16 holds. #1692 tracks reporting
+  through one queue.
 - **ID-10 Hashed email from the publisher (DEC-9).** A publisher status
   endpoint, `[ec.hashed_email]`, returns the signed-in reader's hashed email.
   Trusted Server calls it with the request's whole `Cookie` header, at most once
   per collection phase (at navigation and after the response) and only when a
   provider that takes a hashed email has a source due for a new lookup; a
-  refresh never calls it. Each such provider reads its
-  value with its own jq-style path and sends it on unchanged; the value is never
-  stored in the record or a cookie. LiveRamp looks up an envelope with it
-  (`it=4`) and refreshes a live envelope without it (`it=19`); ID5 sends it as
+  refresh never calls it. A request with no cookies makes no call. When the
+  endpoint's settings take a header or query parameter from a named session
+  cookie, a request without that cookie makes no call either. Without such a
+  setting Trusted Server cannot tell whether the reader is signed in, so any
+  request with cookies makes the call when a lookup is due. Each such provider
+  reads its value with its own jq-style path and sends it on unchanged; the value
+  is never stored in the record or a cookie. LiveRamp looks up an envelope with
+  it (`it=4`) and refreshes a live envelope without it (`it=19`); ID5 sends it as
   partner data (`pd`). Accept: on Fastly and Axum, a signed-in navigation makes
   one status call and LiveRamp's and ID5's IDs from it are in the record and
-  the mirror cookie of that response; a signed-out reader, a refresh and a
-  provider without the capability make no status call; a status call that
+  the mirror cookie of that response; with a session cookie configured, a request
+  that carries an unrelated cookie but not that one makes no call; an invalid or
+  expired session may still cause a call, but supplies no hashed email; a refresh
+  and a provider without the capability make no status call; a status call that
   misses the deadline skips only the providers that needed it. State: #1488
   implements it on Fastly.
 
@@ -420,16 +484,17 @@ marks the record contract and geo as supported.
   adapter mounts and which builds its state once (SH-1). An adapter crate
   supplies only platform services: through EdgeZero where it offers them, and
   otherwise through the adapter's existing platform bridge until the EdgeZero
-  ask lands (today Fastly's limiter, ID-6, and Fastly's geo, EZI-4). A
-  capability an adapter lacks is an EdgeZero ask, never new code in that
-  adapter (DEC-16). The app fills every provider signal from the request,
-  including the `Referer` and `Accept-Language` headers that ID5's fetch sends
-  (#1488). Accept: no adapter crate's non-test code calls EC
-  generation, finalization or an identity handler directly, and the same
-  conformance suite (T5) runs on each supported adapter. State: at #1506's head
-  only the Fastly adapter wires identity (EC generation and finalization are
-  called from its `app.rs` and `main.rs`); Axum, Cloudflare and Spin each
-  build their own router without it.
+  ask lands and Trusted Server adopts it (today Fastly's limiter, ID-6, and
+  Fastly's geo: IABTechLab/edgezero#502 fills `ctx.geo()` there, but Trusted
+  Server's Fastly adapter still looks geo up itself, EZI-4). A capability an
+  adapter lacks is an EdgeZero ask, never new code in that adapter (DEC-16). The
+  app fills every provider signal from the request, including the `Referer` and
+  `Accept-Language` headers that ID5's fetch sends (#1488). Accept: no adapter
+  crate's non-test code calls EC generation, finalization or an identity handler
+  directly, and the same conformance suite (T5) runs on each supported adapter.
+  State: at #1506's head only the Fastly adapter wires identity (EC generation
+  and finalization are called from its `app.rs` and `main.rs`); Axum, Cloudflare
+  and Spin each build their own router without it.
 
 ### SID: SharedID handled the way Prebid defines it
 
@@ -461,10 +526,10 @@ marks the record contract and geo as supported.
   that asserts EIDs are absent checks both fields. State: every builder writes
   only `user.ext.eids` (`auction/openrtb.rs:372`,
   `integrations/prebid.rs:2882`, `integrations/aps.rs:1131`).
-- **SID-5 Retention.** The record keeps a SharedID for as long as the record
-  lives, and the stored value wins over a different browser value. When neither
-  has one, the server creates it (DEC-7, WB-3).
-  Accept: a stored SharedID survives a request carrying a different cookie
+- **SID-5 Retention** (proposed; open under DEC-7). The record keeps a SharedID
+  for as long as the record lives, and the stored value wins over a different
+  browser value. When neither has one, the server creates it (decided, DEC-7;
+  WB-3). Accept: a stored SharedID survives a request carrying a different cookie
   value. State: main does this on Fastly (`ec/kv.rs:134-174`); #1488 keeps a
   cookie-read SharedID for 24 hours and lets the cookie replace it.
 - **SID-6 EID consent.** Reading SharedID into the record, storing it, sending
@@ -478,11 +543,15 @@ marks the record contract and geo as supported.
 
 ### WB: First-party write-back
 
-- **WB-1 Document and EC route responses only.** Identity cookies are set on
-  top-level HTML document responses and on EC route responses (ID-9), on every
-  supported adapter. Accept: identity `Set-Cookie` headers appear on navigation
-  and EC route responses and never on asset or other API responses. State: main
-  mints `ts-ec` on Fastly navigations, and the RC adds Axum.
+- **WB-1 Issue and refresh on document and EC route responses only.** Identity
+  cookies are issued or refreshed only on top-level HTML document responses and
+  EC route responses (ID-9), on every supported adapter. Expiry is wider: a
+  header core generates to expire an identity cookie may also appear on any
+  response that already runs identity finalization, such as a publisher API
+  response. Accept: no asset or other API response issues or refreshes an
+  identity cookie, even when the origin supplies one, and an API response that
+  already runs identity finalization still expires a withdrawn cookie. State:
+  main mints `ts-ec` on Fastly navigations, and the RC adds Axum.
 - **WB-2 `ts-ec` lifetime.** `ts-ec` keeps
   `Domain=.<publisher>; Path=/; Secure; SameSite=Lax; HttpOnly; Max-Age=31536000`.
   Whether returning readers get a refresh is DEC-13. Accept: once DEC-13 is
@@ -497,19 +566,20 @@ marks the record contract and geo as supported.
   `storage.type` is `cookie` (Prebid's `cookie&html5` counts as `cookie`): with
   `html5` Prebid never reads the cookie, so a server-made SharedID would split
   the reader's identity (SID-3). It uses Prebid's storage name and the Domain
-  Prebid writes with, is not HttpOnly, and is `Secure; SameSite=Lax` for one
-  year. It keeps Prebid's `<name>_cst` companion consistent, since a missing or
-  different one makes Prebid rewrite the cookie from script, which Safari caps.
-  Prebid's `extend` with a `pixelUrl` keeps working alongside it. Accept: record
-  present and cookie absent gives both cookies with those attributes; a
-  consented first visit with no SharedID anywhere gets one created, stored and
-  set, and a reader with `_pubcid_optout` gets none; with `storage.type = html5`
-  the server neither creates nor sets a SharedID; an equal cookie with a
-  consistent `<name>_cst` gives no `Set-Cookie`; an equal cookie with a missing
-  or different `<name>_cst` re-sets only the companion; Purpose 1 denied or
-  `_pubcid_optout` expires both; Purpose 4 denied with Purpose 1 granted gives
-  no `Set-Cookie` and leaves the browser's cookie alone. State: no branch writes
-  it.
+  Prebid writes with, is not HttpOnly, and is `Secure; SameSite=Lax`. It applies
+  Prebid's configured `storage.expires` to both the cookie and its `<name>_cst`
+  companion, and one year when that is unset. It keeps the companion consistent,
+  since a missing or different one makes Prebid rewrite the cookie from script,
+  which Safari caps. Prebid's `extend` with a `pixelUrl` keeps working alongside
+  it. Accept: record present and cookie absent gives both cookies with those
+  attributes; `storage.expires = 30` gives both a 30-day `Max-Age`; a consented
+  first visit with no SharedID anywhere gets one created, stored and set, and a
+  reader with `_pubcid_optout` gets none; with `storage.type = html5` the server
+  neither creates nor sets a SharedID; an equal cookie with a consistent
+  `<name>_cst` gives no `Set-Cookie`; an equal cookie with a missing or different
+  `<name>_cst` re-sets only the companion; Purpose 1 denied or `_pubcid_optout`
+  expires both; Purpose 4 denied with Purpose 1 granted gives no `Set-Cookie` and
+  leaves the browser's cookie alone. State: no branch writes it.
 - **WB-4 Mirror cookie.** `__Host-ts-eids-mirror` as in #1489: opt-in per
   partner (DEC-10), dropped per vendor when TCF consent is denied, needs
   `bidstream_enabled` and Purpose 4, 3,584-byte budget, host-only. Every
@@ -584,11 +654,11 @@ wait on a Cloudflare or Spin part.
   region. Fastly keeps its existing geo. Axum uses CloudFront geo from
   IABTechLab/edgezero#439, bound from EdgeZero's manifest so an application
   reads `ctx.geo()` without its own boot profile (EZI-4a). Cloudflare reads its
-  request metadata (EZI-4c). Spin, whose requests carry no geo, reads a trusted
-  ingress header the platform sets or a KV- or API-backed provider (EZI-4s, as
-  #1518 describes for WASM targets). Accept: a US request on Cloudflare and on
-  Spin reports country and region, and Axum's geo loads with no Trusted Server
-  geo setting.
+  request metadata (EZI-4c, delivered by IABTechLab/edgezero#502). Spin, whose
+  requests carry no geo, reads a trusted ingress header the platform sets or a
+  KV- or API-backed provider (EZI-4s, as #1518 describes for WASM targets).
+  Accept: a US request on Cloudflare and on Spin reports country and region, and
+  Axum's geo loads with no Trusted Server geo setting.
 - **EZI-5 Rate limiter (after the MVP, DEC-15).** A limiter with Fastly Edge
   Rate Limiting and
   an in-memory backend for Axum, then Cloudflare and Spin backends per
@@ -633,16 +703,23 @@ wait on a Cloudflare or Spin part.
 - The `_pubcid_optout` cookie is honored; a localStorage opt-out is invisible
   to the server (SID-2).
 - The EC route reads consent from the request's cookies and `Sec-GPC`, as a
-  navigation does, or from the TCF and GPP strings the injected script reads
-  from the CMP and sends with the call, which replace the consent cookies for
-  that request. Both pass through the same decoding and the same Purpose 1 rule
-  (ID-9).
+  navigation does, except for what the injected script reads from the CMP and
+  sends with the call: the TCF string, and the GPP string paired with its
+  applicable sections. Each value sent replaces its consent cookie for that
+  request. Both sources pass through the same decoding and the same Purpose 1
+  rule (ID-9).
+- Only an explicit EC withdrawal expires `ts-ec` and tombstones the record.
+  Losing Purpose 4 alone stops EIDs and keeps the EC (ID-9).
 
 ## Failure handling
 
 - A store that fails or keeps failing a precondition after bounded retries
   means no new EC and no `ts-ec` on that response; an existing `ts-ec` stays
   (ID-1).
+- An explicit EC withdrawal whose tombstone write fails still expires the
+  reader's identity cookies. The failure is logged, and a consent call answers
+  with an error, so it never acknowledges a withdrawal the record does not hold
+  (ID-9, WB-1).
 - A provider that times out, errors or is rate limited is skipped and never
   delays the response past the deadline (ID-4).
 - A failed after-response task is logged and retried on the next navigation,
@@ -679,7 +756,8 @@ Decided:
 - **DEC-1 Cutover** (user, 2026-11-11). #1506 is the EdgeZero cutover. #1527
   closes once #1506 covers its tests.
 - **DEC-2 MVP** (user, 2026-11-12). Fastly and Axum are the MVP: plan waves 0 to 9.
-  The MVP waits on no open decision since DEC-9. Cloudflare, Spin and the
+  Since DEC-9 it rests on one point nobody has decided, SharedID retention
+  (DEC-7, under Open), which the plan assumed. Cloudflare, Spin and the
   decision-gated work follow it.
 - **DEC-3 Shared record store** (user, 2026-11-11). The EC record runs on one
   `EcKvStore` over EdgeZero's `KvStore`, with no per-adapter backends. The user
@@ -713,12 +791,11 @@ Decided:
   `docs/guide/native-ec-persistence.md`. #1536 and #1537 are not restacked:
   their Axum-only stores, store selection and wiring give way to EZI-2b, T6 and
   T21, and their tests move into A2, A8 and T5. #1535 goes into the EC route
-  (T19, T20), and #1533 and #1534 close as copies of #1525 and #1526.
-- **DEC-7 SharedID creation and retention.** Creation (user, 2026-11-12): when
-  neither the record nor the request has a SharedID, the server creates one,
-  because a browser may block Prebid.js from loading at all (WB-3). Retention
-  (proposed, assumed by the plan): the stored value wins and lives as long as
-  the record (SID-5).
+  (T19, T20), and #1533 and #1534 close as copies of #1525 and #1526. As landed,
+  #1535's `/_ts/consent` stayed a separate core route (ID-9).
+- **DEC-7 SharedID creation** (user, 2026-11-12). When neither the record nor
+  the request has a SharedID, the server creates one, because a browser may
+  block Prebid.js from loading at all (WB-3). Retention is listed under Open.
 - **DEC-9 LiveRamp identifier** (user, 2026-11-25). LiveRamp drops the Custom
   ID, which was the IP-derived EC prefix shared by everyone behind one IP,
   because LiveRamp confirmed that every ATS route needs a hashed email. It looks
@@ -757,7 +834,10 @@ Decided:
   branch takes plain merges; an issue under the epic is filed only when no open
   pull request can carry the fix. The earlier resolutions in its own merges
   (`30a74def1`, `4a414a00b`, `6b32d2b61`) stay in its history, and #1608 lists
-  them.
+  them. The branch landed on main on 2026-12-07 as one squash, `9553e828d`, not
+  one pull request at a time. Its tree equals the branch's final head, and the
+  commits main took next for included pull requests, through `070d07dd6`,
+  change no file. DEC-21's order therefore shaped the stack, not the landing.
 - **DEC-21 Merge order: the cutover first** (user, 2026-11-17). The Trusted
   Server pull requests stack linearly on #1506: #1614 (T1), #1525, #1526,
   #1487, #1488 and #1489, each based on the one before it, with #1487 also
@@ -765,8 +845,15 @@ Decided:
   its own adaptation to the ones below it, so T1, #1525 and #1526 now land after
   #1506 instead of before it.
 
-Open:
+Open at the snapshot; [After the snapshot](#after-the-snapshot) says what has
+been settled since:
 
+- **DEC-7 SharedID retention.** The plan assumed, without a recorded decision,
+  that the stored value wins over a different browser value and lives as long as
+  the record (SID-5). T13 depends on it. Main ships the first half: a live stored
+  SharedID wins. For lifetime, main keeps the SharedID of an enabled `sharedid`
+  provider for 365 days from its write by default (`uid_lifetime_days`, #1733),
+  and never past the record.
 - **DEC-8 Cloudflare and Spin store.** Which store Cloudflare and Spin use by
   default for the record: the DynamoDB or celld adapter, or a native store that
   meets the contract, per [Platform support](#platform-support). Blocks EZI-2c,
@@ -987,3 +1074,25 @@ IDs on the next navigation or route call; and SH-5 has the shared app fill the
 `Referer` and `Accept-Language` signals ID5 sends. T11's check needs a
 production ID5 partner number: ID5's test partner 173 answers 204 to every
 fetch, including the example in ID5's own documentation.
+
+### Approval reviews, 2026-12-30
+
+Three approvals between 2026-12-08 and 2026-12-10 left 12 comments. This
+revision answers them:
+
+- The documents are now a dated record. Where things stand and the plan's State
+  carry a snapshot notice, and After the snapshot lists what changed on main.
+- ID-9 sends the GPP string with its applicable sections, separates an explicit
+  EC withdrawal from losing Purpose 4 alone, returns an error when the tombstone
+  write fails, and claims ordering but not delivery after the tab closes. Its
+  State says why `/_ts/consent` stays a separate route.
+- ID-10 says when the status call is skipped and when an unrelated cookie can
+  still cause one.
+- WB-1 limits issuing and refreshing, not expiry, to document and EC route
+  responses. WB-3 follows Prebid's `storage.expires`.
+- DEC-7 keeps SharedID creation as decided and moves retention to Open. DEC-20
+  records that the branch landed as one squash.
+- IABTechLab/edgezero#502 is credited with Cloudflare's country and region
+  (EZI-4c), and the celld store is attributed to IABTechLab/edgezero#422.
+- The plan states DEC-21's rows as the exception to wave order and corrects
+  their blockers.
