@@ -61,6 +61,8 @@ to both Fastly log endpoints and direct Tinybird delivery. Review what you can
 export before enabling either destination.
 
 All rows have the same fields. Fields that do not apply to a row are `null`.
+Some applicable fields can also be `null`, such as `terminal_reason` for a
+completed auction or `ad_id` when the bid has none.
 
 - **Auction and time.** `event_kind` identifies the row as `summary`,
   `provider_call`, or `bid`. Rows for one auction share a fresh `auction_id`
@@ -69,8 +71,9 @@ All rows have the same fields. Fields that do not apply to a row are `null`.
   and the auction API. `event_ts` records the terminal observation time in UTC
   to the millisecond.
 - **Page and location.** `publisher_domain`, `page_path`, `country`, and
-  nullable `region`. The normalized path excludes the query string and fragment
-  and replaces recognized dynamic segments.
+  nullable `region`. When the country is unknown, `country` is `ZZ`. The normalized
+  path excludes the query string and fragment and replaces recognized dynamic
+  segments.
 - **Device.** Alongside `user_agent`, the coarse flags `is_mobile` (`0` desktop,
   `1` mobile) and `is_known_browser` (`0` bot, `1` browser) use `2` for unknown.
 - **Consent and caching.** `gdpr_applies` and `consent_present` are `0`/`1`
