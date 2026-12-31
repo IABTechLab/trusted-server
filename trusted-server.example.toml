@@ -233,12 +233,15 @@ store = "trusted_server_kv"
 # as is, as application/json unless a content-type header says otherwise) and
 # `headers`, each a fixed value or `{ cookie = "name" }` for the value of the
 # visitor's cookie `name`; without that cookie no call is made.
-# The endpoint can also be a path, such as "/api/user/status". Trusted
-# Server then calls it on `publisher.origin_url` with the `Host` page
-# requests send there, which skips bot protection in front of the public
-# site.
+# The endpoint must be on `publisher.domain` or a subdomain, because it
+# receives the visitor's cookies. List any other host, such as your origin
+# or a separate profile service, in `allowed_hosts`. `host_header` sets the
+# `Host` the endpoint receives, for an origin that only answers to the
+# public site's host.
 # [ec.hashed_email]
 # endpoint = "https://www.example.com/api/user/status"
+# host_header = "www.example.com"
+# allowed_hosts = ["origin.example.net"]
 # timeout_ms = 100
 # method = "POST"
 # body = "{}"

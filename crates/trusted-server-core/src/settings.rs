@@ -1118,13 +1118,11 @@ impl<'de> Deserialize<'de> for MaxAgeDays {
 #[serde(deny_unknown_fields)]
 #[validate(schema(function = validate_hashed_email_request, skip_on_field_errors = false))]
 pub struct HashedEmailSource {
-    /// Status endpoint: an `https` URL with a host, or a path that starts with
-    /// `/`. Called with `method`, the visitor's whole `Cookie` header and the
-    /// configured `headers`, so deploy validation also requires a URL's host
-    /// to be `publisher.domain` or a subdomain, and the URL to carry no
-    /// username or password. A path is called on `publisher.origin_url` with
-    /// the `Host` page requests send there, so it skips whatever sits in front
-    /// of the public site, such as bot protection.
+    /// Status endpoint; must be `https` with a host. Called with `method`,
+    /// the visitor's whole `Cookie` header and the configured `headers`, so
+    /// deploy validation also requires its host to be `publisher.domain`, a
+    /// subdomain or listed in `allowed_hosts`, and the URL to carry no
+    /// username or password.
     #[validate(custom(function = HashedEmailSource::validate_endpoint))]
     pub endpoint: String,
     /// HTTP method of the status call, `GET` (default) or `POST`.
@@ -1150,6 +1148,17 @@ pub struct HashedEmailSource {
     /// normalised SHA-256.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<HashedEmailHash>,
+    /// `Host` header for the status call, such as the public site's host
+    /// when `endpoint` is the publisher's origin. `None` (default) sends the
+    /// endpoint's own host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_header: Option<String>,
+    /// Hosts outside `publisher.domain` that may receive the status call,
+    /// and with it the visitor's whole `Cookie` header, such as the
+    /// publisher's origin or a separate profile service. Each is an exact,
+    /// case-insensitive host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
     /// Cutoff for the status call, in milliseconds. The call shares the
     /// collection phase's identity budget with the lookups, so it must be
     /// below `identity_budget_ms`, and below
@@ -1216,11 +1225,21 @@ impl HashedEmailSource {
     /// they cannot: a body without `POST`, a header name that is not valid
     /// or that the call sets itself, a fixed value that is not a valid header
     /// value, an empty query parameter name, a query parameter the endpoint
-    /// already carries, or an empty cookie name.
+    /// already carries, an empty cookie name, or a `host_header` that is not
+    /// a plain host with an optional port.
     #[must_use]
     pub fn request_error(&self) -> Option<String> {
         if self.body.is_some() && self.method != HashedEmailMethod::Post {
             return Some("body is only sent with method = \"POST\"".to_owned());
+        }
+        if let Some(host) = &self.host_header {
+            let plain = !host.contains('@')
+                && host
+                    .parse::<http::uri::Authority>()
+                    .is_ok_and(|authority| !authority.host().is_empty());
+            if !plain {
+                return Some("host_header must be a host with an optional port".to_owned());
+            }
         }
         for (name, value) in &self.headers {
             let lower = name.to_ascii_lowercase();
@@ -1242,13 +1261,9 @@ impl HashedEmailSource {
                 _ => {}
             }
         }
-        let endpoint_query: Vec<String> = self
-            .endpoint
-            .split_once('#')
-            .map_or(self.endpoint.as_str(), |(before, _)| before)
-            .split_once('?')
-            .map(|(_, query)| {
-                url::form_urlencoded::parse(query.as_bytes())
+        let endpoint_query: Vec<String> = Url::parse(&self.endpoint)
+            .map(|url| {
+                url.query_pairs()
                     .map(|(name, _)| name.into_owned())
                     .collect()
             })
@@ -1278,9 +1293,7 @@ impl HashedEmailSource {
         100
     }
 
-    /// The parsed endpoint, when it is an `https` URL with a host.
-    ///
-    /// `None` for a path, which [`Self::origin_endpoint_url`] resolves.
+    /// The parsed endpoint, when it is `https` with a host.
     #[must_use]
     pub fn endpoint_url(&self) -> Option<Url> {
         Url::parse(&self.endpoint)
@@ -1288,42 +1301,15 @@ impl HashedEmailSource {
             .filter(|url| url.scheme() == "https" && url.host_str().is_some())
     }
 
-    /// Whether the endpoint is a path on the publisher origin.
-    #[must_use]
-    pub fn is_origin_path(&self) -> bool {
-        self.endpoint.starts_with('/')
-    }
-
-    /// The URL of a path endpoint on `origin_url`.
-    ///
-    /// `None` when the endpoint is not a path, when `origin_url` is not
-    /// `https` with a host, or when the path would leave the origin, as
-    /// `//other.example.com` does.
-    #[must_use]
-    pub fn origin_endpoint_url(&self, origin_url: &str) -> Option<Url> {
-        if !self.is_origin_path() {
-            return None;
-        }
-        let origin = Url::parse(origin_url)
-            .ok()
-            .filter(|url| url.scheme() == "https" && url.host_str().is_some())?;
-        origin
-            .join(&self.endpoint)
-            .ok()
-            .filter(|url| url.origin() == origin.origin())
-    }
-
     fn validate_endpoint(endpoint: &str) -> Result<(), ValidationError> {
-        let valid = endpoint.starts_with('/')
-            || Url::parse(endpoint)
-                .ok()
-                .is_some_and(|url| url.scheme() == "https" && url.host_str().is_some());
+        let valid = Url::parse(endpoint)
+            .ok()
+            .is_some_and(|url| url.scheme() == "https" && url.host_str().is_some());
         if valid {
             Ok(())
         } else {
-            Err(ValidationError::new("hashed_email_endpoint").with_message(
-                "must be an https URL with a host, or a path that starts with `/`".into(),
-            ))
+            Err(ValidationError::new("hashed_email_endpoint")
+                .with_message("must be an https URL with a host".into()))
         }
     }
 }
@@ -5871,6 +5857,8 @@ mod tests {
                     headers: BTreeMap::new(),
                     query: BTreeMap::new(),
                     hash: None,
+                    host_header: None,
+                    allowed_hosts: Vec::new(),
                 }),
                 ..settings.ec.clone()
             };
@@ -5879,6 +5867,47 @@ mod tests {
                 ec.validate().is_err(),
                 invalid,
                 "should check {endpoint} with {timeout_ms} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn hashed_email_host_header_and_allowed_hosts_are_parsed_and_checked() {
+        let source: HashedEmailSource = toml::from_str(
+            r#"
+            endpoint = "https://origin.example.net/api/user/profile"
+            host_header = "www.example.com"
+            allowed_hosts = ["origin.example.net"]
+            "#,
+        )
+        .expect("should parse a host header and allowed hosts");
+        assert_eq!(
+            source.host_header.as_deref(),
+            Some("www.example.com"),
+            "should read the host header"
+        );
+        assert_eq!(
+            source.allowed_hosts,
+            vec!["origin.example.net".to_owned()],
+            "should read the allowed hosts"
+        );
+        assert_eq!(source.request_error(), None, "should accept a plain host");
+
+        for (host, invalid) in [
+            ("www.example.com:8443", false),
+            ("user@www.example.com", true),
+            ("https://www.example.com", true),
+            ("www.example.com/path", true),
+            ("", true),
+        ] {
+            let source = HashedEmailSource {
+                host_header: Some(host.to_owned()),
+                ..source.clone()
+            };
+            assert_eq!(
+                source.request_error().is_some(),
+                invalid,
+                "should check host header {host:?}"
             );
         }
     }
@@ -6004,6 +6033,8 @@ mod tests {
                     headers,
                     query: BTreeMap::new(),
                     hash: None,
+                    host_header: None,
+                    allowed_hosts: Vec::new(),
                 }),
                 ..settings.ec.clone()
             };

@@ -1535,8 +1535,6 @@ endpoint in `[ec.hashed_email]`:
 [ec.hashed_email]
 # Your endpoint; it receives the visitor's whole Cookie header.
 endpoint = "https://www.example.com/api/user/status"
-# Or a path, called on publisher.origin_url:
-# endpoint = "/api/user/status"
 # Optional cutoff, 1–1000 ms (default 100); below the phase's identity budget.
 timeout_ms = 100
 # Optional: the endpoint returns the plain email; Trusted Server hashes it.
@@ -1561,14 +1559,18 @@ must be on `publisher.domain` or one of its subdomains, with no username or
 password in the URL. `ts config validate` and `ts config push` reject any other
 endpoint, and a live config that still has one logs a warning at startup.
 
-An endpoint that starts with `/` is a path on your origin. Trusted Server calls
-it on `publisher.origin_url`, with the `Host` from
-`publisher.origin_host_header_override` when it is set, as it does for page
-requests. The origin already receives the visitor's cookies with every page
-request, so the call sends them nowhere new. Use a path when the public site
-sits behind bot protection that refuses server calls: page requests skip it, so
-the status call does too. `publisher.origin_url` must then be `https`, and the
-path must stay on it, so `//other.example.com/status` is rejected.
+To call another host, such as your origin or a separate profile service, list
+it in `allowed_hosts`; it then receives the visitor's whole `Cookie` header.
+Set `host_header` when that host only answers to another `Host`, such as an
+origin that serves your public site's host. This also lets the call skip bot
+protection in front of the public site, as page requests to the origin do:
+
+```toml
+[ec.hashed_email]
+endpoint = "https://origin.example.net/api/user/status"
+host_header = "www.example.com"
+allowed_hosts = ["origin.example.net"]
+```
 
 An endpoint that authenticates with a header rather than the `Cookie` header
 can take that header from a cookie. When the named cookie is missing, the

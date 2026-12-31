@@ -379,7 +379,6 @@ fn build_phase_coordinator(
     let pull_sync_concurrency = NonZeroUsize::new(settings.ec.pull_sync_concurrency);
     ProviderCoordinator::new(registered, partners, budget)?
         .with_pull_sync_concurrency(pull_sync_concurrency)
-        .with_publisher_origin(&settings.publisher)
         .with_hashed_email_source(settings.ec.hashed_email.as_ref())
         .map(Some)
 }
@@ -1418,29 +1417,6 @@ mod tests {
 
         validate_providers(&page).expect("should accept a buildable page provider");
         validate_providers(&after).expect("should accept a buildable after-response provider");
-    }
-
-    #[test]
-    fn a_hashed_email_path_is_resolved_on_the_publisher_origin() {
-        for (origin_url, accepted) in [
-            ("https://origin.example.com", true),
-            ("http://origin.example.com", false),
-        ] {
-            let mut settings = settings_with_liveramp("page", LIVERAMP_LOOKUP);
-            settings.publisher.origin_url = origin_url.to_owned();
-            settings.ec.hashed_email = Some(
-                toml::from_str("endpoint = \"/api/user/status\"")
-                    .expect("should parse the hashed email source"),
-            );
-
-            let result = validate_providers(&settings);
-
-            assert_eq!(
-                result.is_ok(),
-                accepted,
-                "should accept a path only on an https origin ({origin_url}): {result:?}"
-            );
-        }
     }
 
     #[test]

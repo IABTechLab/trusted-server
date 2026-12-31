@@ -46,7 +46,7 @@ use crate::ec::write_plan::{member_len, prune_for_write, serialized_len, set_asi
 use crate::publisher::host_override_differs;
 use crate::settings::{
     HashedEmailHash, HashedEmailHeader, HashedEmailMethod, HashedEmailSource,
-    IdentityProviderConfig, Publisher,
+    IdentityProviderConfig,
 };
 
 /// Coordinates server-side identity lookups for one navigation.
@@ -241,14 +241,6 @@ pub struct ProviderCoordinator<P = Box<dyn IdentityProvider>> {
     pull_sync_concurrency: Option<NonZeroUsize>,
     /// The publisher's hashed-email status endpoint (spec §8.7).
     hashed_email: Option<StatusEndpoint>,
-    /// Where a path `[ec.hashed_email]` endpoint is called.
-    publisher_origin: Option<PublisherOrigin>,
-}
-
-/// The publisher origin and the `Host` page requests send there.
-struct PublisherOrigin {
-    url: String,
-    host_authority: Option<String>,
 }
 
 /// The validated `[ec.hashed_email]` endpoint.
@@ -330,7 +322,6 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
             budget,
             pull_sync_concurrency: None,
             hashed_email: None,
-            publisher_origin: None,
         })
     }
 
@@ -359,36 +350,13 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
         self
     }
 
-    /// Sets the origin a path `[ec.hashed_email]` endpoint is called on.
-    ///
-    /// Call it before [`Self::with_hashed_email_source`], which resolves the
-    /// endpoint.
-    #[must_use]
-    pub fn with_publisher_origin(mut self, publisher: &Publisher) -> Self {
-        // An override equal to the origin's own authority changes nothing, so
-        // it is dropped, as it is for page requests.
-        let host_authority = publisher
-            .origin_host_header_override
-            .clone()
-            .filter(|authority| {
-                url::Url::parse(&publisher.origin_url)
-                    .is_ok_and(|origin| host_override_differs(authority, &origin))
-            });
-        self.publisher_origin = Some(PublisherOrigin {
-            url: publisher.origin_url.clone(),
-            host_authority,
-        });
-        self
-    }
-
     /// Sets the publisher endpoint that returns a signed-in visitor's hashed
     /// email (`[ec.hashed_email]`, spec §8.7).
     ///
     /// # Errors
     ///
     /// Returns [`ProviderConfigError::Invalid`] when `source`'s endpoint is
-    /// neither `https` with a host nor a path on the `https` origin set by
-    /// [`Self::with_publisher_origin`], when a registered provider reads a hashed
+    /// not `https` with a host, when a registered provider reads a hashed
     /// email and `source` is `None`, or when such a provider is registered
     /// and `source`'s `timeout_ms` is not below this coordinator's budget,
     /// which the status call shares with the lookups.
@@ -410,20 +378,9 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
             self.hashed_email = None;
             return Ok(self);
         };
-        let (url, host_authority) = if source.is_origin_path() {
-            self.publisher_origin.as_ref().and_then(|origin| {
-                source
-                    .origin_endpoint_url(&origin.url)
-                    .map(|url| (url, origin.host_authority.clone()))
-            })
-        } else {
-            source.endpoint_url().map(|url| (url, None))
-        }
-        .ok_or_else(|| {
-            Report::new(ProviderConfigError::Invalid).attach(
-                "ec.hashed_email.endpoint must be an https URL with a host, \
-                 or a path on an https publisher.origin_url",
-            )
+        let url = source.endpoint_url().ok_or_else(|| {
+            Report::new(ProviderConfigError::Invalid)
+                .attach("ec.hashed_email.endpoint must be an https URL with a host")
         })?;
         if let Some(message) = source.request_error() {
             return Err(Report::new(ProviderConfigError::Invalid)
@@ -492,6 +449,12 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
                 (Box::from(name.as_str()), value)
             })
             .collect();
+        // A host header equal to the endpoint's own authority changes nothing,
+        // so it is dropped, as it is for page requests.
+        let host_authority = source
+            .host_header
+            .clone()
+            .filter(|host| host_override_differs(host, &url));
         self.hashed_email = Some(StatusEndpoint {
             url,
             host_authority,
@@ -3756,6 +3719,8 @@ mod tests {
             headers: BTreeMap::new(),
             query: BTreeMap::new(),
             hash: None,
+            host_header: None,
+            allowed_hosts: Vec::new(),
         }
     }
 
@@ -3854,11 +3819,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_path_endpoint_is_called_on_the_publisher_origin() {
-        for (case, host_override, expected_host) in [
-            ("own host", None, None),
+    async fn a_status_call_sends_the_configured_host_header() {
+        for (case, host_header, expected_host) in [
+            ("no host header", None, None),
             (
-                "equivalent override",
+                "equivalent host header",
                 Some("status.example.com:443".to_owned()),
                 None,
             ),
@@ -3869,22 +3834,16 @@ mod tests {
             ),
         ] {
             // Arrange
-            let publisher = Publisher {
-                origin_url: "https://status.example.com".to_owned(),
-                origin_host_header_override: host_override,
-                ..Publisher::default()
-            };
             let source = HashedEmailSource {
-                endpoint: "/user".to_owned(),
+                host_header,
                 ..status_source()
             };
             let coordinator = coordinator_with(RegisteredProvider::new(
                 provider_config(""),
                 hashed_email_provider(SourceInput::HashedEmail, ".hem"),
             ))
-            .with_publisher_origin(&publisher)
             .with_hashed_email_source(Some(&source))
-            .expect("should accept a path on the publisher origin");
+            .expect("should accept the status source");
             let transport = CannedTransport::with_status(ok_reply, status_reply);
 
             // Act
@@ -3900,55 +3859,9 @@ mod tests {
 
             // Assert
             assert_eq!(
-                *transport.sent.borrow(),
-                vec![
-                    "https://status.example.com/user".to_owned(),
-                    LOOKUP_WITH_HEM.to_owned()
-                ],
-                "should call the path on the origin ({case})"
-            );
-            assert_eq!(
                 *transport.status_hosts.borrow(),
                 vec![expected_host],
-                "should send the Host page requests send ({case})"
-            );
-        }
-    }
-
-    #[test]
-    fn a_path_endpoint_needs_an_https_publisher_origin() {
-        let with_endpoint = |endpoint: &str, origin_url: Option<&str>| {
-            let coordinator = coordinator_with(RegisteredProvider::new(
-                provider_config(""),
-                hashed_email_provider(SourceInput::HashedEmail, ".hem"),
-            ));
-            let coordinator = match origin_url {
-                Some(origin_url) => coordinator.with_publisher_origin(&Publisher {
-                    origin_url: origin_url.to_owned(),
-                    ..Publisher::default()
-                }),
-                None => coordinator,
-            };
-            coordinator.with_hashed_email_source(Some(&HashedEmailSource {
-                endpoint: endpoint.to_owned(),
-                ..status_source()
-            }))
-        };
-
-        for (endpoint, origin_url) in [
-            ("/user", None),
-            ("/user", Some("http://status.example.com")),
-            (
-                "//other.example.com/user",
-                Some("https://status.example.com"),
-            ),
-        ] {
-            let error = with_endpoint(endpoint, origin_url)
-                .err()
-                .expect("should reject a path that cannot reach the https origin");
-            assert!(
-                format!("{error:?}").contains("ec.hashed_email.endpoint"),
-                "should name the setting for {endpoint} on {origin_url:?}: {error:?}"
+                "should send the configured Host ({case})"
             );
         }
     }

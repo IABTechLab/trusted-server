@@ -522,27 +522,25 @@ fn reject_hashed_email_endpoint_scope(
 /// validation.
 fn hashed_email_endpoint_problem(settings: &Settings) -> Option<&'static str> {
     let source = settings.ec.hashed_email.as_ref()?;
-    if source.is_origin_path() {
-        // The origin already receives these cookies with every page request.
-        return source
-            .origin_endpoint_url(&settings.publisher.origin_url)
-            .is_none()
-            .then_some(
-                "is a path, so publisher.origin_url must be https and the path must stay on it",
-            );
-    }
     let url = url::Url::parse(&source.endpoint).ok()?;
     if !url.username().is_empty() || url.password().is_some() {
         return Some("must not contain a username or password");
     }
     let host = url.host_str()?.to_ascii_lowercase();
+    if source
+        .allowed_hosts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&host))
+    {
+        return None;
+    }
     let domain = settings.publisher.domain.to_ascii_lowercase();
     let in_cookie_scope = host == domain
         || host
             .strip_suffix(&domain)
             .is_some_and(|prefix| prefix.ends_with('.'));
     (!in_cookie_scope).then_some(
-        "must be on publisher.domain or one of its subdomains, because it receives the visitor's whole Cookie header",
+        "must be on publisher.domain, one of its subdomains or a host in allowed_hosts, because it receives the visitor's whole Cookie header",
     )
 }
 
@@ -2500,35 +2498,40 @@ password = "production-admin-password-32-bytes"
     }
 
     #[test]
-    fn hashed_email_path_must_stay_on_an_https_origin() {
-        let with_origin = |endpoint: &str, origin_url: &str| {
+    fn hashed_email_endpoint_outside_publisher_domain_needs_allowed_hosts() {
+        let with_allowed = |endpoint: &str, allowed_hosts: &[&str]| {
             let mut settings = with_hashed_email_endpoint(endpoint);
-            settings.publisher.origin_url = origin_url.to_owned();
+            if let Some(source) = settings.ec.hashed_email.as_mut() {
+                source.allowed_hosts = allowed_hosts
+                    .iter()
+                    .map(|host| (*host).to_owned())
+                    .collect();
+            }
             settings
         };
 
-        validate_settings_for_deploy(&with_origin(
-            "/api/user/status?v=1",
-            "https://origin.vendor.example",
+        validate_settings_for_deploy(&with_allowed(
+            "https://Profiles.Vendor.Example/check",
+            &["profiles.vendor.example"],
         ))
-        .expect("should accept a path on an https origin outside publisher.domain");
+        .expect("should accept an endpoint on an allowed host");
 
-        for (endpoint, origin_url) in [
-            ("/api/user/status", "http://origin.vendor.example"),
+        for (endpoint, allowed_hosts) in [
+            ("https://profiles.vendor.example/check", &[][..]),
             (
-                "//status.other.example/check",
-                "https://origin.vendor.example",
+                "https://other.vendor.example/check",
+                &["profiles.vendor.example"][..],
             ),
             (
-                "/\\status.other.example/check",
-                "https://origin.vendor.example",
+                "https://example-user:example-pass@profiles.vendor.example/check",
+                &["profiles.vendor.example"][..],
             ),
         ] {
-            let error = validate_settings_for_deploy(&with_origin(endpoint, origin_url))
-                .expect_err("should reject a path that would not reach the https origin");
+            let error = validate_settings_for_deploy(&with_allowed(endpoint, allowed_hosts))
+                .expect_err("should reject an endpoint that is neither in scope nor allowed");
             assert!(
                 format!("{error:?}").contains("ec.hashed_email.endpoint"),
-                "should name the rejected setting for {endpoint} on {origin_url}: {error:?}"
+                "should name the rejected setting for {allowed_hosts:?}: {error:?}"
             );
         }
     }
