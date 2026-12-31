@@ -165,6 +165,32 @@ If requests reach Trusted Server through a director, check which name
 `req.backend` holds in `vcl_miss` and `vcl_pass` before relying on the
 comparison; the same silent fallback follows a mismatch.
 
+This check must run after the final backend choice. A backend chosen anywhere in
+`vcl_recv` is already final when these snippets run. But other VCL
+[can also set `req.backend` in `vcl_miss` or `vcl_pass`](https://www.fastly.com/documentation/guides/integrations/non-fastly-services/developer-guide-backends/#creating-backends),
+and snippets run where the `#FASTLY miss` and `#FASTLY pass` macros are. If the
+backend changes after that point, the check has tested the wrong one, and the
+secret can go to another backend. In that case, leave out the two snippets and
+put their body in your custom `vcl_miss` and `vcl_pass`, after the last
+statement that sets `req.backend` and before any `return`.
+
+If the service passes WebSockets through, also remove the address right before
+each [`return(upgrade)`](https://www.fastly.com/documentation/guides/real-time-communication/websockets/working-with-websockets-passthrough/)
+in `vcl_recv`:
+
+```vcl
+# vcl_recv, wherever the service upgrades
+if (req.http.Upgrade) {
+  unset req.http.X-TS-Client-IP;
+  return(upgrade);
+}
+```
+
+Keep your own condition for the upgrade. An upgrade ends VCL there, so the
+`miss` and `pass` snippets never run, and the backend receives the headers as
+they stand in `req.http`. This is safe on every upgrade route, including one to
+Trusted Server, which ignores the address when the secret is missing.
+
 Attach an edge dictionary named `ts_private_config` to the fronting service and
 store the secret under the key `trusted_client_ip_secret`. Create the dictionary
 as write-only so the value cannot be read back through the API or the web
@@ -192,8 +218,9 @@ Four details in that example carry weight:
   backend. A hostname often routes some paths or readers elsewhere, such as to
   the publisher origin; requests that reach those backends through `vcl_miss`
   or `vcl_pass` carry neither the secret nor the reader address. A request
-  that leaves VCL without either, such as a WebSocket `upgrade`, keeps the
-  address remembered in `vcl_recv` but never receives the secret.
+  that leaves VCL without either, such as a WebSocket `upgrade`, never receives
+  the secret, but keeps the address remembered in `vcl_recv` unless you remove
+  it first, as shown above.
   [`req.backend.is_shield`](https://www.fastly.com/documentation/reference/vcl/variables/backend-connection/req-backend-is-shield/)
   is `true` on the hop from the edge to a shield, so the secret is added once,
   where the request leaves for Compute, and the remembered address travels to
