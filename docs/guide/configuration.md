@@ -3356,17 +3356,17 @@ provider or bidder route.
 
 ### `[auction]`
 
-| Field                  | Type    | Default            | Description                                                                                                                          |
-| ---------------------- | ------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `enabled`              | Boolean | `false`            | Enable the auction orchestrator and `POST /auction`                                                                                  |
-| `sanitize_creatives`   | Boolean | `false`            | Strip executable markup from winning-bid `adm` before delivery                                                                       |
-| `rewrite_creatives`    | Boolean | `true`             | Rewrite winning-bid asset URLs through first-party endpoints                                                                         |
-| `rewrite_clicks`       | Boolean | unset              | Wrap creative links in `/first-party/click`; unset follows `rewrite_creatives` (proxied HTML keeps wrapping)                         |
-| `timeout_ms`           | Integer | `2000`             | Deadline for additional auction network waiting, measured from dispatch                                                              |
-| `mediator`             | String  | `None`             | Optional separate `adserver_mock` mediator                                                                                           |
-| `creative_store`       | String  | `"creative_store"` | Deprecated; creatives are delivered inline                                                                                           |
-| `allowed_context_keys` | Array   | `[]`               | Request context keys admitted into the auction                                                                                       |
-| `mtls_slot`            | String  | `"blue"`           | Client identity slot that `mtls` providers present, `blue` or `green`; see [Provider mTLS](./auction-orchestration.md#provider-mtls) |
+| Field                  | Type    | Default            | Description                                                                                                                     |
+| ---------------------- | ------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`              | Boolean | `false`            | Enable the auction orchestrator and `POST /auction`                                                                             |
+| `sanitize_creatives`   | Boolean | `false`            | Strip executable markup from winning-bid `adm` before delivery                                                                  |
+| `rewrite_creatives`    | Boolean | `true`             | Rewrite winning-bid asset URLs through first-party endpoints                                                                    |
+| `rewrite_clicks`       | Boolean | unset              | Wrap creative links in `/first-party/click`; unset follows `rewrite_creatives` (proxied HTML keeps wrapping)                    |
+| `timeout_ms`           | Integer | `2000`             | Deadline for additional auction network waiting, measured from dispatch                                                         |
+| `mediator`             | String  | `None`             | Optional separate `adserver_mock` mediator                                                                                      |
+| `creative_store`       | String  | `"creative_store"` | Deprecated; creatives are delivered inline                                                                                      |
+| `allowed_context_keys` | Array   | `[]`               | Request context keys admitted into the auction                                                                                  |
+| `mtls_slot`            | String  | `"blue"`           | Client identity slot that `mtls` providers present, `blue` or `green`; see [Provider mTLS](./auction-orchestration.md#rotation) |
 
 Creative markup delivered by `POST /auction` and the publisher SSAT/page-bids
 path is processed by two independent passes. With `sanitize_creatives = true`

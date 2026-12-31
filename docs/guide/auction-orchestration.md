@@ -941,6 +941,9 @@ relying on several mTLS origins.
 
 #### Rotation
 
+The steps below apply to Fastly. For Cloudflare, follow
+[Cloudflare provisioning and rotation](./auction-provider-mtls.md#cloudflare-workers).
+
 Rotate by switching slots. Never rewrite the active slot's entries in place.
 The key and the chain live in different stores, and each write reaches Fastly
 POPs on its own schedule, usually within a minute or two. Without
