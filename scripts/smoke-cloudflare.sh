@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Exercise the Cloudflare local KV-to-binding bridge and publisher proxy path.
+# Exercise the Cloudflare startup handoff, publisher, and SQLite identity lifecycle.
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -35,11 +35,15 @@ BASE_PORT=${CLOUDFLARE_SMOKE_PORT:-19080}
 POSITIVE_PORT=$((BASE_PORT + 4))
 ORIGIN_PID=""
 APP_PID=""
+PROVIDER_PID=""
+PROVIDER_URL=""
+SMOKE_PULL_VALUE=smoke-pull-sync-token-32-bytes-ok
 
 cleanup() {
     local status=$?
     trap - EXIT INT TERM
     smoke_stop_process "$APP_PID"
+    smoke_stop_process "$PROVIDER_PID"
     smoke_stop_process "$ORIGIN_PID"
     smoke_finish_workspace "$WORKSPACE" "$status" || status=$?
     exit "$status"
@@ -76,64 +80,71 @@ ln -s "$CLOUDFLARE_BUILD_PATH" "$CLOUDFLARE_WORK/build"
 cp "$REPO_ROOT/edgezero.toml" "$WORKSPACE/edgezero.toml"
 smoke_mirror_manifest "$REPO_ROOT" "$WORKSPACE" crates/trusted-server-adapter-spin/spin.toml
 
-(
-    cd "$WORKSPACE"
-    EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__NAME=TRUSTED_SERVER_KV \
-        "$SMOKE_TS_BIN" config push \
-        --adapter cloudflare \
-        --local \
-        --manifest "$WORKSPACE/edgezero.toml" \
-        --app-config "$SMOKE_APP_CONFIG" \
-        --yes \
-        --no-diff
-)
-ENVELOPE=$(
-    cd "$CLOUDFLARE_WORK"
-    wrangler kv key get trusted_server_config \
-        --binding TRUSTED_SERVER_KV \
-        --local \
-        --config wrangler.toml
-)
-[ -n "$ENVELOPE" ] || smoke_die "Wrangler KV read-back returned an empty envelope"
-CONFIG_JSON=$(jq --compact-output --null-input \
-    --arg app_config "$ENVELOPE" \
-    '{app_config: $app_config}')
+push_config() {
+    local app_config="$1"
+    (
+        cd "$WORKSPACE"
+        EDGEZERO__STORES__CONFIG__TRUSTED_SERVER_CONFIG__NAME=TRUSTED_SERVER_KV \
+            "$SMOKE_TS_BIN" config push \
+            --adapter cloudflare \
+            --local \
+            --manifest "$WORKSPACE/edgezero.toml" \
+            --app-config "$app_config" \
+            --yes \
+            --no-diff
+    )
+    ENVELOPE=$(
+        cd "$CLOUDFLARE_WORK"
+        wrangler kv key get trusted_server_config \
+            --binding TRUSTED_SERVER_KV \
+            --local \
+            --config wrangler.toml
+    )
+    [ -n "$ENVELOPE" ] || smoke_die "Wrangler KV read-back returned an empty envelope"
+    CONFIG_JSON=$(jq -cn --arg app_config "$ENVELOPE" '{app_config: $app_config}')
+}
+push_config "$SMOKE_APP_CONFIG"
 
 write_runtime_config() {
     local destination="$1"
     local config_json="$2"
-    local missing_key="${3:-}"
+    local missing_key="$3"
+    local template="$4"
+    local records="$5"
     local config_line=""
     if [ -n "$config_json" ]; then
         config_line="TRUSTED_SERVER_CONFIG = '''$config_json'''"
     fi
     CLOUDFLARE_SMOKE_CONFIG_LINE="$config_line" awk \
         -v logging_level="${SMOKE_LOGGING_LEVEL:-info}" \
+        -v records="$records" \
         -v missing_key="$missing_key" \
         -v handler="$SMOKE_HANDLER_VALUE" \
         -v proxy="$SMOKE_PROXY_VALUE" \
-        -v ec="$SMOKE_EC_VALUE" '
+        -v ec="$SMOKE_EC_VALUE" \
+        -v pull="${PROVIDER_URL:+$SMOKE_PULL_VALUE}" '
         BEGIN {
             config_line = ENVIRON["CLOUDFLARE_SMOKE_CONFIG_LINE"]
         }
-        $0 == "TRUSTED_SERVER_CONFIG = \"{}\"" {
+        /^\[/ {
+            omit = records == "omit" && ($0 == "[[durable_objects.bindings]]" || $0 == "[[migrations]]")
+        }
+        omit { next }
+        /^TRUSTED_SERVER_CONFIG = / {
             placeholders++
             if (config_line != "") {
                 print config_line
             }
             next
         }
+        # Keep the ordinary manifest build hook, but reuse the exact bundle tested by CI.
+        $0 == "command = \"bash build.sh\"" {
+            print "command = \"test -r build/index.js\""
+            next
+        }
         $0 == "[vars]" {
             print
             print "EDGEZERO__LOGGING__LEVEL = \"" logging_level "\""
-            next
-        }
-        { print }
-        END {
-            if (placeholders != 1) {
-                print "Cloudflare smoke template must contain one config placeholder" > "/dev/stderr"
-                exit 1
-            }
             if (missing_key != "handler_password") {
                 print "handler_password = \"" handler "\""
             }
@@ -143,8 +154,73 @@ write_runtime_config() {
             if (missing_key != "ec_passphrase") {
                 print "ec_passphrase = \"" ec "\""
             }
+            if (pull != "") {
+                print "smoke_pull_token = \"" pull "\""
+            }
+            next
         }
-    ' "$CLOUDFLARE_WORK/wrangler.ci.toml" >"$destination"
+        { print }
+        END {
+            if (placeholders != 1) {
+                print "Cloudflare smoke template must contain one config placeholder" > "/dev/stderr"
+                exit 1
+            }
+        }
+    ' "$template" >"$destination"
+}
+
+start_worker() {
+    local case_name="$1"
+    local port="$2"
+    local config_json="$3"
+    local missing_key="$4"
+    local template="$5"
+    local records="$6"
+    local config_path="$CLOUDFLARE_WORK/wrangler.$case_name.toml"
+
+    smoke_assert_process_alive "$ORIGIN_PID" "stub origin" "$WORKSPACE/origin.log"
+    write_runtime_config "$config_path" "$config_json" "$missing_key" "$template" "$records"
+    (
+        cd "$CLOUDFLARE_WORK"
+        exec wrangler dev \
+            --local \
+            --config "$config_path" \
+            --port "$port" \
+            --ip 127.0.0.1 \
+            --persist-to "$WORKSPACE/$case_name-state"
+    ) >"$WORKSPACE/$case_name.log" 2>&1 &
+    APP_PID=$!
+}
+
+stop_worker() {
+    smoke_assert_process_alive "$APP_PID" "Wrangler" "$WORKSPACE/$1.log"
+    smoke_assert_process_alive "$ORIGIN_PID" "stub origin" "$WORKSPACE/origin.log"
+    smoke_stop_process "$APP_PID"
+    APP_PID=""
+}
+
+assert_identity() {
+    SMOKE_PROVIDER_URL="$PROVIDER_URL" SMOKE_PULL_TOKEN="$SMOKE_PULL_VALUE" \
+        SMOKE_ADMIN_PASSWORD="$SMOKE_HANDLER_VALUE" node "$REPO_ROOT/scripts/smoke-cloudflare-identity.mjs" \
+        "http://127.0.0.1:$POSITIVE_PORT" "$WORKSPACE/$1" "$2"
+}
+
+start_provider() {
+    # The production pull-sync route requires HTTPS. Trust only the local fixture
+    # certificate rather than disabling certificate validation for the smoke.
+    smoke_require_command openssl
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+        -subj '/CN=127.0.0.1' \
+        -config <(printf '%s\n' '[req]' 'distinguished_name = dn' 'x509_extensions = tls' \
+            '[dn]' '[tls]' 'subjectAltName = IP:127.0.0.1' 'basicConstraints = critical,CA:TRUE') \
+        -out "$WORKSPACE/provider-cert.pem" -keyout "$WORKSPACE/provider-key.pem" \
+        >"$WORKSPACE/provider-certificate.log" 2>&1 || smoke_die "could not create the local provider certificate"
+    SMOKE_PULL_TOKEN="$SMOKE_PULL_VALUE" node "$REPO_ROOT/scripts/smoke-cloudflare-provider.mjs" \
+        "$WORKSPACE/provider-cert.pem" "$WORKSPACE/provider-key.pem" >"$WORKSPACE/provider.log" 2>&1 &
+    PROVIDER_PID=$!
+    smoke_wait_log "$WORKSPACE/provider.log" 'https://127.0.0.1:'
+    smoke_assert_process_alive "$PROVIDER_PID" "stub pull-sync provider" "$WORKSPACE/provider.log"
+    PROVIDER_URL=$(awk '/^https:\/\/127\.0\.0\.1:/ { print; exit }' "$WORKSPACE/provider.log")
 }
 
 run_case() {
@@ -155,25 +231,14 @@ run_case() {
     local expected_status="$5"
     local missing_binding="${6:-}"
     local expected_diagnostic="${7:-}"
-    local config_path="$CLOUDFLARE_WORK/wrangler.$case_name.toml"
     local log_path="$WORKSPACE/$case_name.log"
 
-    smoke_assert_process_alive "$ORIGIN_PID" "stub origin" "$WORKSPACE/origin.log"
-
-    write_runtime_config "$config_path" "$config_json" "$missing_key"
-    (
-        cd "$CLOUDFLARE_WORK"
-        exec wrangler dev \
-            --config "$config_path" \
-            --port "$port" \
-            --ip 127.0.0.1
-    ) >"$log_path" 2>&1 &
-    APP_PID=$!
+    start_worker "$case_name" "$port" "$config_json" "$missing_key" "$CLOUDFLARE_WORK/wrangler.ci.toml" omit
     smoke_assert_http_case "$WORKSPACE" "$case_name" "$port" "$expected_status" "$ORIGIN_PORT"
-    smoke_assert_process_alive "$APP_PID" "Wrangler" "$log_path"
-    smoke_assert_process_alive "$ORIGIN_PID" "stub origin" "$WORKSPACE/origin.log"
-    smoke_stop_process "$APP_PID"
-    APP_PID=""
+    if [ "$case_name" = positive ]; then
+        assert_identity "$case_name" no-store
+    fi
+    stop_worker "$case_name"
 
     if [ -n "$expected_diagnostic" ]; then
         grep --fixed-strings --quiet 'Your Worker has access to the following bindings:' "$log_path" ||
@@ -228,4 +293,42 @@ LEGACY_JSON=$(jq -cn --arg app_config "$LEGACY_ENVELOPE" '{app_config: $app_conf
 run_case logging-info "$POSITIVE_PORT" "$LEGACY_JSON" "" 200 "" ""
 SMOKE_LOGGING_LEVEL=off run_case logging-off "$POSITIVE_PORT" "$LEGACY_JSON" "" 200 "" ""
 
-echo "Cloudflare first-success smoke passed"
+start_provider
+# Miniflare passes this certificate to workerd's outbound TLS trust store.
+export NODE_EXTRA_CA_CERTS="$WORKSPACE/provider-cert.pem"
+
+# Select the same application KV ID explicitly rather than using the Fastly shorthand.
+RECORDS_CONFIG="$WORKSPACE/trusted-server-records.toml"
+awk '
+    { print }
+    $0 == "[ec]" { print "sliding_refresh = true"; print "identity_after_response_budget_ms = 5000" }
+    $0 == "[ec.storage]" { print "provider = \"records\"" }
+' "$SMOKE_APP_CONFIG" >"$RECORDS_CONFIG"
+{
+    printf '\n%s\n' '[[ec.partners]]'
+    printf '%s\n' 'name = "Cloudflare smoke pull-sync"' 'source_domain = "sync.example.com"' \
+        'bidstream_enabled = true' 'tcf_vendor_id = 1234' 'pull_sync_enabled = true' \
+        'pull_sync_allowed_domains = ["127.0.0.1"]' 'ts_pull_token = "smoke_pull_token"'
+    printf 'pull_sync_url = "%s/lookup"\n' "$PROVIDER_URL"
+} >>"$RECORDS_CONFIG"
+push_config "$RECORDS_CONFIG"
+
+case_name="records-missing-binding"
+start_worker "$case_name" "$POSITIVE_PORT" "$CONFIG_JSON" "" "$CLOUDFLARE_WORK/wrangler.ci.toml" omit
+origin_before=$(smoke_origin_count "$WORKSPACE")
+assert_identity "$case_name" missing-binding
+[ "$(smoke_origin_count "$WORKSPACE")" = "$origin_before" ] ||
+    smoke_die "missing record binding forwarded a request to the publisher"
+stop_worker "$case_name"
+echo "cloudflare identity case passed: $case_name"
+
+for template in wrangler.ci.toml wrangler.toml; do
+    case_name="records-${template%.toml}"
+    start_worker "$case_name" "$POSITIVE_PORT" "$CONFIG_JSON" "" "$CLOUDFLARE_WORK/$template" keep
+    smoke_assert_http_case "$WORKSPACE" "$case_name" "$POSITIVE_PORT" 200 "$ORIGIN_PORT"
+    assert_identity "$case_name" records
+    stop_worker "$case_name"
+    echo "cloudflare identity case passed: $case_name"
+done
+
+echo "Cloudflare first-success and identity smoke passed"

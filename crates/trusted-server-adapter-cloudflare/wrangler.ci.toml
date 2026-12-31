@@ -9,6 +9,15 @@ compatibility_flags = ["nodejs_compat", "cache_option_overrides_cache_control"]
 binding = "TRUSTED_SERVER_KV"
 id = "ci-local-kv"
 
+# Keep the SQLite class and migration in sync with wrangler.toml.
+[[durable_objects.bindings]]
+name = "EDGEZERO_RECORD_SHARDS"
+class_name = "EdgeZeroRecordShard"
+
+[[migrations]]
+tag = "edgezero-records-v1"
+new_sqlite_classes = ["EdgeZeroRecordShard"]
+
 [vars]
 # Placeholder replaced by the integration test harness with a JSON object that
 # contains the runtime Trusted Server app-config blob envelope.

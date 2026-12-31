@@ -43,7 +43,7 @@ fn every_runtime_resolves_only_supported_record_references() {
         ),
         (
             "[ec.storage]\nprovider='records'\nstore='exact-fixture-binding'",
-            ["records", "records", "error", "error"],
+            ["records", "records", "records", "error"],
         ),
     ] {
         let settings =

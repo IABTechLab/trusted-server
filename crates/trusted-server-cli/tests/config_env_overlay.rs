@@ -1,6 +1,8 @@
 //! Regression coverage for typed app-config environment overlays.
 
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
@@ -883,6 +885,125 @@ endpoint = "https://localhost/api/user/status"
         published["ec"]["identity_providers"][0]["id"], "liveramp",
         "should publish a provider supported by the Axum runtime"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn cloudflare_config_commands_validate_providers_without_requiring_storage() {
+    let project = migrated_project();
+    let root = project.directory.path();
+    let adapter_dir = root.join("crates/trusted-server-adapter-cloudflare");
+    fs::create_dir_all(&adapter_dir).expect("should create Cloudflare adapter directory");
+    fs::write(
+        &project.manifest_path,
+        MANIFEST
+            .replace("axum", "cloudflare")
+            .replace("/cloudflare.toml", "/wrangler.toml"),
+    )
+    .expect("should target Cloudflare");
+    fs::write(
+        adapter_dir.join("wrangler.toml"),
+        "[[kv_namespaces]]\nbinding = 'trusted_server_config'\nid = 'fixture'\n",
+    )
+    .expect("should declare the configuration KV binding");
+    // Keep push and diff local without a Wrangler installation or account. The
+    // adapter runs Wrangler from the directory containing its manifest.
+    let wrangler = root.join("wrangler");
+    fs::write(
+        &wrangler,
+        r#"#!/bin/sh
+case "$1 $2 $3" in
+    'kv key get') printf '%s\n' 'Value not found' ;;
+    'kv bulk put') /bin/cp "$4" published.json ;;
+    *) exit 1 ;;
+esac
+"#,
+    )
+    .expect("should write a local Wrangler stand-in");
+    fs::set_permissions(&wrangler, fs::Permissions::from_mode(0o700))
+        .expect("should make the Wrangler stand-in executable");
+
+    let baseline = fs::read_to_string(&project.config_path).expect("should read test config");
+    let valid = format!("{baseline}\n[[ec.identity_providers]]\nkind = 'sharedid'\n");
+    let explicit = valid.replace("[ec.storage]\n", "[ec.storage]\nprovider = 'records'\n");
+    let invalid = format!("{explicit}\n[ec.identity_providers.settings]\ncookie_names = []\n");
+    let mtls = explicit.replace(
+        "[auction.providers.pbs-main]\n",
+        "[auction.providers.pbs-main]\nmtls = true\n",
+    );
+    let published = adapter_dir.join("published.json");
+    for (case, config, storage_provider, rejected_operations) in [
+        ("explicit records", &explicit, Some("records"), &[][..]),
+        ("providerless storage shorthand", &valid, None, &[][..]),
+        (
+            "invalid identity provider",
+            &invalid,
+            None,
+            &["validate", "push", "diff"][..],
+        ),
+        (
+            "unsupported auction mTLS",
+            &mtls,
+            None,
+            &["push", "diff"][..],
+        ),
+    ] {
+        fs::write(&project.config_path, config).expect("should write the case config");
+        for operation in ["validate", "push", "diff"] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ts"));
+            command
+                .args(["config", operation, "--no-env"])
+                .current_dir(root)
+                .env_clear()
+                .env("PATH", root);
+            if operation != "validate" {
+                command.args(["--adapter", "cloudflare", "--local"]);
+            }
+            if operation == "push" {
+                command.args(["--yes", "--no-diff"]);
+            }
+            let output = command
+                .output()
+                .expect("should run the typed config command");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let rejected = rejected_operations.contains(&operation);
+            assert_eq!(
+                output.status.success(),
+                !rejected,
+                "{case}: unexpected {operation} result: {stderr}"
+            );
+            if rejected {
+                let validation_error = if operation == "diff" {
+                    "local validation failed"
+                } else {
+                    "typed app-config failed validation"
+                };
+                assert!(
+                    stderr.contains(validation_error),
+                    "{case}: should fail {operation} during validation: {stderr}"
+                );
+            }
+            if operation == "push" && !rejected {
+                let bulk: serde_json::Value = serde_json::from_slice(
+                    &fs::read(&published).expect("should read the pushed envelope"),
+                )
+                .expect("should decode Wrangler bulk input");
+                let envelope: serde_json::Value = serde_json::from_str(
+                    bulk[0]["value"]
+                        .as_str()
+                        .expect("should contain the envelope"),
+                )
+                .expect("should decode the pushed envelope");
+                let ec = &envelope["data"]["ec"];
+                assert_eq!(ec["identity_providers"][0]["kind"], "sharedid");
+                assert_eq!(ec["storage"]["store"], "trusted_server_kv");
+                assert_eq!(ec["storage"]["provider"].as_str(), storage_provider);
+                fs::remove_file(&published).expect("should clear the captured envelope");
+            } else {
+                assert!(!published.exists(), "{case}: {operation} should not write");
+            }
+        }
+    }
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! Check Cloudflare namespace provisioning through the actual CLI preview.
+//! Check Cloudflare config and application storage through the actual CLI provision preview.
 
 use std::fs;
 use std::process::Command;
@@ -60,12 +60,19 @@ fn preview(project: &TempDir) -> String {
 }
 
 #[test]
-fn unified_manifest_previews_its_declared_namespaces() {
+fn unified_manifest_previews_config_kv_and_a_record_shard() {
     let output = preview(&project());
 
     assert!(
-        output.contains("wrangler kv namespace create trusted_server_kv`"),
-        "should preview the declared KV namespace: {output}"
+        output.contains("cloudflare KV `trusted_server_kv`")
+            && output.contains(
+                "durable object binding `EDGEZERO_RECORD_SHARDS` and SQLite migration for `EdgeZeroRecordShard`",
+            ),
+        "should preview SQLite Durable Objects for the declared application store: {output}"
+    );
+    assert!(
+        !output.contains("wrangler kv namespace create trusted_server_kv`"),
+        "should not plan Workers KV for application records: {output}"
     );
     assert!(
         output.contains("wrangler kv namespace create trusted_server_config`"),

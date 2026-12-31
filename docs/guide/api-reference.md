@@ -41,19 +41,19 @@ authority, scheme, and client-address headers in the innermost middleware.
 | normal  | `/.well-known/trusted-server.json`     | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | real                  |
 | normal  | `/__ts/page-bids`                      | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | real                  |
 | normal  | `/__ts/page-bids`                      | `OPTIONS`                                                  | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
-| normal  | `/_ts/admin/ec/{id}`                   | `GET`                                                      | template       | `always`                                     | real                  | real                  | unsupported           | unsupported           |
-| normal  | `/_ts/admin/ec`                        | `GET`                                                      | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
+| normal  | `/_ts/admin/ec/{id}`                   | `GET`                                                      | template       | `always`                                     | real                  | real                  | real                  | unsupported           |
+| normal  | `/_ts/admin/ec`                        | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | unsupported           |
 | normal  | `/_ts/admin/eids`                      | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/admin/keys/deactivate`           | `POST`                                                     | literal        | `always`                                     | real                  | unsupported           | unsupported           | unsupported           |
 | normal  | `/_ts/admin/keys/rotate`               | `POST`                                                     | literal        | `always`                                     | real                  | unsupported           | unsupported           | unsupported           |
-| normal  | `/_ts/api/v1/batch-sync`               | `POST`                                                     | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
-| normal  | `/_ts/api/v1/ec`                       | `GET`, `POST`                                              | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
+| normal  | `/_ts/api/v1/batch-sync`               | `POST`                                                     | literal        | `always`                                     | real                  | real                  | real                  | unsupported           |
+| normal  | `/_ts/api/v1/ec`                       | `GET`, `POST`                                              | literal        | `always`                                     | real                  | real                  | real                  | unsupported           |
 | normal  | `/_ts/api/v1/ec`                       | `DELETE`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`                | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/_ts/api/v1/ec`                       | `CONNECT`, `TRACE`                                         | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
-| normal  | `/_ts/api/v1/identify`                 | `GET`                                                      | literal        | `always`                                     | real                  | real                  | unsupported           | unsupported           |
+| normal  | `/_ts/api/v1/identify`                 | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | unsupported           |
 | normal  | `/_ts/api/v1/identify`                 | `OPTIONS`                                                  | literal        | `always`                                     | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/clear-tester`                    | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | —                     | —                     | —                     |
-| normal  | `/_ts/consent`                         | `POST`                                                     | literal        | `always`                                     | real                  | real                  | unsupported (`503`)   | unsupported (`503`)   |
+| normal  | `/_ts/consent`                         | `POST`                                                     | literal        | `always`                                     | real                  | real                  | real                  | unsupported (`503`)   |
 | normal  | `/_ts/consent`                         | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`         | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/_ts/debug/ja4`                       | `GET`                                                      | literal        | `settings.debug.ja4_endpoint_enabled`        | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/page-bids`                       | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | real                  |
@@ -83,9 +83,14 @@ authority, scheme, and client-address headers in the innermost middleware.
 `/.well-known/trusted-server.json` and `/verify-signature` are routed, but the
 Worker has no request-time config store for signing metadata: discovery
 answers the shared `500` and `/verify-signature` answers `200` with
-`verified: false`. An em dash means that the adapter has no local route, so the path reaches the
-publisher fallback. Outside `/_ts/` the fallback can forward it to the
-publisher origin. A `/_ts/` path gets a local `404` instead, as the publisher
+`verified: false`. Cloudflare identity routes use the shared record service
+when [EC storage is enabled](./cloudflare#opt-into-identity-persistence). Without
+it, EC, identify, batch sync, and EC admin lookup still answer locally with
+`501` for otherwise valid requests. An otherwise valid `/_ts/consent` POST
+returns `503` without a store. A failed withdrawal write also returns `503`
+and still expires the browser identity cookie. An em dash means that the
+adapter has no local route, so the path reaches the publisher fallback.
+Outside `/_ts/` the fallback can forward it to the publisher origin. A `/_ts/` path gets a local `404` instead, as the publisher
 fallback contract below describes. The startup rows show what
 each path answers when startup fails, in place of every normal route. Axum,
 Cloudflare, and Spin serve a separate failure router. Fastly answers `/health`
@@ -421,9 +426,10 @@ Partners are configured statically in `[[ec.partners]]` and loaded into an in-me
 
 ### GET, POST /\_ts/api/v1/ec
 
-The shared identity app serves this endpoint on Fastly and Axum. It is always
-answered locally and uses the configured record service. Without application
-identity storage it returns `501`. Every response is private and `no-store`.
+The shared identity app serves this endpoint on Fastly, Axum, and Cloudflare.
+It is always answered locally and uses the configured record service. Without
+application identity storage it returns `501`. Every response is private and
+`no-store`.
 
 A same-origin `POST` accepts a JSON snapshot with optional `tcString`,
 `gppString` and `applicableSections` fields. `tcString` follows the IAB
@@ -516,11 +522,11 @@ The endpoint requires the EC store and a statically configured
 `[[ec.partners]]` token. Without an EC store, `GET` returns
 `501 {"error":"ec_store_not_configured"}` locally, after the same origin
 policy (`403` for a denied origin, reflected CORS for an allowed one).
-Fastly and Axum use the shared identity app when a record store is configured.
-Cloudflare and Spin reject unsupported storage configuration and answer `501`
-to `GET`; `OPTIONS` preflight is still answered locally. Every other
-method returns `405` with `Allow: GET, OPTIONS`. No request on this path is
-proxied to the publisher origin.
+Fastly, Axum, and Cloudflare use the shared identity app when a record store
+is configured. Spin answers `501` to `GET` after the same origin check.
+`OPTIONS` preflight is still answered locally. Every other method returns
+`405` with `Allow: GET, OPTIONS`. No request on this path is proxied to
+the publisher origin.
 
 **Request:**
 
@@ -567,9 +573,9 @@ same result), or `kv_unavailable`. Authentication failure returns `401 {"error":
 rate exhaustion returns `429`; an oversized body returns `413`; too many
 mappings returns `400`. The endpoint emits JSON but defines no dedicated cache
 or CORS headers. It requires the EC KV store; without one it returns
-`501 {"error":"ec_store_not_configured"}` locally. Fastly and Axum execute
-batch sync through the shared record store; Cloudflare and Spin answer `501`. Every method other
-than `POST` returns `405 {"error":"method_not_allowed"}` with `Allow: POST`. No
+`501 {"error":"ec_store_not_configured"}` locally. Fastly, Axum, and Cloudflare execute
+batch sync through the shared record store; Spin answers `501`. Every method
+other than `POST` returns `405 {"error":"method_not_allowed"}` with `Allow: POST`. No
 request on this path is proxied to the publisher origin.
 
 **Batch processing behavior:**
@@ -1179,7 +1185,7 @@ The examples below use fictional IDs and values only.
 
 Reads an EC identity-graph record for troubleshooting. The explicit route accepts an EC ID in `{64 lowercase hex}.{6 alphanumeric}` format. The bare route uses the request's `ts-ec` cookie.
 
-Fastly and Axum implement this lookup through the shared record service when identity storage is configured. Without a record service, the route returns `501 Not Implemented`, as it does on Cloudflare and Spin.
+Fastly, Axum, and Cloudflare implement this lookup through the shared record service when identity storage is configured. Without a record service, the route returns `501 Not Implemented`, as it does on Spin.
 
 **Response fields:**
 
@@ -1353,7 +1359,7 @@ external configuration, another instance, or guaranteed publisher success.
 | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Fastly     | Liveness answers before settings and app construction. Readiness follows ordinary initialization, including required configuration-store access; failed initialization remains retryable.                                                                                                                                                                                                          |
 | Axum       | App or failure-router construction completes before the listener binds; probes answer after that selection. Optional Geo-KV lookup can be awaited before pre-dispatch on an uncached direct peer. A failure before that selection, including provider preparation, config extraction limits, the hosting or Geo profile, ingress limits, or the bind, exits before listening, so no probe answers. |
-| Cloudflare | Probes answer after Worker and SDK application dispatch begins; caught app initialization errors are covered.                                                                                                                                                                                                                                                                                      |
+| Cloudflare | Probes answer after Worker and SDK application dispatch begins; caught app initialization errors are covered. If an explicitly selected EC record binding is missing or incompatible, EdgeZero can reject dispatch before either probe runs.                                                                                                                                                       |
 | Spin       | Probes answer after component and SDK application dispatch begins; caught app initialization errors are covered.                                                                                                                                                                                                                                                                                   |
 
 No response is promised when a runtime cannot start, imports fail, a listener
@@ -1730,9 +1736,9 @@ handler.
 
 `/_ts/api/v1/batch-sync` is the only endpoint in this reference with a
 built-in request-rate limiter. Its limit is per partner and configured with
-`ec.partners[].batch_rate_limit`, and only Fastly enforces it: on Axum batch
-sync runs with no built-in limit and never answers `429`. Other limits must be implemented with the
-deployment platform or an upstream service; this project does not prescribe
+`ec.partners[].batch_rate_limit`, and only Fastly enforces it. On Axum and
+Cloudflare, exceeding this setting does not trigger `429`. Enforce limits with
+the deployment platform or an upstream service; this project does not prescribe
 universal numeric limits.
 
 ### CORS

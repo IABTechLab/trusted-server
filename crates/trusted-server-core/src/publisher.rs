@@ -7378,9 +7378,9 @@ fn normalize_page_bids_path(raw: &str) -> String {
 /// Called by the client-side SPA navigation hook after `pushState` / `popstate`.
 ///
 /// `kv` enriches the bid request with server-side EIDs from the EC identity
-/// graph. Fastly and selected native EC providers supply an identity store.
-/// Cloudflare and Spin pass `None`; client cookie EIDs are still resolved and consent-gated
-/// on every adapter, so no adapter forwards unconsented EIDs.
+/// graph when Fastly, Axum or Cloudflare has an identity store configured.
+/// Without a graph, client cookie EIDs are still resolved and consent-gated
+/// on every adapter.
 ///
 /// # Errors
 ///

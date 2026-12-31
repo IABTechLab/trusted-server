@@ -1,11 +1,8 @@
 //! Portable identity scenarios through the real Axum router and finalizer.
 
 use std::cell::RefCell;
-use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use edgezero_core::after_response::{AfterResponseHandle, AfterResponseScheduler};
@@ -15,23 +12,22 @@ use edgezero_core::http::{Method, Request, StatusCode, header, request_builder};
 use edgezero_core::ingress::{InboundOrigin, OriginSource};
 use edgezero_core::ja4::Ja4Source;
 use edgezero_core::router::RouterService;
-use error_stack::Report;
 use futures::executor::block_on;
 use futures::future::LocalBoxFuture;
 use trusted_server_core::ec::kv::KvIdentityGraph;
 use trusted_server_core::ec::normalize_ec_id_for_kv;
 use trusted_server_core::http_util::RuntimeRequestOrigin;
-use trusted_server_core::platform::{
-    ClientInfo, GeoInfo, PlatformConfigStore, PlatformError, PlatformGeo, PlatformSecretStore,
-    RuntimeServices, StoreId, StoreName, UnavailableKvStore,
-};
+use trusted_server_core::platform::RuntimeServices;
 use trusted_server_core::settings::Settings;
+pub(super) use trusted_server_core::test_support::identity_conformance::buffered::settings;
+use trusted_server_core::test_support::identity_conformance::buffered::{
+    DOCUMENT, ID5_UID, execute, id5_reply, runtime_services,
+};
 use trusted_server_core::test_support::identity_conformance::{
-    Adapter, ApiObservation, ApiRequest, Consent, Geo, ID5_LOOKUP, Navigation, Observation,
-    RecordingStore, Scenario, configure_api_request, configure_http_fixture, id5_partner_fixture,
-    id5_provider_fixture, tcf_consent_cookie, verify_api_identity_expiries,
-    verify_ec_get_optout_expiries, verify_failed_ec_creation, verify_http_contract,
-    verify_identity_gates, verify_known_non_browser_navigation,
+    Adapter, ApiObservation, ApiRequest, Geo, ID5_LOOKUP, Navigation, Observation, RecordingStore,
+    Scenario, id5_partner_fixture, id5_provider_fixture, tcf_consent_cookie,
+    verify_api_identity_expiries, verify_ec_get_optout_expiries, verify_failed_ec_creation,
+    verify_http_contract, verify_identity_gates, verify_known_non_browser_navigation,
 };
 use trusted_server_core::test_support::ja4::{
     CHROME_USER_AGENT, PYTHON_JA4, captured_ja4, insert_ja4,
@@ -42,71 +38,7 @@ use trusted_server_core::test_support::scripted_client::{
 
 use crate::app::TrustedServerApp;
 
-const DOCUMENT: &str = "<html><head></head><body>Example article</body></html>";
 const ORIGIN: &str = "https://origin.example.com/article";
-
-struct UnusedStores;
-#[async_trait(?Send)]
-impl PlatformConfigStore for UnusedStores {
-    fn get(&self, _: &StoreName, _: &str) -> Result<String, Report<PlatformError>> {
-        Err(Report::new(PlatformError::ConfigStore))
-    }
-    async fn put(&self, _: &StoreId, _: &str, _: &str) -> Result<(), Report<PlatformError>> {
-        Err(Report::new(PlatformError::ConfigStore))
-    }
-    async fn delete(&self, _: &StoreId, _: &str) -> Result<(), Report<PlatformError>> {
-        Err(Report::new(PlatformError::ConfigStore))
-    }
-}
-#[async_trait(?Send)]
-impl PlatformSecretStore for UnusedStores {
-    fn get_bytes(&self, _: &StoreName, _: &str) -> Result<Vec<u8>, Report<PlatformError>> {
-        Err(Report::new(PlatformError::SecretStore))
-    }
-    async fn create(&self, _: &StoreId, _: &str, _: &str) -> Result<(), Report<PlatformError>> {
-        Err(Report::new(PlatformError::SecretStore))
-    }
-    async fn delete(&self, _: &StoreId, _: &str) -> Result<(), Report<PlatformError>> {
-        Err(Report::new(PlatformError::SecretStore))
-    }
-}
-pub(super) fn settings() -> Settings {
-    let mut settings = Settings::from_toml(
-        r#"
-        [[handlers]]
-        path = "^/_ts/admin"
-        username = "example-admin"
-        password = "example-password"
-        [publisher]
-        domain = "publisher.example.com"
-        cookie_domain = ".publisher.example.com"
-        origin_url = "https://origin.example.com"
-        proxy_secret = "example-proxy-secret"
-        [ec]
-        passphrase = "example-secret-at-least-32-bytes-long"
-        [request_signing]
-        enabled = false
-        config_store_id = "example-config"
-        secret_store_id = "example-secrets"
-        "#,
-    )
-    .expect("should parse conformance settings");
-    configure_http_fixture(&mut settings);
-    settings
-}
-
-struct FixtureGeo(Geo);
-
-impl PlatformGeo for FixtureGeo {
-    fn lookup(&self, _: Option<IpAddr>) -> Result<Option<GeoInfo>, Report<PlatformError>> {
-        match self.0 {
-            Geo::Gdpr => Ok(Some(GeoInfo::country_region("DE", None))),
-            Geo::UsCalifornia => Ok(Some(GeoInfo::country_region("US", Some("CA".to_owned())))),
-            Geo::Missing => Ok(None),
-            Geo::Failed => Err(Report::new(PlatformError::Geo)),
-        }
-    }
-}
 
 struct AxumAdapter {
     store: RecordingStore,
@@ -114,172 +46,61 @@ struct AxumAdapter {
 
 impl Adapter for AxumAdapter {
     fn navigate(&mut self, navigation: &Navigation) -> Observation {
-        self.execute(navigation, None).response
+        execute(&self.store, navigation, None, dispatch).response
     }
 
     fn exchange(&mut self, request: &ApiRequest) -> ApiObservation {
-        self.execute(
+        execute(
+            &self.store,
             &Navigation {
                 geo: request.geo,
+                ja4: if request.known_non_browser {
+                    Some(PYTHON_JA4)
+                } else {
+                    Navigation::default().ja4
+                },
                 ..Navigation::default()
             },
             Some(request),
+            dispatch,
         )
     }
 }
 
-impl AxumAdapter {
-    fn execute(&mut self, navigation: &Navigation, api: Option<&ApiRequest>) -> ApiObservation {
-        let clock = TestClock::new();
-        let origin = ScriptedHttpClient::new(&clock);
-        origin.respond_to(
-            api.map_or(Method::GET, |request| request.method.clone()),
-            &api.map_or_else(
-                || ORIGIN.to_owned(),
-                |request| format!("https://origin.example.com{}", request.path),
-            ),
-            {
-                let reply = ScriptedReply::status(
-                    api.map_or(StatusCode::OK, |request| request.origin_status),
-                );
-                let mime = api.map_or("text/html", |request| request.origin_content_type);
-                let reply = if mime.is_empty() {
-                    reply
-                } else {
-                    reply.header("content-type", mime)
-                };
-                reply
-                    .header("cache-control", "public, max-age=600, s-maxage=600")
-                    .header("surrogate-control", "max-age=600")
-                    .header("cdn-cache-control", "public, max-age=600")
-                    .header("cloudflare-cdn-cache-control", "public, max-age=600")
-                    .body(DOCUMENT)
-            },
-        );
-        let services = RuntimeServices::builder()
-            .config_store(Arc::new(UnusedStores))
-            .secret_store(Arc::new(UnusedStores))
-            .kv_store(Arc::new(UnavailableKvStore))
-            .outbound_client(origin.http_client())
-            .clock(clock.monotonic_clock())
-            .geo(Arc::new(FixtureGeo(navigation.geo)))
-            .client_info(ClientInfo {
-                client_ip: Some("192.0.2.7".parse().expect("should parse fixture IP")),
-                ..ClientInfo::default()
-            })
-            .build();
-        let mut configured = settings();
-        if let Some(api) = api {
-            configure_api_request(&mut configured, api);
-        }
-        let router = if api.is_some_and(|request| !request.store_enabled) {
-            TrustedServerApp::routes_with_settings_and_services(configured, services)
-        } else {
-            TrustedServerApp::routes_with_settings_services_and_ec_store(
-                configured,
-                services,
-                self.store.clone(),
-            )
-        }
-        .expect("should build the Axum conformance router");
-        let mut cookies = Vec::new();
-        match navigation.consent {
-            Consent::Granted => cookies.push(tcf_consent_cookie(true)),
-            Consent::Denied => cookies.push(tcf_consent_cookie(false)),
-            Consent::Missing => {}
-        }
-        if let Some(identity) = &navigation.ec_cookie {
-            cookies.push(format!("ts-ec={identity}"));
-        }
-        let document = navigation.destination == "document";
-        let request: Request = request_builder()
-            .method(Method::GET)
-            .uri("https://publisher.example.com/article")
-            .header("sec-fetch-dest", navigation.destination)
-            .header(
-                "sec-fetch-mode",
-                if document { "navigate" } else { "no-cors" },
-            )
-            .header(header::ACCEPT, if document { "text/html" } else { "*/*" })
-            .header(header::USER_AGENT, navigation.user_agent)
-            .header(header::COOKIE, cookies.join("; "))
-            .body(Body::empty())
-            .expect("should build conformance navigation");
-        let mut request = if let Some(api) = api {
-            let mut builder = request_builder()
-                .method(api.method.clone())
-                .uri(format!("https://publisher.example.com{}", api.path))
-                .header(header::USER_AGENT, navigation.user_agent);
-            for (name, value) in &api.headers {
-                builder = builder.header(name.as_str(), value.as_str());
-            }
-            builder
-                .body(Body::from(api.body.clone()))
-                .expect("should build API conformance request")
-        } else {
-            request
-        };
-        // This router seam bypasses native ingress; supply its validated
-        // public origin and, where the scenario has one, the JA4 a trusted
-        // proxy header gives `ctx.ja4()`.
-        request.extensions_mut().insert(RuntimeRequestOrigin::new(
-            InboundOrigin::parse("https", "publisher.example.com", OriginSource::RuntimeUri)
-                .expect("should validate fixture public origin"),
-        ));
-        // A known non-browser API client sends a browser User-Agent over a
-        // non-browser TLS stack, whose trusted JA4 the shared gate refuses.
-        let ja4 = if api.is_some_and(|request| request.known_non_browser) {
-            Some(PYTHON_JA4)
-        } else {
-            navigation.ja4
-        };
-        if let Some(ja4) = ja4 {
-            insert_ja4(
-                request.extensions_mut(),
-                captured_ja4(ja4, Ja4Source::TrustedProxyHeader),
-            );
-        }
-        // Contract fixtures expose a synchronous adapter API.
-        let response = block_on(router.oneshot(request)).expect("should dispatch the real router");
-        let cache_control = response
-            .headers()
-            .get(header::CACHE_CONTROL)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let edge_cache_headers_present = [
-            "surrogate-control",
-            "cdn-cache-control",
-            "cloudflare-cdn-cache-control",
-        ]
-        .iter()
-        .any(|name| response.headers().contains_key(*name));
-        self.store.response_released();
-        let status = response.status();
-        let cookies = response
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .map(|value| {
-                value
-                    .to_str()
-                    .expect("should decode response cookie")
-                    .to_owned()
-            })
-            .collect();
-        let body = block_on(response.into_body().into_bytes_bounded(1024 * 1024))
-            .expect("should consume the complete publisher response")
-            .to_vec();
-        ApiObservation {
-            response: Observation {
-                status,
-                cookies,
-                body,
-            },
-            outbound: origin.requests(),
-            cache_control,
-            edge_cache_headers_present,
-        }
+fn dispatch(
+    clock: &TestClock,
+    configured: Settings,
+    services: RuntimeServices,
+    store: Option<&RecordingStore>,
+    mut request: Request,
+    ja4: Option<&str>,
+) -> edgezero_core::http::Response {
+    let router = if let Some(store) = store {
+        TrustedServerApp::routes_with_settings_services_and_ec_store(
+            configured,
+            services,
+            store.clone(),
+        )
+    } else {
+        TrustedServerApp::routes_with_settings_and_services(configured, services)
     }
+    .expect("should build the Axum conformance router");
+    // This router seam bypasses native ingress; supply its validated
+    // public origin and, where the scenario has one, the JA4 a trusted
+    // proxy header gives `ctx.ja4()`.
+    request.extensions_mut().insert(RuntimeRequestOrigin::new(
+        InboundOrigin::parse("https", "publisher.example.com", OriginSource::RuntimeUri)
+            .expect("should validate fixture public origin"),
+    ));
+    if let Some(ja4) = ja4 {
+        insert_ja4(
+            request.extensions_mut(),
+            captured_ja4(ja4, Ja4Source::TrustedProxyHeader),
+        );
+    }
+    clock
+        .drive(router.oneshot(request))
+        .expect("should dispatch the real router")
 }
 
 #[test]
@@ -337,9 +158,6 @@ fn api_identity_expiries_axum() {
 
 /// The page-lookup budget of the provider fixtures.
 const IDENTITY_BUDGET: Duration = Duration::from_millis(200);
-/// The UID the fixture's ID5 endpoint answers with.
-const ID5_UID: &str = "example-id5-uid";
-
 thread_local! {
     /// After-response tasks the capturing scheduler holds, in schedule order.
     static HELD_TASKS: RefCell<Vec<LocalBoxFuture<'static, ()>>> = const { RefCell::new(Vec::new()) };
@@ -395,29 +213,8 @@ impl ProviderFixture {
         let clock = TestClock::new();
         let client = ScriptedHttpClient::new(&clock);
         client.respond_to(Method::GET, ORIGIN, origin);
-        client.respond_to(
-            Method::POST,
-            ID5_LOOKUP,
-            ScriptedReply::status(StatusCode::OK)
-                .body(
-                    serde_json::json!({"universal_uid": ID5_UID, "signature":"",
-                        "cache_control":{"max_age_sec":3600}})
-                    .to_string(),
-                )
-                .after(id5_delay),
-        );
-        let services = RuntimeServices::builder()
-            .config_store(Arc::new(UnusedStores))
-            .secret_store(Arc::new(UnusedStores))
-            .kv_store(Arc::new(UnavailableKvStore))
-            .outbound_client(client.http_client())
-            .clock(clock.monotonic_clock())
-            .geo(Arc::new(FixtureGeo(geo)))
-            .client_info(ClientInfo {
-                client_ip: Some("192.0.2.7".parse().expect("should parse IP")),
-                ..ClientInfo::default()
-            })
-            .build();
+        client.respond_to(Method::POST, ID5_LOOKUP, id5_reply().after(id5_delay));
+        let services = runtime_services(&clock, &client, geo);
         let mut configured = settings();
         configured.ec.identity_budget_ms =
             u64::try_from(IDENTITY_BUDGET.as_millis()).expect("should fit the budget");
@@ -944,18 +741,7 @@ fn redirect_cancels_delayed_hashed_email_status_without_waiting() {
         ORIGIN,
         ScriptedReply::status(StatusCode::FOUND).header("content-type", "text/html"),
     );
-    let services = RuntimeServices::builder()
-        .config_store(Arc::new(UnusedStores))
-        .secret_store(Arc::new(UnusedStores))
-        .kv_store(Arc::new(UnavailableKvStore))
-        .outbound_client(client.http_client())
-        .clock(clock.monotonic_clock())
-        .geo(Arc::new(FixtureGeo(Geo::UsCalifornia)))
-        .client_info(ClientInfo {
-            client_ip: Some("192.0.2.7".parse().expect("should parse IP")),
-            ..ClientInfo::default()
-        })
-        .build();
+    let services = runtime_services(&clock, &client, Geo::UsCalifornia);
     let mut configured = settings();
     configured.ec.identity_budget_ms = 200;
     configured.ec.hashed_email = Some(
@@ -1059,15 +845,7 @@ async fn operator_cookie_provenance_survives_the_routed_finalize_pass() {
                 .header("cdn-cache-control", "public, max-age=600")
                 .body("example-image"),
         );
-        let services = RuntimeServices::builder()
-            .config_store(Arc::new(UnusedStores))
-            .secret_store(Arc::new(UnusedStores))
-            .kv_store(Arc::new(UnavailableKvStore))
-            .outbound_client(origin.http_client())
-            .clock(clock.monotonic_clock())
-            .geo(Arc::new(FixtureGeo(Geo::Missing)))
-            .client_info(ClientInfo::default())
-            .build();
+        let services = runtime_services(&clock, &origin, Geo::Missing);
         let mut configured = settings();
         configured
             .response_headers

@@ -135,7 +135,7 @@ impl Ec {
         match (storage, runtime) {
             (
                 EcStorage::Explicit(EcStorageProvider::Records(config)),
-                EcRuntime::Native | EcRuntime::Fastly,
+                EcRuntime::Native | EcRuntime::Fastly | EcRuntime::Cloudflare,
             ) => Ok(Some(EcStorageSelection::Records(&config.store))),
             (
                 EcStorage::Implicit(config)

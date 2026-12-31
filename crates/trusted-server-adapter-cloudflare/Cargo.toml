@@ -26,13 +26,13 @@ cloudflare = ["edgezero-adapter-cloudflare/cloudflare", "dep:worker"]
 async-trait = { workspace = true }
 bytes = { workspace = true }
 derive_more = { workspace = true }
-edgezero-adapter-cloudflare = { workspace = true }
 edgezero-core = { workspace = true }
 error-stack = { workspace = true }
 futures = { workspace = true }
 log = { workspace = true }
 serde_json = { workspace = true }
 trusted-server-core = { workspace = true }
+trusted-server-identity-providers = { workspace = true }
 worker = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -41,7 +41,8 @@ worker = { workspace = true }
 
 [dev-dependencies]
 trusted-server-core = { workspace = true, features = ["test-utils"] }
-edgezero-core = { workspace = true }
+edgezero-adapter-cloudflare = { workspace = true }
+edgezero-core = { workspace = true, features = ["test-utils"] }
 toml = { workspace = true }
 web-time = { workspace = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

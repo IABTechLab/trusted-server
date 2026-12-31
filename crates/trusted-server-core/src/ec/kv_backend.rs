@@ -289,7 +289,14 @@ pub(crate) mod test_support {
     /// An `EdgeZero` record [`KvStore`] over an [`EcKvStore`] test double, so
     /// [`RecordBackedEcKv`] runs `EdgeZero`'s own `RecordHandle::update` loop
     /// against the double's reads and writes.
-    struct EcKvRecords(Arc<dyn EcKvStore + Send + Sync>);
+    struct EcKvRecords(Arc<dyn EcKvStore + Send + Sync>, RecordLayout);
+
+    pub(crate) fn record_handle(
+        store: Arc<dyn EcKvStore + Send + Sync>,
+        layout: RecordLayout,
+    ) -> KvHandle {
+        KvHandle::new(Arc::new(EcKvRecords(store, layout)))
+    }
 
     #[async_trait::async_trait(?Send)]
     impl KvStore for EcKvRecords {
@@ -326,10 +333,47 @@ pub(crate) mod test_support {
         fn record_binding(&self) -> Option<RecordBinding> {
             Some(RecordBinding {
                 format: "ec-test".to_owned(),
-                layout: RecordLayout::new(EcRecordLayout).expect("should validate the EC layout"),
+                layout: self.1.clone(),
                 max_metadata_bytes: 64 * 1024,
                 scope: "test".to_owned(),
             })
+        }
+
+        async fn record_exists_strong(
+            &self,
+            key: &str,
+            _partition: &RecordPartition,
+        ) -> Result<bool, KvError> {
+            self.0
+                .key_exists(key)
+                .await
+                .map_err(|_| KvError::Unavailable)
+        }
+
+        async fn record_delete(
+            &self,
+            key: &str,
+            _partition: &RecordPartition,
+        ) -> Result<(), KvError> {
+            self.0.delete(key).await.map_err(|_| KvError::Unavailable)
+        }
+
+        async fn record_list_partition(
+            &self,
+            partition: &RecordPartition,
+            cursor: Option<&str>,
+            limit: usize,
+        ) -> Result<edgezero_core::record_store::RecordPage, KvError> {
+            assert!(cursor.is_none(), "should only request one fixture page");
+            let keys = self
+                .0
+                .list_keys_with_prefix(
+                    partition.prefix(),
+                    u32::try_from(limit).expect("should fit page size"),
+                )
+                .await
+                .map_err(|_| KvError::Unavailable)?;
+            Ok(edgezero_core::record_store::RecordPage { keys, cursor: None })
         }
 
         async fn record_lookup(
@@ -391,7 +435,10 @@ pub(crate) mod test_support {
 
     impl RecordBackedEcKv {
         pub(crate) fn new(inner: Arc<dyn EcKvStore + Send + Sync>) -> Self {
-            let handle = KvHandle::new(Arc::new(EcKvRecords(Arc::clone(&inner))));
+            let handle = record_handle(
+                Arc::clone(&inner),
+                RecordLayout::new(EcRecordLayout).expect("should validate the EC layout"),
+            );
             let records = RecordEcKvStore::new(inner.store_name().to_owned(), &handle)
                 .expect("should accept the EC record binding");
             Self { inner, records }

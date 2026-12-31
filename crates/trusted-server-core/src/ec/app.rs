@@ -2,16 +2,18 @@
 //!
 //! [`IdentityApp`] holds the identity state that every adapter needs: the
 //! settings, the partner registry, the identity-provider coordinators, the EC
-//! record store, the rate limiter and where Prebid keeps the `SharedID`. An adapter builds it once per process
-//! or isolate from the platform services it supplies through
-//! [`IdentityPlatform`], so no identity route rebuilds that state per request.
+//! record store, rate limiter and where Prebid keeps the `SharedID`. Each
+//! adapter supplies [`IdentityPlatform`] when constructing the application.
 //!
 //! [`IdentityApp::mount`] registers the identity routes the core app owns on
 //! the adapter's router. The shared app owns identity request preparation,
 //! partner dispatch, record persistence and response finalization; adapters
 //! supply platform services and response-delivery scheduling.
 
+mod buffered;
 mod lookups;
+
+pub use buffered::{BufferedDispatch, EcRoute};
 
 pub use lookups::{
     AfterResponseLookups, IdentityLookups, PageIdentityDispatch, joined_cookie_header,
