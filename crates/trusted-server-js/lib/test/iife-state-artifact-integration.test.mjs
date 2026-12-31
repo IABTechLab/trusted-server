@@ -230,6 +230,25 @@ describe('shared state across production IIFEs', () => {
     expect(requestContext(window)).toEqual({ permutive_segments: ['111', '222'] });
   });
 
+  it.each([true, false])(
+    'sends per-bidder Permutive data through core requestAds only when the server keeps it: %s',
+    (sendBidderOrtb2) => {
+      const { window } = createPage();
+      window.__tsjs_permutive = { sendBidderOrtb2 };
+      window.localStorage.setItem(
+        '_pssps',
+        JSON.stringify({ ssps: ['ix'], cohorts: ['40000001'] })
+      );
+
+      const context = requestContext(window);
+
+      expect(context.permutive_segments).toEqual(['111', '222']);
+      expect(Object.keys(context.permutive_bidder_ortb2 ?? {})).toEqual(
+        sendBidderOrtb2 ? ['ix'] : []
+      );
+    }
+  );
+
   it('keeps context empty when Permutive has no cohorts', () => {
     const { window } = createPage();
     window.localStorage.removeItem('permutive-app');
