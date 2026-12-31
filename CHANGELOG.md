@@ -57,6 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - Signed `/first-party/proxy` and `/first-party/click` URLs now always enforce their `tsexp` expiry (#1852). Moving the expiry into the encoded `tsurl` kept the signature valid but skipped the expiry check, so any URL minted by `/first-party/sign` could be replayed indefinitely. The validator now accepts only the layout the signer emits: `tsurl` first, `tstoken` last, the signed parameters between them in order, and a canonical `tsurl` with no query or fragment; a request with a fragment is rejected too. When several signed parameters are named `tsexp`, the last one is the expiry. URLs that Trusted Server emits validate unchanged. Hand-built URLs with a non-canonical `tsurl`, such as `https://example.com` without its trailing slash or an uppercase host, now fail with `502`. Targets whose own query has a `tsurl` or `tstoken` parameter now validate, and `/first-party/proxy-rebuild` re-signs them. One module now owns signing and validation.
+- The Fastly front-door recipe for `[trusted_client_ip]` now adds the shared secret in `vcl_miss` and `vcl_pass`, only on the final hop to the Trusted Server backend (#1865). The earlier recipe added it in `vcl_recv` on a host match, which also sent it to any other backend that serves the same hostname. If you used it on such a host, replace it and rotate the secret. See [Configure the front door](docs/guide/fastly.md#configure-the-front-door).
 
 ## [1.1.0] - 2026-12-17
 
