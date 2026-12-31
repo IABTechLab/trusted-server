@@ -61,14 +61,15 @@ On Fastly, keys are stored in two separate stores:
 
 ### Basic Usage
 
+Use the current request’s `services: &RuntimeServices` for signing and verification.
+
 ```rust
 use trusted_server_core::request_signing::RequestSigner;
 
-// Initialize signer (loads current key from config)
-let signer = RequestSigner::from_config()?;
+let signer = RequestSigner::from_services(services)?;
 
 // Sign a payload
-let payload = "request data to sign";
+let payload = b"request data to sign";
 let signature = signer.sign(payload)?;
 
 // Signature is base64url-encoded
@@ -109,7 +110,7 @@ let kid = request.get_header("X-Signature-Kid")?;
 
 // Verify the signature
 let payload = request.get_body_bytes();
-let is_valid = verify_signature(payload, signature, kid)?;
+let is_valid = verify_signature(&payload, signature, kid, services)?;
 
 if !is_valid {
     return Err("Invalid signature");
@@ -317,19 +318,15 @@ verified: false
 
 ### Unit Tests
 
-Test signing and verification:
+Use a fixture with an active key and pass its services to both calls.
 
 ```rust
-#[test]
-fn test_sign_and_verify() {
-    let payload = b"test message";
-    let signer = RequestSigner::from_config().unwrap();
-    let signature = signer.sign(payload).unwrap();
-
-    // Verify the signature
-    let verified = verify_signature(payload, &signature, &signer.kid).unwrap();
-    assert!(verified);
-}
+let payload = b"test message";
+let signer = RequestSigner::from_services(services).expect("should load the current key");
+let signature = signer.sign(payload).expect("should sign the payload");
+let verified = verify_signature(payload, &signature, &signer.kid, services)
+    .expect("should verify the signature");
+assert!(verified, "should accept the current key");
 ```
 
 ### Integration Testing

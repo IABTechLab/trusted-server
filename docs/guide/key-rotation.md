@@ -125,6 +125,10 @@ export "$binding"
    and confirm permanent removal (`--yes` for automation). Follow the same
    publication and reload procedure. Manage backup retention separately.
 
+Permanent deletion also removes the ID from the keyring. If you rotate again
+on the same day, the automatic date-based ID can be reused. Choose a fresh
+`--kid` so a verifier cannot mistake a cached public key for the new one.
+
 ### Migrate an existing Spin deployment
 
 Keep `keyring = false` to continue using KV and per-key variables. To switch,
@@ -684,12 +688,14 @@ Immediate switchover with rollback capability:
 
 ## Monitoring Key Usage
 
+The examples use the current request’s `services: &RuntimeServices`.
+
 ### Track Current Key
 
 ```rust
 use trusted_server_core::request_signing::get_current_key_id;
 
-let current_kid = get_current_key_id()?;
+let current_kid = get_current_key_id(services)?;
 println!("Current signing key: {}", current_kid);
 ```
 
@@ -698,7 +704,7 @@ println!("Current signing key: {}", current_kid);
 Log which keys are used for signing:
 
 ```rust
-let signer = RequestSigner::from_config()?;
+let signer = RequestSigner::from_services(services)?;
 log::info!("Signing request with key: {}", signer.kid);
 ```
 
@@ -706,7 +712,7 @@ Log which keys are used for verification:
 
 ```rust
 log::info!("Verifying signature with key: {}", kid);
-let verified = verify_signature(payload, signature, kid)?;
+let verified = verify_signature(payload, signature, kid, services)?;
 ```
 
 ### Metrics to Track

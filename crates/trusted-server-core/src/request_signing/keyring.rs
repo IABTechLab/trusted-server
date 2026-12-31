@@ -138,7 +138,7 @@ impl SigningKeyring {
     /// Add a fresh key and preserve all earlier active keys.
     ///
     /// # Errors
-    /// Rejects invalid or reused IDs and oversized results.
+    /// Rejects invalid IDs, IDs still in the keyring, and oversized results.
     ///
     /// # Examples
     /// ```
