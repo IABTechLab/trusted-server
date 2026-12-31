@@ -14,7 +14,7 @@ The strong publisher profile remains disabled until this question has a defensib
 
 ## 2. Confirmed client algorithm
 
-The repository pins Fastly CLI 16.0.0, whose annotated tag resolves to commit `34cef1b0bdbc35d0f1af883a1955d7fe9b3a5ad5`. At [hashfiles.go](https://github.com/fastly/cli/blob/34cef1b0bdbc35d0f1af883a1955d7fe9b3a5ad5/pkg/commands/compute/hashfiles.go), `getFilesHash`:
+This analysis examined Fastly CLI 16.0.0. Its annotated tag resolves to commit `34cef1b0bdbc35d0f1af883a1955d7fe9b3a5ad5`. At [hashfiles.go](https://github.com/fastly/cli/blob/34cef1b0bdbc35d0f1af883a1955d7fe9b3a5ad5/pkg/commands/compute/hashfiles.go), `getFilesHash`:
 
 1. Extracts nondirectory package entries through `packageFiles`.
 2. Stores each entry's contents by `NameInArchive` in a map; a repeated exact name replaces the earlier value.
@@ -78,7 +78,7 @@ Retain the exact inspected file inventory, content digests/sizes, selected-membe
 
 ### Q1: source and provider contract review, read-only
 
-- Pin the examined CLI version and source commit; inspect `getFilesHash`, archive parser, package validation, upload, skip-same-hash, and activation behavior.
+- Record the Fastly CLI version pinned in `.tool-versions` and its source commit. For that revision, inspect `getFilesHash`, archive parser, package validation, upload, skip-same-hash, and activation behavior.
 - Identify actual provider metadata and active-version APIs, host mapping APIs, resource links, selector observation, and read permissions.
 - Verify the parent contract's existing-store namespaces against the pinned EdgeZero capability model. Do not add a second portable logical secret store or require empty metadata-store association; disabled attestation must preserve strict validation/config-push/provision behavior and existing store quotas. Check exact entry ownership/collision and physical link resolution before enabling keys.
 - Ask whether authenticated selected-module digest/readback exists and under what access/retention conditions. Record documentation or provider confirmation; do not invent an API.
@@ -87,7 +87,7 @@ Retain the exact inspected file inventory, content digests/sizes, selected-membe
 
 ### Q2: local fixtures, provider-free
 
-- Compute client fingerprints from canonical official-byte packages with independently retained manifests and compare against pinned CLI output.
+- Compute client fingerprints from canonical official-byte packages with independently retained manifests and compare against output from the exact CLI version reviewed in Q1. Repeat Q1 and Q2 when the repository pin changes.
 - Vary compression, tar timestamps/order/root prefixes, manifest whitespace, contents, extra files, duplicate/alias paths, links, and headers. Record fingerprint and local-parser outcomes separately.
 - Demonstrate generic concatenation/name ambiguity with harmless fixture bytes. Do not claim a successful provider exploit from a local hash equality alone.
 - Validate safe archive rejection and resource bounds with malicious small fixtures. No real credentials or publisher domains enter fixtures.

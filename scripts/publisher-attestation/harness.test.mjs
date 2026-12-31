@@ -258,16 +258,36 @@ function evaluate(item) {
     return { accept: true, stage: 3 }
   }
   const assessment = item.expected_type === 'ts-publisher-assessment+jws'
-  // Each stage applies to the fresh evidence before the candidate assessment.
-  const fresh = assessment
-    ? decoded(
-        signedInput(context.fresh_evidence),
-        context,
-        'ts-publisher-evidence+jws'
-      )
-    : null
-  const payload = decoded(compact, context, item.expected_type)
-  return consumer(payload, fresh, context)
+  if (!assessment)
+    return consumer(
+      decoded(compact, context, item.expected_type),
+      null,
+      context
+    )
+
+  // Each decode covers stages 1–4. Compare failures across both objects,
+  // giving fresh evidence priority only when the stages tie.
+  const evidence = decodeResult(
+    signedInput(context.fresh_evidence),
+    context,
+    'ts-publisher-evidence+jws'
+  )
+  const candidate = decodeResult(compact, context, item.expected_type)
+  if (
+    evidence.failure &&
+    (!candidate.failure || evidence.failure.stage <= candidate.failure.stage)
+  )
+    throw evidence.failure
+  if (candidate.failure) throw candidate.failure
+  return consumer(candidate.payload, evidence.payload, context)
+}
+function decodeResult(compact, context, expectedType) {
+  try {
+    return { payload: decoded(compact, context, expectedType) }
+  } catch (error) {
+    if (error?.accept !== false) throw error
+    return { failure: error }
+  }
 }
 function issuance(payload, context) {
   const publisher = context.publisher_authorization
@@ -366,10 +386,11 @@ function consumer(payload, fresh, context) {
   )
     reject(6, 'stale')
   if (payload.binding) {
-    if (payload.binding.host !== context.expected_host)
-      reject(7, 'host_mismatch')
-    if (payload.binding.environment !== context.expected_environment)
-      reject(7, 'environment_mismatch')
+    for (const { binding } of fresh ? [fresh, payload] : [payload]) {
+      if (binding.host !== context.expected_host) reject(7, 'host_mismatch')
+      if (binding.environment !== context.expected_environment)
+        reject(7, 'environment_mismatch')
+    }
     if (assessment) {
       if (
         fresh.binding_id !== payload.binding_id ||

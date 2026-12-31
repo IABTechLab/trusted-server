@@ -2759,7 +2759,8 @@
             }
           ]
         },
-        "now": 1793793610
+        "now": 1793793610,
+        "status_object": "status_after_binding_generation"
       },
       "expected": {
         "accept": false,
@@ -2767,6 +2768,38 @@
         "reason_code": "status_unavailable"
       },
       "note": "Local cache-state trace, not a wire object: a previously validated live-mode result records sequence 1 for its supporting issuer/enrollment. Learning sequence 2 invalidates that cached result at time 3610, before valid_until 3659; fresh sequence-2 support is required before accepting again.",
+      "pipeline": "consumer",
+      "expected_type": "ts-publisher-assessment+jws"
+    },
+    {
+      "id": "matching_status_sequence_allows_cached_live_result",
+      "perspective": "consumer_acceptance",
+      "signed_object": "assessment",
+      "context_overrides": {
+        "require_status": true,
+        "highest_status_sequence": 2,
+        "cache_action": "reuse",
+        "cached_consumer_result": {
+          "accepted": true,
+          "evaluated_at": 1793793600,
+          "valid_until": 1793793659,
+          "required_status_dependencies": [
+            {
+              "issuer": "https://verifier.example.com/publisher-attestation",
+              "enrollment_id": "44444444-4444-4444-8444-444444444444",
+              "sequence": 2
+            }
+          ]
+        },
+        "now": 1793793610,
+        "status_object": "status_after_binding_generation"
+      },
+      "expected": {
+        "accept": true,
+        "stage": 11,
+        "valid_until": 1793793659
+      },
+      "note": "The signed status and the cached dependency both match the highest observed sequence before the cache deadline.",
       "pipeline": "consumer",
       "expected_type": "ts-publisher-assessment+jws"
     },
@@ -3523,6 +3556,62 @@
         "reason_code": "signature_invalid"
       },
       "note": "Fresh evidence fails stage 3 and the assessment fails stage 4; the earlier stage is reported."
+    },
+    {
+      "id": "earlier_assessment_failure_precedes_fresh_evidence_failure",
+      "perspective": "consumer_acceptance",
+      "pipeline": "consumer",
+      "signed_object": "assessment",
+      "context_overrides": {
+        "trusted_verifier": {
+          "jwk": {
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+          }
+        },
+        "fresh_evidence": "evidence_lifetime_exceeded"
+      },
+      "expected": {
+        "accept": false,
+        "stage": 2,
+        "reason_code": "signature_invalid"
+      },
+      "expected_type": "ts-publisher-assessment+jws",
+      "note": "The assessment fails stage 2 before the evidence lifetime fails stage 4."
+    },
+    {
+      "id": "evidence_failure_wins_same_stage_tie",
+      "perspective": "consumer_acceptance",
+      "pipeline": "consumer",
+      "negative_encoding": "mismatched_key_possession_digest",
+      "expected_type": "ts-publisher-assessment+jws",
+      "context_overrides": {
+        "fresh_evidence": "evidence_key_expires_first"
+      },
+      "expected": {
+        "accept": false,
+        "stage": 4,
+        "reason_code": "key_unauthorized"
+      },
+      "note": "Both objects fail stage 4. Report the evidence key window before the assessment digest mismatch."
+    },
+    {
+      "id": "fresh_site_host_precedes_binding_mismatch",
+      "perspective": "consumer_acceptance",
+      "signed_object": "assessment",
+      "context_overrides": {
+        "fresh_evidence": "collected_second_site_evidence",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+      },
+      "expected": {
+        "accept": false,
+        "stage": 7,
+        "reason_code": "host_mismatch"
+      },
+      "pipeline": "consumer",
+      "expected_type": "ts-publisher-assessment+jws",
+      "note": "The assessment matches the expected host but the fresh evidence comes from another site."
     },
     {
       "id": "live_status_retired_key",
