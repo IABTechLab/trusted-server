@@ -83,6 +83,10 @@ pub enum TrustedServerError {
     #[display("Forbidden: {message}")]
     Forbidden { message: String },
 
+    /// Nothing is served at the requested path — results in a 404 Not Found response.
+    #[display("Not found: {message}")]
+    NotFound { message: String },
+
     /// A proxy host was blocked by `proxy.allowed_domains`.
     ///
     /// This also covers a route-specific host list or, when the list is
@@ -138,6 +142,7 @@ impl IntoHttpResponse for TrustedServerError {
             Self::RequestTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Self::RequestTimeout { .. } => StatusCode::REQUEST_TIMEOUT,
             Self::Forbidden { .. } => StatusCode::FORBIDDEN,
+            Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::AllowlistViolation { .. } => StatusCode::FORBIDDEN,
             Self::EdgeCookie { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             Self::PartnerNotFound { .. } => StatusCode::NOT_FOUND,
@@ -156,6 +161,8 @@ impl IntoHttpResponse for TrustedServerError {
             Self::RequestTimeout { .. } => "Request timeout".to_string(),
             // The client sent too large a body; the limit stays in the logs.
             Self::RequestTooLarge { .. } => "Request payload too large".to_string(),
+            // The reason the path is refused stays in the logs.
+            Self::NotFound { .. } => "Not found".to_string(),
             // Server/integration errors (5xx/502/503) — generic message only.
             // Full details are already logged by http_error.
             _ => "An internal error occurred".to_string(),
@@ -406,6 +413,15 @@ mod tests {
             "Request payload too large",
             "should name the 413 cause and keep the limit out of the client message"
         );
+
+        let error = TrustedServerError::NotFound {
+            message: "asset path \"/a/../b\" is not canonical".into(),
+        };
+        assert_eq!(
+            error.user_message(),
+            "Not found",
+            "should keep the refusal reason out of the client message"
+        );
     }
 
     #[test]
@@ -432,6 +448,7 @@ mod tests {
                 TrustedServerError::Integration { .. } => StatusCode::BAD_GATEWAY,
                 TrustedServerError::Proxy { .. } => StatusCode::BAD_GATEWAY,
                 TrustedServerError::Forbidden { .. } => StatusCode::FORBIDDEN,
+                TrustedServerError::NotFound { .. } => StatusCode::NOT_FOUND,
                 TrustedServerError::AllowlistViolation { .. } => StatusCode::FORBIDDEN,
                 TrustedServerError::EdgeCookie { .. } => StatusCode::INTERNAL_SERVER_ERROR,
                 TrustedServerError::PartnerNotFound { .. } => StatusCode::NOT_FOUND,
@@ -497,6 +514,12 @@ mod tests {
             (
                 TrustedServerError::PartnerNotFound {
                     partner_id: "partner-1".to_string(),
+                },
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                TrustedServerError::NotFound {
+                    message: "no such path".to_string(),
                 },
                 StatusCode::NOT_FOUND,
             ),

@@ -578,6 +578,16 @@ revive be written, as before the marker existed. Stored values are built only by
 (§8.2) or by deserializing rows TS wrote, so `KvEid` and `KvUid` fields are
 private to the `ec` module and exposed through accessors.
 
+Reads are lenient below the row's top level (#1554), so a row written by a
+build with other limits loads instead of failing whole. An invalid optional
+`mm`, `ext`, `inserter`, `matcher` or refresh state reads as absent; any other
+invalid UID is skipped; a provider record rebuilds an invalid `uid` mirror from
+its surviving UIDs; an EID entry or partner record that cannot be read, or that
+is left without a readable UID, is removed. The read logs how many records, EID
+entries, UIDs and fields it skipped, and the next write persists the row
+without them. Top-level fields, including consent and geo, still fail the
+row closed.
+
 ```rust
 /// A partner ID record within a KV entry, keyed by source domain.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1500,9 +1510,9 @@ providers are unaffected.
 
 ### 8.7 Hashed-email intake
 
-LiveRamp's ATS resolves only hashed emails, and ID5 accepts one as partner
-data. The publisher operates TS and already knows whether the visitor is
-signed in, so TS asks the publisher rather than the page.
+LiveRamp's ATS resolves only hashed emails, and ID5 accepts one as the
+top-level `hem`. The publisher operates TS and already knows whether the
+visitor is signed in, so TS asks the publisher rather than the page.
 
 **Configuration.** `[ec.hashed_email]` names one publisher status endpoint
 (`endpoint`, `https` only) and a `timeout_ms` (1–1000, default 100), and
@@ -1620,9 +1630,11 @@ refreshing it, or consent is withdrawn.
   the EC ID, so the provider may run on the navigation that mints the EC. The
   Custom ID lookup (`it=15`) is removed: LiveRamp resolves a Custom ID only
   through a hashed-email mapping file.
-- `id5`: with a value, the `/gs/v2` fetch body carries `pd`, the padded
-  URL-safe base64 of `1=<percent-encoded value>` (ID5's partner-data key 1 is
-  the SHA-256 email hash). Without one the fetch is unchanged.
+- `id5`: with a value, the `/gs/v2` fetch body carries it as the top-level
+  `hem` (ID5's hex SHA-256 email hash, which replaces the deprecated
+  partner-data `pd`), as ID5's
+  [server-side fetch documentation](https://wiki.id5.io/docs/server-side-fetch-endpoint) <!-- allow-domain: wiki.id5.io -->
+  describes. Without one the fetch is unchanged.
 
 ## 9. KV write counting, failure and retry
 
@@ -2138,7 +2150,7 @@ request the units are separate, ordered commits so they stay reviewable.
     The value appears in no KV row, cookie, header or log.
 29. **Signed-out visitor.** The status endpoint returns `401`, a body
     without the path, or times out. → No LiveRamp lookup (`skipped_input`);
-    ID5 still fetches without `pd`.
+    ID5 still fetches without `hem`.
 30. **Refresh needs no status call.** The only due source is a LiveRamp
     envelope whose refresh state is due. → No status call; one refresh with
     `it=19` and the stored envelope.
