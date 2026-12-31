@@ -105,23 +105,10 @@ export function sanitizeCreativeHtml(creativeHtml: unknown): SanitizeCreativeHtm
   };
 }
 
-// Locate an ad slot element by id, tolerating funky selectors provided by tag managers.
+// Locate an ad slot element by id, tolerating a leading `#` or surrounding whitespace.
+// `getElementById` compares the raw ID, so special characters need no escaping.
 export function findSlot(id: string): HTMLElement | null {
-  const nid = normalizeId(id);
-  // Fast path
-  const byId = document.getElementById(nid) as HTMLElement | null;
-  if (byId) return byId;
-  // Fallback for odd IDs (special chars) or if provided with quotes/etc.
-  try {
-    // Escape backslashes first, so the quote escapes stay intact.
-    const escaped = nid.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    const selector = `[id="${escaped}"]`;
-    const byAttr = document.querySelector(selector) as HTMLElement | null;
-    if (byAttr) return byAttr;
-  } catch {
-    // Ignore selector errors (e.g., invalid characters)
-  }
-  return null;
+  return document.getElementById(normalizeId(id));
 }
 
 function ensureSlot(id: string): HTMLElement {
