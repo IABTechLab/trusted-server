@@ -151,6 +151,9 @@ cargo check-fastly && cargo check-axum && cargo check-cloudflare
 # JS tests
 cd crates/trusted-server-js/lib && npx vitest run
 
+# JS type check (test files excluded in tsconfig.json may only shrink)
+cd crates/trusted-server-js/lib && npm run typecheck
+
 # JS format
 cd crates/trusted-server-js/lib && npm run format
 
@@ -402,7 +405,7 @@ Every PR must pass:
 2. `cargo clippy-fastly && cargo clippy-axum && cargo clippy-cloudflare && cargo clippy-cloudflare-wasm && cargo clippy-spin-native && cargo clippy-spin-wasm && cargo clippy-cli && cargo clippy-codegen`
 3. `cargo test-fastly && cargo test-fastly-reuse && cargo test-axum && cargo test-cloudflare && cargo test-spin`, then the Axum Geo feature suites `cargo test --locked -p trusted-server-adapter-axum --features geo-cloudfront` and `cargo test --locked -p trusted-server-adapter-axum --features geo-kv`
 4. `cargo test --manifest-path crates/trusted-server-integration-tests/Cargo.toml --test parity --test adapter_identity_guard`
-5. JS build and test (`cd crates/trusted-server-js/lib && npx vitest run`)
+5. JS build, type check and test (`cd crates/trusted-server-js/lib && node build-all.mjs && npm run typecheck && npx vitest run`)
 6. JS format (`cd crates/trusted-server-js/lib && npm run format`)
 7. Docs format (`cd docs && npm run format`)
 8. Markdown format outside `docs/` (requires `cd docs && npm ci` first): `docs/node_modules/.bin/prettier --config docs/.prettierrc --check "*.md" ".claude/**/*.md" ".github/**/*.md" "crates/**/*.md" "scripts/**/*.md" "tinybird/**/*.md"`; fix with `--write` in place of `--check`

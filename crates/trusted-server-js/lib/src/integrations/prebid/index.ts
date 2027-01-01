@@ -2374,17 +2374,18 @@ function installUserIdModules(configured?: InjectedManagedUserId[]): ManagedUser
         );
       }
       if (effectiveUserIds) {
-        const effectiveUserSync = getConfig.call(pbjs, 'userSync');
+        const configuredUserSync = getConfig.call(pbjs, 'userSync');
+        const effectiveUserSync = isRecord(configuredUserSync) ? configuredUserSync : {};
         const seed = withManagedUserIds(
           {
             userSync: {
-              ...(isRecord(effectiveUserSync) ? effectiveUserSync : {}),
+              ...effectiveUserSync,
               userIds: effectiveUserIds,
             },
           } as PbjsConfig,
           managedUserIds
         );
-        if (awaitingLateConsent && seed.userSync.autoRefresh !== true) {
+        if (awaitingLateConsent && effectiveUserSync.autoRefresh !== true) {
           // Let Prebid initialize newly added modules even if its initial pass
           // already finished. Preserve the publisher's policy after this seed.
           originalSetConfig({
