@@ -597,8 +597,9 @@ Srcset attributes contain comma-separated candidates with optional descriptors:
 
 **Robust Comma Handling**:
 
-- Splits on commas with or without spaces
-- Preserves `data:` URIs (doesn't split on internal commas)
+- A URL ends at the next ASCII whitespace, as in browsers
+- Commas inside a URL belong to it, including in `data:` URIs
+- Commas at the end of a URL, or after its descriptors, separate candidates
 - Handles irregular spacing
 
 **Example**:
@@ -1065,7 +1066,8 @@ fn test_image_src_rewrite() {
     let html = r#"<img src="https://cdn.example.com/banner.jpg">"#;
     let result = rewrite_creative_html(&test_settings(), html);
     assert!(result.contains("/first-party/proxy?tsurl="));
-    assert!(result.contains("&tstoken="));
+    // `&` is escaped because the URL is inside an HTML attribute.
+    assert!(result.contains("&amp;tstoken="));
 }
 ```
 
