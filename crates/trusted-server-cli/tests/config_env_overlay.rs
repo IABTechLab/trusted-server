@@ -930,3 +930,42 @@ fn identity_endpoint_typed_validation_and_push_share_effective_overlay() {
         );
     }
 }
+
+#[test]
+fn validate_and_push_name_an_origin_url_that_is_not_an_http_origin() {
+    for (origin_url, code) in [
+        ("https:///blog", "missing_origin_host"),
+        ("https://origin.example.com/blog", "origin_url_has_path"),
+    ] {
+        for operation in ["validate", "push"] {
+            let project = migrated_project();
+            let mut document = fs::read_to_string(&project.config_path)
+                .expect("should read migrated config")
+                .parse::<DocumentMut>()
+                .expect("should parse migrated config");
+            document["publisher"]["origin_url"] = value(origin_url);
+            fs::write(&project.config_path, document.to_string())
+                .expect("should write the rejected origin URL");
+
+            let output = origin_diagnostic_command(&project, operation, true);
+
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success(),
+                "{operation} should reject {origin_url}: {stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("publisher.origin_url [{code}]: ")),
+                "{operation} should name the setting for {origin_url}: {stderr}"
+            );
+            assert!(
+                !project
+                    .directory
+                    .path()
+                    .join(".edgezero/local-config-trusted_server_config.json")
+                    .exists(),
+                "{operation} should write no config for {origin_url}"
+            );
+        }
+    }
+}

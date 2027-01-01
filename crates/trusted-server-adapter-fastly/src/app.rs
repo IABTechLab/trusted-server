@@ -233,6 +233,7 @@ pub(crate) fn load_settings_from_config_store(
 pub(crate) fn build_state_from_settings(
     mut settings: Settings,
 ) -> Result<Arc<AppState>, Report<TrustedServerError>> {
+    settings.publisher.prepare_runtime();
     settings.proxy.prepare_runtime()?;
     settings.validate_fastly_events()?;
     let event_registry = event_registry(&settings.events).map_err(|error| {

@@ -212,6 +212,7 @@ fn build_state_with_services(
         .ec
         .resolve_storage(trusted_server_core::ec::storage::EcRuntime::Cloudflare)?;
     trusted_server_core::ec::provider::reject_enabled_providers(&settings.ec, "Cloudflare")?;
+    settings.publisher.prepare_runtime();
     settings.proxy.prepare_runtime()?;
     settings.warn_unsupported_auction_events("cloudflare");
     let plan = Arc::new(compile_auction_plan(&settings)?);

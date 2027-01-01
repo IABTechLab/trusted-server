@@ -57,7 +57,8 @@ password = "handler_password"
 domain = "example.com"
 # Cookie scope for first-party identity cookies (leading dot = include subdomains).
 cookie_domain = ".example.com"
-# Upstream origin to proxy publisher content from. No trailing slash.
+# Upstream http(s) origin to proxy publisher content from: scheme, host and
+# optional port only. No trailing slash, path, query or fragment.
 origin_url = "https://origin.example.com"
 # Actual browser-facing Trusted Server endpoint for rewritten creative URLs.
 # Use HTTPS in deployments, or e.g. http://localhost:8080 for direct local dev.

@@ -138,6 +138,7 @@ fn build_state_with_services(
     settings
         .ec
         .resolve_storage(trusted_server_core::ec::storage::EcRuntime::Spin)?;
+    settings.publisher.prepare_runtime();
     settings.proxy.prepare_runtime()?;
     settings.warn_unsupported_auction_events("spin");
     let plan = Arc::new(compile_auction_plan(&settings)?);
