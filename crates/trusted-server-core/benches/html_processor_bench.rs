@@ -12,6 +12,8 @@ fn make_config() -> HtmlProcessorConfig {
         origin_host: "origin.bench.example.com".to_string(),
         request_host: "proxy.bench.example.com".to_string(),
         request_scheme: "https".to_string(),
+        origin_scheme: "https".to_string(),
+        request_path_and_query: String::new(),
         integrations: IntegrationRegistry::default(),
         ad_slots_script: None,
         ad_bids_state: std::sync::Arc::new(std::sync::Mutex::new(None)),

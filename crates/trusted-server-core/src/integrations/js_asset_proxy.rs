@@ -640,6 +640,8 @@ mod tests {
             origin_host: "origin.example.com".to_string(),
             request_host: "publisher.example.com".to_string(),
             request_scheme: "https".to_string(),
+            origin_scheme: "https".to_string(),
+            request_path_and_query: String::new(),
             integrations,
             ad_slots_script: None,
             ad_bids_state: Arc::new(std::sync::Mutex::new(None)),

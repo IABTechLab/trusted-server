@@ -29,6 +29,7 @@ futures = { workspace = true }
 glob = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
+html-escape = { workspace = true }
 http = { workspace = true }
 httpdate = { workspace = true }
 iab_gpp = { workspace = true }
