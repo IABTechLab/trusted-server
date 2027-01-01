@@ -73,11 +73,15 @@ function digest(data) {
   return createHash('sha256').update(canonicalJson(data)).digest('hex')
 }
 
-/** Applies one named mutation to a blob envelope and re-hashes its data. */
+/** Applies one named mutation to a blob envelope and preserves a stale digest only for tampering. */
 export function mutateEnvelope(source, mode) {
   const envelope = parseJson(source)
   const data = envelope.data
   if (digest(data) !== envelope.sha256) fail('fixture canonicalization mismatch')
+  if (mode === 'tampered') {
+    data.handlers[0].path = '^/'
+    return JSON.stringify(envelope)
+  }
   if (mode === 'invalid') {
     data.publisher.domain = ''
   } else if (mode === 'legacy-tls') {

@@ -56,7 +56,7 @@ export FASTLY_SERVICE_ID=phase1-service-account-canary
 export MACOSX_DEPLOYMENT_TARGET=13.0
 # The workspace release profile keeps line-level debug info, which stays inside
 # Linux executables. Strip it from native release binaries; the symbol table
-# remains for backtraces. The Fastly wasm is unchanged.
+# remains for backtraces. Fastly keeps the linked module for diagnostics.
 if [[ "$build_target" != wasm32-wasip1 ]]; then
   export CARGO_PROFILE_RELEASE_STRIP=debuginfo
 fi
@@ -134,10 +134,19 @@ else
     cargo build --package "$build_package" --release --target "$build_target" --locked
   fi
 fi
-cp "$CARGO_TARGET_DIR/$build_target/release/$executable" "release-assets/$release_asset"
+linked="$CARGO_TARGET_DIR/$build_target/release/$executable"
 if [[ "$build_target" == wasm32-wasip1 ]]; then
+  # Publish the linked module without DWARF and keep the original for diagnostics.
+  diagnostics="$RUNNER_TEMP/fastly-diagnostics"
+  mkdir "$diagnostics"
+  original="$diagnostics/trusted-server-fastly.unstripped.wasm"
+  cp "$linked" "$original"
+  shasum -a 256 "$original" > "$RUNNER_TEMP/linked.sha256"
+  "$ORDINARY_RELEASE_PRODUCER" strip-fastly-wasm --linked "$original" --output "release-assets/$release_asset"
   "$ORDINARY_RELEASE_PRODUCER" pack-fastly-package --wasm "release-assets/$release_asset" \
     --output release-assets/trusted-server-fastly.tar.gz
+else
+  cp "$linked" "release-assets/$release_asset"
 fi
 shasum -a 256 "release-assets/$release_asset" > "$RUNNER_TEMP/binary.sha256"
 "$ORDINARY_RELEASE_PRODUCER" check "release-assets/$release_asset"
@@ -200,14 +209,16 @@ if [[ "$build_target" == wasm32-wasip1 ]]; then
     --argjson started "$ordinary_started_at" --argjson umask "$((8#$ordinary_umask))" \
     --argjson jobs "$CARGO_BUILD_JOBS" --arg locale "$LC_ALL" --arg timezone "$TZ" --argjson uid "$(id -u)" \
     --arg rustc "$ordinary_rustc" --arg node "$ordinary_node" --arg messages "$ordinary_messages" \
-    --arg metadata "$tool_root/cargo-metadata.json" --arg rustflags "$RUNNER_TEMP/ordinary-rustflags/rustflags.json" \
+    --arg metadata "$tool_root/cargo-metadata.json" --arg rustflags "$RUNNER_TEMP/ordinary-rustflags/rustflags.json" --arg linked "$original" \
     '{role: $role, source_commit: $source,
       environment: {checkout_root: $checkout, target_root: $target, cargo_home: $home,
         started_at_seconds: $started, umask: $umask, jobs: $jobs, locale: $locale, timezone: $timezone, uid: $uid},
-      rustc: $rustc, node: $node, cargo_messages: $messages, cargo_metadata: $metadata, rustflags: $rustflags}' \
+      rustc: $rustc, node: $node, cargo_messages: $messages, cargo_metadata: $metadata, rustflags: $rustflags, linked: $linked}' \
     > "$RUNNER_TEMP/ordinary-capture.json")
   "$ORDINARY_RELEASE_PRODUCER" ordinary-measure \
     --request "$RUNNER_TEMP/ordinary-capture.json" \
     --output "$RUNNER_TEMP/fastly-observation"
   shasum -a 256 --check "$RUNNER_TEMP/binary.sha256"
+  shasum -a 256 --check "$RUNNER_TEMP/linked.sha256"
+  shasum -a 256 "$original" "release-assets/$release_asset" | sed 's|  .*/|  |' > "$diagnostics/SHA256SUMS"
 fi

@@ -25,6 +25,19 @@ GitHub release API and a checksum-verified GitHub CLI 2.102.0.
 | `ts-aarch64-apple-darwin`     | macOS 15 Apple Silicon runner, deployment target 13.0; runtime compatibility qualification remains pending                                                  |
 | `ts-x86_64-apple-darwin`      | macOS 15 Intel runner, deployment target 13.0; runtime compatibility qualification remains pending                                                          |
 
+The Fastly release omits DWARF debug sections and keeps function names.
+To keep source locations available for older deployments, download the
+`fastly-diagnostics` workflow artifact from the same tag run at release time.
+Archive the unstripped module and its `SHA256SUMS` for as long as you run
+that release. The artifact expires after at most 90 days, and a rebuild may
+produce different code offsets.
+
+Put the verified release Wasm beside `trusted-server-fastly.unstripped.wasm`
+in a separate directory. Run `shasum -a 256 --check SHA256SUMS` there using the diagnostic
+checksums. Resolve code-relative offsets against the unstripped file only when
+both digests match. The diagnostic copy is outside the signed release and
+should never replace the verified deployment artifact.
+
 The build checks 64-bit Mach-O magic, target CPU and minimum macOS 13.0 load
 commands. Actual execution on macOS 13 remains later qualification. The
 executables are not notarized. The Linux build checks for a 64-bit x86-64 ELF
@@ -136,10 +149,13 @@ only signing and publication. Each run adds a second fresh Fastly build, after
 the first completes, and a read-only comparison. Both full final Wasm files must
 match byte for byte. A mismatch fails the run: on `main` it leaves that commit
 without the passing release checks required before tagging, and on a tag it
-prevents all signing and publication. Debug information and custom sections are
-retained. The CLI binaries have no A/B release gate. The macOS CLI builds at
-fixed paths so you can rebuild it yourself; see
-[Rebuild the macOS CLI](#rebuild-the-macos-cli).
+prevents all signing and publication. The released Wasm omits DWARF and keeps
+its name section and other custom sections. The build checks debug information in
+the linked module, requires the released bytes to be that module without its
+`.debug_*` sections, and the comparison also requires both linked digests to
+match. The published rebuild check records only the released bytes. The CLI
+binaries have no A/B release gate. The macOS CLI builds at fixed paths so you can
+rebuild it yourself; see [Rebuild the macOS CLI](#rebuild-the-macos-cli).
 
 The builds vary physical source/target directories, Cargo home, job count,
 umask and start time. Each role fetches its dependency sources into its own

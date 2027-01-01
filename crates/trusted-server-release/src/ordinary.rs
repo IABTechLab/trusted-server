@@ -138,6 +138,18 @@ pub(crate) fn compare(
             ))
             .attach(diagnostic::Failure::mismatch(left, right, offset)));
     }
+    // The released bytes carry no DWARF, so compare the linked modules too.
+    require_as(
+        ReleaseError::RebuildInputs,
+        canonical.facts.linked.size == reproduction.facts.linked.size
+            && canonical.facts.linked.sha256 == reproduction.facts.linked.sha256,
+        "ordinary linked Wasm digests differ",
+    )
+    .map_err(|report| {
+        report.attach(
+            diagnostic::Failure::new(diagnostic::Code::InputsRejected).binaries(left, right),
+        )
+    })?;
     require_as(
         ReleaseError::RebuildInputs,
         canonical.facts.js_inventory_sha256 == reproduction.facts.js_inventory_sha256,
@@ -242,6 +254,8 @@ struct Facts {
     tools: Tools,
     environment: Environment,
     artifact: Artifact,
+    /// Linked module before DWARF removal, retained outside the release.
+    linked: Artifact,
     package: Artifact,
     gaps: Vec<String>,
 }
@@ -345,6 +359,7 @@ pub(crate) fn observation(bytes: &[u8]) -> Result<Observation, Report<ReleaseErr
                 &facts.js_inventory_sha256,
                 &facts.rustflags_sha256,
                 &facts.artifact.sha256,
+                &facts.linked.sha256,
                 &facts.package.sha256,
                 &facts.tools.rustc.sha256,
                 &facts.tools.node.sha256,
@@ -386,6 +401,8 @@ pub(crate) fn observation(bytes: &[u8]) -> Result<Observation, Report<ReleaseErr
     require(
         facts.artifact.size > 0
             && facts.artifact.size <= Role::Executable.limit()
+            && facts.linked.size > facts.artifact.size
+            && facts.linked.size <= Role::Executable.limit()
             && facts.package.size > 0
             && facts.package.size <= Role::ArtifactArchive.limit(),
         "ordinary artifact size rejected",

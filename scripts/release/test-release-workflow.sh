@@ -102,6 +102,14 @@ grep -Fq -- '--file Dockerfile' <<< "$image"
 grep -Fq -- "--build-arg \"TRUSTED_SERVER__GIT_VERSION=\$SOURCE_COMMIT\"" <<< "$image"
 [[ $(grep -c 'uses: actions/attest@' <<< "$sign") == 2 ]]
 grep -Fq 'actions: read' "$workflow"
+# Unsigned DWARF comes only from the canonical build of a tag and never reaches signing.
+canonical=$(sed -n '/^  fastly-canonical:$/,/^  fastly-reproduction:$/p' "$workflow")
+[[ $(grep -c 'name: fastly-diagnostics$' "$workflow") == 1 ]]
+grep -A1 -F 'name: Upload unsigned Fastly diagnostics' <<< "$canonical" |
+  grep -Fq "if: startsWith(github.ref, 'refs/tags/v')" || fail 'Diagnostics must come from the canonical tag build'
+if grep -Fq 'fastly-diagnostics' <<< "$sign$release"; then
+  fail 'Unsigned diagnostics must not reach signing or publication'
+fi
 
 # Pull requests never run release-build.yml, so run its build-root step here for
 # a macOS and a Linux target. Only the Apple tools, rustup and the fixed path are

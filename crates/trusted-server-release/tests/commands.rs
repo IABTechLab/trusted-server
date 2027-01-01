@@ -311,8 +311,14 @@ fn ordinary_measurement_command(
     write(
         &checkout,
         "release-assets/trusted-server-fastly.wasm",
-        b"\0asm\x01\0\0\0\0\x0d\x0b.debug_info\0\0\x1b\x0a.debug_str/trusted-server\0\0\x0d\x0b.debug_line\0\0\x06\x04name\0",
+        b"\0asm\x01\0\0\0\0\x06\x04name\0",
     );
+    let linked = root.join("linked.wasm");
+    fs::write(
+        &linked,
+        b"\0asm\x01\0\0\0\0\x0d\x0b.debug_info\0\0\x1b\x0a.debug_str/trusted-server\0\0\x0d\x0b.debug_line\0\0\x06\x04name\0",
+    )
+    .expect("should retain linked module");
     let js = checkout.join("crates/trusted-server-js");
     fs::create_dir_all(js.join("lib/src/integrations"))
         .expect("should retain an empty integration module set");
@@ -373,7 +379,7 @@ fn ordinary_measurement_command(
         },
         "rustc":checkout.join("tools/rustc"),"node":checkout.join("tools/node"),
         "cargo_messages":target.join("messages.jsonl"),"cargo_metadata":target.join("metadata.json"),
-        "rustflags":root.join("arguments/rustflags.json")
+        "rustflags":root.join("arguments/rustflags.json"),"linked":linked
     });
     adjust(&checkout, &mut request);
     let request_path = root.join("request.json");

@@ -5,7 +5,7 @@ use super::{Archives, Checked, check};
 use crate::ordinary::archive::tests::zip;
 use crate::ordinary::{ASSET, run, tests};
 
-const WASM: &[u8] = crate::ordinary::normalization::TEST_WASM;
+const WASM: &[u8] = crate::ordinary::normalization::TEST_RELEASED_WASM;
 
 #[test]
 fn matched_receipt_binds_the_deployment_package() {

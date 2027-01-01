@@ -12,7 +12,7 @@ The [Phase 1 spec](2026-10-09-1235-release-attestation-design.md) remains the ba
 
 ## Release path and authority
 
-Canonical and reproduction jobs execute the same ordinary release procedure from the exact source commit. They vary physical roots (including a private Cargo home per role), start time, job count and umask. Approved target-scoped compiler path remapping normalizes source identity before compilation; comparison retains debug information and excludes no final bytes.
+Canonical and reproduction jobs execute the same ordinary release procedure from the exact source commit. They vary physical roots (including a private Cargo home per role), start time, job count and umask. Approved target-scoped compiler path remapping normalizes source identity before compilation; comparison excludes no final bytes (see the [debug information amendment](#debug-information-amendment)).
 
 Read-only comparison checks current run/attempt, expected successful jobs, direct upload-action outputs, artifact API identities/digests and bounded archive contents. It joins retained build observations to both actual binaries, compares complete bytes and writes only a genuine matched companion. Failure cannot leave a publishable matched output. Observation, comparison and writer types confer no controlled-recipe qualification.
 
@@ -70,6 +70,14 @@ Both macOS jobs and the verifier must create a fresh private `/private/tmp/ts-re
 `ts prebid client` needs no release-specific behavior. Since #1744 it packages a publisher-built Prebid.js with the installer embedded in the CLI, and it neither looks for a Trusted Server checkout nor runs npm.
 
 Check the workflow outputs, their use by the clean build and the upload path. Before claiming reproduction for a revision, rebuild both macOS targets and compare them with that revision's verified release assets. Earlier rehearsals cover only their recorded inputs.
+
+## Debug information amendment
+
+The 2026-12-24 amendment for #855 releases the Fastly module without DWARF. `strip-fastly-wasm` copies the linked module and omits only its `.debug_*` custom sections; code, the name section, other custom sections and their original encoding stay byte-identical. The package contains the stripped module.
+
+Each role still scans the linked module for physical roots, DWARF and the normalized source identity. Measurement then derives the stripped module again and requires it to equal the released file. The private observation gains `linked` with the linked module's `size` and `sha256`, and comparison requires both roles to agree, so equality still covers debug information. After transfer, comparison scans the released bytes for physical roots, rejects any remaining debug section and requires the name section.
+
+The published companion, its version and profile, the 19 release files and the verification commands are unchanged. The canonical build of a tag uploads the linked module and checksums as the unsigned `fastly-diagnostics` workflow artifact for 90 days. It is outside the signing inputs and the release. Rehearsals before this amendment do not cover it.
 
 ## Verification and readiness
 

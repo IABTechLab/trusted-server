@@ -18,6 +18,7 @@ use crate::ordinary::{
     observation, require, root,
 };
 use crate::process::{BoundedCommand, ProcessLimits};
+use crate::strip::release_module;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Pins {
@@ -142,6 +143,7 @@ struct Request {
     cargo_messages: PathBuf,
     cargo_metadata: PathBuf,
     rustflags: PathBuf,
+    linked: PathBuf,
 }
 
 #[derive(PartialEq, Eq)]
@@ -231,6 +233,7 @@ fn validate(request: &Request) -> Result<(), Report<ReleaseError>> {
         &request.cargo_messages,
         &request.cargo_metadata,
         &request.rustflags,
+        &request.linked,
     ] {
         require(
             path.to_str().is_some_and(root)
@@ -368,7 +371,13 @@ fn finish(
         retained.bytes == flags.bytes && retained.sha256 == flags.sha256,
         "ordinary captured Cargo arguments differ from the source-owned six-map plan",
     )?;
-    normalization::scan(&binary.bytes, &flags)?;
+    let linked = documents::read_bounded(&request.linked, Role::Executable)?;
+    normalization::scan_linked(&linked.bytes, &flags)?;
+    require(
+        release_module(&linked.bytes)? == binary.bytes,
+        "ordinary released Wasm is not the linked module without debug sections",
+    )?;
+    normalization::scan_released(&binary.bytes, &flags)?;
     let source = source_identity(checkout, &request.source_commit)?;
     require(
         source == *initial,
@@ -384,6 +393,7 @@ fn finish(
         "recipe_sha256":source.recipe_sha256,"cargo_lock_sha256":source.cargo_lock_sha256,"npm_lock_sha256":source.npm_lock_sha256,
         "js_inventory_sha256":js,"rustflags_sha256":retained.sha256,"tools":tools,"environment":request.environment,
         "artifact":{"size":binary.bytes.len(),"sha256":binary.sha256},
+        "linked":{"size":linked.bytes.len(),"sha256":linked.sha256},
         "package":{"size":package.bytes.len(),"sha256":package.sha256},"gaps":GAPS,
     });
     observation(&documents::canonical_json(&value, Role::Metadata)?)

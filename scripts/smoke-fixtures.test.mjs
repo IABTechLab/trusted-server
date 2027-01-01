@@ -45,7 +45,15 @@ test('canonical JSON keeps each number as the encoder wrote it', () => {
   )
 })
 
-test('every envelope mutation re-hashes the changed data', () => {
+test('tampering changes the payload but keeps the CLI digest', () => {
+  const source = envelope(DATA)
+  const changed = JSON.parse(mutateEnvelope(source, 'tampered'))
+  assert.notDeepEqual(changed.data, DATA)
+  assert.equal(changed.sha256, JSON.parse(source).sha256)
+  assert.notEqual(changed.sha256, JSON.parse(envelope(changed.data)).sha256)
+})
+
+test('valid envelope mutation re-hashes the changed data', () => {
   for (const [mode, check] of [
     ['invalid', (data) => data.publisher.domain === ''],
     ['legacy-tls', (data) => data.proxy.certificate_check === false],

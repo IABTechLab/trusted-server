@@ -197,6 +197,8 @@ run_case malformed-envelope "$((BASE_PORT + 5))" 503 \
     'failed to parse Trusted Server app-config blob envelope'
 SMOKE_LOGGING_LEVEL=off run_case malformed-envelope-off "$((BASE_PORT + 7))" 503 \
     'failed to parse Trusted Server app-config blob envelope'
+write_runtime_envelope "$(smoke_mutate_envelope "$ENVELOPE" tampered)"
+run_case tampered "$((BASE_PORT + 8))" 503 'app-config blob failed integrity verification'
 write_runtime_envelope "$INVALID_ENVELOPE"
 run_case invalid-settings "$((BASE_PORT + 6))" 503 'invalid_publisher_domain'
 write_runtime_envelope "$HOSTILE_ENVELOPE"

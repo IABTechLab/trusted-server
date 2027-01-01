@@ -35,15 +35,19 @@ pub fn concatenate_modules(ids: &[&str]) -> String {
 
 /// SHA-256 hash of the concatenated modules, for cache-busting URLs.
 ///
-/// The hash is computed over the same byte sequence as [`concatenate_modules`]
-/// without allocating that concatenated body. Results are memoized by ordered
-/// module ID list for reused processes or isolates. Fastly creates a fresh Wasm
-/// instance per request, but still benefits from hashing without materializing
-/// the concatenated body.
+/// The default bundle and full template fingerprint input have build-time
+/// digests. Other ordered selections stream the same bytes as
+/// [`concatenate_modules`] into the hash and memoize the result per instance.
 #[must_use]
 #[inline]
 pub fn concatenated_hash(ids: &[&str]) -> String {
     let key = concatenated_module_ids(ids);
+    if key == ["core", "creative"] {
+        return DEFAULT_HASH.to_owned();
+    }
+    if key == ALL_MODULE_IDS {
+        return ALL_HASH.to_owned();
+    }
     if let Some(hash) = lock_concatenated_hash_cache().get(&key).cloned() {
         return hash;
     }
@@ -83,6 +87,8 @@ fn concatenated_module_ids(ids: &[&str]) -> Vec<&'static str> {
 }
 
 fn hash_concatenated_modules(ids: &[&'static str]) -> String {
+    #[cfg(test)]
+    tests::STREAMING_CALLS.with(|calls| calls.set(calls.get() + 1));
     let mut hasher = Sha256::new();
     visit_concatenated_module_parts(ids, |part| hasher.update(part.as_bytes()));
     encode(hasher.finalize())
@@ -134,6 +140,10 @@ fn concatenated_hash_cache() -> &'static Mutex<HashMap<Vec<&'static str>, String
 mod tests {
     use super::*;
 
+    thread_local! {
+        pub(super) static STREAMING_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     fn sha256_hex(bytes: &[u8]) -> String {
         encode(Sha256::digest(bytes))
     }
@@ -160,33 +170,56 @@ mod tests {
     }
 
     #[test]
-    fn concatenated_hash_matches_concatenated_bundle_contents() {
-        let available_ids = all_module_ids();
-        let non_core_ids = available_ids
-            .iter()
-            .copied()
-            .filter(|id| *id != "core")
-            .take(3)
-            .collect::<Vec<_>>();
-
-        let mut cases: Vec<Vec<&str>> = vec![Vec::new()];
-        if let Some(first) = non_core_ids.first().copied() {
-            cases.push(vec![first]);
-        }
-        if non_core_ids.len() >= 2 {
-            cases.push(non_core_ids[..2].to_vec());
-            cases.push(non_core_ids[..2].iter().rev().copied().collect());
-        }
-        if non_core_ids.len() >= 3 {
-            cases.push(non_core_ids[..3].to_vec());
-        }
-
-        for ids in cases {
-            let concatenated = concatenate_modules(&ids);
+    fn common_bundles_skip_runtime_hashing() {
+        for ids in [&["creative"][..], all_module_ids()] {
+            let key = concatenated_module_ids(ids);
+            let expected = hash_concatenated_modules(&key);
+            let before = STREAMING_CALLS.get();
+            let actual = concatenated_hash(ids);
             assert_eq!(
-                concatenated_hash(&ids),
-                sha256_hex(concatenated.as_bytes()),
-                "concatenated hash should match concatenated bundle bytes for {ids:?}"
+                STREAMING_CALLS.get(),
+                before,
+                "should use the precomputed digest for {ids:?}"
+            );
+            assert_eq!(
+                actual, expected,
+                "should match the streaming digest for {ids:?}"
+            );
+            assert!(
+                !lock_concatenated_hash_cache().contains_key(&key),
+                "should serve {ids:?} without a runtime cache entry"
+            );
+        }
+    }
+
+    #[test]
+    fn concatenated_hash_matches_concatenated_bundle_contents() {
+        let all = all_module_ids();
+        for ids in [
+            &[][..],
+            &["creative"],
+            &["creative", "gpt"],
+            &["gpt", "creative"],
+            &["creative", "core", "unknown", "creative"],
+            all,
+        ] {
+            let expected = std::iter::once("core")
+                .chain(
+                    ids.iter()
+                        .copied()
+                        .filter(|id| !matches!(*id, "core" | "unknown")),
+                )
+                .map(|id| module_bundle(id).expect("should find known module"))
+                .collect::<Vec<_>>()
+                .join(";\n");
+            assert!(
+                concatenate_modules(ids) == expected,
+                "should preserve order, duplicates and separators for {ids:?}"
+            );
+            assert_eq!(
+                concatenated_hash(ids),
+                sha256_hex(expected.as_bytes()),
+                "should hash the expected bundle bytes for {ids:?}"
             );
         }
     }

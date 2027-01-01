@@ -84,8 +84,42 @@ fn scan_rejects_a_raw_private_cargo_home() {
         bytes.extend_from_slice(b"raw");
         bytes.extend_from_slice(path.as_bytes());
         assert!(
-            super::scan(&bytes, &flags).is_err(),
+            super::scan_linked(&bytes, &flags).is_err(),
             "should reject an unremapped Cargo home {home}"
+        );
+    }
+}
+
+#[test]
+fn released_scan_requires_names_and_rejects_debug_sections_or_raw_roots() {
+    let flags = plan(
+        Path::new("/example/workspace/ordinary-canonical-source"),
+        Path::new("/example/temp/ordinary-fastly-canonical-target"),
+        "canonical",
+    )
+    .expect("should plan the closed canonical layout");
+    let released = super::TEST_RELEASED_WASM;
+    super::scan_released(released, &flags).expect("should accept the stripped module");
+    super::scan_linked(super::TEST_WASM, &flags).expect("should accept the linked module");
+    assert!(
+        super::scan_linked(released, &flags).is_err(),
+        "should require debug sections in the linked module"
+    );
+    let path = b"/example/workspace/ordinary-canonical-source/lib.rs";
+    let raw = [
+        &[0, u8::try_from(path.len() + 4).expect("should fit"), 3],
+        &b"raw"[..],
+        path,
+    ]
+    .concat();
+    for (bytes, case) in [
+        (super::TEST_WASM.to_vec(), "debug sections"),
+        (b"\0asm\x01\0\0\0".to_vec(), "a missing name section"),
+        ([released, &raw].concat(), "a raw physical root"),
+    ] {
+        assert!(
+            super::scan_released(&bytes, &flags).is_err(),
+            "should reject {case}"
         );
     }
 }
@@ -234,7 +268,8 @@ fn scan_requires_debug_sections_and_rejects_raw_roots_without_rewriting_bytes() 
         ("name", b"fixture"),
     ];
     let valid = wasm(&sections);
-    super::scan(&valid, &flags).expect("should retain debug sections and logical source identity");
+    super::scan_linked(&valid, &flags)
+        .expect("should retain debug sections and logical source identity");
     let false_prefix = wasm(&[
         sections[0],
         (".debug_str", b"x/trusted-server\0"),
@@ -242,7 +277,7 @@ fn scan_requires_debug_sections_and_rejects_raw_roots_without_rewriting_bytes() 
         sections[3],
     ]);
     assert!(
-        super::scan(&false_prefix, &flags).is_err(),
+        super::scan_linked(&false_prefix, &flags).is_err(),
         "should require a complete logical source string rather than a matching substring"
     );
     for invalid in [
@@ -264,7 +299,7 @@ fn scan_requires_debug_sections_and_rejects_raw_roots_without_rewriting_bytes() 
         ]),
     ] {
         assert!(
-            super::scan(&invalid, &flags).is_err(),
+            super::scan_linked(&invalid, &flags).is_err(),
             "should reject missing, duplicate, empty or unmapped debug identity"
         );
     }
@@ -277,14 +312,14 @@ fn scan_requires_debug_sections_and_rejects_raw_roots_without_rewriting_bytes() 
             ("raw", format!("{prefix}/src.rs").as_bytes()),
         ]);
         assert!(
-            super::scan(&contaminated, &flags).is_err(),
+            super::scan_linked(&contaminated, &flags).is_err(),
             "should scan all bytes including unrelated custom sections"
         );
     }
     let mut truncated = valid.clone();
     truncated.pop();
     assert!(
-        super::scan(&truncated, &flags).is_err(),
+        super::scan_linked(&truncated, &flags).is_err(),
         "should reject truncated section data"
     );
 }

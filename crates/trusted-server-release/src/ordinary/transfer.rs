@@ -159,7 +159,7 @@ pub(super) fn check(
             Path::new(&facts.environment.target_root),
             &facts.role,
         )?;
-        super::normalization::scan(bytes, &flags).map_err(|report| {
+        super::normalization::scan_released(bytes, &flags).map_err(|report| {
             report.attach(
                 diagnostic::Failure::new(diagnostic::Code::InputsRejected)
                     .binaries(&left[ASSET], &right[ASSET]),

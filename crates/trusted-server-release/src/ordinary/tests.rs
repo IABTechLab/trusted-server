@@ -40,6 +40,7 @@ pub(super) fn fixture() -> Value {
         },
         "package": {"size": 7, "sha256": hex::encode(Sha256::digest(b"package"))},
         "artifact": {"size": WASM.len(), "sha256": hex::encode(Sha256::digest(WASM))},
+        "linked": {"size": 4096, "sha256": "2".repeat(64)},
         "gaps": [
             "alternate-user-unqualified",
             "boundary-unqualified",
@@ -66,6 +67,26 @@ pub(super) fn reproduction() -> Value {
     value["environment"]["umask"] = json!(23);
     value["environment"]["jobs"] = json!(2);
     value
+}
+
+#[test]
+fn rejects_equal_released_bytes_from_different_linked_modules() {
+    for (pointer, value) in [
+        ("/linked/sha256", json!("3".repeat(64))),
+        ("/linked/size", json!(4097)),
+    ] {
+        let mut changed = reproduction();
+        *changed
+            .pointer_mut(pointer)
+            .expect("should name a linked fact") = value;
+        let error = compare(parse(&fixture()), parse(&changed), WASM, WASM)
+            .err()
+            .expect("should compare debug information outside the released bytes");
+        assert!(
+            format!("{error:?}").contains("linked Wasm digests differ"),
+            "should name the linked mismatch: {error:?}"
+        );
+    }
 }
 
 #[test]
