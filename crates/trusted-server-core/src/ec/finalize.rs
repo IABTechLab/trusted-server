@@ -31,7 +31,7 @@ use super::mirror::{
     MirrorCookie, build_mirror, current_carried_mirror, mirror_consent, mirror_sources,
 };
 use super::page_load::{PageLoadWrite, RowChange};
-use super::prebid_eids::collect_eid_updates;
+use super::prebid_eids::{CollectedEidUpdates, collect_eid_updates};
 use super::registry::{PartnerConfig, PartnerRegistry};
 use super::sharedid::{
     SharedIdRequest, SharedIdWriteBackTime, apply_sharedid_write_back, created_sharedid_update,
@@ -395,29 +395,32 @@ async fn finalize_response_inner(
 
     let mut page_write_allows_renewal = true;
     if let (Some(graph), Some(ec_id)) = (kv, ec_context.ec_value().map(str::to_owned)) {
-        let collected = if !ec_context.partner_ids_opted_out()
+        let CollectedEidUpdates { storable, withheld } = if !ec_context.partner_ids_opted_out()
             && (ec_context.eid_sync_source().is_some() || ec_context.ec_generated())
         {
-            drop_opted_out_sharedid_updates(
-                collect_eid_updates(
-                    eids_cookie,
-                    sharedid.readable_value(),
-                    ec_context.client_eids(),
-                    registry,
-                ),
-                sharedid,
+            collect_eid_updates(
+                eids_cookie,
+                sharedid.readable_value(),
+                ec_context.client_eids(),
+                registry,
+                ec_context.consent(),
             )
         } else {
-            Vec::new()
+            CollectedEidUpdates::default()
         };
-        let had_eid_updates = !collected.is_empty();
-        let mut collected = collected;
-        // A reader with no SharedID anywhere gets one in this write.
-        if navigation && let Some(created) = created_sharedid_update(sharedid, registry) {
-            collected.push(created);
+        let mut updates = drop_opted_out_sharedid_updates(storable, sharedid);
+        // IDs vendor consent withholds are EID data the request carried too.
+        let had_eid_updates =
+            !updates.is_empty() || !drop_opted_out_sharedid_updates(withheld, sharedid).is_empty();
+        // A reader with no SharedID anywhere gets one in this write, unless
+        // consent withholds the partner it would be stored under.
+        if navigation
+            && let Some(created) = created_sharedid_update(sharedid, registry)
+            && !registry.source_withheld_by_consent(&created.partner_id, ec_context.consent())
+        {
+            updates.push(created);
         }
-        let updates = gate_eid_updates_by_consent(collected, ec_context.consent());
-        let updates = withhold_updates_by_vendor_consent(updates, registry, ec_context.consent());
+        let updates = gate_eid_updates_by_consent(updates, ec_context.consent());
         // Without the request time the row's timestamps and UID liveness
         // cannot be judged, so the navigation writes nothing rather than
         // writing time 0, and issues no generated EC: a cookie is never
@@ -778,31 +781,6 @@ fn gate_eid_updates_by_consent(
         updates.len()
     );
     Vec::new()
-}
-
-/// Drops browser-supplied updates whose source consent withholds from
-/// storage: a gating vendor's consent is denied, or a provider excludes the
-/// source under GDPR.
-///
-/// `/auction` bodies follow the same consent rule before they are stored, so a
-/// new ID is stored, or refused, the same way on both paths. IDs a row already
-/// holds are left to egress gating.
-fn withhold_updates_by_vendor_consent(
-    mut updates: Vec<PartnerIdUpdate>,
-    registry: &PartnerRegistry,
-    consent: &ConsentContext,
-) -> Vec<PartnerIdUpdate> {
-    updates.retain(|update| {
-        let withheld = registry.source_withheld_by_consent(&update.partner_id, consent);
-        if withheld {
-            log::debug!(
-                "EC KV: withholding the browser UID of '{}', vendor consent or GDPR exclusion",
-                update.partner_id
-            );
-        }
-        !withheld
-    });
-    updates
 }
 
 /// Replaces a proven-orphaned EC with a new ID whose row is created by this
@@ -1582,6 +1560,58 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn finalize_recovers_orphaned_ec_when_vendor_denial_withholds_every_eid() {
+        // As with a Purpose 4 denial, a withheld ID is still EID data the
+        // request carried, so the row is read and recovery can run.
+        let orphaned_ec = sample_ec_id("orphn3");
+        let mut ec_context = EcContext::new_for_test_with_ip(
+            Some(orphaned_ec.clone()),
+            consent_granting_vendors(vec![1]),
+            Some("192.0.2.11".to_owned()),
+        );
+        ec_context.set_recovery_eligible(true);
+        ec_context.set_eid_sync_source(EidSyncSource::Navigation);
+        ec_context.set_navigation_permit(NavigationPermit::for_test());
+        let registry = PartnerRegistry::from_config(&[EcPartner {
+            tcf_vendor_id: NonZeroU16::new(42),
+            ..make_partner("ids.example.com")
+        }])
+        .expect("should build registry");
+        let graph = KvIdentityGraph::in_memory("test_store");
+
+        ec_finalize_response(
+            &create_test_settings(),
+            &mut ec_context,
+            Some(&graph),
+            &registry,
+            &FinalizeRequest {
+                eids_cookie: Some(&eids_cookie("ids.example.com", "browser-uid")),
+                sharedid: &SharedIdRequest::default(),
+                now: NOW,
+            },
+            &mut empty_response(),
+        )
+        .await;
+
+        let replacement = ec_context
+            .ec_value()
+            .expect("should hold a replacement for the orphan");
+        assert_ne!(
+            replacement, &orphaned_ec,
+            "should rotate the orphan though its only ID was withheld"
+        );
+        let (stored, _) = graph
+            .get(replacement)
+            .await
+            .expect("should read replacement")
+            .expect("should back the replacement with a row");
+        assert!(
+            stored.ids.is_empty(),
+            "should not store the vendor-denied ID on the recovered row"
+        );
+    }
+
     /// A returning navigation whose request carries the TC string `new-tc`,
     /// against a live row that stored `old-tc`, with `ingest` as its client
     /// EIDs. Returns the row afterwards and the KV reads finalize made.
@@ -1936,12 +1966,14 @@ mod tests {
         );
     }
 
-    /// Runs a returning navigation that carries `client_eids` against a live
-    /// record and returns the sources the record holds afterwards.
+    /// Runs a returning navigation with an ID for each of `sources` in its
+    /// `ts-eids` cookie against a live record, and returns the sources the
+    /// record holds afterwards.
     async fn stored_sources_after_navigation(
         consent: ConsentContext,
         registry: &PartnerRegistry,
-        client_eids: Vec<Eid>,
+        sources: &[&str],
+        sharedid: &SharedIdRequest,
     ) -> Vec<String> {
         let settings = create_test_settings();
         let ec_id = sample_ec_id("pgview");
@@ -1961,7 +1993,16 @@ mod tests {
         ec_context.set_kv_snapshot(graph.load_snapshot(&ec_id).await);
         ec_context.set_eid_sync_source(EidSyncSource::Navigation);
         ec_context.set_navigation_permit(NavigationPermit::for_test());
-        ec_context.set_client_eids(client_eids);
+        let eids: Vec<_> = sources
+            .iter()
+            .map(|source| {
+                serde_json::json!({
+                    "source": source, "uids": [{ "id": format!("uid-{source}"), "atype": 1 }]
+                })
+            })
+            .collect();
+        let eids_cookie = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::Value::from(eids).to_string());
         let mut response = empty_response();
 
         ec_finalize_response(
@@ -1970,8 +2011,8 @@ mod tests {
             Some(&graph),
             registry,
             &FinalizeRequest {
-                eids_cookie: None,
-                sharedid: &SharedIdRequest::default(),
+                eids_cookie: Some(&eids_cookie),
+                sharedid,
                 now: NOW,
             },
             &mut response,
@@ -1984,17 +2025,6 @@ mod tests {
             .expect("should read store")
             .expect("should keep the row");
         stored.ids.keys().cloned().collect()
-    }
-
-    fn browser_eid(source: &str) -> Eid {
-        Eid::new(
-            source.to_owned(),
-            vec![Uid {
-                id: format!("uid-{source}"),
-                atype: Some(1),
-                ext: None,
-            }],
-        )
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2010,17 +2040,20 @@ mod tests {
             registry.exclude_where_gdpr_applies("uidapi.com"),
             "should mark the UID2 source"
         );
-        let eids = || vec![browser_eid("uidapi.com"), browser_eid("ids.example.com")];
+        let sources = ["uidapi.com", "ids.example.com"];
+        let sharedid = SharedIdRequest::default();
 
         // Act
         let under_gdpr = stored_sources_after_navigation(
-            crate::test_support::tests::consent_granting_vendors(vec![1]),
+            consent_granting_vendors(vec![1]),
             &registry,
-            eids(),
+            &sources,
+            &sharedid,
         )
         .await;
         let elsewhere =
-            stored_sources_after_navigation(granting_consent(), &registry, eids()).await;
+            stored_sources_after_navigation(granting_consent(), &registry, &sources, &sharedid)
+                .await;
 
         // Assert
         assert_eq!(
@@ -2033,6 +2066,34 @@ mod tests {
             vec!["ids.example.com", "uidapi.com"],
             "should store the browser ID outside GDPR"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn page_view_stores_a_created_sharedid_only_with_its_partners_vendor_consent() {
+        // Arrange: the server would create a SharedID, as the request has none.
+        let registry = PartnerRegistry::from_config(&[EcPartner {
+            tcf_vendor_id: NonZeroU16::new(42),
+            ..make_partner("pubcid.org")
+        }])
+        .expect("should build registry");
+        let sharedid = pubcid_request("other=1");
+
+        for (vendors, expected) in [(vec![42], vec!["pubcid.org"]), (vec![1], vec![])] {
+            // Act
+            let stored = stored_sources_after_navigation(
+                consent_granting_vendors(vendors.clone()),
+                &registry,
+                &[],
+                &sharedid,
+            )
+            .await;
+
+            // Assert
+            assert_eq!(
+                stored, expected,
+                "should follow the partner's vendor when vendors {vendors:?} have consent"
+            );
+        }
     }
 
     /// Runs a returning navigation's finalize against a live record and

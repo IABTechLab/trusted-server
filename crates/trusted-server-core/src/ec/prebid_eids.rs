@@ -12,12 +12,13 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
+use crate::consent::ConsentContext;
 use crate::openrtb::{Eid, Uid};
 
 use super::kv::PartnerIdUpdate;
 use super::kv_types::MAX_UID_LENGTH;
 use super::registry::{PartnerConfig, PartnerRegistry};
-use super::sharedid::{is_sharedid_source, sharedid_partner_source};
+use super::sharedid::{SHAREDID_SOURCE, is_sharedid_source, sharedid_partner_source};
 
 /// Maximum raw `ts-eids` cookie size accepted before base64 decode.
 const MAX_EIDS_COOKIE_BYTES: usize = 8 * 1024;
@@ -127,7 +128,23 @@ impl DecodedCookieEids {
     }
 }
 
+/// Browser-supplied partner updates, split by whether consent allows storing
+/// them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct CollectedEidUpdates {
+    /// Updates the record may store, at most one per partner.
+    pub(crate) storable: Vec<PartnerIdUpdate>,
+    /// Updates vendor consent or a GDPR exclusion keeps out of the record.
+    pub(crate) withheld: Vec<PartnerIdUpdate>,
+}
+
 /// Collects validated request-local partner updates without performing KV I/O.
+///
+/// Page views and `/auction` bodies both collect here, so the same ID under
+/// the same consent is stored, or refused, on either path. An ID is withheld
+/// when consent withholds the source it arrived under or the partner it is
+/// filed under ([`PartnerRegistry::source_withheld_by_consent`]); the two
+/// differ only for a `SharedID`. A withheld ID never displaces a storable one.
 ///
 /// `body_eids` is the current request's own EIDs (e.g. an `/auction` JSON
 /// body), when the route captured any. It is applied after the `ts-eids`
@@ -141,39 +158,55 @@ pub(crate) fn collect_eid_updates(
     sharedid_cookie: Option<&str>,
     body_eids: Option<&[Eid]>,
     registry: &PartnerRegistry,
-) -> Vec<PartnerIdUpdate> {
+    consent: &ConsentContext,
+) -> CollectedEidUpdates {
+    let mut collected = CollectedEidUpdates::default();
     if registry.is_empty() {
-        return Vec::new();
+        return collected;
     }
 
-    let mut updates = Vec::new();
+    let mut collect = |source: &str, update: PartnerIdUpdate| {
+        if registry.source_withheld_by_consent(source, consent)
+            || registry.source_withheld_by_consent(&update.partner_id, consent)
+        {
+            log::debug!(
+                "EC KV: withholding the browser UID of '{source}' from '{}', vendor consent or GDPR exclusion",
+                update.partner_id
+            );
+            collected.withheld.push(update);
+        } else {
+            collected.storable.push(update);
+        }
+    };
     if let Some(cookie) = eids_cookie {
-        updates.extend(collect_prebid_eid_updates(cookie, registry));
+        match parse_prebid_eids_cookie(cookie) {
+            Ok(eids) => matched_updates(&eids, registry)
+                .for_each(|(source, update)| collect(source, update)),
+            Err(_) => log::trace!("Prebid EIDs: failed to decode ts-eids cookie; dropping"),
+        }
     }
     if let Some(eids) = body_eids {
-        updates.extend(collect_prebid_eid_updates_from_eids(eids, registry));
+        matched_updates(eids, registry).for_each(|(source, update)| collect(source, update));
     }
     if let Some(cookie) = sharedid_cookie
         && let Some(update) = collect_sharedid_update(cookie, registry)
     {
-        updates.push(update);
+        // Prebid sends the cookie's ID under `pubcid.org`.
+        collect(SHAREDID_SOURCE, update);
     }
     // Provider-owned sources stay in the list; the write planner skips them.
-    dedupe_partner_updates(updates)
+    collected.storable = dedupe_partner_updates(collected.storable);
+    collected
 }
 
-pub(crate) fn collect_prebid_eid_updates(
-    cookie_value: &str,
-    registry: &PartnerRegistry,
-) -> Vec<PartnerIdUpdate> {
-    let Ok(analysis) = analyze_prebid_eids_cookie(cookie_value, registry) else {
-        log::trace!("Prebid EIDs: failed to decode ts-eids cookie; dropping");
-        return Vec::new();
-    };
-
-    analysis.updates
-}
-
+/// Analyzes a `ts-eids` cookie for the admin preview.
+///
+/// Its `updates` are every match with a configured partner. Unlike
+/// [`collect_eid_updates`], it applies no consent.
+///
+/// # Errors
+///
+/// Returns the same errors as [`parse_prebid_eids_cookie`].
 pub(crate) fn analyze_prebid_eids_cookie(
     cookie_value: &str,
     registry: &PartnerRegistry,
@@ -181,7 +214,9 @@ pub(crate) fn analyze_prebid_eids_cookie(
     let decoded = decode_prebid_eids_cookie(cookie_value)?;
     let diagnostic_sources = decoded.diagnostic_sources();
     let eids = decoded.into_openrtb();
-    let updates = collect_prebid_eid_updates_from_eids(&eids, registry);
+    let updates = matched_updates(&eids, registry)
+        .map(|(_, update)| update)
+        .collect();
 
     Ok(PrebidEidAnalysis {
         eids,
@@ -190,15 +225,16 @@ pub(crate) fn analyze_prebid_eids_cookie(
     })
 }
 
-fn collect_prebid_eid_updates_from_eids(
-    eids: &[Eid],
-    registry: &PartnerRegistry,
-) -> Vec<PartnerIdUpdate> {
-    let mut updates = Vec::new();
-    for eid in eids {
+/// Matches `eids` with configured partners, each update with the source its
+/// EID arrived under.
+fn matched_updates<'a>(
+    eids: &'a [Eid],
+    registry: &'a PartnerRegistry,
+) -> impl Iterator<Item = (&'a str, PartnerIdUpdate)> {
+    eids.iter().filter_map(|eid| {
         let Some(partner) = partner_for_source(&eid.source, registry) else {
             log::debug!("Prebid EIDs: no partner for source '{}'", eid.source);
-            continue;
+            return None;
         };
 
         // KV stores one UID per partner. Preserve the previous cookie-ingestion
@@ -210,13 +246,14 @@ fn collect_prebid_eid_updates_from_eids(
                 partner.source_domain,
                 eid.source,
             );
-            continue;
+            return None;
         };
 
-        updates.push(PartnerIdUpdate::new(&partner.source_domain, &uid.id));
-    }
-
-    updates
+        Some((
+            eid.source.as_str(),
+            PartnerIdUpdate::new(&partner.source_domain, &uid.id),
+        ))
+    })
 }
 
 /// Returns the partner an EID source is filed under. Either `SharedID`
@@ -576,7 +613,14 @@ mod tests {
                 vec![PartnerIdUpdate::new("id5-sync.com", "ID5_valid")],
             ),
         ] {
-            let updates = collect_prebid_eid_updates(&encode_json(&payload), &registry);
+            let updates = collect_eid_updates(
+                Some(&encode_json(&payload)),
+                None,
+                None,
+                &registry,
+                &ConsentContext::default(),
+            )
+            .storable;
 
             assert_eq!(
                 updates, expected,
@@ -685,7 +729,14 @@ mod tests {
             let registry = make_registry(partners);
             let eids = payload.as_ref().map(encode_json);
 
-            let updates = collect_eid_updates(eids.as_deref(), sharedid_cookie, None, &registry);
+            let updates = collect_eid_updates(
+                eids.as_deref(),
+                sharedid_cookie,
+                None,
+                &registry,
+                &ConsentContext::default(),
+            )
+            .storable;
 
             assert_eq!(
                 updates, expected,
@@ -723,7 +774,14 @@ mod tests {
             ),
         ];
 
-        let updates = collect_eid_updates(Some(&eids_cookie), None, Some(&body_eids), &registry);
+        let updates = collect_eid_updates(
+            Some(&eids_cookie),
+            None,
+            Some(&body_eids),
+            &registry,
+            &ConsentContext::default(),
+        )
+        .storable;
 
         assert_eq!(
             updates,
@@ -768,7 +826,14 @@ mod tests {
             }
         ]));
 
-        let updates = collect_eid_updates(Some(&cookie), None, None, &registry);
+        let updates = collect_eid_updates(
+            Some(&cookie),
+            None,
+            None,
+            &registry,
+            &ConsentContext::default(),
+        )
+        .storable;
 
         assert_eq!(
             updates,

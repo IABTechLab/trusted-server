@@ -84,12 +84,14 @@ pub struct PartnerConfig {
     /// unique per exact source; `SharedID` aliases can have distinct owners.
     owner_provider_id: Option<ProviderId>,
     /// TCF vendor IDs of the configured providers, enabled or disabled, that
-    /// claim this source. Its UIDs, owned or not, leave the server only while
-    /// every one of these vendors has consent.
+    /// claim this source. Its UIDs, owned or not, leave the server, and new
+    /// browser-supplied ones are stored, only while every one of these vendors
+    /// has consent.
     pub owner_tcf_vendor_ids: Vec<NonZeroU16>,
     /// Whether a configured provider, enabled or disabled, excludes this
-    /// source where GDPR applies. Its UIDs then never leave the server for a
-    /// visitor whose jurisdiction is GDPR.
+    /// source where GDPR applies. For a visitor whose jurisdiction is GDPR its
+    /// UIDs then never leave the server, and no new browser-supplied one is
+    /// stored.
     pub excluded_where_gdpr_applies: bool,
     /// Configured `uid_lifetime_days`, when the partner sets one.
     pub uid_lifetime_days: Option<UidLifetimeDays>,
@@ -152,12 +154,9 @@ impl PartnerConfig {
     }
 
     /// Whether consent keeps a browser-supplied UID of this source out of
-    /// storage and out of bidder requests: the vendor consent of a gating
-    /// owner is denied, or a provider excludes the source under GDPR.
-    ///
-    /// Page views and `/auction` bodies both apply this before they store a
-    /// browser-supplied UID, so the same ID under the same consent is stored,
-    /// or refused, on either path.
+    /// storage and out of bidder requests: a vendor that gates the source
+    /// ([`Self::gating_tcf_vendor_ids`]) is denied consent, or a provider
+    /// excludes the source under GDPR.
     #[must_use]
     pub fn withheld_by_consent(&self, consent: &ConsentContext) -> bool {
         self.owner_vendor_consent_denied(consent) || self.excluded_for(consent)
@@ -703,8 +702,9 @@ impl PartnerRegistry {
         }
     }
 
-    /// Marks `source` as excluded where GDPR applies, so its stored UIDs are
-    /// withheld from egress for a visitor whose jurisdiction is GDPR.
+    /// Marks `source` as excluded where GDPR applies, so for a visitor whose
+    /// jurisdiction is GDPR its stored UIDs are withheld from egress and new
+    /// browser-supplied ones are not stored.
     ///
     /// Returns `false` when the source has no `[[ec.partners]]` entry.
     pub fn exclude_where_gdpr_applies(&mut self, source: &str) -> bool {
@@ -759,9 +759,9 @@ impl PartnerRegistry {
     /// unless it runs pull sync: pull sync checks only the partner's own
     /// vendor. So is a `SharedID` source: the publisher's own first-party ID
     /// has no vendor to consent to. A source withheld wherever GDPR applies
-    /// still counts: that withholds only its stored UIDs from egress, while
-    /// identify and pull sync still give the partner the EC and batch sync
-    /// still accepts its mappings.
+    /// still counts: that withholds only its UIDs, from egress and browser
+    /// ingest, while identify and pull sync still give the partner the EC and
+    /// batch sync still accepts its mappings.
     pub fn partners_without_tcf_vendor(&self) -> impl Iterator<Item = &PartnerConfig> {
         self.in_config_order().filter(|partner| {
             partner.tcf_vendor_id.is_none()

@@ -596,8 +596,9 @@ pub struct EcPartner {
     ///
     /// While TCF applies and the reader withholds consent from this vendor,
     /// the partner is withheld: pull sync skips it, identify answers it
-    /// without the EC, batch sync refuses its writes as `ineligible`, and its
-    /// source's UIDs are left out of the bidstream and the mirror.
+    /// without the EC, batch sync refuses its writes as `ineligible`, new
+    /// browser-supplied UIDs of its source are not stored, and the source's
+    /// UIDs are left out of the bidstream and the mirror.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcf_vendor_id: Option<NonZeroU16>,
 }
