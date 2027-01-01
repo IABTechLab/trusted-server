@@ -415,6 +415,10 @@ impl StreamProcessor for StreamingReplacer {
     fn process_chunk(&mut self, chunk: &[u8], is_last: bool) -> Result<Vec<u8>, io::Error> {
         Ok(self.process_chunk(chunk, is_last))
     }
+
+    fn reset(&mut self) {
+        self.reset();
+    }
 }
 
 /// Read buffer size for streaming body processing and brotli internal buffers.
@@ -1770,6 +1774,28 @@ mod tests {
         assert_eq!(
             String::from_utf8(output).expect("output should be valid UTF-8"),
             "hi world"
+        );
+    }
+
+    #[test]
+    fn streaming_replacer_reset_through_the_trait_drops_partial_matches() {
+        let mut processor: Box<dyn StreamProcessor> =
+            Box::new(StreamingReplacer::new(vec![Replacement {
+                find: "hello".to_owned(),
+                replace_with: "hi".to_owned(),
+            }]));
+
+        processor
+            .process_chunk(b"hell", false)
+            .expect("should hold the partial match");
+        processor.reset();
+        let output = processor
+            .process_chunk(b"o world", true)
+            .expect("should process the next stream");
+
+        assert_eq!(
+            output, b"o world",
+            "should start the next stream without the partial match"
         );
     }
 

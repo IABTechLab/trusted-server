@@ -1,6 +1,14 @@
+use core::ops::Range;
+
 /// Number of bytes before a host that decide whether the host can start there: the length of the
 /// longest encoded slash, `\u002F`.
 pub(crate) const HOST_LEFT_CONTEXT_LENGTH: usize = 6;
+
+/// Most digits read after `host:` to find where the port ends.
+///
+/// A run that reaches this length counts as a port without looking further, so a streamed check
+/// never buffers the rest of it.
+const MAX_PORT_DIGITS: usize = 64;
 
 /// Whether `byte` continues a host name, so a host that ends right before it is only the start
 /// of a longer one.
@@ -11,7 +19,7 @@ fn is_host_name_char(byte: u8) -> bool {
 }
 
 /// Whether `byte` can be part of a `host:port` authority.
-pub(crate) fn is_host_char(byte: u8) -> bool {
+fn is_host_char(byte: u8) -> bool {
     is_host_name_char(byte) || byte == b':'
 }
 
@@ -33,6 +41,44 @@ fn host_can_start_after(mut before: impl Iterator<Item = u8>) -> bool {
         }
 }
 
+/// Whether the host name that ends at `end` is complete, not the start of a longer one.
+///
+/// Returns `None` when `bytes` ends before that is clear and `is_last` is `false`, so the bytes
+/// still to come decide.
+pub(crate) fn host_ends_at(bytes: &[u8], end: usize, is_last: bool) -> Option<bool> {
+    match bytes.get(end) {
+        Some(&byte) => Some(!is_host_name_char(byte)),
+        None => is_last.then_some(true),
+    }
+}
+
+/// Whether the host at `host` is a full hostname token, optionally followed by a numeric `:port`.
+///
+/// Only the [`HOST_LEFT_CONTEXT_LENGTH`] bytes before the host matter. Returns `None` when `bytes`
+/// ends before the answer is clear and `is_last` is `false`, so the bytes still to come decide.
+pub(crate) fn is_whole_host(bytes: &[u8], host: Range<usize>, is_last: bool) -> Option<bool> {
+    if !host_can_start_after(bytes[..host.start].iter().rev().copied()) {
+        return Some(false);
+    }
+    if bytes.get(host.end) != Some(&b':') {
+        return host_ends_at(bytes, host.end, is_last);
+    }
+
+    let port = &bytes[host.end + 1..];
+    let digits = port
+        .iter()
+        .take(MAX_PORT_DIGITS)
+        .take_while(|byte| byte.is_ascii_digit())
+        .count();
+    if digits == MAX_PORT_DIGITS {
+        return Some(true);
+    }
+    match port.get(digits) {
+        Some(&byte) => Some(digits > 0 && !is_host_char(byte)),
+        None => is_last.then_some(digits > 0),
+    }
+}
+
 /// Replace every `find`, a pattern that ends with a host such as `https://origin.example.com`,
 /// except where the host continues, as in `https://origin.example.com.test`.
 ///
@@ -44,7 +90,7 @@ pub(crate) fn replace_at_host_end(text: &str, find: &str, replace_with: &str) ->
 
     for (start, matched) in text.match_indices(find) {
         let end = start + matched.len();
-        if bytes.get(end).copied().is_some_and(is_host_name_char) {
+        if host_ends_at(bytes, end, true) != Some(true) {
             continue;
         }
         out.push_str(&text[copied..start]);
@@ -70,29 +116,8 @@ pub(crate) fn rewrite_bare_host_at_boundaries(
     origin_host: &str,
     request_host: &str,
 ) -> Option<String> {
-    rewrite_bare_host_after(b"", text, origin_host, request_host)
-}
-
-/// Same as [`rewrite_bare_host_at_boundaries`], for `text` that continues `preceding`.
-///
-/// Only the last [`HOST_LEFT_CONTEXT_LENGTH`] bytes of `preceding` matter.
-pub(crate) fn rewrite_bare_host_after(
-    preceding: &[u8],
-    text: &str,
-    origin_host: &str,
-    request_host: &str,
-) -> Option<String> {
     if origin_host.is_empty() || request_host.is_empty() || !text.contains(origin_host) {
         return None;
-    }
-
-    fn has_valid_port_boundary(bytes: &[u8], port_start: usize) -> bool {
-        let mut index = port_start;
-        while index < bytes.len() && bytes[index].is_ascii_digit() {
-            index += 1;
-        }
-
-        index > port_start && (index == bytes.len() || !is_host_char(bytes[index]))
     }
 
     let origin_len = origin_host.len();
@@ -105,16 +130,7 @@ pub(crate) fn rewrite_bare_host_after(
         let pos = search + rel;
         let end = pos + origin_len;
 
-        let before = preceding.iter().chain(&bytes[..pos]).rev().copied();
-        let before_ok = host_can_start_after(before);
-        let after_ok = end == bytes.len()
-            || if bytes[end] == b':' {
-                has_valid_port_boundary(bytes, end + 1)
-            } else {
-                !is_host_char(bytes[end])
-            };
-
-        if before_ok && after_ok {
+        if is_whole_host(bytes, pos..end, true) == Some(true) {
             out.push_str(&text[search..pos]);
             out.push_str(request_host);
             replaced_any = true;
@@ -313,5 +329,22 @@ mod tests {
                 "{case}: should rewrite the authority"
             );
         }
+    }
+
+    #[test]
+    fn reads_a_bounded_number_of_port_digits() {
+        let below_cap = format!("{ORIGIN_HOST}:{}x", "1".repeat(MAX_PORT_DIGITS - 1));
+        let at_cap = format!("{ORIGIN_HOST}:{}x", "1".repeat(MAX_PORT_DIGITS));
+
+        assert_eq!(
+            rewrite_bare_host_at_boundaries(&below_cap, ORIGIN_HOST, REQUEST_HOST),
+            None,
+            "should reject a shorter run because of the letter after it"
+        );
+        assert_eq!(
+            rewrite_bare_host_at_boundaries(&at_cap, ORIGIN_HOST, REQUEST_HOST),
+            Some(at_cap.replace(ORIGIN_HOST, REQUEST_HOST)),
+            "should count a run at the cap as a port without reading past it"
+        );
     }
 }
