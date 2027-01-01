@@ -3146,7 +3146,8 @@ No binary older than 3.0.0 reads schema 2, so what a rollback needs depends on
 whether the first schema-2 push has happened:
 
 - **To 2.x, before that push:** roll back the binary only. The stored entry is
-  still schema 1.
+  still schema 1. This holds for browser Prebid too, as long as the configuration
+  still names the script that the 2.x `ts` packaged.
 - **To 2.x, after that push:** restore the configuration first, while the 3.0.0
   binary is still running. The operator pushes the archived old source with the
   `ts` of the release they are going back to. EdgeZero sees a valid stored
@@ -3185,7 +3186,9 @@ minor release has shipped after 3.0.0, and that its changelog told
 operators to push once with the new `ts` before upgrading. An operator who skips
 that step gets a startup error that names the fix. Because this release refuses
 input that the previous one accepted, it is also a major release. It also removes
-the `apsPrebidRenderers` alias described with the browser facade.
+the `apsPrebidRenderers` alias described with the browser facade. Under the proposed
+rule for older packaged Prebid scripts, it raises the rehost protocol and removes
+their page state too.
 
 ## Required Neutral Lifecycle Boundaries
 
@@ -3441,7 +3444,8 @@ reachable from its arguments, results, callbacks, or adoption markers. It
 generates the TypeScript declaration consumed by both browser crates and the
 ABI record set; the implementation typechecks against that declaration, and an
 artifact gate enumerates actual public value members so undeclared extras fail,
-apart from the `apsPrebidRenderers` alias described below.
+apart from the `apsPrebidRenderers` alias and the page state for older packaged
+Prebid scripts, both described below.
 The canonical type grammar admits explicit primitive/literal types, ordered
 tuples, arrays, records and objects with UTF-8-sorted field names and explicit
 optional/nullable flags, unions sorted by their canonical member encoding,
@@ -3573,14 +3577,14 @@ microtask fallback.
 today, and a cached or stale asset built before the split still reads and writes
 it. The facade therefore backs that name as an alias over the new renderer
 registry. The alias ships with milestone 1. It stays in 3.0.0, because that can be
-the first release with the split, and pages cached from 2.x still need it then. The
-later major release that drops the schema-1 reader removes it. The changelog names
-both.
+the first release with the split. Cached pages from 2.x still need it then, and so
+do Prebid scripts that an older `ts` packaged. The later major release that drops
+the schema-1 reader removes it. The changelog names both.
 
 The alias is not part of facade version 1, because a published version can't
 change. Only assets from before the split use it, and those declare no facade
 version. So it has no entry in the interface definition or the ABI records, and
-the gate that rejects undeclared public members has one named exception for it. A
+the gate that rejects undeclared public members has a named exception for it. A
 source guard rejects any use of the name outside the alias itself and its tests.
 Removing the alias then changes neither the version nor the hash, and an
 integration asset built for version 1 keeps working.
@@ -3996,6 +4000,66 @@ At every step, the production-artifact tests load the bootstrap, bundles, and ta
 that this revision really emits. The tests for the strict rule arrive with the last
 step, together with a frozen copy of today's bootstrap as the unmarked case.
 
+### Prebid scripts that an older `ts` packaged
+
+**Proposed on 2026-12-31. The owner hasn't decided this yet.**
+
+The operator hosts the packaged Prebid script, and its URL and hashes are in the
+configuration. So a new binary doesn't replace it. After a binary-only upgrade,
+pages run the new core with a script that an older `ts` packaged. That script has
+its own copies of the first-impression, APS, and trace code, and it shares plain
+page state with core and GPT.
+
+The proposed rule is that such a script keeps working in 3.0.0 and every later 3.x
+release:
+
+- **The rehost protocol stays at 1.** It is the only version number that can stop an
+  older script from installing.
+- **Core and the integrations keep the page state that the script uses**, with
+  today's names and shapes, for as long as the server accepts protocol 1:
+  - On `window.tsjs`: `version`, `firstImpression`, `navGeneration`, `adSlots`,
+    `divToSlotId`, `gptSlotHandoffs`, `gptDiagnosticsRecorder`,
+    `adInitRefreshInProgress`, `prebidRefreshDispatchInProgress`,
+    `apsPrebidRenderers`, `traceEvidence`, and `traceGpt`.
+  - The shared keys `Symbol.for('trusted-server.contextProviders')` and
+    `Symbol.for('trusted-server.logLevel')`.
+  - On `window`: `__tsjs_prebid`, `__tsjs_trace_active`, and
+    `__tsjsPrebidShimInstalled`.
+
+  This list is a compatibility surface, like the alias above. Names on it that
+  aren't facade members stay out of the interface definition and the ABI records.
+  The gate for undeclared members names them one by one.
+
+- **The first-impression claims stay in `window.tsjs.firstImpression`**, with the
+  same shape, also after GPT's last step. Code that uses the facade gets only
+  handles. An older script changes the same object with its own functions, as it
+  does today.
+- **Core keeps every facade version that a protocol-1 script can require.** A later
+  3.x release may add version 2, but it doesn't remove version 1.
+- **A newly packaged script needs the facade.** On a server without it, the script's
+  guard stops the installer, and the publisher's own Prebid stays in control. So the
+  operator packages a new script only once they won't go back, with the first
+  schema-2 push or later. Restoring the old configuration also restores the old URL
+  and hashes, so the old script stays hosted until then.
+
+This keeps two properties of the rollout: the binary goes first with no change to
+the configuration, and before the first schema-2 push a rollback needs only the
+binary.
+
+The later major release that drops the schema-1 reader raises the protocol to 2 and
+removes this page state. Scripts for protocol 1 then turn themselves off, and the
+publisher's own Prebid runs until the operator pushes the URL and hashes of a newly
+packaged script. The changelog of that release says so.
+
+Scripts for this rule come from 2.0.0 or newer. Earlier Prebid bundles have no
+rehost protocol, and the upgrade to 2.0.0 already requires a new script.
+
+**The alternative** is to raise the protocol to 2 when the facade lands. Core could
+then drop the old page state at once. But every site would lose Trusted Server's
+Prebid auctions from the binary deploy until its new script is configured. After
+that, a rollback of the binary would need the old URL and hashes as well. That
+breaks both properties above, so this design doesn't recommend it.
+
 ## Error Handling
 
 Failures occur as early as the available information allows, with policy
@@ -4078,7 +4142,9 @@ publish: the SharedID sources and cookie names in `ec/sharedid.rs`, the
 reads, the generated `pull-sync` provider kind, the request headers
 `x-ts-prebid-tcf` and `x-ts-prebid-hash` that the browser sends to
 `/_ts/api/v1/ec`, the `PrebidTcf` type that parses the first one, and the
-`prebid_user_ids_opted_out` consent check. Their current serialized
+`prebid_user_ids_opted_out` consent check. The last group is the page state that
+older packaged Prebid scripts use, which "Prebid scripts that an older `ts`
+packaged" lists. Their current serialized
 forms and CLI editing behavior remain. Conversely,
 `TrustedServerError::Prebid`, concrete Prebid request extensions,
 the JS-asset-proxy header constant, the `"adserver_mock"` plan literal,
@@ -5001,6 +5067,13 @@ to preserve `cfg(test)` imports.
   target-branch published snapshot, and permit only a newly numbered snapshot.
   They also prove that the version 1 record bytes are the same with and without the
   alias, and that a new use of its name fails the source guard.
+  A second packaged script uses the frozen prelude and installer from the baseline,
+  around the same publisher fixture. On the new core it runs an auction and a
+  refresh, makes and releases first-impression claims that GPT sees, renders an APS
+  bid, and sends Permutive context and trace evidence, all as at the baseline. The
+  same test runs again after GPT's last step. In the other direction, a newly
+  packaged script on the baseline's core installs nothing, and the publisher's own
+  Prebid serves the page.
   Preloaded and Testlight-forwarded callbacks drain FIFO
   only after diagnostics setup on successful evaluation and observe Permutive
   context. A throwing immediate IIFE triggers the microtask failure fallback; a
@@ -5193,6 +5266,16 @@ restore step, the AWS cases that the plan check can't see, and a push from anoth
 machine that lands between the second read and the write. The result is a 503 from
 every request until the configuration or the binary is corrected, never a
 configuration read wrongly.
+
+### An older packaged Prebid script runs on a newer server
+
+The operator hosts the packaged Prebid script, so it can be older than the server.
+If the split changes page state that the script uses, its auctions or its
+first-impression claims can go wrong without an error.
+
+Mitigation: keep that page state by name while the server accepts the script's
+protocol, test the baseline's script against the new core at each browser step, and
+raise the protocol only in the release that removes the state.
 
 ### Configuration order silently changes auction priority
 
@@ -5411,6 +5494,9 @@ The change is complete when:
 33. The AWS Terraform example fails every plan in which the envelope is schema 2 and
     the application image isn't the one that the operator confirmed. A schema-1
     envelope needs no confirmation.
+34. Under the proposed rule for older packaged Prebid scripts, a script that the
+    2.0.0 `ts` packaged works on the 3.0.0 server as it did on 2.0.0, with no change
+    to the configuration.
 
 ## Deferred Work
 
