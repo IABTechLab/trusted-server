@@ -117,8 +117,9 @@ fn fixture_port_reservation_does_not_create_a_listener() {
     );
 }
 
-#[test]
-fn geo_consent_fixture_retries_an_occupied_port() {
+/// Runs `body` while a foreign listener holds a fixture port and answers every
+/// request as healthy, as a parallel test's child on a reused port would.
+fn with_foreign_healthy_listener(body: impl FnOnce(SocketAddr)) {
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("should occupy fixture port");
     let occupied_address = occupied.local_addr().expect("should read occupied address");
     occupied
@@ -141,16 +142,39 @@ fn geo_consent_fixture_retries_an_occupied_port() {
                 thread::sleep(Duration::from_millis(5));
             }
         });
+        body(occupied_address);
+        stop.store(true, Ordering::Relaxed);
+    });
+}
+
+#[test]
+fn geo_consent_fixture_retries_an_occupied_port() {
+    with_foreign_healthy_listener(|occupied_address| {
         let mut server = ServerFixture::new(Some(ENVELOPE));
         server.addr = occupied_address;
         server.spawn(false, false);
         server.wait_ready();
-        stop.store(true, Ordering::Relaxed);
         assert_ne!(
             server.addr, occupied_address,
             "should retry instead of accepting a foreign healthy listener"
         );
         server.stop_and_assert_no_secret_logs();
+    });
+}
+
+#[test]
+fn failure_router_fixture_retries_an_occupied_port() {
+    with_foreign_healthy_listener(|occupied_address| {
+        let mut server = ServerFixture::new(Some(ENVELOPE));
+        server.addr = occupied_address;
+        server.spawn(true, false);
+        server.assert_serves_failure_router(
+            "required app-config secret at `ec.passphrase` is missing",
+        );
+        assert_ne!(
+            server.addr, occupied_address,
+            "should retry instead of accepting a foreign healthy listener"
+        );
     });
 }
 
@@ -359,23 +383,34 @@ impl ServerFixture {
     /// process output for further checks.
     fn assert_serves_failure_router(&mut self, expected: &str) -> String {
         let deadline = Instant::now() + Duration::from_secs(10);
+        let mut retries = 0;
         let health = loop {
-            if let Ok(response) = self.get("/health") {
-                break response;
-            }
             let status = self
                 .child
                 .as_mut()
                 .expect("should own child")
                 .try_wait()
                 .expect("should poll production child");
+            if status.is_some() && self.respawn_after_bind_collision(&mut retries, deadline) {
+                continue;
+            }
             assert!(
                 status.is_none(),
-                "should keep running after an initialization failure, exited with {status:?}"
+                "should keep running after an initialization failure, exited with {status:?}: {}",
+                self.diagnostics()
             );
+            // A parallel test's server on the dropped reservation could answer
+            // the probes; only this child's ready event shows that it holds the
+            // listener.
+            if self.diagnostics().contains(READY_EVENT)
+                && let Ok(response) = self.get("/health")
+            {
+                break response;
+            }
             assert!(
                 Instant::now() < deadline,
-                "should listen within the test bound"
+                "should listen within the test bound: {}",
+                self.diagnostics()
             );
             thread::sleep(Duration::from_millis(20));
         };
@@ -409,15 +444,49 @@ impl ServerFixture {
             diagnostic.contains(expected),
             "should explain startup failure: {diagnostic}"
         );
-        // A parallel test's server on the dropped reservation could have
-        // answered the probes above; only this child's ready event shows that
-        // it held the listener.
-        assert!(
-            diagnostic.contains(READY_EVENT),
-            "should serve the failure router from this child's own listener: {diagnostic}"
-        );
         assert_no_secrets(&diagnostic);
         diagnostic
+    }
+
+    /// Reaps an exited child and, when it lost its port to a parallel test,
+    /// respawns it on a fresh one.
+    ///
+    /// Returns `true` after a respawn. Otherwise the exited child's output
+    /// stays in [`Self::diagnostics`] for the caller's assertion.
+    fn respawn_after_bind_collision(&mut self, retries: &mut u32, deadline: Instant) -> bool {
+        self.child
+            .take()
+            .expect("should own failed child")
+            .wait()
+            .expect("should reap failed child");
+        self.finish_logs();
+        let diagnostic = self.diagnostics();
+        if !diagnostic.contains(BIND_IN_USE) || *retries >= 4 || Instant::now() >= deadline {
+            return false;
+        }
+        *retries += 1;
+        assert_no_secrets(&diagnostic);
+        // The failed child's readers have been joined above. Clear its output
+        // before any reader for the next attempt can run.
+        for output in &self.logs {
+            output
+                .lock()
+                .expect("should reset failed-attempt diagnostics")
+                .clear();
+        }
+        let reservation = reserve_port();
+        self.addr = reservation.local_addr().expect("should read retry address");
+        drop(reservation);
+        self.child = Some(
+            self.command
+                .as_mut()
+                .expect("should retain startup command")
+                .env("EDGEZERO__ADAPTER__PORT", self.addr.port().to_string())
+                .spawn()
+                .expect("should retry port collision"),
+        );
+        self.capture_child_logs();
+        true
     }
 
     /// Waits for readiness, then returns the liveness response.
@@ -435,49 +504,13 @@ impl ServerFixture {
                 .expect("should own child")
                 .try_wait()
                 .expect("should poll child");
-            let diagnostic = if status.is_some() {
-                self.child
-                    .take()
-                    .expect("should own failed child")
-                    .wait()
-                    .expect("should reap failed child");
-                self.finish_logs();
-                self.diagnostics()
-            } else {
-                String::new()
-            };
-            if status.is_some()
-                && diagnostic.contains(BIND_IN_USE)
-                && retries < 4
-                && Instant::now() < deadline
-            {
-                retries += 1;
-                assert_no_secrets(&diagnostic);
-                // The failed child's readers have been joined above. Clear
-                // its output before any reader for the next attempt can run.
-                for output in &self.logs {
-                    output
-                        .lock()
-                        .expect("should reset failed-attempt diagnostics")
-                        .clear();
-                }
-                let reservation = reserve_port();
-                self.addr = reservation.local_addr().expect("should read retry address");
-                drop(reservation);
-                self.child = Some(
-                    self.command
-                        .as_mut()
-                        .expect("should retain startup command")
-                        .env("EDGEZERO__ADAPTER__PORT", self.addr.port().to_string())
-                        .spawn()
-                        .expect("should retry port collision"),
-                );
-                self.capture_child_logs();
+            if status.is_some() && self.respawn_after_bind_collision(&mut retries, deadline) {
                 continue;
             }
             assert!(
                 status.is_none(),
-                "should keep running after valid prepared-store initialization: {diagnostic}"
+                "should keep running after valid prepared-store initialization: {}",
+                self.diagnostics()
             );
             assert!(
                 Instant::now() < deadline,
