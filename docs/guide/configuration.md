@@ -989,8 +989,9 @@ only for an origin that reads `ts-eids` itself.
 `tcf_vendor_id` is the partner's IAB Global Vendor List ID, from 1 to 65535.
 Wherever TCF applies to a reader who refuses that vendor, the partner is
 withheld: pull sync skips it, `/_ts/api/v1/identify` answers it `403` without
-the EC, batch sync rejects its mappings as `ineligible`, and its source's UIDs
-are left out of auction `user.eids`, `x-ts-eids` and the
+the EC, batch sync rejects its mappings as `ineligible`, new IDs the browser
+sends for its source in `ts-eids` or the `/auction` body are not stored, and its
+source's UIDs are left out of auction `user.eids`, `x-ts-eids` and the
 `__Host-ts-eids-mirror` cookie. Batch sync carries no reader consent, so it
 checks the TCF or GPP string stored with the EC row, and the applicable GPP
 sections (`__gpp_sid`) stored with a GPP string, which decide as on a request
@@ -1003,16 +1004,17 @@ older than `[consent].max_consent_age_days` is ignored, and a row whose every
 stored TCF source is that old counts as refused. When the row stored both a TC
 string and a GPP string with an EU TCF section, a refusal in either fresh one
 counts. Without `tcf_vendor_id`, a partner's vendor gate in batch sync,
-identify and egress is only the vendor of any identity provider that claims
-its source, enabled or disabled, or of a known provider kind whose default
-sources include it (for example vendor 91 for `criteo.com`); identify and
-egress also require the EID-persistence purposes. Pull sync checks only the
+identify, browser ID storage and egress is only the vendor of any identity
+provider that claims its source, enabled or disabled, or of a known provider
+kind whose default sources include it (for example vendor 91 for `criteo.com`);
+identify, browser ID storage and egress also require the EID-persistence
+purposes. Pull sync checks only the
 partner's own `tcf_vendor_id`, so without it no vendor gates the pull. `ts config validate`, `push` and `diff` warn about each partner that sets none, unless such a provider
 vendor already gates its source and it does not run pull sync, or it is a
 SharedID source (`pubcid.org` or `sharedid.org`), which has no vendor. A
-source withheld wherever GDPR applies is still listed: only its stored UIDs
-are withheld, while identify and pull sync still give the partner the EC and
-batch sync still accepts its mappings. An older Trusted Server rejects a config that
+source withheld wherever GDPR applies is still listed: only its UIDs are
+withheld and its new browser IDs not stored, while identify and pull sync still
+give the partner the EC and batch sync still accepts its mappings. An older Trusted Server rejects a config that
 sets the field, so deploy the release that reads it before pushing such a
 config.
 
@@ -1168,7 +1170,8 @@ for a newly minted EC; they reach auctions from the next page load. The same ven
 egress of the provider's `sources`, even while the provider is disabled: while
 it is withheld, every ID for those sources, whether a provider stored it or the
 browser sent it in `ts-eids` or the `/auction` body, is left out of auction
-`user.eids` and `x-ts-eids`, and `/_ts/api/v1/identify` answers the source's
+`user.eids` and `x-ts-eids`, new IDs the browser sends for those sources are not
+stored, and `/_ts/api/v1/identify` answers the source's
 partner `403` without the EC. Removing the provider's
 entry removes that gate, so keep a provider with `enabled = false` while its
 stored UIDs may still be live. Without `tcf_vendor_id`, a provider is gated by

@@ -1245,7 +1245,7 @@ Trusted Server uses a **hybrid EID forwarding model** for Prebid-routed auctions
 4. The merged result is forwarded downstream as `user.eids` in the OpenRTB request. Forward-only EIDs merge last, after the KV-derived and body EIDs.
 5. While `[auction].enabled` is on, explicit `/auction` body `eids` can fill missing partner UIDs in an existing live EC record under consent, ownership and opt-out rules. A turned-off `/auction` answers `404` before it reads the body and saves none. The operation never creates or revives an identity. Cookie ingestion occurs on an eligible document navigation or admitted EC POST, reading `ts-eids` and then the SharedID cookie named by the `sharedId` entry's `storage.name`. Auction cookie fallback remains read-only.
 
-The `ts-eids` cookie also supplies the EID fallback for requests without an EID body, such as `GET /_ts/page-bids`. Identity-graph EID writes follow the same consent rule as bidstream forwarding: under GDPR, TCF Purpose 1 and Purpose 4 must both be consented.
+The `ts-eids` cookie also supplies the EID fallback for requests without an EID body, such as `GET /_ts/page-bids`. Identity-graph EID writes follow the same consent rule as bidstream forwarding: under GDPR, TCF Purpose 1 and Purpose 4 must both be consented, every TCF vendor that gates the ID's source needs vendor consent, and no identity provider may exclude the source.
 
 This means Prebid auctions get same-request transparency for browser-resolved IDs without giving up the durability of the server-managed EC identity graph.
 

@@ -571,7 +571,14 @@ async fn persist_auction_body(
         ),
         sharedid_opted_out(request),
     );
-    let updates = collect_eid_updates(None, None, body_eids.as_deref(), registry);
+    let updates = collect_eid_updates(
+        None,
+        None,
+        body_eids.as_deref(),
+        registry,
+        context.consent(),
+    )
+    .storable;
     if updates.is_empty() {
         return None;
     }
@@ -784,8 +791,7 @@ pub(crate) fn filter_client_eids_by_provider_policy(
         entry.is_some_and(|entry| registry.source_owner_opted_out(source, entry, now))
             || ec_context.source_opted_out_in_cookies(source)
             || registry.get(source).is_some_and(|partner| {
-                partner.owner_vendor_consent_denied(consent)
-                    || partner.excluded_for(consent)
+                partner.withheld_by_consent(consent)
                     || ec_context.source_opted_out_in_cookies(&partner.source_domain)
             })
     };
@@ -927,9 +933,13 @@ mod tests {
     use crate::consent::types::ConsentContext;
     use crate::error::http_error;
 
+    use crate::ec::EidSyncSource;
     use crate::ec::eid_types::{AgentType, EidFields, Expiry, ProviderId, UidValue};
+    use crate::ec::finalize::{FinalizeRequest, ec_finalize_response};
     use crate::ec::kv_backend::test_support::ConditionalWriteCountingEcKv;
     use crate::ec::kv_types::{KvEid, KvEntry, KvPartnerId, KvUid};
+    use crate::ec::page_load::NavigationPermit;
+    use crate::ec::sharedid::SharedIdRequest;
     use crate::integrations::adserver_mock::{AdServerMockConfig, AdServerMockProvider};
     use crate::openrtb::Uid;
     use crate::platform::ClientInfo;
@@ -3177,6 +3187,155 @@ routing = "explicit"
         }
     }
 
+    /// A store holding an empty live row, and that row's EC ID.
+    async fn graph_with_empty_live_row() -> (KvIdentityGraph, String) {
+        let graph = KvIdentityGraph::in_memory("test_store");
+        let ec_id = format!("{}.parity", "a".repeat(64));
+        let mut live = KvEntry::tombstone(1000);
+        live.consent.ok = true;
+        graph
+            .create(&ec_id, &live)
+            .await
+            .expect("should seed live row");
+        (graph, ec_id)
+    }
+
+    /// The UIDs the row holds, by the source each is stored under.
+    async fn stored_uids(graph: &KvIdentityGraph, ec_id: &str) -> Vec<(String, String)> {
+        let (row, _) = graph
+            .get(ec_id)
+            .await
+            .expect("should read store")
+            .expect("should keep the row");
+        row.ids
+            .iter()
+            .map(|(source, id)| (source.clone(), id.uid.clone()))
+            .collect()
+    }
+
+    /// What a page view stores from a `ts-eids` cookie holding `eids`.
+    async fn stored_by_page_view(
+        registry: &PartnerRegistry,
+        consent: ConsentContext,
+        eids: &JsonValue,
+    ) -> Vec<(String, String)> {
+        let (graph, ec_id) = graph_with_empty_live_row().await;
+        let mut context = EcContext::new_for_test(Some(ec_id.clone()), consent);
+        context.set_eid_sync_source(EidSyncSource::Navigation);
+        context.set_navigation_permit(NavigationPermit::for_test());
+        ec_finalize_response(
+            &create_test_settings(),
+            &mut context,
+            Some(&graph),
+            registry,
+            &FinalizeRequest {
+                eids_cookie: Some(&BASE64.encode(eids.to_string())),
+                sharedid: &SharedIdRequest::default(),
+                now: Some(UnixSeconds::new(2000)),
+            },
+            &mut Response::new(EdgeBody::empty()),
+        )
+        .await;
+        stored_uids(&graph, &ec_id).await
+    }
+
+    /// What `/auction` stores from a request body holding `eids`.
+    async fn stored_by_auction_body(
+        registry: &PartnerRegistry,
+        consent: ConsentContext,
+        eids: &JsonValue,
+    ) -> Vec<(String, String)> {
+        let (graph, ec_id) = graph_with_empty_live_row().await;
+        let mut context = EcContext::new_for_test(Some(ec_id.clone()), consent);
+        let request = Request::new(EdgeBody::empty());
+        persist_auction_body(
+            Some(&graph),
+            Some(registry),
+            &mut context,
+            &request,
+            Some(eids),
+        )
+        .await;
+        stored_uids(&graph, &ec_id).await
+    }
+
+    #[tokio::test]
+    async fn page_views_and_auction_bodies_store_the_same_browser_ids() {
+        // Each case lists the registered partners with their TCF vendor, the
+        // sources the browser sends an ID for, and where each stored ID came
+        // from. Purposes 1 and 4 are granted and every vendor is refused.
+        for (case, partners, sent, expected) in [
+            (
+                "partner's own vendor refused",
+                vec![("ids.example.com", Some(42)), ("other.example.com", None)],
+                vec!["ids.example.com", "other.example.com"],
+                vec![("other.example.com", "other.example.com")],
+            ),
+            (
+                "gated sharedid.org beside an ungated pubcid.org",
+                vec![("pubcid.org", None), ("sharedid.org", Some(42))],
+                vec!["sharedid.org"],
+                vec![],
+            ),
+            (
+                "a refused sharedid.org ID after a permitted pubcid.org ID",
+                vec![("pubcid.org", None), ("sharedid.org", Some(42))],
+                vec!["pubcid.org", "sharedid.org"],
+                vec![("pubcid.org", "pubcid.org")],
+            ),
+            (
+                "pubcid.org ID filed under a gated sharedid.org",
+                vec![("sharedid.org", Some(42))],
+                vec!["pubcid.org"],
+                vec![],
+            ),
+            (
+                "pubcid.org ID filed under an ungated sharedid.org",
+                vec![("sharedid.org", None)],
+                vec!["pubcid.org"],
+                vec![("sharedid.org", "pubcid.org")],
+            ),
+            (
+                "gated pubcid.org beside an ungated sharedid.org",
+                vec![("pubcid.org", Some(42)), ("sharedid.org", None)],
+                vec!["sharedid.org"],
+                vec![],
+            ),
+        ] {
+            // Arrange
+            let partners: Vec<crate::settings::EcPartner> = partners
+                .into_iter()
+                .map(|(source, vendor)| {
+                    serde_json::from_value(json!({
+                        "name": source, "source_domain": source, "bidstream_enabled": true,
+                        "tcf_vendor_id": vendor
+                    }))
+                    .expect("should build partner")
+                })
+                .collect();
+            let registry = PartnerRegistry::from_config(&partners).expect("should build registry");
+            let eids: JsonValue = sent
+                .iter()
+                .map(|source| json!({ "source": source, "uids": [{ "id": format!("uid-{source}"), "atype": 1 }] }))
+                .collect();
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(stored, sent)| (stored.to_owned(), format!("uid-{sent}")))
+                .collect();
+
+            // Act
+            let page_view = stored_by_page_view(&registry, vendor_denied_consent(), &eids).await;
+            let auction = stored_by_auction_body(&registry, vendor_denied_consent(), &eids).await;
+
+            // Assert
+            assert_eq!(
+                page_view, expected,
+                "{case}: page view should follow the rule"
+            );
+            assert_eq!(auction, expected, "{case}: /auction should follow the rule");
+        }
+    }
+
     #[tokio::test]
     async fn auction_drops_vendor_denied_body_eids() {
         // Arrange: a provider with vendor 42 owns one source, consent denies it.
@@ -3213,7 +3372,7 @@ routing = "explicit"
             .create(&ec_id, &live)
             .await
             .expect("should seed live row");
-        let mut ec_context = EcContext::new_for_test(Some(ec_id), vendor_denied_consent());
+        let mut ec_context = EcContext::new_for_test(Some(ec_id.clone()), vendor_denied_consent());
         let req = Request::builder()
             .method("POST")
             .uri("https://publisher.example.com/auction")
@@ -3266,6 +3425,16 @@ routing = "explicit"
             sources,
             vec!["other.example.com"],
             "should drop the body EID of the vendor-denied provider source"
+        );
+        let (stored, _) = graph
+            .get(&ec_id)
+            .await
+            .expect("should read store")
+            .expect("should keep the row");
+        assert_eq!(
+            stored.ids.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["other.example.com"],
+            "should not store the body EID of the vendor-denied provider source"
         );
     }
 
