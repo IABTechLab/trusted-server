@@ -299,15 +299,17 @@ pub struct ProxyRequestConfig<'a> {
     pub max_response_bytes: u64,
     /// Domains allowed for the initial request and any redirects.
     ///
-    /// **Open mode** (`&[]`): every host is permitted. Most integration proxies pass
+    /// **Open mode** (`&[]`): every host is permitted except IP literals in the
+    /// ranges blocked by `is_proxy_host_permitted`. Most integration proxies pass
     /// `&[]` because their target URLs originate from operator-controlled configuration
     /// (e.g. `trusted-server.toml` integration settings) and are therefore trusted at
     /// operator setup time rather than at request time.
     ///
     /// **Restricted mode** (non-empty slice): only hosts matching a listed pattern are
-    /// permitted. First-party creative proxying and managed static-asset proxies pass
-    /// `&settings.proxy.allowed_domains` because they follow redirect chains that must
-    /// stay constrained to operator-approved hosts.
+    /// permitted. First-party creative proxying and the Prebid bundle pass
+    /// `&settings.proxy.allowed_domains`, and Google Tag Manager passes its own fixed
+    /// list, because they follow redirect chains that must stay constrained to approved
+    /// hosts.
     pub allowed_domains: &'a [String],
     /// Require the initial target and every followed redirect hop to use HTTPS.
     pub require_https: bool,
@@ -858,7 +860,7 @@ const MAX_REDIRECTS: usize = 4;
 /// - [`TrustedServerError::Forbidden`] if HTTPS is required and the target or a
 ///   redirect is not HTTPS
 /// - [`TrustedServerError::AllowlistViolation`] if the target or a redirect leaves
-///   `allowed_domains`
+///   `allowed_domains`, or, when it is empty, is a non-public IP literal
 pub async fn proxy_request(
     settings: &Settings,
     req: Request<EdgeBody>,
@@ -1007,7 +1009,7 @@ async fn proxy_request_with_mode(
 /// Returns [`TrustedServerError::Proxy`] for another scheme or a missing host,
 /// [`TrustedServerError::Forbidden`] for a non-HTTPS target that must be HTTPS,
 /// and [`TrustedServerError::AllowlistViolation`] for a host outside
-/// `allowed_domains`.
+/// `allowed_domains`, or, when it is empty, a non-public IP literal.
 fn check_proxy_target(
     target: &url::Url,
     allowed_domains: &[String],
@@ -1037,7 +1039,10 @@ fn check_proxy_target(
         }));
     }
     if !is_proxy_host_permitted(allowed_domains, host) {
-        log::warn!("request to `{host}` blocked: host not in proxy allowed_domains");
+        log::warn!(
+            "request to `{host}` blocked: {}",
+            proxy_host_denial_reason(allowed_domains)
+        );
         return Err(Report::new(TrustedServerError::AllowlistViolation {
             host: host.to_string(),
         }));
@@ -1173,7 +1178,10 @@ fn redirect_policy(
             });
         };
         if creative.is_none() && !is_proxy_host_permitted(&allowed_domains, host) {
-            log::warn!("redirect to `{host}` blocked: host not in proxy allowed_domains");
+            log::warn!(
+                "redirect to `{host}` blocked: {}",
+                proxy_host_denial_reason(&allowed_domains)
+            );
             return Err(TrustedServerError::AllowlistViolation {
                 host: host.to_string(),
             });
@@ -1577,10 +1585,12 @@ pub async fn handle_asset_proxy_request(
     Ok(response)
 }
 
-/// Returns `true` when `host` is permitted by the proxy host policy.
+/// Returns `true` when `host` matches `allowed_domains`, or the list is empty.
 ///
-/// When `allowed_domains` is empty every host is permitted (open mode).
-/// When non-empty the host must match at least one pattern via the proxy's host matcher.
+/// When `allowed_domains` is empty every host matches. When non-empty the host
+/// must match at least one pattern via the proxy's host matcher. Proxy fetches
+/// and signing use [`is_proxy_host_permitted`], which also refuses a non-public
+/// IP literal when the list is empty.
 ///
 pub(crate) fn is_host_permitted<S: AsRef<str>>(allowed_domains: &[S], host: &str) -> bool {
     allowed_domains.is_empty()
@@ -1592,7 +1602,7 @@ pub(crate) fn is_host_permitted<S: AsRef<str>>(allowed_domains: &[S], host: &str
 /// Returns `true` when the creative proxy may sign or fetch `host`.
 ///
 /// Applies [`is_host_permitted`]. In open mode, where `allowed_domains` is
-/// empty, an IP-literal host that is not publicly routable (loopback,
+/// empty, an IP literal in a blocked range (loopback,
 /// private, link-local, unique-local, shared, unspecified or broadcast) is
 /// also refused, because the proxy would fetch it from the serving network.
 /// An operator who lists hosts in `allowed_domains` decides alone.
@@ -1603,7 +1613,16 @@ pub(crate) fn is_proxy_host_permitted<S: AsRef<str>>(allowed_domains: &[S], host
     is_host_permitted(allowed_domains, host)
 }
 
-/// Returns `true` when `host` is an IP literal that is not publicly routable.
+/// Names the rule that refused a host [`is_proxy_host_permitted`] rejected.
+fn proxy_host_denial_reason<S: AsRef<str>>(allowed_domains: &[S]) -> &'static str {
+    if allowed_domains.is_empty() {
+        "non-public IP literal refused in open mode"
+    } else {
+        "host not in proxy allowed_domains"
+    }
+}
+
+/// Returns `true` when `host` is an IP literal in a range blocked in open mode.
 fn is_non_public_ip_literal(host: &str) -> bool {
     let literal = host
         .strip_prefix('[')
@@ -1624,7 +1643,7 @@ fn is_non_public_ip_literal(host: &str) -> bool {
     }
 }
 
-/// Returns `true` when an IPv4 address is not publicly routable.
+/// Returns `true` when an IPv4 address falls in a range blocked in open mode.
 fn is_non_public_ipv4(address: Ipv4Addr) -> bool {
     let [first, second, ..] = address.octets();
     address.is_loopback()
@@ -1664,9 +1683,9 @@ pub(crate) fn is_host_allowed(host: &str, pattern: &str) -> bool {
 ///
 /// Behavior:
 /// - Proxies the decoded URL, following redirects to hosts `proxy.allowed_domains`
-///   permits (every host when it is empty). Each send evaluates the creative
-///   identity policy against `ec`, the request's canonical cookie identity and
-///   current consent; see [`proxy_request`].
+///   permits (every host but a non-public IP literal when it is empty). Each
+///   send evaluates the creative identity policy against `ec`, the request's
+///   canonical cookie identity and current consent; see [`proxy_request`].
 /// - If the response `Content-Type` contains `text/html`, rewrites the HTML creative
 ///   (img/srcset/iframe to first-party) before returning `text/html; charset=utf-8`.
 /// - If the response is an image or the request `Accept` indicates images, ensures an
@@ -1835,8 +1854,8 @@ pub async fn handle_first_party_click(
 /// [`read_request_body`]), JSON parsing fails, the URL cannot be parsed, the URL uses an
 /// unsupported scheme, the URL lacks a host, the host is declined by
 /// `rewrite.exclude_domains` or `rewrite.include_domains`, the host violates
-/// `proxy.allowed_domains`, or request metadata needed to determine the scheme
-/// contains a malformed host.
+/// `proxy.allowed_domains` (or, when it is empty, is a non-public IP literal), or
+/// request metadata needed to determine the scheme contains a malformed host.
 pub async fn handle_first_party_proxy_sign(
     settings: &Settings,
     _services: &RuntimeServices,
@@ -1921,8 +1940,8 @@ pub async fn handle_first_party_proxy_sign(
     }
     if !is_proxy_host_permitted(&settings.proxy.allowed_domains, host) {
         log::warn!(
-            "sign request for `{}` blocked: host not in proxy.allowed_domains",
-            host
+            "sign request for `{host}` blocked: {}",
+            proxy_host_denial_reason(&settings.proxy.allowed_domains)
         );
         return Err(Report::new(TrustedServerError::AllowlistViolation {
             host: host.to_string(),
@@ -2288,8 +2307,8 @@ mod tests {
         asset_origin_host_header, asset_path_skips_image_optimizer, build_asset_proxy_target_url,
         handle_asset_proxy_request, handle_first_party_click, handle_first_party_proxy,
         handle_first_party_proxy_rebuild, handle_first_party_proxy_sign, is_host_allowed,
-        is_host_permitted, is_proxy_host_permitted, proxy_request, rebuild_response_with_body,
-        verify_signed_target,
+        is_host_permitted, is_proxy_host_permitted, proxy_host_denial_reason, proxy_request,
+        rebuild_response_with_body, verify_signed_target,
     };
     use crate::cache_policy::{CachePolicy, EdgeCacheHeader};
     use crate::consent::ConsentContext;
@@ -3397,6 +3416,20 @@ mod tests {
         assert!(
             is_proxy_host_permitted(&["10.0.0.5"], "10.0.0.5"),
             "should leave an explicit allowlist to the operator"
+        );
+    }
+
+    #[test]
+    fn proxy_host_denial_reason_names_the_rule_that_refused() {
+        assert_eq!(
+            proxy_host_denial_reason::<&str>(&[]),
+            "non-public IP literal refused in open mode",
+            "should name the open-mode literal check for an empty list"
+        );
+        assert_eq!(
+            proxy_host_denial_reason(&["cdn.example"]),
+            "host not in proxy allowed_domains",
+            "should name the allowlist for a non-empty list"
         );
     }
 

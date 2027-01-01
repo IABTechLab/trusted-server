@@ -88,7 +88,10 @@ pub enum TrustedServerError {
     NotFound { message: String },
 
     /// A proxy host was blocked by `proxy.allowed_domains`.
-    #[display("Proxy host `{host}` blocked: host not in proxy.allowed_domains")]
+    ///
+    /// This also covers a route-specific host list or, when the list is
+    /// empty, an IP literal in one of the blocked address ranges.
+    #[display("Proxy host `{host}` blocked by the proxy host policy")]
     AllowlistViolation { host: String },
 
     /// Settings parsing or validation failed.
