@@ -289,53 +289,168 @@ pub(crate) fn create_html_processor_with_document_state(
         request_scheme: String,
     }
 
+    // lol_html gives us raw attribute text. Recognize references that can delimit
+    // hosts or candidates, but keep raw offsets so unchanged spans stay verbatim.
+    fn delimiter_reference(text: &str) -> Option<(char, &str)> {
+        let reference = text.strip_prefix('&')?;
+        if let Some(number) = reference.strip_prefix('#') {
+            let (radix, digits) = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => (16, hex),
+                None => (10, number),
+            };
+            let end = digits
+                .find(|c: char| !c.is_digit(radix))
+                .unwrap_or(digits.len());
+            let code = u32::from_str_radix(&digits[..end], radix).ok()?;
+            let rest = &digits[end..];
+            return Some((
+                char::from_u32(code)?,
+                rest.strip_prefix(';').unwrap_or(rest),
+            ));
+        }
+        [
+            ("sol;", '/'),
+            ("bsol;", '\\'),
+            ("quest;", '?'),
+            ("num;", '#'),
+            ("colon;", ':'),
+            ("comma;", ','),
+            ("lpar;", '('),
+            ("rpar;", ')'),
+            ("Tab;", '\t'),
+            ("NewLine;", '\n'),
+        ]
+        .into_iter()
+        .find_map(|(name, ch)| reference.strip_prefix(name).map(|rest| (ch, rest)))
+    }
+
+    fn attribute_chars(value: &str) -> impl Iterator<Item = (usize, char)> {
+        let mut rest = value;
+        std::iter::from_fn(move || {
+            let offset = value.len() - rest.len();
+            let (ch, tail) = delimiter_reference(rest).or_else(|| {
+                let ch = rest.chars().next()?;
+                Some((ch, &rest[ch.len_utf8()..]))
+            })?;
+            rest = tail;
+            Some((offset, ch))
+        })
+    }
+
+    fn srcset_urls(value: &str) -> impl Iterator<Item = std::ops::Range<usize>> {
+        let mut chars = attribute_chars(value);
+        std::iter::from_fn(move || {
+            let (start, _) = chars.find(|(_, c)| !c.is_ascii_whitespace() && *c != ',')?;
+            // Commas within a URL (notably a data URL) are part of it. Trailing
+            // commas terminate a candidate without a descriptor.
+            let mut trailing_comma = None;
+            let mut end = value.len();
+            for (offset, ch) in chars.by_ref() {
+                if ch.is_ascii_whitespace() {
+                    end = offset;
+                    break;
+                }
+                if ch == ',' {
+                    trailing_comma.get_or_insert(offset);
+                } else {
+                    trailing_comma = None;
+                }
+            }
+            if let Some(comma) = trailing_comma {
+                return Some(start..comma);
+            }
+            let mut in_parens = false;
+            for (_, ch) in chars.by_ref() {
+                match ch {
+                    '(' => in_parens = true,
+                    ')' => in_parens = false,
+                    ',' if !in_parens => break,
+                    _ => {}
+                }
+            }
+            Some(start..end)
+        })
+    }
+
     impl UrlPatterns {
-        fn https_origin(&self) -> String {
-            format!("https://{}", self.origin_host)
+        // Keep legacy bare-host matching for href, src and action only. Image
+        // candidates without a scheme or // are relative paths, not authorities.
+        fn rewrite_url_value(&self, value: &str, allow_bare_host: bool) -> Option<String> {
+            let url = value.trim_ascii_start();
+            let leading = &value[..value.len() - url.len()];
+            let (scheme, separator, rest) = if let Some(rest) = url.strip_prefix("//") {
+                ("", "//", rest)
+            } else if let Some((_, rest)) = url.split_once("://").filter(|(scheme, _)| {
+                scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+            }) {
+                (self.request_scheme.as_str(), "://", rest)
+            } else if allow_bare_host {
+                ("", "", url)
+            } else {
+                return None;
+            };
+
+            let suffix = rest.strip_prefix(&self.origin_host)?;
+            let network_url = !separator.is_empty();
+            let trimmed = suffix.trim_ascii_end();
+            let mut chars = attribute_chars(trimmed).peekable();
+            let mut port = 0..0;
+            while let Some((offset, ch)) = chars.next() {
+                match ch {
+                    '/' | '?' | '#' => break,
+                    '\\' if network_url => break,
+                    // URL parsing removes these, so keep checking for a host
+                    // continuation or userinfo rather than accepting a boundary.
+                    '\t' | '\n' | '\r' if network_url => continue,
+                    ':' if port.is_empty() => {
+                        // Only a network URL can have an empty port.
+                        if !network_url {
+                            chars.next_if(|(_, ch)| ch.is_ascii_digit())?;
+                        }
+                        port.start = offset;
+                    }
+                    '0'..='9' if !port.is_empty() => {}
+                    _ => return None,
+                }
+                port.end = chars.peek().map_or(trimmed.len(), |(i, _)| *i);
+            }
+
+            // Preserve the URL port for compatibility unless the serving host
+            // supplies its own. Only a colon outside IPv6 brackets counts.
+            let host = &self.request_host;
+            let (before, after) = if !port.is_empty()
+                && host
+                    .rsplit(']')
+                    .next()
+                    .is_some_and(|tail| tail.contains(':'))
+            {
+                (&suffix[..port.start], &suffix[port.end..])
+            } else {
+                ("", suffix)
+            };
+            let rewritten = format!("{leading}{scheme}{separator}{host}{before}{after}");
+            (rewritten != value).then_some(rewritten)
         }
 
-        fn http_origin(&self) -> String {
-            format!("http://{}", self.origin_host)
-        }
-
-        fn protocol_relative_origin(&self) -> String {
-            format!("//{}", self.origin_host)
-        }
-
-        fn replacement_url(&self) -> String {
-            format!("{}://{}", self.request_scheme, self.request_host)
-        }
-
-        fn protocol_relative_replacement(&self) -> String {
-            format!("//{}", self.request_host)
-        }
-
-        fn rewrite_url_value(&self, value: &str) -> Option<String> {
+        fn rewrite_srcset(&self, value: &str) -> Option<String> {
             if !value.contains(&self.origin_host) {
                 return None;
             }
 
-            let https_origin = self.https_origin();
-            let http_origin = self.http_origin();
-            let protocol_relative_origin = self.protocol_relative_origin();
-            let replacement_url = self.replacement_url();
-            let protocol_relative_replacement = self.protocol_relative_replacement();
-
-            let mut rewritten = value
-                .replace(&https_origin, &replacement_url)
-                .replace(&http_origin, &replacement_url)
-                .replace(&protocol_relative_origin, &protocol_relative_replacement);
-
-            if rewritten.starts_with(&self.origin_host) {
-                let suffix = &rewritten[self.origin_host.len()..];
-                let boundary_ok = suffix.is_empty()
-                    || matches!(suffix.as_bytes().first(), Some(b'/' | b'?' | b'#'));
-                if boundary_ok {
-                    rewritten = format!("{}{}", self.request_host, suffix);
+            let mut output = String::new();
+            let mut copied = 0;
+            for range in srcset_urls(value) {
+                if let Some(rewritten) = self.rewrite_url_value(&value[range.clone()], false) {
+                    output.push_str(&value[copied..range.start]);
+                    output.push_str(&rewritten);
+                    copied = range.end;
                 }
             }
-
-            (rewritten != value).then_some(rewritten)
+            if copied == 0 {
+                return None;
+            }
+            output.push_str(&value[copied..]);
+            Some(output)
         }
     }
 
@@ -515,7 +630,7 @@ pub(crate) fn create_html_processor_with_document_state(
                 if let Some(mut href) = el.get_attribute("href") {
                     let original_href = href.clone();
                     let element_name = el.tag_name();
-                    if let Some(rewritten) = patterns.rewrite_url_value(&href) {
+                    if let Some(rewritten) = patterns.rewrite_url_value(&href, true) {
                         href = rewritten;
                     }
 
@@ -555,7 +670,7 @@ pub(crate) fn create_html_processor_with_document_state(
                 if let Some(mut src) = el.get_attribute("src") {
                     let original_src = src.clone();
                     let element_name = el.tag_name();
-                    if let Some(rewritten) = patterns.rewrite_url_value(&src) {
+                    if let Some(rewritten) = patterns.rewrite_url_value(&src, true) {
                         src = rewritten;
                     }
                     match integrations.rewrite_attribute(
@@ -594,7 +709,7 @@ pub(crate) fn create_html_processor_with_document_state(
                 if let Some(mut action) = el.get_attribute("action") {
                     let original_action = action.clone();
                     let element_name = el.tag_name();
-                    if let Some(rewritten) = patterns.rewrite_url_value(&action) {
+                    if let Some(rewritten) = patterns.rewrite_url_value(&action, true) {
                         action = rewritten;
                     }
 
@@ -634,16 +749,8 @@ pub(crate) fn create_html_processor_with_document_state(
                 if let Some(mut srcset) = el.get_attribute("srcset") {
                     let original_srcset = srcset.clone();
                     let element_name = el.tag_name();
-                    let new_srcset = srcset
-                        .replace(&patterns.https_origin(), &patterns.replacement_url())
-                        .replace(&patterns.http_origin(), &patterns.replacement_url())
-                        .replace(
-                            &patterns.protocol_relative_origin(),
-                            &patterns.protocol_relative_replacement(),
-                        )
-                        .replace(&patterns.origin_host, &patterns.request_host);
-                    if new_srcset != srcset {
-                        srcset = new_srcset;
+                    if let Some(rewritten) = patterns.rewrite_srcset(&srcset) {
+                        srcset = rewritten;
                     }
 
                     match integrations.rewrite_attribute(
@@ -682,15 +789,8 @@ pub(crate) fn create_html_processor_with_document_state(
                 if let Some(mut imagesrcset) = el.get_attribute("imagesrcset") {
                     let original_imagesrcset = imagesrcset.clone();
                     let element_name = el.tag_name();
-                    let new_imagesrcset = imagesrcset
-                        .replace(&patterns.https_origin(), &patterns.replacement_url())
-                        .replace(&patterns.http_origin(), &patterns.replacement_url())
-                        .replace(
-                            &patterns.protocol_relative_origin(),
-                            &patterns.protocol_relative_replacement(),
-                        );
-                    if new_imagesrcset != imagesrcset {
-                        imagesrcset = new_imagesrcset;
+                    if let Some(rewritten) = patterns.rewrite_srcset(&imagesrcset) {
+                        imagesrcset = rewritten;
                     }
 
                     match integrations.rewrite_attribute(
@@ -1315,6 +1415,156 @@ mod tests {
         assert!(result.contains(r#"action="https://test.example.com/submit""#));
         assert!(result.contains(r#"action="//test.example.com/submit2""#));
         assert!(!result.contains("origin.example.com"));
+    }
+
+    fn assert_origin_rewrite(input: &str, expected: &str) {
+        let mut config = create_test_config();
+        config.origin_host = "example.com".to_owned();
+        config.request_host = "ts.example.com".to_owned();
+        assert_rewritten_html(config, input, expected);
+    }
+
+    fn assert_rewritten_html(config: HtmlProcessorConfig, input: &str, expected: &str) {
+        let output = create_html_processor(config)
+            .process_chunk(input.as_bytes(), true)
+            .expect("should process HTML");
+        assert_eq!(
+            std::str::from_utf8(&output).expect("should produce UTF-8"),
+            expected,
+            "should rewrite only origin URLs in {input}"
+        );
+    }
+
+    #[test]
+    fn origin_host_must_match_the_whole_host() {
+        for html in [
+            r#"<a href="https://example.com.test/story">link</a>"#,
+            r#"<img src="http://example.com.test/image">"#,
+            r#"<img src="https://example.com&#46;test/image">"#,
+            r#"<img src="//img.example.com/image">"#,
+            r#"<form action="//example.com.test/submit"></form>"#,
+            r#"<a href="https://other.test/?next=https://example.com/story">link</a>"#,
+            r#"<img src="https://example.com:123@other.test/image">"#,
+            r#"<a href="https://example.com&#9;.test/story">link</a>"#,
+            r#"<img src="//example.com:&#10;@other.test/image">"#,
+            r#"<form action="//example.com:bad/submit"></form>"#,
+            r#"<a href="example.com\relative">link</a>"#,
+            r#"<a href="example.com:/relative">link</a>"#,
+        ] {
+            assert_origin_rewrite(html, html);
+        }
+    }
+
+    #[test]
+    fn origin_host_rewrites_preserve_url_suffixes() {
+        for (input, expected) in [
+            ("https://example.com", "https://ts.example.com"),
+            ("http://example.com/story", "https://ts.example.com/story"),
+            ("//example.com?x=1", "//ts.example.com?x=1"),
+            ("example.com#news", "ts.example.com#news"),
+            ("//example.com:8080/a", "//ts.example.com:8080/a"),
+            (" HTTP://example.com ", " https://ts.example.com "),
+            ("//example.com&#x3f;x=1", "//ts.example.com&#x3f;x=1"),
+            ("//example.com&sol;path", "//ts.example.com&sol;path"),
+        ] {
+            assert_origin_rewrite(
+                &format!(r#"<a href="{input}">link</a>"#),
+                &format!(r#"<a href="{expected}">link</a>"#),
+            );
+        }
+    }
+
+    #[test]
+    fn origin_host_rewrites_browser_normalized_boundaries_verbatim() {
+        for (tag, url) in [
+            ("a href", "https://example.com:/story"),
+            ("img src", r"https://example.com\image"),
+            ("form action", "https://example.com&#9;/submit"),
+            ("a href", "//example.com&bsol;path"),
+            ("a href", "//example.com&colon;?query"),
+            ("a href", "//example.com:#fragment"),
+            ("a href", "//example.com:"),
+            ("a href", "//example.com\t:8&#13;080&NewLine;/path"),
+        ] {
+            let expected = url.replace("example.com", "ts.example.com");
+            assert_origin_rewrite(
+                &format!(r#"<{tag}="{url}">"#),
+                &format!(r#"<{tag}="{expected}">"#),
+            );
+        }
+    }
+
+    #[test]
+    fn origin_host_rewrites_image_boundaries_after_splitting_candidates() {
+        for tag in ["img srcset", "link imagesrcset"] {
+            let input = r"//example.com:/a 1x, https://example.com\b 2x, //example.com&#9;3x, example.com/c 4x";
+            let expected = r"//ts.example.com:/a 1x, https://ts.example.com\b 2x, //ts.example.com&#9;3x, example.com/c 4x";
+            assert_origin_rewrite(
+                &format!(r#"<{tag}="{input}">"#),
+                &format!(r#"<{tag}="{expected}">"#),
+            );
+        }
+    }
+
+    #[test]
+    fn origin_host_rewrite_uses_only_one_serving_port() {
+        let mut config = create_test_config();
+        config.request_host = "test.example.com:9000".to_owned();
+        assert_rewritten_html(
+            config.clone(),
+            r#"<img src="https://origin.example.com&#9;:8080&NewLine;/image">"#,
+            r#"<img src="https://test.example.com:9000&#9;&NewLine;/image">"#,
+        );
+        assert_rewritten_html(
+            config.clone(),
+            r#"<img src="https://origin.example.com:/image">"#,
+            r#"<img src="https://test.example.com:9000/image">"#,
+        );
+        assert_rewritten_html(
+            config,
+            r#"<img src="https://origin.example.com:8080/image">"#,
+            r#"<img src="https://test.example.com:9000/image">"#,
+        );
+    }
+
+    #[test]
+    fn origin_host_rewrite_keeps_commas_inside_image_urls() {
+        assert_origin_rewrite(
+            r#"<img srcset="data:text/plain,https://example.com/a 3x,//example.com/b, example.com/c 2x">"#,
+            r#"<img srcset="data:text/plain,https://example.com/a 3x,//ts.example.com/b, example.com/c 2x">"#,
+        );
+    }
+
+    #[test]
+    fn origin_host_rewrite_preserves_encoded_boundaries() {
+        assert_origin_rewrite(
+            r#"<a href="https://example.com&#47;story?a=1&amp;b=2">link</a>"#,
+            r#"<a href="https://ts.example.com&#47;story?a=1&amp;b=2">link</a>"#,
+        );
+        assert_origin_rewrite(
+            r#"<img srcset="/small 1x&#44;https://example.com/large 2x">"#,
+            r#"<img srcset="/small 1x&#44;https://ts.example.com/large 2x">"#,
+        );
+    }
+
+    #[test]
+    fn origin_host_rewrite_recovers_after_a_parenthesized_descriptor() {
+        assert_origin_rewrite(
+            r#"<img srcset="/small (bad,descriptor),https://example.com/large 2x">"#,
+            r#"<img srcset="/small (bad,descriptor),https://ts.example.com/large 2x">"#,
+        );
+    }
+
+    #[test]
+    fn origin_host_rewrites_only_matching_image_candidates_once() {
+        for tag in ["img srcset", "link imagesrcset"] {
+            let input = "https://example.com.test/a 1x,  //img.example.com/b 2x, http://example.com/c 3x, //example.com 4x, https://ts.example.com/d 5x";
+            let expected = "https://example.com.test/a 1x,  //img.example.com/b 2x, https://ts.example.com/c 3x, //ts.example.com 4x, https://ts.example.com/d 5x";
+            assert_origin_rewrite(
+                &format!(r#"<{tag}="{input}">"#),
+                &format!(r#"<{tag}="{expected}">"#),
+            );
+        }
     }
 
     #[test]
