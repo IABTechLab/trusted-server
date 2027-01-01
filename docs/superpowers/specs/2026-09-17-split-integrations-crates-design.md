@@ -2,7 +2,7 @@
 
 **Date:** 2026-09-17
 
-**Last revised:** 2026-12-28, against `origin/main` at `1b263de46`
+**Last revised:** 2026-12-31, against `origin/main` at `b8cf2e5a4`
 
 **Status:** Proposed
 
@@ -63,11 +63,12 @@ mediator input order, and local equal-price tie-breaking.
 
 Repository discovery started from `origin/main` at `a4e01eb55`. That historical
 discovery commit contains the known P1 output defects listed as prerequisites
-here and is not an acceptable compatibility golden. The 2026-12-28 review checkpoint is
-`1b263de46`. It replaces the 2026-10-01 checkpoint `cb9452545`. Every
-prerequisite fix listed below has now landed on `main`, and the checkpoint also
-includes the 1.0.0 identity work, the request trace console, the shared
-health and startup contract, and the EdgeZero v1.1.0 pin recorded below. It is a
+here and is not an acceptable compatibility golden. The 2026-12-31 review checkpoint is
+`b8cf2e5a4`, one commit after the 2.0.0 release. It replaces the 2026-12-28
+checkpoint `1b263de46`. Every prerequisite fix listed below has now landed on
+`main`, and the checkpoint also includes the 1.0.0 identity work, the request
+trace console, the shared health and startup contract, the Prebid bundle rehost
+from PR #1744, and the EdgeZero v1.1.0 pin recorded below. It is a
 review checkpoint, not the final implementation baseline. Development starts
 from a recorded `origin/main` commit at or after it. If a rebase or audit finds
 a prerequisite regressed or incomplete, the fix is stacked as a separate,
@@ -85,12 +86,18 @@ boundary, including its explicitly listed baseline bug fixes, has merged. The
 milestones share one target architecture without forcing the packaging move and
 configuration migration into one deployment.
 
-The second milestone ships in one major release, called **2.0.0** in this document.
+The second milestone ships in one major release, called **3.0.0** in this document.
 Its runtime reads the old and the new stored configuration, and its `ts` writes
-only the new one. An operator deploys the 2.0.0 binary first, with the stored
+only the new one. An operator deploys the 3.0.0 binary first, with the stored
 configuration unchanged, and migrates the configuration later. After the first
-push in the new format, going back to a 1.x binary needs the old configuration
+push in the new format, going back to a 2.x binary needs the old configuration
 restored first.
+
+In this document, **2.x** means the releases just before this one. Like every
+earlier release, they read and write only the old stored configuration. The
+upgrade starts from 2.x, so an operator on an older release upgrades to 2.x
+first. Where the text is about which binaries a store may be linked to, it says
+"older than 3.0.0", because the same limit holds for 1.x.
 
 ## Context
 
@@ -122,6 +129,8 @@ from these places:
 
 - the OpenRTB profile, provider, and routing paths (APS, Prebid,
   `adserver_mock`, and the Prebid consent-cookie rule);
+- the auction context and the OpenRTB builder, which name Permutive's per-bidder
+  context key and admit Permutive's own field paths (PR #1783);
 - settings and the EC engine (Prebid's SharedID storage and consent-hash
   format, and DataDome's test-bypass header name);
 - the HTML processor (DataDome tag suppression, GPT diagnostics, and
@@ -153,13 +162,24 @@ embeds bundles and hashes into the `trusted-server-js` Rust crate. APS renderer
 code is imported directly by browser core even though APS does not currently
 have its own `index.ts`.
 
+Prebid is the one integration whose browser code Trusted Server embeds but never
+serves. Since PR #1744, the publisher builds their own Prebid.js.
+`ts prebid client --from-bundle <file>` puts the release's embedded Prebid
+installer in front of it and writes one script and a manifest. The publisher
+hosts that script and records its URL and hashes in `[integrations.prebid]`. So
+a part of each release keeps running from the publisher's host after the server
+binary is replaced. This document calls that file the **packaged Prebid
+script**. The installer and the server share a protocol number, and on a mismatch
+the installer leaves the publisher's own Prebid.js in control. The merged design
+is `2026-12-04-prebid-bundle-rehost-design.md`.
+
 The same baseline includes the parser-aware streaming Next.js processor from PR
 #1135, managed Prebid User IDs and their OpenRTB EID/EC
 flow, LiveRamp configuration through that existing managed-ID facility,
-analytics-adapter selection in external Prebid bundles, cookie-keyed publisher
-template caching, additional CLI ad-template and audit config consumers, and
-documentation-snippet verification. These are current behavior and remain in
-scope for parity even though they landed after this design was first drafted.
+cookie-keyed publisher template caching, additional CLI ad-template and audit
+config consumers, and documentation-snippet verification. These are current
+behavior and remain in scope for parity even though they landed after this design
+was first drafted.
 
 `core/src/ec/prebid_eids.rs` is historically named after the first browser
 producer, but its `ts-eids` ingestion, consent checks, EC finalization,
@@ -247,7 +267,7 @@ recreated by this work.
 
 ### Baseline Delta, Open Defect, and In-Flight Work Disposition
 
-The following items are tracked at the 2026-12-28 review checkpoint. They are
+The following items are tracked at the 2026-12-31 review checkpoint. They are
 coordination inputs, not design authorities. "Prerequisite" means the focused
 fix must be present and verified in the recorded baseline before extraction
 begins. "Landed" means its issue is closed and the fix is on `main` at the
@@ -265,7 +285,7 @@ not a development gate.
 | #1199        | Prerequisite, landed (PR #1405). Browser guards and Rust script-source matchers use canonical parsed URL ownership from `integrations/sdk_url.rs`. Both languages read one positive/negative corpus, `lib/test/fixtures/sdk-url-ownership.json`. The helper and corpus move with the integrations.                                                                              |
 | #1200        | Prerequisite, landed (PR #1214). The Cargo build writes to a private `OUT_DIR/tsjs-dist`, validates the set, and never reads the shared `dist`. Milestone one gives each browser crate its own such directory. Both crates share the existing `npm ci` file lock.                                                                                                               |
 | #1201        | Landed ahead of this design (PR #1455). Deploy validation already rejects unknown integration IDs and fields, even in a disabled block. Runtime warns and ignores an unknown ID, so an older stored blob still starts. Milestone one preserves both halves through the catalog. The schema-1 reader keeps the runtime half, and schema 2 also rejects an unknown ID at runtime. |
-| #1202        | Prerequisite, landed (PR #1291). The Prebid build command, since renamed to `ts prebid client`, uses the permission-preserving atomic writer and non-disclosing parse errors. The rewired command retains that behavior.                                                                                                                                                        |
+| #1202        | Prerequisite, landed (PR #1291) and then overtaken by PR #1744. The Prebid command that read and rewrote operator configuration is gone. `ts prebid client` now packages a Prebid.js file and reads no configuration, so no permission-preserving TOML write is left to carry over. The packaging command keeps its atomic output writes.                                       |
 | #1203        | Prerequisite and adopted decision, landed. A parsed non-2xx mediator response is a mediation failure and falls back to local ranking as specified below.                                                                                                                                                                                                                        |
 | #1204        | Prerequisite, landed (PR #1257). Every CI job that compiles Rust sets up the pinned Node before its first Cargo step, and `scripts/check-ci-node-pin.mjs` guards that. Jobs added for the new crates follow the same rule.                                                                                                                                                      |
 | #1205        | Landed (PR #1501) and adopted. `js_asset_proxy` decides each script URL first and its replacement is terminal. An `enabled` asset that Prebid would remove is rejected. Earlier revisions of this specification rejected that remedy; the rejected-alternatives section records the reversal. Schema 2 keeps it as a named fixed phase.                                         |
@@ -277,21 +297,26 @@ not a development gate.
 The review checkpoint already contains changes that landed after discovery.
 They are baseline behavior, not optional input from their former pull requests:
 
-| Item             | Landed baseline contract                                                                                                                                                                                                                                                                                                                              |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| #879             | Preserve manifest-derived logical config-store defaults, Fastly's one fixed config key (the logical store ID) for every target with the physical store linked per service version, Cloudflare's primary/legacy outer-binding fallback, and the rule that a runtime key override does not change the CLI push destination without an explicit `--key`. |
-| #900–#903, #1157 | Preserve request-scoped EC snapshots and generation binding, conditional EID writes and conflict follow-up, snapshot-gated pull sync, idempotent withdrawal tombstones, grouped batch-sync ordering/accounting, and removal of the legacy consent-store input. These remain neutral core behavior rather than integration capabilities.               |
-| #1159            | Preserve `Disabled`/`Explicit`/legacy-inferred stored-request intent, post-override usable-impression admission, zero-impression no-transport `Skip` metadata, and response parsing bound to the exact impressions actually sent. The extraction carries the complete existing regression matrix across the prepared-exchange seam.                   |
-| #1169            | Preserve the separate origin-readthrough/shareability gate, method-complete authenticated cache-purge route, and origin diagnostics. Integration requirements may only veto the baseline cache decisions.                                                                                                                                             |
-| #1191            | Preserve first-impression ownership, including pending-render behavior, retained denial tokens, one fallback reservation, and no timer-based release of a Trusted Server claim before render. Its bootstrap and browser test harness move with their owners.                                                                                          |
-| #1209            | Preserve deterministic serialized context allowlists and canonical hashing of config envelopes and template fingerprints.                                                                                                                                                                                                                             |
-| #1107            | Preserve the request trace console (`core/src/trace`, `/_ts/trace*`, and its browser assets). It is a core operator tool, not an integration. GPT diagnostics owns its on/off switch and session cookie today; core receives both as neutral values.                                                                                                  |
-| #1175            | Preserve logical store links and the environment-selected config key in managed deploys. The configuration commands build on the EdgeZero selector it adopted.                                                                                                                                                                                        |
-| #1179            | Preserve reusable Fastly sandboxes and per-document parser budgets. Composition stays immutable, so a reused sandbox may keep it.                                                                                                                                                                                                                     |
-| #1188            | Preserve body-EID ingestion and its consent checks as neutral core behavior. It creates no integration definition.                                                                                                                                                                                                                                    |
-| #1608            | Preserve the identity coordinator, provider contracts, partner registry, record stores, lookup budgets, and provider defaults. Only the vendor implementations and their default table change crates. The same merge added the shared `/health` and `/ready` contract, which composition failures must keep honoring on every adapter.                |
-| #1614            | Preserve local answers for identify and batch sync on every adapter. An adapter without a record store answers 501 instead of forwarding those paths to the publisher origin.                                                                                                                                                                         |
-| #1449            | Preserve the ordinary release producer and its input inventory. It finds browser sources and embedded output by crate name, so it must learn the second browser crate.                                                                                                                                                                                |
+| Item             | Landed baseline contract                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| #879             | Preserve manifest-derived logical config-store defaults, Fastly's one fixed config key (the logical store ID) for every target with the physical store linked per service version, Cloudflare's primary/legacy outer-binding fallback, and the rule that a runtime key override does not change the CLI push destination without an explicit `--key`.                                                                                                  |
+| #900–#903, #1157 | Preserve request-scoped EC snapshots and generation binding, conditional EID writes and conflict follow-up, snapshot-gated pull sync, idempotent withdrawal tombstones, grouped batch-sync ordering/accounting, and removal of the legacy consent-store input. These remain neutral core behavior rather than integration capabilities.                                                                                                                |
+| #1159            | Preserve `Disabled`/`Explicit`/legacy-inferred stored-request intent, post-override usable-impression admission, zero-impression no-transport `Skip` metadata, and response parsing bound to the exact impressions actually sent. The extraction carries the complete existing regression matrix across the prepared-exchange seam.                                                                                                                    |
+| #1169            | Preserve the separate origin-readthrough/shareability gate, method-complete authenticated cache-purge route, and origin diagnostics. Integration requirements may only veto the baseline cache decisions.                                                                                                                                                                                                                                              |
+| #1191            | Preserve first-impression ownership, including pending-render behavior, retained denial tokens, one fallback reservation, and no timer-based release of a Trusted Server claim before render. Its bootstrap and browser test harness move with their owners.                                                                                                                                                                                           |
+| #1209            | Preserve deterministic serialized context allowlists and canonical hashing of config envelopes and template fingerprints.                                                                                                                                                                                                                                                                                                                              |
+| #1107            | Preserve the request trace console (`core/src/trace`, `/_ts/trace*`, and its browser assets). It is a core operator tool, not an integration. GPT diagnostics owns its on/off switch and session cookie today; core receives both as neutral values.                                                                                                                                                                                                   |
+| #1175            | Preserve logical store links and the environment-selected config key in managed deploys. The configuration commands build on the EdgeZero selector it adopted.                                                                                                                                                                                                                                                                                         |
+| #1179            | Preserve reusable Fastly sandboxes and per-document parser budgets. Composition stays immutable, so a reused sandbox may keep it.                                                                                                                                                                                                                                                                                                                      |
+| #1188            | Preserve body-EID ingestion and its consent checks as neutral core behavior. It creates no integration definition.                                                                                                                                                                                                                                                                                                                                     |
+| #1608            | Preserve the identity coordinator, provider contracts, partner registry, record stores, lookup budgets, and provider defaults. Only the vendor implementations and their default table change crates. The same merge added the shared `/health` and `/ready` contract, which composition failures must keep honoring on every adapter.                                                                                                                 |
+| #1614            | Preserve local answers for identify and batch sync on every adapter. An adapter without a record store answers 501 instead of forwarding those paths to the publisher origin.                                                                                                                                                                                                                                                                          |
+| #1449            | Preserve the ordinary release producer and its input inventory. It finds browser sources and embedded output by crate name, so it must learn the second browser crate.                                                                                                                                                                                                                                                                                 |
+| #1744            | Preserve the Prebid rehost contract. `ts prebid client` packages the publisher's Prebid.js with the embedded installer, and the installer is never served. `external_bundle_url` and both hashes are required whenever Prebid is enabled. A protocol mismatch leaves the publisher's Prebid in control. `[integrations.prebid.bundle]` stays refused. The installer, its prelude template, and the packaging command's Prebid inputs move with Prebid. |
+| #1781, #1782     | Preserve the Prebid adapter's registered auction context and its `forwardOnlyEids` on `/auction` requests. The field is neutral request data, so its parser stays in core.                                                                                                                                                                                                                                                                             |
+| #1783            | Preserve Permutive's per-bidder first-party data and its consent and allowlist gates. Core names the Permutive key and field paths today. The split replaces them with the neutral context-key contract described below.                                                                                                                                                                                                                               |
+| #1784            | Preserve `floor_enforcement` on `AuctionSlot` as a neutral auction field.                                                                                                                                                                                                                                                                                                                                                                              |
+| #1936, #1938     | Preserve the canonical-path check on operator asset routes and whole-host origin rewriting. Both stay in core, and neither changes `js_asset_proxy`.                                                                                                                                                                                                                                                                                                   |
 
 The landed #1209 change fixes the context allowlist and its canonical hashing
 path. Closing #1197 does not waive the broader deterministic-serialization
@@ -300,10 +325,10 @@ check for other set-valued inputs used by the new fingerprints.
 The remaining items are coordinated without making them architectural authority
 or automatic prerequisites:
 
-| Item          | Coordination contract                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| EdgeZero #466 | The one external gate left. It is open with changes requested and adds the source and command hooks described below for validate, diff, and push, including the event-publishing push Fastly uses. No released EdgeZero version has them, including the pinned v1.1.0. The 2.0.0 release also needs one hook that #466 does not have, the destination check described in the rollout section. That is a separate request to EdgeZero. |
-| #1002         | Its alternate release catalog, bootstrap transport, and hard cutover do not enter this design. Independently verified renderer tests may be reused; the release lines must otherwise be reconciled explicitly.                                                                                                                                                                                                                        |
+| Item          | Coordination contract                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| EdgeZero #466 | The external gate for milestone 1. It is approved but not merged, and adds the source and command hooks described below for validate, diff, and push, including the event-publishing push Fastly uses. No released EdgeZero version has them, including the pinned v1.1.0. The 3.0.0 release also needs one hook that #466 does not have, the destination check described in the rollout section. That is a separate request to EdgeZero, filed as [IABTechLab/edgezero#643](https://github.com/IABTechLab/edgezero/issues/643). |
+| #1002         | Its alternate release catalog, bootstrap transport, and hard cutover do not enter this design. Independently verified renderer tests may be reused; the release lines must otherwise be reconciled explicitly.                                                                                                                                                                                                                                                                                                                   |
 
 PRs #1052, #1121, #1154, #1185, and #1193 were coordinated in earlier revisions
 and have closed without merging. Nothing depends on them. If their work
@@ -336,6 +361,9 @@ contracts:
   superseded: that implementations live in `trusted-server-identity-providers`,
   and, from milestone 2, that operators configure them in
   `[[ec.identity_providers]]`.
+- `2026-12-04-prebid-bundle-rehost-design.md`: the packaging command, the
+  hash-pinned URL, and the protocol guard remain. Its file locations under
+  `trusted-server-js` and core are superseded.
 
 Before extraction begins, all prerequisite fixes in the disposition table must
 be present and verified on the implementation branch. Record the source
@@ -400,7 +428,7 @@ implementation cannot quietly reintroduce the rejected mechanism.
   list.
 - **Leaving `[[ec.identity_providers]]` outside `[integrations]`.** An earlier
   draft of this revision kept the list where it is, to spare operators who
-  configured 1.x identity providers a migration; that concern is accepted.
+  configured 2.x identity providers a migration; that concern is accepted.
   **Objection:** milestone 2 already asks every operator to run
   `ts config migrate`, so leaving identity out saves little now and costs a
   second migration and another stored schema later. It would also keep the two
@@ -505,13 +533,13 @@ implementation cannot quietly reintroduce the rejected mechanism.
   AWS had no supported path at all. **Decision:** keep one store. The binary that
   brings the new format also reads the old one, and it is deployed first. This is
   the order the operator guide already gives for additive keys: binary first, then
-  `ts config push`. Going back to a 1.x binary restores the old configuration
+  `ts config push`. Going back to a 2.x binary restores the old configuration
   first.
 - **A separate release that only reads the new format.** An earlier revision
   shipped the runtime that reads both schemas one minor release before the new
   `ts`, so that the previous binary could always read the store. The benefit is
   real: a rollback of one version would need no configuration change. **Decision:**
-  the project owner chose one release. The restore step before a rollback to 1.x
+  the project owner chose one release. The restore step before a rollback to 2.x
   is documented and tested instead.
 - **A build lease around every browser tool.** Earlier revisions put `npm ci`,
   every build, and every test behind one runner that held an atomic directory.
@@ -676,7 +704,6 @@ crates/
       package.json
       package-lock.json
       build-all.mjs
-      build-prebid-external.mjs
       src/core/
       test/core/
     src/
@@ -739,7 +766,12 @@ crates/
         fixtures/
     src/
       lib.rs
+      prebid_rehost.js
 ```
+
+`prebid_rehost.js` is the prelude template that `ts prebid client` puts in front
+of the publisher's Prebid.js. It moves from the same place in `trusted-server-js`,
+together with the constant for the rehost protocol version.
 
 Every current flat Rust integration file becomes
 `src/integrations/<id>/mod.rs`. Restricting the completeness scan to that
@@ -936,11 +968,11 @@ a grandfathered baseline snapshot; they need not map to this table and may not
 change in an extraction commit. The allowed delta is deliberately
 category-sized but not open ended:
 
-| Owner/export class            | Allowed surface                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | Consumer and lifetime                                                                                                                                      |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Core stable neutral contracts | Neutral `Settings` subsets; `AuctionPlan` and ordinal-bearing provider/slot/header inputs; OpenRTB profile, compiled profile, prepared exchange-or-skip, consuming bound response parser, and response-admission contracts; bounded backend/body transport; neutral renderer descriptors; route/script claims; request-processing requirements; browser assets; registry builders; verified-envelope/chunk helpers; the existing identity provider, coordinator, partner-registry, and `IdentityApp` contracts; and neutral stubs behind `test-utils`. | The integrations composition root and adapters. These are behavior-oriented contracts and contain no vendor configuration or concrete implementation type. |
-| Integrations-owned facade     | Source/partial/validated config views, catalog metadata, the runtime composition result, CLI read models, and the production catalog test factory.                                                                                                                                                                                                                                                                                                                                                                                                     | Adapters and CLI. These may expose catalog-backed application behavior but never a concrete `aps`, `prebid`, or other vendor module.                       |
-| Transitional delegation       | One named catalog entry or browser path still delegated to its old owner, with its replacement and removal step recorded in the snapshot.                                                                                                                                                                                                                                                                                                                                                                                                              | Milestone 1 only; the class is empty at its exit. No new consumer may adopt it.                                                                            |
+| Owner/export class            | Allowed surface                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Consumer and lifetime                                                                                                                                      |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Core stable neutral contracts | Neutral `Settings` subsets; `AuctionPlan` and ordinal-bearing provider/slot/header inputs; OpenRTB profile, compiled profile, prepared exchange-or-skip, consuming bound response parser, and response-admission contracts; bounded backend/body transport; neutral renderer descriptors; route/script claims; request-processing requirements; browser assets; registry builders; verified-envelope/chunk helpers; the existing identity provider, coordinator, partner-registry, and `IdentityApp` contracts; the auction context-key declaration and per-bidder first-party data; and neutral stubs behind `test-utils`. | The integrations composition root and adapters. These are behavior-oriented contracts and contain no vendor configuration or concrete implementation type. |
+| Integrations-owned facade     | Source/partial/validated config views, catalog metadata, the runtime composition result, CLI read models, the packaging inputs for `ts prebid client`, and the production catalog test factory.                                                                                                                                                                                                                                                                                                                                                                                                                             | Adapters and CLI. These may expose catalog-backed application behavior but never a concrete `aps`, `prebid`, or other vendor module.                       |
+| Transitional delegation       | One named catalog entry or browser path still delegated to its old owner, with its replacement and removal step recorded in the snapshot.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Milestone 1 only; the class is empty at its exit. No new consumer may adopt it.                                                                            |
 
 Before implementation changes visibility, step 1 generates and commits a
 symbol-level delta manifest from the baseline snapshot. Every added, widened,
@@ -954,8 +986,10 @@ reserved-route claims, and registry construction; renderer descriptor,
 `CompiledBrowserAsset`, and `BrowserDocumentAssets`; request-processing
 requirements; `ResolvedConfigLocation` and `ConfigurationUnavailable`; the
 identity defaults functions that now take a `&'static [KindDefaults]`; the
-neutral SharedID storage and consent-hash inputs; and neutral `test-utils`
-stubs. Core's `KIND_DEFAULTS` static is a recorded removal. A needed
+neutral SharedID storage and consent-hash inputs; the auction context-key
+declaration and its neutral per-bidder first-party data type; and neutral
+`test-utils` stubs. Core's `KIND_DEFAULTS` static and its
+`PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY` constant are recorded removals. A needed
 symbol outside this closed set requires a spec amendment rather than an
 unreviewed allowlist addition.
 
@@ -1148,8 +1182,9 @@ adapter, never depends on `edgezero-cli`.
 The pinned EdgeZero v1.1.0 does not expose enough context for this contract.
 EdgeZero therefore gains narrow `run_*_typed_with_hooks` entry points with
 source and command hook objects supplied by the downstream caller; their
-defaults are no-op. EdgeZero PR #466 proposes them and is still open. At its head
-`14b5dc037` the push entry point also takes the event projection that Fastly
+defaults are no-op. EdgeZero PR #466 proposes them. It is approved but not merged
+or released yet. At its head `e88550f1c` the push entry point also takes the event
+projection that Fastly
 pushes need. The accepted version must keep that. Trusted Server owns the argument
 type for `config validate`. It has EdgeZero's own arguments and the repeatable
 `--target`, and it passes the targets to the hooks separately. A bindings-only
@@ -1203,27 +1238,16 @@ the same commit so neither describes `[auction.providers]` or reports a stale
 number of checks. Documentation-snippet and exact-message tests pin the new
 integration-owned paths and counts.
 
-`ts prebid client` obtains typed bidder, User ID, analytics, and managed-module
-requirements through an integration-owned
-`PartialSourceConfigView<PrebidConfig>` rather than a duplicate CLI schema. It
-intentionally does not require unrelated app
-configuration or an `external_bundle_url` to be deploy-valid: `bundle.modules`,
-`external_bundle_sha256`, and `external_bundle_sri` are inert staging metadata,
-while `external_bundle_url` activates the browser capability. The command
-retains its current ability to build first, patch hash/SRI metadata through the
-permission-preserving `write_file_atomically` path, and tell the operator to
-upload and set the URL. It validates the structural
-pre-pass and affected Prebid subtree before writing; full app validation remains
-the contract of config validate/push. Because parent position is runtime order,
-the command no longer invents or appends a missing `[integrations.prebid]`
-parent. It requires an existing parent with explicit `enabled`, or exits with a
-placement example; it may create only owned descendants beneath that parent.
-Provider diagnostics display qualified providers in configuration order rather
-than alphabetizing a detached map. TOML parse failures report only the path and
-line/column; diagnostics never echo source lines or configuration values. The
-command canonicalizes both the Node package root and every integration-owned
-source input and rejects realpaths that do not belong to the same workspace and
-worktree checkout.
+`ts prebid client` reads no app configuration, needs no checkout, and runs no
+Node tool, so it needs no source view. It packages a Prebid.js file that the
+publisher already built. Today it takes three inputs from `trusted-server-js`:
+the embedded Prebid installer, the prelude template, and the rehost protocol
+version. After the switch it takes them from the integrations facade, as one
+packaging value. The command's arguments, output files, manifest fields, and
+messages stay the same. It still never edits the operator's TOML: it prints the
+hashes, and the operator records them with the URL. A test packages one publisher
+fixture before and after the switch and expects the same script and manifest,
+byte for byte.
 
 `ts prebid server inspect` reads the source with a schema of its own today. It
 gets a `PartialSourceConfigView` that covers the Prebid Server providers and the
@@ -1298,9 +1322,12 @@ shared configuration does more than include that sibling source root:
 - ESLint is invoked from their common ancestor with explicit source globs; it
   does not require moving `package.json`. Prettier always
   receives the canonical `--config` path for sibling files.
-- Generated external-Prebid entries live under the canonical project or use an
-  explicit resolver that preserves the `prebid.js` package `exports` map; a
-  directory alias that bypasses package exports is forbidden.
+- Tests are now the only code that bundles Prebid.js. They build a publisher
+  fixture from the `prebid.js` development dependency. Their imports resolve
+  through the canonical project and keep the package's `exports` map. The
+  exceptions are today's: the exact-path aliases in `vitest.config.ts`, and the
+  Prebid sources that the fixture builder names by file. A directory alias that
+  bypasses package exports is forbidden.
 - Because the current `gpt_bootstrap.js` fails the canonical formatter and
   legacy browser lint rules, it moves unchanged behind one exact-path Prettier
   ignore and one documented, exact-path ESLint legacy override. The shared rules
@@ -1315,7 +1342,7 @@ behavior:
 | `core/types.ts`, duplicate `w` and `h` (four)   | Duplicates      | Remove the second declaration of each                                                                                 |
 | `integrations/creative/first_party.ts`, line 17 | TS2339          | Narrow `document.currentScript` to an HTML script element for `src`; an SVG script has no `src` and still yields none |
 | `integrations/osano/index.ts`, line 282         | TS2345          | Narrow the already-checked `applicableSections` value to a number array                                               |
-| `integrations/prebid/index.ts`, line 2363 (two) | TS18048, TS2339 | Give the seed object a type with a required `userSync` that has an optional `autoRefresh`                             |
+| `integrations/prebid/index.ts`, line 2387 (two) | TS18048, TS2339 | Give the seed object a type with a required `userSync` that has an optional `autoRefresh`                             |
 
 Separate build targets emit neutral and integration artifacts directly into
 private owner-specific directories below their Cargo `$OUT_DIR` and validate
@@ -1374,15 +1401,27 @@ unexpected asset. CI never stages a second authoritative bundle
 set or guesses an output by modification time. The exporter is test tooling,
 not a runtime endpoint or operator CLI command.
 
-The integration build discovers all directories containing `index.ts` and
-emits one IIFE per entry point. Typed Rust registration and composition classify
-those built assets as immediate, deferred, or standalone; filesystem discovery
-does not select a load phase. An IIFE may call the external versioned
-browser runtime facade and therefore is not described as self-contained. Its Cargo build embeds each
-output and its SHA-256 hash. CI, browser integration scripts, and the CLI
-Prebid builder use the single workspace root rather than maintaining a second
-dependency graph. Dependabot's existing browser entry continues to watch this
-one lockfile; the existing docs entry is unchanged.
+The integration build discovers all directories containing `index.ts` and emits one
+IIFE per entry point. Typed Rust registration and composition classify those built
+assets as immediate, deferred, standalone, or packaging input; filesystem discovery
+does not select a load phase. An IIFE may call the external versioned browser
+runtime facade and therefore is not described as self-contained. Its Cargo build
+embeds each output and its SHA-256 hash. CI and browser integration scripts use the
+single workspace root rather than maintaining a second dependency graph.
+Dependabot's existing browser entry continues to watch this one lockfile; the
+existing docs entry is unchanged.
+
+A **packaging input** is embedded but never served. The Prebid installer is the
+only one. `ts prebid client` puts it in front of the publisher's Prebid.js, and a
+request for `/static/tsjs=tsjs-prebid.min.js` answers 404, as today. It appears in
+the owner manifest, the completeness checks, and the release producer's expected
+set like any other bundle. It is never part of `BrowserDocumentAssets`.
+
+At the checkpoint no integration uses deferred loading. Prebid was the last one,
+and its script now comes from the publisher's own URL through the existing
+`/integrations/prebid/bundle.js` tag, which keeps its `defer` attribute. The
+deferred phase stays a supported contract with neutral test fixtures, because
+removing it is not part of this split.
 
 Canonical npm build, typecheck, lint, format, and test commands include both
 source roots explicitly, and CI invokes those commands rather than core-only
@@ -1401,26 +1440,18 @@ observing another build's partial output. Changing the neutral entry point
 regenerates GPT's bootstrap artifact and its integration manifest; changing an
 unrelated integration leaves both neutral output and GPT's bootstrap unchanged.
 
-`build-prebid-external.mjs` and its npm command remain at the canonical Node
-root as build orchestration, not browser runtime. The Prebid registry, aliases,
-shims, and other integration-owned source inputs move with Prebid into
-`trusted-server-integrations-js`. The launcher receives their resolved sibling
-paths explicitly and has no hard-coded `src/integrations/prebid` assumption.
-The CLI resolves the canonical package root for dependencies and obtains the
-integration-owned input paths and typed module requirements from the
-integrations facade; it does not locate a registry through its own relative
-path constant. The facade returns repository-relative paths, never absolute
-compile-checkout paths. The CLI resolves both the package root and inputs under
-one selected runtime repository/worktree root, canonicalizes them, and rejects
-any realpath that escapes or crosses that checkout. A two-worktree test proves
-it cannot fall back to a compile-time `CARGO_MANIFEST_DIR` in the other checkout.
+PR #1744 removed the npm build of Prebid, `build-prebid-external.mjs`, so the
+split moves no Prebid build script. The Prebid User ID registry,
+`user_id_modules.json`, is now read only by Prebid's browser code and its tests.
+It moves with them, and the CLI no longer needs it. Two files move with the
+installer: the prelude template `prebid_rehost.js`, and the publisher fixture
+builder `test/fixtures/publisher-prebid.mjs`, which reads that template by path.
+The rehost protocol version stays one constant. Both the packaging value and
+Prebid's page configuration read it, so the two cannot disagree. Core holds
+neither the constant nor the template.
 
-`ts audit` is different: it runs outside a checkout. Today the CLI embeds the
-Prebid User ID registry, `user_id_modules.json`, at compile time through a path
-into the browser sources. After the move the integrations facade exports those
-embedded bytes, and the CLI reads them from there. A test runs the installed `ts
-audit` in an empty directory and checks that it still maps User ID names to
-modules.
+`ts prebid client` still works outside a checkout, as an installed binary. A test
+runs it in an empty directory with no `npm` on the path.
 
 When a browser build is required, a missing `npm` or failed dependency setup is
 a hard error. There is no option to skip the build and embed old output:
@@ -1508,6 +1539,8 @@ The neutral contents of `integrations/registry.rs` move to singular
 - OpenRTB profile registration contracts consumed by the generic plan and
   transport engines.
 - Mediator registration contracts consumed by auction orchestration.
+- The context-key registration for per-bidder first-party data, with its
+  allowlist and consent gates.
 - Duplicate route, ID, renderer-type, and capability detection.
 - Empty and stub registrations for core tests.
 
@@ -1634,7 +1667,7 @@ other configuration errors still fail composition.
 
 Operators find such a conflict before they deploy, not from the log. Each
 operator runs the candidate release's `ts config validate --target <adapter>` on
-their own source, which applies the candidate binary's claims to it. The 2.0.0
+their own source, which applies the candidate binary's claims to it. The 3.0.0
 `ts` doesn't accept the old source, so for that upgrade they first run
 `ts config migrate` on a copy and validate the result. There the migration report
 is what shows an asset conflict, because the migrated copy no longer contains
@@ -1648,7 +1681,7 @@ and error types.
 `ts config migrate` runs the same overlap check. Reordering cannot resolve a
 conflict, so it comments out a conflicting asset table with a preservation and
 report block instead of emitting a candidate that will fail. The report says that
-the stored entry still has the asset, that 2.0.0 starts on it and logs the
+the stored entry still has the asset, that 3.0.0 starts on it and logs the
 conflict, and that the asset stops being proxied once the migrated file is pushed.
 The operator decides what to do about the asset before that push. An asset or a
 configured integration path at a reserved route is reported in the same way.
@@ -1764,13 +1797,13 @@ transport, deadlines, notification policy, normalized response handling, and
 telemetry. The profile owns request specialization, profile-specific headers,
 debug capture, response parsing, diagnostics, and renderer descriptors.
 
-The neutral preparation input explicitly carries the current request facts:
-DNT, the consent cookies, User-Agent, Referer, Accept-Language, attested client
-IP, zone, consent-filtered identity/EIDs, routed demand, logical budget,
-transport budget, and optional signer. Core constructs that snapshot, stamps the
-`QualifiedProviderId`, and owns the generic request/response envelope. A
-profile owns only its current branch points and bound parser state; moving code
-does not duplicate the shared OpenRTB engine inside each integration.
+The neutral preparation input explicitly carries the current request facts: DNT, the
+consent cookies, User-Agent, Referer, Accept-Language, attested client IP, zone,
+consent-filtered identity/EIDs, consent-filtered per-bidder first-party data, routed
+demand, logical budget, transport budget, and optional signer. Core constructs that
+snapshot, stamps the `QualifiedProviderId`, and owns the generic request/response
+envelope. A profile owns only its current branch points and bound parser state;
+moving code does not duplicate the shared OpenRTB engine inside each integration.
 
 A profile never receives the raw `Cookie` header. Core reduces it to the
 allowlisted consent cookies when it takes the snapshot, as
@@ -1778,6 +1811,36 @@ allowlisted consent cookies when it takes the snapshot, as
 session and identity cookies never reach an integration. The extraction tests
 send a header with a session cookie, an EC cookie, and consent cookies through
 every profile, and assert that only the consent cookies are visible to it.
+
+An `/auction` request may also carry context values, such as audience segments.
+`[auction].allowed_context_keys` lists the keys the server keeps. A plain value is
+a string list, a string, or a number. Since PR #1783 one key holds more: a
+first-party data fragment for each bidder, which Permutive sends. Core names that
+key, lists the Permutive fields it admits, and writes the Prebid Server output.
+The split divides this work:
+
+- **The integration declares the key.** A definition may register one context key
+  for per-bidder data, in code, with a parser for one bidder's fragment. The
+  parser decides which fields are admitted and returns core's neutral OpenRTB
+  fragment type. Permutive registers `permutive_bidder_ortb2`, and its admitted
+  field paths move to its own directory. At most one definition may register such
+  a key, and a second one fails composition.
+- **Core keeps the gates.** It applies the allowlist, drops a bidder code that
+  isn't a valid `BidderId`, and drops a value with no usable bidder. It puts the
+  fragments in the preparation input only when `allows_bidder_audience_data`
+  permits it for the request's consent. Today the Prebid path makes that consent
+  check. In core, no profile can leave it out.
+- **The profile writes the output.** Only the Prebid Server profile reads the
+  fragments. It writes `ext.prebid.bidderconfig` for the bidders that the request
+  routes, with the same bytes as today. A mediator still gets nothing from this
+  value in its query parameters.
+
+Today core parses the value whenever the allowlist names the key, even if
+Permutive is disabled. To keep that, core takes the declaration from the static
+catalog and not from the enabled integrations. Permutive's head script, which
+tells the page to send the data, still appears only when the integration is
+enabled and the allowlist names the key. Composition gives the definition the
+allowlist as a neutral value for that.
 
 Renderer-bearing bids use a neutral, versioned descriptor with
 `renderer_type`, opaque payload, and the handler-supplied targeting bid ID. Its
@@ -1890,17 +1953,17 @@ Provider-owning integrations use the following explicit activation rules. They
 do not add capability names or implementation discriminators to operator
 configuration.
 
-| Integration          | Enabled configuration                            | Runtime contribution                                                                                                                            |
-| -------------------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `aps`                | No provider instances                            | No runtime contribution; retained settings remain structurally validated.                                                                       |
-| `aps`                | One or more provider instances                   | One OpenRTB provider plan per instance plus coupled APS renderer/head/browser support and the mode-dependent proxy required by those providers. |
-| `prebid`             | No providers and no `external_bundle_url`        | No runtime contribution; retained settings remain structurally validated.                                                                       |
-| `prebid`             | Provider instances, but no `external_bundle_url` | Server-side OpenRTB provider plans only; no proxy, rewriter, head injector, managed browser User IDs, or deferred browser module.               |
-| `prebid`             | Valid `external_bundle_url` and browser settings | Existing Prebid proxy, rewriter, head injector, managed User IDs, and deferred browser module, with zero or more server providers.              |
-| `openrtb`            | Zero or more provider instances                  | One standard OpenRTB provider plan per instance; zero instances is a valid staged no-op.                                                        |
-| `adserver_mock`      | Enabled parent                                   | The existing mediator capability, independently of provider count.                                                                              |
-| Identity integration | No identity entries                              | No runtime contribution. Validation warns, because an enabled identity integration without an entry does nothing.                               |
-| Identity integration | One or more identity entries                     | One identity provider per entry whose own `enabled` is not `false`, on Fastly and Axum. Cloudflare and Spin refuse such an entry.               |
+| Integration          | Enabled configuration                                          | Runtime contribution                                                                                                                            |
+| -------------------- | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `aps`                | No provider instances                                          | No runtime contribution; retained settings remain structurally validated.                                                                       |
+| `aps`                | One or more provider instances                                 | One OpenRTB provider plan per instance plus coupled APS renderer/head/browser support and the mode-dependent proxy required by those providers. |
+| `prebid`             | No providers and no `external_bundle_url`                      | No runtime contribution; retained settings remain structurally validated.                                                                       |
+| `prebid`             | Provider instances, but no `external_bundle_url`               | Server-side OpenRTB provider plans only; no proxy, rewriter, head injector, managed browser User IDs, or tag for the packaged script.           |
+| `prebid`             | Valid `external_bundle_url`, both hashes, and browser settings | Existing Prebid proxy, rewriter, head injector, managed User IDs, and tag for the packaged script, with zero or more server providers.          |
+| `openrtb`            | Zero or more provider instances                                | One standard OpenRTB provider plan per instance; zero instances is a valid staged no-op.                                                        |
+| `adserver_mock`      | Enabled parent                                                 | The existing mediator capability, independently of provider count.                                                                              |
+| Identity integration | No identity entries                                            | No runtime contribution. Validation warns, because an enabled identity integration without an entry does nothing.                               |
+| Identity integration | One or more identity entries                                   | One identity provider per entry whose own `enabled` is not `false`, on Fastly and Axum. Cloudflare and Spin refuse such an entry.               |
 
 Thus a current server-only Prebid provider migrates beneath an enabled Prebid
 parent without activating Prebid's page/browser behavior. Browser-only Prebid
@@ -1926,13 +1989,18 @@ when migration enables a disabled Prebid parent to keep a server-side provider,
 a staged non-default value cannot start changing stored consent hashes. The
 disabled-Prebid migration golden includes this case.
 
-Every field of the Prebid source type is classified as browser-only, shared, or
-CLI-only. A test destructures the type without `..`, so a new field fails to
-compile until someone classifies it.
+`external_bundle_url`, `external_bundle_sha256`, and `external_bundle_sri` go
+together. Today all three are required whenever Prebid is enabled. An enabled
+Prebid parent may now leave out all three, which is the server-only case above.
+Setting only some of them still fails validation, with today's message about
+`ts prebid client`. `[integrations.prebid.bundle]` stays refused, also while
+Prebid is disabled.
 
-CLI-only `bundle.modules`, `external_bundle_sha256`, and
-`external_bundle_sri` may be staged without a URL and never activate runtime
-browser behavior. For APS, a configured provider necessarily activates its
+Every field of the Prebid source type is classified as browser-only or shared. A
+test destructures the type without `..`, so a new field fails to compile until
+someone classifies it.
+
+For APS, a configured provider necessarily activates its
 renderer support; an enabled APS parent with no provider is a staged no-op.
 
 Requiring the enabled parent is an intentional activation change from the
@@ -2168,7 +2236,7 @@ different times. The schema-1 compatibility reader constructs a qualified
 internal key but retains the legacy local provider ID for
 mediator wire correlation, public `/auction` provider details, ts-debug, and
 telemetry. Schema 2 uses the qualified value on those external surfaces. Thus
-deploying 2.0.0 over an unchanged schema-1 blob does not split metrics
+deploying 3.0.0 over an unchanged schema-1 blob does not split metrics
 or mediator correlation; the documented rename occurs only when schema 2 is
 pushed. The rollout updates exact-match dashboards, alerts, Tinybird filters,
 mediator expectations, and the local template-cache harness before that push.
@@ -2343,7 +2411,7 @@ newer transitive `toml_edit` does not satisfy this requirement.
 
 Every entry point that accepts TOML uses this pre-pass, including local loading,
 CLI validate/diff/push, ad-template diagnostics and candidate validation,
-`ts prebid client`, and `ts prebid server inspect`. The integration-test
+and `ts prebid server inspect`. The integration-test
 `generate-viceroy-config` binary also uses the same source parser and schema-2
 storage serializer rather than retaining a direct `toml::from_str`/legacy-envelope
 path. Its
@@ -2354,9 +2422,8 @@ edits the source document first and builds the envelope once. Without it, the
 generator changes the named leaves in the envelope's JSON and recomputes the
 hash, and never builds the operator type. Recovery mutators
 may request the structural-only mode described above. Ad-template generation
-applies the comparative candidate/baseline rule, and the Prebid builder
-validates only its owned partial view; neither recovery path is silently
-tightened into unconditional full-app validation. EdgeZero's typed mechanics
+applies the comparative candidate/baseline rule. This recovery path is not
+silently tightened into unconditional full-app validation. EdgeZero's typed mechanics
 remain responsible for overlay, validation invocation, diff, envelope
 construction, consent, and store writes after the pre-pass succeeds.
 
@@ -2485,8 +2552,8 @@ a normal checkout, with no older binary:
 - The current reader decodes the frozen schema-1 corpus, for as long as the
   schema-1 reader exists.
 
-From 2.0.0 on, the frozen files can't be regenerated to match a changed writer.
-The change that cuts 2.0.0 marks the corpus as published. After that a CI guard
+From 3.0.0 on, the frozen files can't be regenerated to match a changed writer.
+The change that cuts 3.0.0 marks the corpus as published. After that a CI guard
 compares it with the merge base, like the guard for published facade snapshots,
 and rejects a change to a published file or its deletion. New cases may be added.
 The expected normalized results are separate files that the guard doesn't cover,
@@ -2499,7 +2566,7 @@ older binaries. Readers reject unknown fields, so an operator who sets the new
 field must push a configuration without it before rolling the binary back past
 the release that added it. The field's documentation and the changelog say so.
 Any other incompatible change needs a new application schema. The release that
-introduces it must also read the previous one, as 2.0.0 does.
+introduces it must also read the previous one, as 3.0.0 does.
 
 `trusted_server_schema`, `integration_order`, and `provider_order` are reserved
 storage fields. They are generated by serialization and rejected if supplied in
@@ -2749,9 +2816,8 @@ gpt_diagnostics, openrtb, adserver_mock`, excluding promoted entries and
   present non-default browser-only field. Explicit current-default values such
   as `debug`, `timeout_ms`, or an empty bidder set may remain because validation
   treats them as inert and storage omits them. It always comments out a staged
-  `external_bundle_url`; the report says “browser Prebid stays off” and names
-  every edit. Inert `bundle.modules`,
-  `external_bundle_sha256`, and `external_bundle_sri` staging fields remain.
+  `external_bundle_url` and its two hashes; the report says “browser Prebid stays
+  off” and names every edit.
   The emitted candidate must pass the normalized activation validation;
 - prints old-to-new environment-overlay variable paths. Migration warns and
   maps stale names when possible; `--no-env` skips even the environment-name
@@ -2791,8 +2857,8 @@ it, an app-prefixed variable targeting a retired path is a validation error.
 
 Missing-`enabled` diagnostics name the exact old default even when operators
 migrate by hand. An exact golden test migrates the shipped example and proves
-that its current-default Prebid browser values remain inert, non-default values
-and any staged URL stay commented, bundle staging metadata is preserved, and
+that its current-default Prebid browser values remain inert, that non-default
+values and any staged URL and hashes stay commented, and that
 the result passes the check described below. A second golden covers a disabled
 Prebid block with a staged URL and a non-default `consent_hash_format`, plus an
 active legacy Prebid Server provider that sets `allow_insecure_http` and `mtls`,
@@ -2851,7 +2917,7 @@ definitions with those IDs. New schema-2 strictness is never applied
 retroactively to an unchanged schema-one blob.
 
 The application-schema marker stays at the data root. Every reader rejects a
-value it does not support. A 1.x binary rejects the marker itself, because
+value it does not support. A 2.x binary rejects the marker itself, because
 `Settings` denies unknown fields, so it answers 503 instead of serving with a
 misread configuration.
 
@@ -2862,31 +2928,32 @@ new `ts`, the migration command, and the destination check.
 
 | Release         | `ts` accepts       | `ts` writes | Runtime reads   | What operators do                                                |
 | --------------- | ------------------ | ----------- | --------------- | ---------------------------------------------------------------- |
-| 1.x, today      | The current source | Schema 1    | Schema 1        | Nothing.                                                         |
-| 2.0.0 (major)   | The new source     | Schema 2    | Schemas 1 and 2 | Deploy the binary, run `ts config migrate`, then push.           |
+| 2.x, today      | The current source | Schema 1    | Schema 1        | Nothing.                                                         |
+| 3.0.0 (major)   | The new source     | Schema 2    | Schemas 1 and 2 | Deploy the binary, run `ts config migrate`, then push.           |
 | A later release | The new source     | Schema 2    | Schema 2        | Nothing, if they have pushed since they moved to the new source. |
 
-The upgrade is still two separate steps for an operator. The 2.0.0 binary starts
+The upgrade is still two separate steps for an operator. The 3.0.0 binary starts
 on the stored schema-1 entry, and nothing forces the push that follows. The
-runbook recommends running 2.0.0 on the old configuration until the operator is
-sure that they won't go back to 1.x, because until that push a rollback needs only
+runbook recommends running 3.0.0 on the old configuration until the operator is
+sure that they won't go back to 2.x, because until that push a rollback needs only
 the binary. An operator who must change a setting in that time edits the old
-source and pushes it with the 1.x `ts`, because the 2.0.0 `ts` no longer accepts
-that source. The 1.x `ts` knows only the 1.x claims, so the operator first repeats
-the check from before the upgrade: `ts config migrate` from 2.0.0 on a copy, then
+source and pushes it with the 2.x `ts`, because the 3.0.0 `ts` no longer accepts
+that source. The 2.x `ts` knows only the 2.x claims, so the operator first repeats
+the check from before the upgrade: `ts config migrate` from 3.0.0 on a copy, then
 `ts config validate --target`. A conflict that slips through is logged at the next
 start and doesn't stop the site.
 
-Milestone 1 changes no configuration. It can ship in an ordinary 1.x release or
-inside 2.0.0, and nothing requires either.
+Milestone 1 changes no configuration. It can ship in an ordinary 2.x release or
+inside 3.0.0, and nothing requires either.
 
-The project follows Semantic Versioning. This release stops accepting every
-source file that has an auction provider or an identity provider, with no
-deprecation interval, so it is a major release. It is 2.0.0 unless another
-breaking change takes that number first, and then it takes the next major number.
-The latest release is 1.2.0, and `[Unreleased]` in `CHANGELOG.md` already lists
-breaking entries. The changelog entry states the upgrade order, binary first and
-then configuration, and the restore step before a rollback to 1.x.
+The project follows Semantic Versioning. This release stops accepting every source
+file that has an auction provider or an identity provider, with no deprecation
+interval, so it is a major release. It is 3.0.0 unless another breaking change takes
+that number first, and then it takes the next major number. The latest release is
+2.0.0. `[Unreleased]` in `CHANGELOG.md` can't show whether another breaking change
+is waiting, because it still lists entries that shipped in 1.2.0 and 2.0.0. The
+changelog entry for this release states the upgrade order, binary first and then
+configuration, and the restore step before a rollback to 2.x.
 
 #### Why one store is enough
 
@@ -2904,7 +2971,7 @@ version for every edit, and a copy of all the unrelated entries.
 #### Destination check
 
 The release needs one safeguard: the first schema-2 push must not reach a store
-that a 1.x binary still reads. `ts config push`
+that a binary older than 3.0.0 still reads. `ts config push`
 can't see which binaries read a store, so it asks the operator to confirm, once
 for each remote store.
 
@@ -2920,17 +2987,17 @@ adapter, the logical store and key, whether the push is `--local`, `--staging`, 
 a dry run, and the state of the stored entry, and it lets the application refuse.
 EdgeZero PR #466 does not provide this. It is a separate request,
 [EdgeZero #643](https://github.com/IABTechLab/edgezero/issues/643), and
-2.0.0 waits for it. Trusted Server does not read the store on its
+3.0.0 waits for it. Trusted Server does not read the store on its
 own to work around the gap, because a third read could see yet another state.
 
-| Stored entry                                                      | Result                                                                                                                                                                                       |
-| ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Any, in a push that writes a local file                           | Allowed. That is every push with `--local`, and every Axum push, because EdgeZero writes the same local file for Axum with or without `--local`.                                             |
-| Schema 2                                                          | Allowed. This is every push after the first.                                                                                                                                                 |
-| Schema 1                                                          | Refused without the confirmation flag. The message says to deploy 2.0.0 or newer first.                                                                                                      |
-| Missing key or missing store                                      | Refused without the flag, because nothing shows which binaries use this store. The message says that a new service passes the flag here, and that no 1.x binary may be linked to this store. |
-| Corrupt, or its hash doesn't match                                | Refused without the flag, because its schema is unknown.                                                                                                                                     |
-| Unreadable, as on remote Spin, where EdgeZero cannot read entries | Refused without the flag, on every push. This is Spin's supported path, including for a kill switch.                                                                                         |
+| Stored entry                                                      | Result                                                                                                                                                                                                    |
+| ----------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Any, in a push that writes a local file                           | Allowed. That is every push with `--local`, and every Axum push, because EdgeZero writes the same local file for Axum with or without `--local`.                                                          |
+| Schema 2                                                          | Allowed. This is every push after the first.                                                                                                                                                              |
+| Schema 1                                                          | Refused without the confirmation flag. The message says to deploy 3.0.0 or newer first.                                                                                                                   |
+| Missing key or missing store                                      | Refused without the flag, because nothing shows which binaries use this store. The message says that a new service passes the flag here, and that no binary older than 3.0.0 may be linked to this store. |
+| Corrupt, or its hash doesn't match                                | Refused without the flag, because its schema is unknown.                                                                                                                                                  |
+| Unreadable, as on remote Spin, where EdgeZero cannot read entries | Refused without the flag, on every push. This is Spin's supported path, including for a kill switch.                                                                                                      |
 
 The working name of the flag is `--confirm-schema-2-cutover`. It answers only this
 question and skips no validation. `--yes` does not imply it. A staging push
@@ -2976,7 +3043,7 @@ This table is for upgrading a service whose store already has an entry:
 | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Fastly            | Activate the service version with the new binary, push, then wait for the config store to propagate. A reusable sandbox keeps the settings it loaded until it drains.                                                                                                                                                                |
 | Axum, development | Replace the local file and restart the process.                                                                                                                                                                                                                                                                                      |
-| Axum on AWS       | Two applies. First roll out the 2.0.0 image or newer. Then export the schema-2 envelope with `ts config push --adapter axum --local` and publish it to AppConfig with Terraform, naming the running image in the confirmation input described below. Tasks read AppConfig only at startup, so the second apply also needs new tasks. |
+| Axum on AWS       | Two applies. First roll out the 3.0.0 image or newer. Then export the schema-2 envelope with `ts config push --adapter axum --local` and publish it to AppConfig with Terraform, naming the running image in the confirmation input described below. Tasks read AppConfig only at startup, so the second apply also needs new tasks. |
 | Cloudflare        | Deploy one Worker version with the new code and the new `TRUSTED_SERVER_CONFIG` value. The runtime reads only that variable, so a KV push alone changes nothing. The value is built from the pushed envelope as `docs/guide/cloudflare.md` describes, and the nested JSON shape stays the same.                                      |
 | Spin              | Deploy the component, then push to its KV store with the flag.                                                                                                                                                                                                                                                                       |
 
@@ -2986,17 +3053,18 @@ publishes, also when event delivery is off, and a missing entry blocks it. So th
 operator does this instead, as `docs/guide/cli.md` already says today:
 
 1. Provision the physical config store.
-2. Push a base configuration with no platform event destinations. With the 2.0.0
+2. Push a base configuration with no platform event destinations. With the 3.0.0
    `ts` this writes schema 2, so it needs the flag. Passing it is correct only if
-   no 1.x version is linked to that store.
-3. Run the managed deploy of 2.0.0.
+   no version older than 3.0.0 is linked to that store.
+3. Run the managed deploy of 3.0.0.
 4. Turn on event destinations once that version serves.
 
-If a 1.x version is linked to the empty store, the operator pushes the first entry
-with the 1.x `ts`, from the old source, and then follows the upgrade table.
+If an older version is linked to the empty store, the operator pushes the first
+entry with that version's `ts`, from the old source, and then follows the upgrade
+table.
 
 Either way the deploy reads only the `events` and `telemetry` sections of the
-stored entry. Both schemas keep them in the same place, so the 2.0.0 `ts` can
+stored entry. Both schemas keep them in the same place, so the 3.0.0 `ts` can
 deploy over a schema-1 entry.
 
 #### The check on AWS
@@ -3010,7 +3078,7 @@ the digest-pinned application image that the operator confirms can read schema 2
 and it is unset by default. When the supplied envelope carries the
 `trusted_server_schema` marker, the plan fails unless this input equals
 `application_image`. An envelope without the marker needs no confirmation. A new
-deployment that starts on 2.0.0 sets the input in its first apply. The example's
+deployment that starts on 3.0.0 sets the input in its first apply. The example's
 existing envelope check stays as it is, because schema 2 doesn't move
 `publisher.domain` or `ec.storage`.
 
@@ -3020,13 +3088,13 @@ So the check stops two mistakes before anything changes:
 
 - **Publishing schema 2 too early,** while `application_image` is still an image
   that the operator hasn't confirmed.
-- **Going back to a 1.x image** while the supplied envelope is still schema 2.
+- **Going back to a 2.x image** while the supplied envelope is still schema 2.
 
 The check also refuses a newer image that the operator hasn't confirmed yet, so each
 new image needs one more value updated. Terraform can't tell these cases apart
 reliably, so one message covers them: confirm the image if it reads schema 2, roll
-out 2.0.0 or newer on the current envelope before publishing schema 2, and publish
-the previous envelope before going back to 1.x.
+out 3.0.0 or newer on the current envelope before publishing schema 2, and publish
+the previous envelope before going back to 2.x.
 
 The check compares inputs and can't look inside an image, so it doesn't stop these cases:
 
@@ -3036,9 +3104,9 @@ The check compares inputs and can't look inside an image, so it doesn't stop the
   document.
 - Somebody rolls the service back in ECS, or changes the service or AppConfig in
   any other way outside this Terraform example.
-- Somebody plans from a 1.x copy of the example, which doesn't have the check. The
+- Somebody plans from a 2.x copy of the example, which doesn't have the check. The
   guide tells operators to use the Terraform files of the release they deploy, so
-  it needs a clear exception: a rollback to 1.x is planned from the 2.0.0 copy until
+  it needs a clear exception: a rollback to 2.x is planned from the 3.0.0 copy until
   the previous envelope is published.
 
 For all of these, the AWS guide states the two-apply order and the restore step. The
@@ -3047,7 +3115,7 @@ project owner accepted all four cases on 2026-12-29.
 On AWS, a healthy load-balancer target doesn't prove a cutover. The example checks
 `/health`, which answers 200 also when the server has rejected its configuration.
 [Issue #1946](https://github.com/IABTechLab/trusted-server/issues/1946) moves that
-check to `/ready`. It is a separate fix for any rejected configuration, and 2.0.0
+check to `/ready`. It is a separate fix for any rejected configuration, and 3.0.0
 doesn't wait for it.
 
 The later release that removes the schema-1 reader removes this check too, because
@@ -3065,7 +3133,7 @@ The operator checks a cutover with what exists already plus one log line:
   contains no store name, key, or configuration value.
 - A route that depends on a changed setting answers as expected.
 
-Before deploying 2.0.0, the operator migrates a copy of the source. `ts config
+Before deploying 3.0.0, the operator migrates a copy of the source. `ts config
 migrate --dry-run` lists every order change and every asset that needs a decision,
 and `ts config validate --target
 <adapter>` runs the candidate's checks on the migrated copy. Dashboards,
@@ -3074,46 +3142,46 @@ from the moment of the push. The operator guide lists them.
 
 #### Rolling back
 
-No 1.x binary reads schema 2, so what a rollback needs depends on whether the
-first schema-2 push has happened:
+No binary older than 3.0.0 reads schema 2, so what a rollback needs depends on
+whether the first schema-2 push has happened:
 
-- **To 1.x, before that push:** roll back the binary only. The stored entry is
+- **To 2.x, before that push:** roll back the binary only. The stored entry is
   still schema 1.
-- **To 1.x, after that push:** restore the configuration first, while the 2.0.0
+- **To 2.x, after that push:** restore the configuration first, while the 3.0.0
   binary is still running. The operator pushes the archived old source with the
   `ts` of the release they are going back to. EdgeZero sees a valid stored
   envelope, shows a diff, asks for consent, and writes schema 1, which the running
   binary also reads. After it has propagated, the operator activates the old
   binary. Rolling back only the binary fails, on every adapter where the two are
   separate.
-- **To 2.0.0 or anything newer:** roll back the binary only. It reads schema 2, so
+- **To 3.0.0 or anything newer:** roll back the binary only. It reads schema 2, so
   the configuration stays. The exception is a configuration that sets a field the
   older version doesn't know. A reader rejects unknown fields, so the operator
   first pushes a configuration without that field and waits for it to propagate.
 - **On Cloudflare:** rolling back the Worker version restores the code and the
   configuration together.
 - **On AWS:** an ECS rollback does not restore AppConfig. Before going back to
-  1.x, the operator publishes the previous envelope again, from the 2.0.0 copy of
+  2.x, the operator publishes the previous envelope again, from the 3.0.0 copy of
   the Terraform example, and waits for it. That copy refuses a plan that changes
   only the image. It can't stop a rollback made in ECS. The example already defers
   rollback automation, and this design doesn't add any.
 
 `ts config migrate` edits the source in place, so the runbook starts by saving a
 copy of the old file. Changes made after the cutover aren't in that copy, and the
-operator re-enters them by hand before a rollback to 1.x.
+operator re-enters them by hand before a rollback to 2.x.
 Identity provider IDs are the same in both schemas, so user IDs saved under
 schema 2 stay usable after any rollback.
 
 Apart from the AWS example's plan check, no tooling blocks a rollback that skips
 these steps. Fastly's managed rollback checks only that the target version's linked
-configuration is readable. The runbook and the changelog say so plainly. A 1.x
+configuration is readable. The runbook and the changelog say so plainly. A 2.x
 binary that meets schema 2 fails startup and answers 503 until the configuration is
 restored.
 
 #### Removing the schema-1 reader
 
 A later release drops the schema-1 reader. Its conditions are that at least one
-minor release has shipped after 2.0.0, and that its changelog told
+minor release has shipped after 3.0.0, and that its changelog told
 operators to push once with the new `ts` before upgrading. An operator who skips
 that step gets a startup error that names the fix. Because this release refuses
 input that the previous one accepted, it is also a major release. It also removes
@@ -3355,8 +3423,11 @@ Each post-core integration IIFE has a generated outer guard that reads the insta
 facade's version and ABI hash before executing any module initializer, global
 assignment, listener, timer, DOM operation, or inner IIFE body. A mismatch logs
 one diagnostic and returns from the outer IIFE, leaving all installed/shim flags
-unset and no integration side effects; this includes Prebid's current
-module-scope `window.pbjs` initialization. Install callbacks and later event
+unset and no integration side effects. For Prebid, the packaged script's prelude
+runs first, outside this guard. It creates `window.pbjs` if it is missing and puts
+the installer at the front of the publisher's queue. The guard runs when the
+queue calls the installer, and a mismatch leaves the publisher's own Prebid in
+control, like a protocol mismatch does today. Install callbacks and later event
 callbacks resolve `getRuntimeV1()` again when they run rather than retaining an
 eager imported runtime object. The integration build fails on any undeclared
 cross-root value import. This covers current imports such as Permutive context
@@ -3401,56 +3472,56 @@ trusting stored text, and embeds the version/hash pair in browser core and every
 integration artifact. Runtime rejects a stale same-version/different-hash asset
 exactly as it rejects a numeric mismatch.
 
-The pre-core GPT bootstrap is the deliberate exception to the post-core guard:
-it cannot read a facade that has not yet been installed. It stamps its neutral
+The pre-core GPT bootstrap is the deliberate exception to the post-core guard: it
+cannot read a facade that has not yet been installed. It stamps its neutral
 first-impression service with the expected facade version and ABI hash before
-installing listeners. Core checks that marker before adoption; on mismatch it
-does not create a competing service or reinterpret pre-core claims. It marks
-the service unavailable and makes new-core, immediate-GPT, and deferred-Prebid
-admissions fail closed with a diagnostic. Bootstrap callbacks or listeners
-already installed by the mismatched artifact may continue; this is not a
-document-wide fail-closed guarantee. The GPT bootstrap still runs before the unified bundle and creates or adopts
-`window.tsjs`. The neutral browser crate owns a bootstrap-safe
-first-impression service fragment generated from the same service source and
-facade ABI as core. The integration build places that fragment before GPT's
-listener code in the existing synchronous bootstrap tag; this is the one
-declared cross-root build import, not a runtime import or a second script tag. GPT
-bootstrap installs the service once, and its pre-core lifecycle listeners call
-that service rather than closing over a separate claim implementation. Core
-adopts the exact compatible service instance and `window.tsjs` identity,
-preserves pre-bundle claims and listener markers, validates the runtime-facade
-version, and initializes only missing registries. An unmarked pre-upgrade
-bootstrap may already have queued callbacks or listeners closing over its own
-claim algorithm. Core therefore preserves the `window.tsjs` object for
-unrelated APIs, marks the neutral first-impression service unavailable, and
-makes new-core, immediate-GPT, and deferred-Prebid admissions fail closed
-instead of attempting to migrate those live closures or install a second claim
-engine. Already-installed legacy callbacks may still run; this mixed-artifact
-document is diagnosed and is not claimed to have safe first-impression
-ownership. GPT may intentionally replace legacy
-`adInit`/`scheduleInitialAdInit` functions as the facade is installed; object and
-first-impression state identity are preserved, not function identity. Immediate
-GPT and deferred Prebid likewise adopt the facade and keep listener installation
-idempotent. A Prebid installation marker includes the facade version and ABI
-hash; an earlier unversioned or mismatched shim marker is diagnosed and cannot
-count as a current installation. Its prior side effects cannot be undone, so
-the new shim fails closed without double-installing patches or setting a current
-marker. Integration bundles consume the facade through an external runtime shim and
-type-only browser-core declarations; their bundler must not inline the stateful
-registry implementation. Artifact tests load bootstrap, core, immediate GPT,
-synchronous GPT diagnostics, the neutral finalizer, and deferred Prebid in
-production order and prove that first-impression claims, Permutive context,
-logging configuration, renderer registrations, and APS frame supersession use
-the same shared state.
+installing listeners. Core checks that marker before adoption; on mismatch it does
+not create a competing service or reinterpret pre-core claims. It marks the service
+unavailable and makes new-core, immediate-GPT, and packaged-Prebid admissions fail
+closed with a diagnostic. Bootstrap callbacks or listeners already installed by the
+mismatched artifact may continue; this is not a document-wide fail-closed guarantee.
+The GPT bootstrap still runs before the unified bundle and creates or adopts
+`window.tsjs`. The neutral browser crate owns a bootstrap-safe first-impression
+service fragment generated from the same service source and facade ABI as core. The
+integration build places that fragment before GPT's listener code in the existing
+synchronous bootstrap tag; this is the one declared cross-root build import, not a
+runtime import or a second script tag. GPT bootstrap installs the service once, and
+its pre-core lifecycle listeners call that service rather than closing over a
+separate claim implementation. Core adopts the exact compatible service instance and
+`window.tsjs` identity, preserves pre-bundle claims and listener markers, validates
+the runtime-facade version, and initializes only missing registries. An unmarked
+pre-upgrade bootstrap may already have queued callbacks or listeners closing over
+its own claim algorithm. Core therefore preserves the `window.tsjs` object for
+unrelated APIs, marks the neutral first-impression service unavailable, and makes
+new-core, immediate-GPT, and packaged-Prebid admissions fail closed instead of
+attempting to migrate those live closures or install a second claim engine.
+Already-installed legacy callbacks may still run; this mixed-artifact document is
+diagnosed and is not claimed to have safe first-impression ownership. GPT may
+intentionally replace legacy `adInit`/`scheduleInitialAdInit` functions as the
+facade is installed; object and first-impression state identity are preserved, not
+function identity. Immediate GPT and the packaged Prebid installer likewise adopt
+the facade and keep listener installation idempotent. A Prebid installation marker
+includes the facade version and ABI hash; an earlier unversioned or mismatched shim
+marker is diagnosed and cannot count as a current installation. Its prior side
+effects cannot be undone, so the new shim fails closed without double-installing
+patches or setting a current marker. Integration bundles consume the facade through
+an external runtime shim and type-only browser-core declarations; their bundler must
+not inline the stateful registry implementation. Artifact tests load bootstrap,
+core, immediate GPT, synchronous GPT diagnostics, the neutral finalizer, and a
+packaged Prebid script in production order and prove that first-impression claims,
+Permutive context, logging configuration, renderer registrations, and APS frame
+supersession use the same shared state.
 
 Creative no longer raises the shared log level unless its `tsdebug` flag is set,
 since #1196. The default remains `warn`, and an explicit publisher `warn`
 setting is never overwritten; a production-artifact test pins both.
-Restoring shared context makes Permutive context visible to core collection,
-which is an intentional bug fix with a consent caveat: server-side
+Permutive context has been visible to core collection since #1223, through
+storage that the page's scripts share under a `Symbol.for` key. The facade takes
+over that storage, and the collected context stays the same. Server-side
 `allowed_context_keys` remains only a key allowlist, not a browser consent gate.
 This extraction adds no new browser consent check and does not redesign consent
-policy.
+policy. The server-side consent gate for per-bidder data is described with the
+context-key contract.
 
 Browser core installs `tsjs.que` in buffering mode and immediately arms one
 idempotent microtask failure fallback. Composition appends a marker after the
@@ -3501,8 +3572,8 @@ microtask fallback.
 `window.tsjs.apsPrebidRenderers` is the registry that the APS renderer code uses
 today, and a cached or stale asset built before the split still reads and writes
 it. The facade therefore backs that name as an alias over the new renderer
-registry. The alias ships with milestone 1. It stays in 2.0.0, because that can be
-the first release with the split, and pages cached from 1.x still need it then. The
+registry. The alias ships with milestone 1. It stays in 3.0.0, because that can be
+the first release with the split, and pages cached from 2.x still need it then. The
 later major release that drops the schema-1 reader removes it. The changelog names
 both.
 
@@ -3548,8 +3619,8 @@ containing:
   hashes;
 - the fixed creative prelude and neutral external queue-finalizer bytes and hash;
 - the configured managed-external Prebid bundle tag, including its emitted
-  source URL and every effective attribute, even when its remote bytes have no
-  configured hash;
+  source URL, every effective attribute, and the configured SHA-256 of its remote
+  bytes;
 - a deterministic document fingerprint covering injected asset IDs, hashes,
   order, attributes, and the exact static or configuration-rendered inline
   bytes.
@@ -3566,8 +3637,7 @@ external     = U8(kind) || U32_BE(emission_ordinal) || text(asset_id)
 inline       = U8(kind) || U32_BE(emission_ordinal) || text(asset_id)
              || attributes || U8(1) || bytes(exact_inline_bytes)
 managed_external = U8(6) || U32_BE(emission_ordinal) || text(asset_id)
-             || attributes || U8(2) || U8(has_configured_sha256)
-             || (raw_sha256_32 if has_configured_sha256 else empty)
+             || attributes || U8(2) || configured_raw_sha256_32
 document_fingerprint = SHA-256(
   UTF8("ts-browser-document-v1\0") || U32_BE(asset_count)
   || external/inline/managed_external records in emission order
@@ -3584,10 +3654,8 @@ and duplicate normalized names are rejected before hashing except equal
 duplicates collapsed as described below. External payloads use the raw
 validated 32-byte content hash; inline payloads include the exact bytes. The
 managed-external record includes the exact emitted `src`, `defer`, `integrity`,
-`crossorigin`, and any other effective tag attributes in `attributes`; its
-optional configured SHA-256 has an explicit presence bit. Without that SHA,
-the fingerprint identifies the emitted tag and configuration, not the remote
-response bytes. Counts
+and any other effective tag attributes in `attributes`. Its SHA-256 is the
+configured one, which is required whenever the tag is emitted. Counts
 and lengths make empty values and field boundaries unambiguous. The lowercase
 hexadecimal representation is display only; composition embeds the raw 32-byte
 digest.
@@ -3867,18 +3935,17 @@ golden renderer fixtures likewise move to an integration-owned shared fixture
 location used by both Rust and browser tests.
 
 The move includes a repository-wide inventory of production executable browser
-programs assembled by integration Rust, not only files that already end in
-`.js`. The current DataDome, Didomi, GPT, Prebid, and Sourcepoint config
-initializers, Sourcepoint `_sp_` property trap, and GPT-diagnostics
-activation/history bootstrap move with their owners. Sourcepoint response
-patches are Rust regex rewriting behavior rather than standalone browser
-programs, so that patch logic stays with the Rust Sourcepoint integration while
-only executable fragments/assets move. These core programs are neutral and stay
-in core, and the source guard lists each one: `build_bids_script`,
-`build_empty_bids_script`, `build_seam_script`, `build_ad_slots_script`,
-`trace_document_context_script`, `trace_transport_script`, and
-`build_trace_only_script` in `publisher.rs`, and `GPC_HONORED_SCRIPT` in
-`html_processor.rs`.
+programs assembled by integration Rust, not only files that already end in `.js`.
+The current DataDome, Didomi, GPT, Permutive, Prebid, and Sourcepoint config
+initializers, the Prebid prelude template, Sourcepoint `_sp_` property trap, and
+GPT-diagnostics activation/history bootstrap move with their owners. Sourcepoint
+response patches are Rust regex rewriting behavior rather than standalone browser
+programs, so that patch logic stays with the Rust Sourcepoint integration while only
+executable fragments/assets move. These core programs are neutral and stay in core,
+and the source guard lists each one: `build_bids_script`, `build_empty_bids_script`,
+`build_seam_script`, `build_ad_slots_script`, `trace_document_context_script`,
+`trace_transport_script`, and `build_trace_only_script` in `publisher.rs`, and
+`GPC_HONORED_SCRIPT` in `html_processor.rs`.
 
 This split does not introduce a general template language. Integration-owned
 program bodies live in `trusted-server-integrations-js`; integration Rust may
@@ -4015,6 +4082,7 @@ reads, the generated `pull-sync` provider kind, the request headers
 forms and CLI editing behavior remain. Conversely,
 `TrustedServerError::Prebid`, concrete Prebid request extensions,
 the JS-asset-proxy header constant, the `"adserver_mock"` plan literal,
+Permutive's context key and field paths, the Prebid rehost protocol version,
 DataDome-only staging input, the per-kind identity vendor defaults, and the
 concrete core test fixture move outward or become a named
 neutral contract. Core's two benches, `html_processor_bench` and
@@ -4057,13 +4125,14 @@ provider-ID order to qualified configuration order. It preserves:
   after-response fallback, pull sync, and the vendor requests themselves. Fastly
   and Axum run them; Cloudflare and Spin still refuse a configuration that enables
   one. Milestone 1 also keeps the `[[ec.identity_providers]]` table.
-- External Prebid bidder, User ID, and analytics-module selection, manifests,
-  hashes, SRI values, and runtime codes.
+- The Prebid rehost contract: what `ts prebid client` accepts and writes, the three
+  required bundle settings, an installer that is never served, the merged identity
+  setup, and the fallback to the publisher's own Prebid.
+- Permutive's per-bidder first-party data, with its allowlist and consent gates.
 - Cache privacy, streaming/buffer decisions, origin-representation policy,
   cookie-key and bypass policy, and every
   existing publisher template-key dimension.
-- Current CLI ad-template diagnostics, audit/generator recovery behavior, and
-  the atomic, permission-preserving config writes of `ts prebid client`.
+- Current CLI ad-template diagnostics and audit/generator recovery behavior.
 - The route and behavioral parity of Fastly, Axum, Cloudflare, and Spin,
   including the shared health and failed-startup contract.
 
@@ -4073,7 +4142,7 @@ The intentional compatibility breaks are:
   integration and references become qualified.
 - Identity providers move from `[[ec.identity_providers]]` to
   `[[integrations.<id>.identity.providers]]`, and `kind` is removed. Every
-  operator who configured a 1.x identity provider migrates. Each vendor also
+  operator who configured a 2.x identity provider migrates. Each vendor also
   needs a parent table with an explicit `enabled`; until now an entry ran unless
   it said `enabled = false`. The path of the optional `secrets.token` reference
   changes with the entry. The Secret Store key that it names does not.
@@ -4128,13 +4197,11 @@ The intentional compatibility breaks are:
   the microtask failure fallback, and a missing finalizer remains buffered. Where
   the bundle loads without the page pipeline, the queue drains at the end of the
   bundle instead of during core's evaluation.
-- Browser state that is accidentally duplicated across self-contained IIFEs is
-  unified behind the runtime facade: Permutive context reaches core collection,
-  integration logging follows `tsjs.setConfig`, and APS renderer/frame state is
-  shared across core, GPT, and Prebid. These are explicit baseline bug fixes,
-  not invisible "pure moves." Permutive's newly restored context can now be
-  emitted for allowlisted keys without a new browser consent gate;
-  `allowed_context_keys` is not represented as consent enforcement, and a
+- APS renderer and frame state, which core, GPT, and Prebid each keep a private copy
+  of today, becomes one shared state behind the runtime facade. This is an explicit
+  baseline bug fix, not an invisible "pure move." Shared context and log state
+  already work this way since #1223, and the facade only replaces how they are
+  stored. `allowed_context_keys` is not represented as consent enforcement, and a
   consent-policy redesign is explicitly out of scope.
 - Stored data gains the application schema and explicit order sidecars. The
   rollout decoder, not the steady-state schema, provides temporary old-blob
@@ -4317,8 +4384,9 @@ transitional catalog.
    concatenation reproduces the corrected frozen legacy order through the new
    registration-sequence dispatcher; schema 2 later changes only the order
    source. Cross-adapter system tests remain in
-   `trusted-server-integration-tests` and gain bootstrap/core/immediate/deferred
-   load-order coverage.
+   `trusted-server-integration-tests` and gain load-order coverage for the
+   bootstrap, core, immediate modules, the finalizer, and the packaged Prebid
+   script.
 6. Remove the final Rust and browser transitional exports/path mappings, prove
    the public-API snapshot's transitional class is empty, and run the complete
    schema-one differential and repository gates. This is cleanup and
@@ -4415,7 +4483,7 @@ to preserve `cfg(test)` imports.
 - Every stored schema-2 integration object emits `enabled`; a missing value is
   rejected, and a disabled block remains disabled after push and reload.
 - Schema-1 stored blobs normalize through the transition reader; schema N+1 and
-  every other unknown schema value fail before secrets are resolved. A 1.x binary,
+  every other unknown schema value fail before secrets are resolved. A 2.x binary,
   built from its release tag as described with the rollback test, answers 503 to a
   blob with the schema-2 marker instead of misreading it. The marker sits inside the
   envelope's data, and the outer `BlobEnvelope` version stays 1, because EdgeZero
@@ -4467,15 +4535,14 @@ to preserve `cfg(test)` imports.
   No command creates config or manifest snapshots. Migrate/validate/diff/push
   with `--no-env` skip both overlay and stale-name scanning and report the skip;
   without it, every retired app-prefixed environment path fails.
-- Prebid bundle selection and managed-module requirements come from the
-  integration-owned `PartialSourceConfigView<PrebidConfig>`, not a CLI-local
-  schema or hard-coded registry path. Bundle modules and generated hash/SRI
-  metadata can be staged without an external URL, remain runtime-inert, and are
-  patched atomically over an otherwise-invalid unrelated baseline. The command
-  fails with a placement example when the explicit `[integrations.prebid]`
-  parent is absent and never appends a parent that silently chooses runtime
-  order. Tests preserve the original file mode and prove parse diagnostics
-  contain path and line/column but no source content.
+- An enabled Prebid parent accepts all three of `external_bundle_url`,
+  `external_bundle_sha256`, and `external_bundle_sri`, or none of them. Each
+  partial set fails with a message that names `ts prebid client`.
+  `[integrations.prebid.bundle]` fails with the parent enabled and disabled.
+- `ts prebid client` produces the same script and manifest before and after the
+  composition switch, from one publisher fixture. Both contain the Git version, so
+  the two builds use one version string. It works in an empty directory
+  outside a checkout, with no `npm` on the path and no configuration file.
 - Disabled integrations may retain structurally valid provider settings, contribute no
   providers or capabilities, and do not reorder enabled neighbors.
 - Every definition with disabled placeholders pairs an omitted active-only field
@@ -4559,7 +4626,8 @@ to preserve `cfg(test)` imports.
 - After every prerequisite is verified at the baseline, a focused differential
   harness records the exact baseline commit and captures actual output goldens
   for a matrix covering all integrations, APS/Prebid/standard providers including
-  globally interleaved IDs, deferred Prebid, GPT diagnostics, Next.js/GTM script
+  globally interleaved IDs, the tag for the packaged Prebid script, Permutive
+  per-bidder data with and without consent, GPT diagnostics, Next.js/GTM script
   rewriting, RSC streaming, identity providers, the operator asset policy, and
   the #1135 path. It compares hook order, rendered output, module ID lists, head
   inserts, trusted tag attributes, route tables, plan/provider order, mediator
@@ -4570,6 +4638,11 @@ to preserve `cfg(test)` imports.
 - APS and Prebid register page/browser and auction capabilities without core
   importing their types.
 - `adserver_mock` registers and is selected through the mediator capability.
+- Permutive registers its per-bidder context key. The existing fragment-parser and
+  `bidderconfig` tests give the same output after they move. More tests cover a key
+  that the allowlist doesn't name, a request without consent, no consent context at
+  all, a disabled Permutive with the key still allowed, and a second definition that
+  registers a key, which fails composition. Core's tests use a neutral key.
 - Route tables and duplicate detection retain behavior.
 - Common and target-specific reserved-route claims are inserted before
   integration claims. A configured path, tested once as an asset path and once as a
@@ -4751,19 +4824,20 @@ to preserve `cfg(test)` imports.
   write, which still fails when the store itself is missing on Fastly. One more
   case is a service on an old binary whose store has no entry: its first push is
   refused.
-- Upgrade and rollback tests use the Fastly and Axum local stores and real 1.x
-  programs. The 1.0.0, 1.1.0, and 1.2.0 releases have no binaries to download, and
-  by then `main` no longer has the 1.x configuration types. So a CI job checks out
-  a 1.x release tag into its own directory and builds that tag's `ts`, Fastly
+- Upgrade and rollback tests use the Fastly and Axum local stores and real 2.x
+  programs. No release so far has binaries to download, 2.0.0 included, and
+  by then `main` no longer has the 2.x configuration types. So a CI job checks out
+  a 2.x release tag into its own directory and builds that tag's `ts`, Fastly
   adapter, and Axum adapter, with that tag's own toolchain files and `Cargo.lock`.
-  A checked-in setting names the tag and its commit: v1.2.0 today, and the latest 1.x release when 2.0.0 is cut. A
+  A checked-in setting names the tag and its commit: v2.0.0 today, and the latest
+  2.x release when 3.0.0 is cut. A
   moved tag fails the job. The job runs until the schema-1 reader is removed, and
   it checks this sequence on both adapters:
-  1. The 1.x `ts` pushes the old source. The 1.x binary and the new binary both
+  1. The 2.x `ts` pushes the old source. The 2.x binary and the new binary both
      start on it.
-  2. The new `ts` pushes the migrated source. The new binary starts on it. The 1.x
+  2. The new `ts` pushes the migrated source. The new binary starts on it. The 2.x
      binary answers 503 on `/ready` and 200 on `/health`.
-  3. The 1.x `ts` pushes the archived old source over that schema-2 entry. Both
+  3. The 2.x `ts` pushes the archived old source over that schema-2 entry. Both
      binaries start again, and a route that depends on the configuration answers
      as in step 1.
 - Cloudflare fixtures pass schema-one and schema-two envelopes
@@ -4847,8 +4921,8 @@ to preserve `cfg(test)` imports.
   the end of the bundle.
 - Independent document-fingerprint vectors cover every asset discriminant,
   emission order, canonical attribute order, empty fields, duplicate normalized
-  attributes, exact inline bytes, raw external hashes, managed-external Prebid
-  tags with and without configured SHA/SRI, URL and attribute changes, and ambiguous-boundary
+  attributes, exact inline bytes, raw external hashes, a managed-external Prebid
+  tag, changes to its URL, SHA-256, SRI, and attributes, and ambiguous-boundary
   inputs; implementations hashing hex text or delimiter-joined fields fail.
 - Composition-digest vectors combine the verified EdgeZero data hash,
   document-assets fingerprint, schema, and build ID using the specified raw-byte
@@ -4873,23 +4947,25 @@ to preserve `cfg(test)` imports.
 - Changing any integration setting that affects generated head output changes
   the document fingerprint; request-dependent head variation bypasses shared
   template reuse through processing requirements.
-- GPT bootstrap, APS renderer document, Sourcepoint trap, GPT-diagnostics
-  bootstrap, and DataDome/Didomi/GPT/Prebid/Sourcepoint executable inline
-  programs resolve from their integration-owned package locations and pass
-  reviewed behavior/output goldens. Sourcepoint's Rust regex response patches
-  stay with its Rust owner. A guard rejects handwritten production integration
-  browser algorithms in Rust string literals without introducing a general
-  template framework.
-- External Prebid artifacts preserve bidder, User ID, and analytics category
-  selection, manifest/hash/SRI generation, managed-name alias and collision
-  checks, `identityLinkIdSystem` requirements, consent behavior, and runtime
-  codes after registry and shim paths move.
+- GPT bootstrap, APS renderer document, Sourcepoint trap, GPT-diagnostics bootstrap,
+  the Prebid prelude template, and the executable inline programs of DataDome,
+  Didomi, GPT, Permutive, Prebid, and Sourcepoint resolve from their
+  integration-owned package locations and pass reviewed behavior/output goldens.
+  Sourcepoint's Rust regex response patches stay with its Rust owner. A guard
+  rejects handwritten production integration browser algorithms in Rust string
+  literals without introducing a general template framework.
+- The three Prebid artifact suites, `prebid-artifact-integration`,
+  `prebid-consent-enforcement`, and `prebid-user-id-registry`, run unchanged after
+  the installer, the registry, and the prelude template move. They package a
+  publisher fixture and cover managed-name alias and collision checks,
+  `identityLinkIdSystem` requirements, consent behavior, and a protocol mismatch
+  that leaves the publisher's Prebid in control. A request for
+  `/static/tsjs=tsjs-prebid.min.js` still answers 404.
 - Owner-specific private `$OUT_DIR` directories and manifests reject stale or
   partial output. The two browser build scripts share the existing
   `.tsjs-npm-ci.lock` file lock, so only one of them runs `npm ci` at a time. A
   test starts both at once in a clean checkout and expects one install and two
-  complete builds. Other commands, such as Vitest and the CLI's Prebid builder,
-  need no change.
+  complete builds. Other commands, such as Vitest, need no change.
 - Clean and incremental Cargo builds prove that changing a sibling integration
   source reruns the integration embed build and changes its manifest/hash while
   leaving an unrelated neutral artifact unchanged.
@@ -4900,8 +4976,8 @@ to preserve `cfg(test)` imports.
   of Rust-embedded production bytes, verify every hash and load phase, and
   reject stale, mixed-owner, missing, or modification-time-selected artifacts.
 - An artifact test loads GPT bootstrap, core, immediate GPT, synchronous GPT
-  diagnostics, the neutral finalizer, and deferred Prebid in production order;
-  proves object and neutral service identity/listener idempotence across
+  diagnostics, the neutral finalizer, and a packaged Prebid script in production
+  order; proves object and neutral service identity/listener idempotence across
   pre-core bootstrap and adoption, plus the opaque first-impression service's
   claim, targeting snapshot/restore, pending, suppression-token, fallback,
   render, navigation retirement, and lease
@@ -4961,7 +5037,7 @@ gate proves moved Rust and JavaScript tests were discovered.
 The path migration covers repository automation as well as compiled code and
 paths assembled dynamically at runtime:
 GitHub workflows and PR templates, Dependabot, `AGENTS.md`, `.claude` agents and
-commands, the CLI Prebid builder, browser and template-cache smoke scripts,
+commands, the CLI's Prebid packaging command, browser and template-cache smoke scripts,
 TypeScript/Vitest/format/lint configuration, crate READMEs, reader-facing docs,
 `trusted-server.example.toml`, and documentation-snippet tests. In particular,
 the GPT bootstrap fixture path, APS Rust fixture includes, browser integration
@@ -5030,21 +5106,22 @@ has no limit. Above the limit, it doesn't merge until the linking
 decision has been revisited. It must not add a per-adapter vendor list to get under
 the limit.
 
-A second guard covers the retired configuration syntax, because the path guard
-looks only for moved files. It has two parts. A test in the native gate for
-`trusted-server-integrations` runs the new parser on every live fixture and on
-every TOML block with an `[integrations]` or `[auction]` table in live documents
-and skills. A block that shows an integration table without its explicit `enabled`
-fails too, unless it is marked as a fragment. That gate is in `test.yml`, because
+A second guard covers the retired configuration syntax, because the path guard looks
+only for moved files. It has two parts. A test in the native gate for
+`trusted-server-integrations` runs the new parser on every live fixture and on every
+TOML block with an `[integrations]` or `[auction]` table in live documents and
+skills. A block that shows an integration table without its explicit `enabled` fails
+too, unless it is marked as a fragment. That gate is in `test.yml`, because
 documentation-only pull requests skip the integration-test workflow. A text search
 in `format.yml` rejects `[auction.providers`, `[[ec.identity_providers]]`,
 `profile_config`, and `openrtb-2.6` in every tracked file, inline test sources
 included. `docs/superpowers/` is outside it, because documents like this one
-describe the old format. Its allowlist names each other exception: the migration table in the operator guide, the 2.0.0 and
-older changelog entries, the schema-1 reader and its fixtures, the migration tests,
-and `scripts/test-runtime-stores.mjs` and `scripts/test-native-ec-image.mjs`, which
-build stored schema-1 entries by hand until the schema-1 reader is removed. Both
-parts are shown to fail on a deliberate violation.
+describe the old format. Its allowlist names each other exception: the migration
+table in the operator guide, the 3.0.0 and older changelog entries, the schema-1
+reader and its fixtures, the migration tests, and `scripts/test-runtime-stores.mjs`
+and `scripts/test-native-ec-image.mjs`, which build stored schema-1 entries by hand
+until the schema-1 reader is removed. Both parts are shown to fail on a deliberate
+violation.
 
 A repository path guard rejects active code or tooling that still points to
 `trusted-server-identity-providers`, `trusted-server-js/lib/src/integrations`,
@@ -5100,12 +5177,12 @@ only the TOML parser.
 
 ### Binary and stored-config cutover drift
 
-A 1.x binary cannot read application schema 2, so it fails at startup if a push or
-a rollback puts the two together. Because the reader and the writer ship in one
-release, no earlier release can read schema 2. After the first schema-2 push,
-every rollback to 1.x needs the old configuration restored first.
+No binary older than 3.0.0 can read application schema 2, so it fails at startup if
+a push or a rollback puts the two together. Because the reader and the writer ship
+in one release, no earlier release can read schema 2. After the first schema-2 push,
+every rollback to 2.x needs the old configuration restored first.
 
-Mitigation: let the 2.0.0 binary run on the stored schema-1 entry, so that an
+Mitigation: let the 3.0.0 binary run on the stored schema-1 entry, so that an
 operator can prove the binary before they push the new format. Refuse the first
 schema-2 push to a store until the operator confirms that every reader is new
 enough, and check again right before the write. On AWS, the Terraform example
@@ -5253,14 +5330,14 @@ The change is complete when:
     server-only Prebid migration that does not activate browser behavior and
     known-disabled reference pruning that acts as a kill switch.
 17. The release that writes schema 2 also reads schema 1, and its binary starts on a
-    schema-1 entry that a 1.x `ts` stored. Schema-1 blobs stay
+    schema-1 entry that a 2.x `ts` stored. Schema-1 blobs stay
     readable until the later cleanup release, and schema-2 blobs preserve every
     existing secret path except the identity provider token's, which moves with
     its entry. Every row of the destination check passes its test on both of
     EdgeZero's reads. Pushes that write a local file, which include every Axum
     push, are never gated. A new Fastly service can make its first push before its
-    first managed deploy. The rollback to 1.x, with the archived source and with
-    `ts` and adapters built from the latest 1.x release tag, passes on the Fastly
+    first managed deploy. The rollback to 2.x, with the archived source and with
+    `ts` and adapters built from the latest 2.x release tag, passes on the Fastly
     and Axum local stores.
     Cloudflare's outer primary/legacy binding shape is preserved and tested.
 18. Browser assets carry bytes and hashes through composition; the versioned,
@@ -5275,13 +5352,15 @@ The change is complete when:
     shared reuse.
 19. Core test support, the Fastly-SDK migration guard, Cargo aliases, CI,
     Dependabot, repository automation, browser and cache smoke scripts,
-    documentation and snippet tests, and the CLI Prebid builder cover the new
+    documentation and snippet tests, and `ts prebid client` cover the new
     crate boundaries, with a stale-path guard and a dedicated native
     integrations-crate gate. Every source guard whose subject moved is shown to
     fail on a deliberate violation after the move.
-20. Managed Prebid User IDs and external bundle bidder/User-ID/analytics
-    selection retain their current alias, collision, consent, manifest, hash,
-    SRI, and runtime-code behavior.
+20. Managed Prebid User IDs keep their current alias, collision, and consent
+    behavior, and the Prebid rehost contract stays as it is: the packaging command,
+    its manifest and hashes, the three required bundle settings, and the fallback to
+    the publisher's own Prebid. Permutive's per-bidder data reaches the same bidders
+    under the same consent, and core names neither vendor for it.
 21. Neutral OpenRTB-EID/EC ingestion, including opaque LiveRamp envelopes,
     partner ingestion, and admin diagnostics, remains in core. The identity
     provider contract, coordinator, budgets, and record rules also stay in core
@@ -5305,7 +5384,7 @@ The change is complete when:
 26. `ts config validate --target` from a candidate release finds every conflict
     that its startup would log or reject on a source in that release's format,
     without
-    resolved secrets and without printing configured values. For the 2.0.0 upgrade,
+    resolved secrets and without printing configured values. For the 3.0.0 upgrade,
     `ts config migrate` reports the conflicts in the old source, because the
     migrated copy no longer has them. A claim that only the newer binary makes
     never stops it from starting on a stored entry. The changelog and
@@ -5323,7 +5402,7 @@ The change is complete when:
 30. The change that first links the identity kinds makes the Cloudflare and Spin
     release artifacts at most 10% larger, uncompressed, than at its own merge base,
     measured with the commands in "Repository gates".
-31. The corpus sources and stored bytes that 2.0.0 ships can't be changed or
+31. The corpus sources and stored bytes that 3.0.0 ships can't be changed or
     deleted afterwards, and the finished parser and writer reproduce those bytes
     from those sources.
 32. No live document, skill, script, fixture, or source file shows the retired
