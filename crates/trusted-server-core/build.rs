@@ -162,6 +162,14 @@ fn main() {
     };
     fs::write(out_dir.join("edgezero-manifest.json"), manifest_json)
         .expect("should write the baked EdgeZero manifest");
+    // Viceroy cannot enumerate the checkout. The existing src watch also
+    // refreshes this test inventory when files are added or removed.
+    let mut paths = Vec::new();
+    collect_rust_sources(Path::new("src"), &mut paths);
+    paths.sort_unstable();
+    fs::write(out_dir.join("rust_sources.rs"), format!("&{paths:?}"))
+        .expect("should write the migration guard inventory");
+
     let digest = template_build_digest(&crate_dir);
     fs::write(
         out_dir.join("template_build_digest.rs"),
@@ -170,6 +178,28 @@ fn main() {
     .expect("should write the template build digest");
 
     emit_git_version();
+}
+
+// The template digest skips hidden paths. The guard needs every regular Rust file.
+fn collect_rust_sources(directory: &Path, paths: &mut Vec<String>) {
+    for entry in fs::read_dir(directory).expect("should read core source directory") {
+        let entry = entry.expect("should read core source entry");
+        let kind = entry
+            .file_type()
+            .expect("should read core source file type");
+        let path = entry.path();
+        if kind.is_dir() {
+            collect_rust_sources(&path, paths);
+        } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            paths.push(
+                path.strip_prefix("src")
+                    .expect("should be under src")
+                    .to_str()
+                    .expect("should have UTF-8 source paths")
+                    .replace(std::path::MAIN_SEPARATOR, "/"),
+            );
+        }
+    }
 }
 
 /// Compiles the deployed git version in as `TRUSTED_SERVER__GIT_VERSION`.
