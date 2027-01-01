@@ -9,7 +9,9 @@
 //! cache such as Cloudflare would otherwise serve an operator/origin
 //! `Cache-Control: public` on a cookie-bearing response as-is.
 
-use edgezero_core::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, Uri, header};
+use edgezero_core::http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, Uri, header,
+};
 
 use crate::cache_policy::{
     CacheControlPolicy, EdgeCacheHeader, cache_control_headers_are_private_or_no_store,
@@ -18,12 +20,98 @@ use crate::cache_policy::{
 };
 use crate::settings::Settings;
 
+/// The `Content-Security-Policy` value appended to every `/first-party/proxy` response.
+///
+/// A proxied document is served from the publisher's own origin. The `sandbox`
+/// directive without `allow-same-origin` runs it in an opaque origin, so its
+/// scripts cannot read the publisher's cookies or storage or make same-origin
+/// requests, whether it is opened directly or embedded by an unsandboxed frame.
+/// Subresource loads ignore the directive.
+///
+/// The tokens match `CREATIVE_SANDBOX_TOKENS` in
+/// `crates/trusted-server-js/lib/src/core/render.ts`, the sandbox of the creative
+/// frames the runtime renders. Change both lists together.
+pub const CREATIVE_DOCUMENT_SANDBOX: &str = "sandbox allow-forms allow-popups allow-popups-to-escape-sandbox allow-scripts allow-top-navigation-by-user-activation";
+
+/// Marks a `/first-party/proxy` response that must stay isolated from the publisher origin.
+#[derive(Clone, Copy, Debug)]
+struct CreativeDocumentIsolation;
+
 /// Marks a response whose `no-store, private` policy belongs to Trusted Server.
 ///
 /// Platform terminal hooks use this out-of-band marker to re-enforce the policy after
 /// late integrations run without rewriting unrelated origin-private responses.
 #[derive(Clone, Copy, Debug)]
 pub struct TerminalPrivateResponse;
+
+/// Identifies proxy and asset responses through late header changes.
+#[derive(Clone, Copy, Debug)]
+struct ProxyScriptResponse;
+
+fn has_token(headers: &HeaderMap, name: &str, token: &[u8]) -> bool {
+    headers.get_all(name).iter().any(|value| {
+        value
+            .as_bytes()
+            .split(|&byte| byte == b',')
+            .any(|part| part.trim_ascii().eq_ignore_ascii_case(token))
+    })
+}
+
+/// Refuse service worker script loads before proxy dispatch or networked filters.
+///
+/// Browsers send `Service-Worker: script` only for the script being registered.
+/// `Sec-Fetch-Dest: serviceworker` also marks the static imports of a module
+/// worker served elsewhere, so it does not identify a registration.
+///
+/// # Examples
+///
+/// ```
+/// use edgezero_core::http::{HeaderMap, HeaderValue};
+/// use trusted_server_core::response_privacy::refuse_service_worker;
+/// let mut headers = HeaderMap::new();
+/// headers.insert("service-worker", HeaderValue::from_static("script"));
+/// assert!(refuse_service_worker(&headers).is_some());
+/// ```
+#[must_use]
+pub fn refuse_service_worker(headers: &HeaderMap) -> Option<Response> {
+    if !has_token(headers, "service-worker", b"script") {
+        return None;
+    }
+    log::debug!("Refusing a service worker script request on a proxy or asset route");
+    let mut response = Response::new(edgezero_core::body::Body::empty());
+    *response.status_mut() = StatusCode::FORBIDDEN;
+    enforce_terminal_private_cache_privacy(&mut response);
+    protect_proxy_script(&mut response);
+    Some(response)
+}
+
+/// Protect a creative or asset response, including local errors and filter replies.
+///
+/// # Examples
+///
+/// ```
+/// use edgezero_core::{body::Body, http::Response};
+/// use trusted_server_core::response_privacy::protect_proxy_script;
+/// let mut response = Response::new(Body::empty());
+/// protect_proxy_script(&mut response);
+/// ```
+pub fn protect_proxy_script(response: &mut Response) {
+    response.extensions_mut().insert(ProxyScriptResponse);
+    enforce_proxy_script_policy(response);
+}
+
+/// Reasserts the service worker policy on a response marked with [`ProxyScriptResponse`].
+fn enforce_proxy_script_policy(response: &mut Response) {
+    if response.extensions().get::<ProxyScriptResponse>().is_none() {
+        return;
+    }
+    let headers = response.headers_mut();
+    headers.remove("service-worker-allowed");
+    // A cached ordinary script must miss for a worker registration.
+    if !has_token(headers, "vary", b"*") && !has_token(headers, "vary", b"service-worker") {
+        headers.append(header::VARY, HeaderValue::from_static("Service-Worker"));
+    }
+}
 
 /// Error privacy selected before a creative request is dispatched.
 #[derive(Debug, Clone, Copy)]
@@ -48,7 +136,7 @@ impl CreativeProxyErrorPrivacy {
         }
     }
 
-    /// Mark creative client/server errors before adapter finalization.
+    /// Protect creative GET responses and make errors private before finalization.
     ///
     /// # Examples
     ///
@@ -61,9 +149,11 @@ impl CreativeProxyErrorPrivacy {
     /// assert_eq!(response.headers()["cache-control"], "no-store, private");
     /// ```
     pub fn apply(self, response: &mut Response) {
-        if self.applies
-            && (response.status().is_client_error() || response.status().is_server_error())
-        {
+        if !self.applies {
+            return;
+        }
+        protect_proxy_script(response);
+        if response.status().is_client_error() || response.status().is_server_error() {
             enforce_terminal_private_cache_privacy(response);
         }
     }
@@ -173,6 +263,63 @@ pub fn enforce_terminal_private_cache_privacy(response: &mut Response) {
     response.extensions_mut().insert(TerminalPrivateResponse);
 }
 
+/// Marks a proxied creative response for isolation and applies its headers.
+pub(crate) fn isolate_creative_document(response: &mut Response) {
+    response.extensions_mut().insert(CreativeDocumentIsolation);
+    enforce_creative_document_isolation(response);
+}
+
+/// Reasserts the isolation headers on a response marked with [`CreativeDocumentIsolation`].
+///
+/// Appends [`CREATIVE_DOCUMENT_SANDBOX`] when no `Content-Security-Policy`
+/// field already equals it (keeping other policies, since browsers enforce each
+/// independently) and sets `X-Content-Type-Options: nosniff`.
+fn enforce_creative_document_isolation(response: &mut Response) {
+    if response
+        .extensions()
+        .get::<CreativeDocumentIsolation>()
+        .is_none()
+    {
+        return;
+    }
+    let headers = response.headers_mut();
+    let has_sandbox = headers
+        .get_all(header::CONTENT_SECURITY_POLICY)
+        .iter()
+        .any(|value| value.as_bytes() == CREATIVE_DOCUMENT_SANDBOX.as_bytes());
+    if !has_sandbox {
+        headers.append(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(CREATIVE_DOCUMENT_SANDBOX),
+        );
+    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+}
+
+/// Reasserts all terminal response privacy and isolation invariants.
+///
+/// Call this after every late response-header mutation (operator overrides,
+/// identity finalization, or integration request-filter effects) so a late
+/// mutation cannot make a cookie-bearing or terminal-private response
+/// shared-cacheable, strip isolation from a `/first-party/proxy` document, or
+/// restore a service worker scope on a proxy or asset response.
+pub fn enforce_terminal_response_invariants(response: &mut Response) {
+    enforce_uncacheable_cache_privacy(response);
+    enforce_set_cookie_cache_privacy(response);
+    if response
+        .extensions()
+        .get::<TerminalPrivateResponse>()
+        .is_some()
+    {
+        enforce_private_no_store(response);
+    }
+    enforce_creative_document_isolation(response);
+    enforce_proxy_script_policy(response);
+}
+
 /// Forces synthesized HTML to be private and non-storable.
 ///
 /// Use this exact policy whenever Trusted Server changes an origin HTML
@@ -229,6 +376,10 @@ pub fn enforce_set_cookie_cache_privacy(response: &mut Response) {
         .remove::<GeneratedInactiveAdStackBrowserCachePolicy>();
 }
 
+/// Keep the handler's Content-Type and Vary through both operator header passes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FixedRepresentationHeaders;
+
 #[derive(Clone, Copy, Debug)]
 struct OperatorResponseHeadersApplied;
 
@@ -284,6 +435,10 @@ fn apply_operator_response_headers(
 
     // Representation and cookie provenance settle before identity finalization.
     // Ordinary overrides still run after adapters emit standard geo/version headers.
+    let fixed_representation = response
+        .extensions()
+        .get::<FixedRepresentationHeaders>()
+        .is_some();
     let repeated = response
         .extensions_mut()
         .insert(OperatorResponseHeadersApplied)
@@ -292,6 +447,9 @@ fn apply_operator_response_headers(
         let Ok((name, value)) = operator_response_header(key, value) else {
             continue;
         };
+        if fixed_representation && (name == header::CONTENT_TYPE || name == header::VARY) {
+            continue;
+        }
         let identity_header = name == header::CONTENT_TYPE || name == header::SET_COOKIE;
         if matches!(scope, OperatorHeaderScope::Identity) && !identity_header {
             continue;
@@ -318,20 +476,10 @@ fn apply_operator_response_headers(
         }
     }
 
-    enforce_uncacheable_cache_privacy(response);
-
-    // Operator headers can themselves introduce Set-Cookie (alongside public
-    // edge-cache headers) onto a previously cookieless response, which the
-    // pre-apply pass could not see. Re-run the downgrade so the final response
-    // can never pair Set-Cookie with shared cacheability.
-    enforce_set_cookie_cache_privacy(response);
-    if response
-        .extensions()
-        .get::<TerminalPrivateResponse>()
-        .is_some()
-    {
-        enforce_private_no_store(response);
-    }
+    // Operator headers can introduce Set-Cookie (alongside public edge-cache
+    // headers), replace CSP/nosniff, or restore a service worker scope, so
+    // reassert every terminal invariant.
+    enforce_terminal_response_invariants(response);
 }
 
 /// Logs one warning for each configured response header that
@@ -392,6 +540,77 @@ mod tests {
 
     use crate::cache_policy::EDGE_CACHE_HEADER_NAMES;
     use crate::test_support::logging::LogCapture;
+
+    #[test]
+    fn service_worker_policy_preserves_repeated_vary_and_wildcard() {
+        for last in ["*", "SERVICE-worker"] {
+            let mut response = response_builder()
+                .header(header::VARY, "Accept-Encoding")
+                .header(header::VARY, last)
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build response");
+            protect_proxy_script(&mut response);
+            enforce_proxy_script_policy(&mut response);
+            let vary: Vec<_> = response
+                .headers()
+                .get_all(header::VARY)
+                .iter()
+                .map(HeaderValue::as_bytes)
+                .collect();
+            assert_eq!(
+                vary,
+                [b"Accept-Encoding".as_slice(), last.as_bytes()],
+                "should retain all fields without redundant variation"
+            );
+        }
+    }
+
+    #[test]
+    fn service_worker_policy_survives_operator_overrides_only_on_proxy_get() {
+        let settings = settings_with_response_headers(&[
+            ("Service-Worker-Allowed", "/"),
+            ("Vary", "Accept-Encoding"),
+        ]);
+        for (method, path, protected) in [
+            (Method::GET, "/first-party/proxy", true),
+            (Method::HEAD, "/first-party/proxy", false),
+            (Method::GET, "/publisher.js", false),
+        ] {
+            for status in [200, 304, 403, 502] {
+                let mut response = response_builder()
+                    .status(status)
+                    .body(edgezero_core::body::Body::empty())
+                    .expect("should build response");
+                CreativeProxyErrorPrivacy::for_request(&method, &Uri::from_static(path))
+                    .apply(&mut response);
+                apply_response_headers_with_cache_privacy(&settings, &mut response);
+                assert_eq!(
+                    response.headers().contains_key("service-worker-allowed"),
+                    !protected,
+                    "should scope protection to proxy GET"
+                );
+                let vary: Vec<_> = response
+                    .headers()
+                    .get_all(header::VARY)
+                    .iter()
+                    .map(HeaderValue::as_bytes)
+                    .collect();
+                assert_eq!(
+                    vary[0], b"Accept-Encoding",
+                    "should keep operator variation"
+                );
+                if protected {
+                    assert_eq!(
+                        &vary[1..],
+                        &[b"Service-Worker".as_slice()],
+                        "should append only missing field"
+                    );
+                } else {
+                    assert_eq!(vary.len(), 1, "should preserve publisher variation");
+                }
+            }
+        }
+    }
 
     #[test]
     fn operator_response_header_keeps_non_ascii_values() {
@@ -553,6 +772,90 @@ mod tests {
         assert!(
             !response.headers().contains_key(header::EXPIRES),
             "should not restore identity response expiry"
+        );
+    }
+
+    fn isolation_header_values<'a>(response: &'a Response, name: &HeaderName) -> Vec<&'a str> {
+        response
+            .headers()
+            .get_all(name)
+            .iter()
+            .map(|value| value.to_str().expect("should encode header value"))
+            .collect()
+    }
+
+    #[test]
+    fn operator_headers_cannot_remove_creative_document_isolation() {
+        let operator_policy = "default-src 'self'";
+        let settings = settings_with_response_headers(&[
+            ("content-security-policy", operator_policy),
+            ("x-content-type-options", "sniff"),
+        ]);
+        let mut response = response_builder()
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build response");
+        isolate_creative_document(&mut response);
+
+        for _ in 0..2 {
+            apply_response_headers_with_cache_privacy(&settings, &mut response);
+
+            assert_eq!(
+                isolation_header_values(&response, &header::CONTENT_SECURITY_POLICY),
+                [operator_policy, CREATIVE_DOCUMENT_SANDBOX],
+                "should keep the sandbox beside the operator policy"
+            );
+            assert_eq!(
+                isolation_header_values(&response, &header::X_CONTENT_TYPE_OPTIONS),
+                ["nosniff"],
+                "should not let the operator weaken nosniff"
+            );
+        }
+    }
+
+    #[test]
+    fn operator_sandbox_value_is_not_duplicated() {
+        let settings = settings_with_response_headers(&[(
+            "content-security-policy",
+            CREATIVE_DOCUMENT_SANDBOX,
+        )]);
+        let mut response = response_builder()
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build response");
+        isolate_creative_document(&mut response);
+
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+
+        assert_eq!(
+            isolation_header_values(&response, &header::CONTENT_SECURITY_POLICY),
+            [CREATIVE_DOCUMENT_SANDBOX],
+            "should keep one sandbox value"
+        );
+    }
+
+    #[test]
+    fn operator_headers_apply_unchanged_without_the_isolation_marker() {
+        let operator_policy = "default-src 'self'";
+        let settings = settings_with_response_headers(&[
+            ("content-security-policy", operator_policy),
+            ("x-content-type-options", "sniff"),
+        ]);
+        let mut response = response_builder()
+            .header(header::CONTENT_SECURITY_POLICY, "img-src https:")
+            .body(edgezero_core::body::Body::empty())
+            .expect("should build response");
+
+        apply_response_headers_with_cache_privacy(&settings, &mut response);
+        enforce_terminal_response_invariants(&mut response);
+
+        assert_eq!(
+            isolation_header_values(&response, &header::CONTENT_SECURITY_POLICY),
+            [operator_policy],
+            "should let the operator policy replace the origin policy as before"
+        );
+        assert_eq!(
+            isolation_header_values(&response, &header::X_CONTENT_TYPE_OPTIONS),
+            ["sniff"],
+            "should apply the operator value as before"
         );
     }
 

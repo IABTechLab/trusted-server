@@ -4,6 +4,8 @@ Asset routes proxy selected first-party paths to an alternate asset origin. They
 
 Asset routes are separate from signed `/first-party/proxy` URLs. They match configured path prefixes directly, do not require `tstoken`, and are intended for publisher-owned asset paths such as images and static files.
 
+Serve publisher service workers outside asset prefixes. They can still import scripts from an asset route. After any required authentication, Fastly refuses service worker script fetches with a private, non-cacheable 403 before contacting the asset origin, including S3 preflight. Asset responses omit `Service-Worker-Allowed`. Follow the [service worker rollout guidance](/guide/first-party-proxy#service-workers) when upgrading.
+
 ## Request flow
 
 For a matching `GET` or `HEAD` request, Trusted Server runs this sequence:
@@ -44,6 +46,22 @@ https://assets.example.com/assets/logo.png?v=1
 Plain asset routes preserve the incoming query string by default.
 `origin_url` must be only an absolute `http` or `https` origin (scheme, host, and optional port), without userinfo, path, query, or fragment components.
 
+## Canonical paths
+
+The path that picks the route is the path Trusted Server fetches and signs. A `GET` or `HEAD` request on an asset route gets `404`, before any origin request, when the path Trusted Server receives is not canonical:
+
+- It holds a `.` or `..` segment, also percent-encoded (`%2e%2e`), behind an encoded separator (`..%2F`, `..%5C`) or with a path parameter (`..;`).
+- It holds a `\`, or a character a URL must percent-encode, such as `{` or `"`.
+
+This also covers a path that only resolves to an asset route, such as `/x/../assets/logo.png`. Repeated slashes and other percent escapes, such as `%20` or a `%2F` inside a file name, are sent to the origin unchanged.
+
+Fastly resolves the request URL before Trusted Server receives it, then the resolved path is routed. On Fastly:
+
+- `/x/../assets/logo.png` is served as `/assets/logo.png`.
+- `/assets/../private/a.png` and `/assets/%2e%2e/private/a.png` are routed as `/private/a.png`, which is not an asset path.
+- `\` becomes `/`, and characters such as `{` are percent-encoded.
+- `..%2F`, `..%5C`, `..;` and `%252e%252e` are left as sent, so a path such as `/assets/..%2Fprivate/a.png` gets the `404`.
+
 ## Path rewrite
 
 Use `path_pattern` and `target_path` when the public path shape differs from the origin object path.
@@ -56,7 +74,7 @@ path_pattern = "^/\\.image/(.*)/[^/]+\\.([^/.]+)$"
 target_path = "/image/upload/$1.$2"
 ```
 
-Both fields must be configured together. The rewritten path must start with `/`.
+Both fields must be configured together. The rewritten path must start with `/`. A rewrite that holds a `.` or `..` segment gets `404`, so the origin path stays under the prefix `target_path` sets. A `target_path` that itself holds such a segment is refused by `ts config validate`, `ts config push` and startup.
 
 ## Private S3 origins
 

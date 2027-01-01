@@ -1,6 +1,6 @@
 use std::io;
 
-use crate::host_rewrite::rewrite_bare_host_at_boundaries;
+use crate::host_rewrite::{replace_at_host_end, rewrite_bare_host_at_boundaries};
 use crate::streaming_processor::StreamProcessor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,11 +108,12 @@ impl RscFlightUrlRewriter {
         }
 
         // Keep replacement semantics consistent with `create_url_replacer`.
-        let mut rewritten = text.replace(&self.origin_url, &self.request_url);
+        let mut rewritten = replace_at_host_end(text, &self.origin_url, &self.request_url);
         if let Some(http_url) = &self.origin_http_url {
-            rewritten = rewritten.replace(http_url, &self.request_url);
+            rewritten = replace_at_host_end(&rewritten, http_url, &self.request_url);
         }
-        rewritten = rewritten.replace(
+        rewritten = replace_at_host_end(
+            &rewritten,
             &self.origin_protocol_relative,
             &self.request_protocol_relative,
         );
@@ -387,5 +388,64 @@ mod tests {
             "0:[\"cdn.origin.example.com\",\"notorigin.example.com\",\"origin.example.com.uk\",\"proxy.example.com/news\",\"proxy.example.com\"]\n",
             "Output should only rewrite bare host occurrences"
         );
+    }
+
+    #[test]
+    fn rewrites_only_whole_origin_hosts_when_request_host_contains_origin_host() {
+        for (case, input, expected) in [
+            (
+                "origin URL",
+                "https://example.com/x",
+                "https://www.example.com/x",
+            ),
+            (
+                "HTTP origin URL",
+                "http://example.com/x",
+                "https://www.example.com/x",
+            ),
+            (
+                "protocol-relative origin URL",
+                "//example.com/x",
+                "//www.example.com/x",
+            ),
+            (
+                "request host URL",
+                "https://www.example.com/x",
+                "https://www.example.com/x",
+            ),
+            ("sibling host", "cdn.example.com", "cdn.example.com"),
+            (
+                "longer host URL",
+                "https://example.com.test/x",
+                "https://example.com.test/x",
+            ),
+            (
+                "longer HTTP host URL",
+                "http://example.com.test/x",
+                "http://example.com.test/x",
+            ),
+            (
+                "longer protocol-relative host",
+                "//example.com.test/x",
+                "//example.com.test/x",
+            ),
+        ] {
+            let mut rewriter = RscFlightUrlRewriter::new(
+                "example.com",
+                "https://example.com",
+                "www.example.com",
+                "https",
+            );
+            let input = format!("0:[\"{input}\"]\n1:T{:x},{input}", input.len());
+            let expected = format!("0:[\"{expected}\"]\n1:T{:x},{expected}", expected.len());
+
+            let output = run_rewriter(&mut rewriter, input.as_bytes(), 5);
+
+            assert_eq!(
+                String::from_utf8(output).expect("should be valid UTF-8"),
+                expected,
+                "{case}: should rewrite only whole origin hosts"
+            );
+        }
     }
 }

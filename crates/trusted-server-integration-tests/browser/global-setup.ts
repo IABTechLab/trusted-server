@@ -44,7 +44,8 @@ async function globalSetup(): Promise<void> {
     writeState({ containerId, framework })
 
     console.log(`[global-setup] Starting Viceroy (WASM: ${WASM_PATH})...`)
-    // Creative-sandbox tests sign clicks that land on this loopback runtime.
+    // Creative-sandbox tests proxy a loopback creative fixture, whose wrapped
+    // click lands on this loopback runtime, so the proxy must allow 127.0.0.1.
     const viceroy = await startViceroy(WASM_PATH, VICEROY_CONFIG, {
       proxyAllowedDomains: ['127.0.0.1'],
     })

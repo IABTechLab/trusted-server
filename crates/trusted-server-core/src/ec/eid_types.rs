@@ -323,6 +323,16 @@ impl From<MatchMethod> for i32 {
     }
 }
 
+/// Longest a provider-stated time, absolute or relative, may lie after the
+/// request: 30 days. Validation clamps cookie- and vendor-supplied times to
+/// it, and keeps a provider UID with no stated expiry for it, unless the
+/// UID's source has a lifetime of its own
+/// ([`PartnerConfig::uid_lifetime`]). A provider UID stored with no expiry
+/// by an older build is bounded the same way from its row's creation.
+///
+/// [`PartnerConfig::uid_lifetime`]: crate::ec::registry::PartnerConfig::uid_lifetime
+pub(crate) const MAX_EXPIRY_SECS: u64 = 30 * 24 * 60 * 60;
+
 /// When a stored UID stops being served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Expiry {

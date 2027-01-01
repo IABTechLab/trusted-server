@@ -84,6 +84,7 @@ fn build_state_with_services(
         .ec
         .resolve_storage(trusted_server_core::ec::storage::EcRuntime::Native)?;
     settings.proxy.prepare_runtime()?;
+    settings.warn_unsupported_auction_events("axum");
     let plan = Arc::new(compile_auction_plan(&settings)?);
     trusted_server_core::auction::plan::reject_auction_mtls(&plan, "Axum")?;
     let orchestrator = build_orchestrator_with_plan(Arc::clone(&plan), &settings)?;
@@ -268,6 +269,13 @@ async fn dispatch_ec_route(
     mut req: Request,
     route: EcRoute,
 ) -> Result<Response, Report<TrustedServerError>> {
+    if matches!(route, EcRoute::FirstPartyProxy)
+        && state.settings.auction.rewrite_creatives
+        && let Some(response) =
+            trusted_server_core::response_privacy::refuse_service_worker(req.headers())
+    {
+        return Ok(response);
+    }
     let scheduler = req
         .extensions()
         .get::<edgezero_core::after_response::AfterResponseHandle>()
@@ -959,6 +967,7 @@ pub(crate) fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
     // without a record store, admin EC lookup answers 501. Their other methods
     // reach the catch-all fallback, which denies admin diagnostics locally.
     router = state.identity.mount(router);
+    router = trusted_server_core::ja4_debug::mount(router, &state.settings.debug);
     for method in EC_ROUTE_METHODS {
         let ec_state = Arc::clone(state);
         router = router.route(EC_PATH, method, move |context: RequestContext| {
@@ -1033,6 +1042,7 @@ mod trace_dispatch_tests {
     use trusted_server_core::http_util::RequestInfo;
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::settings::{TrustedClientIpConfig, TrustedForwarderConfig};
+    use trusted_server_core::test_support::logging::LogCapture;
     use trusted_server_core::trace::TraceTerminalResponse;
 
     #[test]
@@ -1261,6 +1271,47 @@ mod trace_dispatch_tests {
         assert_eq!(info.host, "upstream.example.com");
         assert_eq!(info.scheme, "http");
         assert!(!request.headers().contains_key(FORWARDER_AUTH_HEADER));
+    }
+
+    #[test]
+    fn unsupported_event_delivery_warns_once_and_does_not_block_startup() {
+        let mut settings = trace_settings(false);
+        settings.events = serde_json::from_value(serde_json::json!({
+            "destinations": {"warehouse": {"fastly": {"endpoint": "auction_events"}}}
+        }))
+        .expect("should parse event binding");
+        let capture = LogCapture::start();
+        let writer_warnings = || {
+            capture
+                .take_warnings()
+                .into_iter()
+                .map(|warning| warning.message)
+                .filter(|message| message.contains("event writers"))
+                .collect::<Vec<_>>()
+        };
+
+        TrustedServerApp::routes_with_settings(settings.clone())
+            .expect("should serve with an unused event binding");
+        let unused = writer_warnings();
+        settings
+            .telemetry
+            .auction
+            .destinations
+            .push("warehouse".into());
+        TrustedServerApp::routes_with_settings(settings)
+            .expect("should serve without a platform event writer");
+
+        assert!(
+            unused.is_empty(),
+            "should not warn when no destination is selected: {unused:?}"
+        );
+        assert_eq!(
+            writer_warnings(),
+            [
+                "axum does not support event writers; telemetry.auction.destinations will not emit on this adapter"
+            ],
+            "should warn once at startup, naming the adapter"
+        );
     }
 
     fn router(enabled: bool) -> RouterService {
@@ -1727,5 +1778,52 @@ mod tests {
             Some(&HeaderValue::from_static("1")),
             "should apply the filter's response-header effect"
         );
+    }
+
+    #[tokio::test]
+    async fn service_worker_refusal_precedes_request_filters() {
+        let origin = NextJsAuctionOrigin::default();
+        let services = nextjs_auction::services(&origin);
+        let client = services.outbound_client().clone();
+        let mut settings = nextjs_auction::settings();
+        settings.auction.rewrite_creatives = true;
+        let mut state =
+            build_state_with_services(settings, Some(services)).expect("should build app state");
+        Arc::get_mut(&mut state)
+            .expect("should uniquely own new app state")
+            .registry = Arc::new(IntegrationRegistry::from_request_filters(vec![Arc::new(
+            ChallengeRequestFilter,
+        )]));
+        let router = router_builder(&state).with_state(client).build();
+
+        // The ordinary request shows that the filter covers this route.
+        for (worker, challenged) in [(false, true), (true, false)] {
+            let mut request = axum::http::Request::builder()
+                .method(Method::GET)
+                .uri("https://test-publisher.example.com/first-party/proxy");
+            if worker {
+                request = request.header("service-worker", "script");
+            }
+            let request = request
+                .body(edgezero_core::body::Body::empty())
+                .expect("should build proxy request");
+
+            let response = router
+                .clone()
+                .oneshot(request)
+                .await
+                .expect("should route proxy request");
+
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "should refuse or challenge the request with worker={worker}"
+            );
+            assert_eq!(
+                response.headers().contains_key("x-challenge"),
+                challenged,
+                "should run the request filter only for ordinary scripts, worker={worker}"
+            );
+        }
     }
 }

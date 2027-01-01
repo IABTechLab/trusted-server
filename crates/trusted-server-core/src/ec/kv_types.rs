@@ -6,7 +6,6 @@
 //!
 //! The schema is versioned (`v: 1`) to allow future migrations.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -14,9 +13,10 @@ use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
 
 use super::eid_types::{
-    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MatchMethod, ProviderId, RawJson, UidValue,
-    UnixSeconds, optional_exp,
+    AgentType, EidFields, Expiry, MAX_EID_FIELD_BYTES, MAX_EXPIRY_SECS, ProviderId, RawJson,
+    UidValue, UnixSeconds, optional_exp,
 };
+use super::registry::{PULL_SYNC_PROVIDER_ID_PREFIX, PartnerConfig, PartnerRegistry};
 use crate::consent::ConsentContext;
 use crate::geo::GeoInfo;
 
@@ -71,6 +71,17 @@ pub fn opt_out_uid_hash(uid: &str) -> String {
 /// seconds (one day): far longer than any lookup stays in flight.
 pub const REVOCATION_MEMORY_SECONDS: u64 = 24 * 60 * 60;
 
+/// Retry interval after a provider failure (five minutes).
+///
+/// Bounds repeated calls while allowing recovery from a transient outage.
+pub(crate) const FAILURE_RETRY_SECONDS: u64 = 5 * 60;
+
+/// Retry interval after a provider reports no matching ID (one hour).
+///
+/// A known miss is retried less often than a transient failure, at the cost
+/// of delaying discovery of a newly available ID by up to an hour.
+pub(crate) const NO_MATCH_RETRY_SECONDS: u64 = 60 * 60;
+
 /// Full KV entry stored as the body of an EC identity graph record.
 ///
 /// **KV key:** Full EC ID (`{64hex}.{6alnum}`).
@@ -115,6 +126,11 @@ pub struct KvEntry {
     /// written over it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub revocations: BTreeMap<ProviderId, u64>,
+    /// Provider ID → Unix time before which a `NoMatch` or failed lookup is not retried.
+    ///
+    /// Older readers ignore this field and drop it on rewrite.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retry_after: BTreeMap<ProviderId, u64>,
 }
 
 /// Consent state within a KV entry.
@@ -176,7 +192,15 @@ pub const MAX_ENTRY_BYTES: usize = 16 * 1024;
 /// `uid` is always present so older readers keep working. Records written by
 /// an identity provider also carry full-fidelity `eids`; new code reads
 /// `eids` whenever it is non-empty and treats `uid` as derived.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Deserialization is lenient (see [`ReadSkips`]): it never fails on the
+/// record's own content, and [`KvEntry::drop_unreadable_ids`] removes a
+/// record it could not read.
+///
+/// Equality also compares the read bookkeeping (what was unreadable or
+/// skipped), so a record fresh from a read equals another only after
+/// [`KvEntry::drop_unreadable_ids`] has taken that bookkeeping from both.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct KvPartnerId {
     /// First live UID of `eids`, or the single UID for records written by
     /// browser ingest, batch sync or older versions.
@@ -184,6 +208,223 @@ pub struct KvPartnerId {
     /// Full-fidelity entries written by a provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     eids: Vec<KvEid>,
+    /// Whether the stored record could not be read, or held provider entries
+    /// none of which could be read.
+    #[serde(skip)]
+    unreadable: bool,
+    /// Stored values the read left out of this record.
+    #[serde(skip)]
+    skipped: ReadSkips,
+}
+
+/// Stored values a lenient row read left out.
+///
+/// A row written by a later build, or kept across a rollback, can hold values
+/// this build rejects: an unknown `mm`, or a UID, `ext`, `inserter` or
+/// `matcher` over a limit this build lowered. The read skips each such value
+/// alone and keeps the rest of the row. [`KvEntry::drop_unreadable_ids`]
+/// returns the totals so the caller can log them.
+///
+/// The next write of the row persists it without the skipped values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadSkips {
+    /// Source domains of the partner records removed, in key order: each was
+    /// unreadable, or left without a UID this build can hold.
+    pub removed: Vec<String>,
+    /// Provider EID entries that could not be read or arrived with no UIDs.
+    /// An entry left empty because every UID in it was skipped is removed
+    /// too, but counted only in [`Self::uids`].
+    pub eids: usize,
+    /// UIDs that could not be read, including any over
+    /// [`MAX_STORED_UID_LENGTH`].
+    pub uids: usize,
+    /// Invalid `mm`, `ext`, `inserter`, `matcher` or `refresh` values read as
+    /// absent.
+    pub fields: usize,
+}
+
+impl ReadSkips {
+    /// Whether the read left nothing out.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Number of partner records removed.
+    #[must_use]
+    pub fn records(&self) -> usize {
+        self.removed.len()
+    }
+}
+
+impl<'de> Deserialize<'de> for KvPartnerId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = Box::<RawValue>::deserialize(deserializer)?;
+        Ok(serde_json::from_str::<StoredPartnerId>(raw.get())
+            .map_or_else(|_| Self::unreadable(), StoredPartnerId::read))
+    }
+}
+
+/// Stored shape of [`KvPartnerId`], with each entry kept raw so one invalid
+/// entry is skipped alone.
+///
+/// `uid` is kept raw too: a provider record derives it from `eids`, so an
+/// invalid mirror there must not cost the record its provider UIDs.
+#[derive(Deserialize)]
+struct StoredPartnerId {
+    #[serde(default)]
+    uid: Option<Box<RawValue>>,
+    #[serde(default)]
+    eids: Vec<Box<RawValue>>,
+}
+
+impl StoredPartnerId {
+    fn read(self) -> KvPartnerId {
+        let mut skipped = ReadSkips::default();
+        let eids: Vec<KvEid> = self
+            .eids
+            .iter()
+            .filter_map(|raw| read_eid(raw, &mut skipped))
+            .collect();
+        // A provider record derives `uid` from its first surviving UID, so an
+        // invalid stored mirror never leaves it empty.
+        let uid = if self.eids.is_empty() {
+            self.uid
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+        } else {
+            eids.first()
+                .and_then(|eid| eid.uids.first())
+                .map(|uid| uid.id().as_str().to_owned())
+        };
+        // A legacy record without a valid `uid`, or a provider record whose
+        // entries all failed, is unreadable: the latter must not fall back to
+        // its stale stored mirror.
+        let unreadable = uid.is_none();
+        KvPartnerId {
+            uid: uid.unwrap_or_default(),
+            unreadable,
+            eids,
+            skipped,
+        }
+    }
+}
+
+/// Stored shape of [`KvEid`]: optional fields and UIDs kept raw so each
+/// invalid one is skipped alone.
+#[derive(Deserialize)]
+struct StoredEid {
+    #[serde(default)]
+    inserter: Option<Box<RawValue>>,
+    #[serde(default)]
+    matcher: Option<Box<RawValue>>,
+    #[serde(default)]
+    mm: Option<Box<RawValue>>,
+    #[serde(default)]
+    ext: Option<Box<RawValue>>,
+    uids: Vec<Box<RawValue>>,
+}
+
+/// Stored shape of [`KvUid`], with `ext` kept raw so an invalid one is read as
+/// absent. Any other invalid value skips the UID.
+#[derive(Deserialize)]
+struct StoredUid {
+    id: UidValue,
+    atype: AgentType,
+    #[serde(default)]
+    ext: Option<Box<RawValue>>,
+    #[serde(default)]
+    owner: Option<ProviderId>,
+    #[serde(
+        default,
+        rename = "exp",
+        deserialize_with = "optional_exp::deserialize"
+    )]
+    expiry: Expiry,
+    #[serde(default)]
+    refresh: Option<Box<RawValue>>,
+}
+
+/// Reads one stored EID entry, or `None` when it cannot be read or holds no
+/// readable UID.
+fn read_eid(raw: &RawValue, skipped: &mut ReadSkips) -> Option<KvEid> {
+    let Ok(stored) = serde_json::from_str::<StoredEid>(raw.get()) else {
+        skipped.eids += 1;
+        return None;
+    };
+    if stored.uids.is_empty() {
+        skipped.eids += 1;
+        return None;
+    }
+    let uids: Vec<KvUid> = stored
+        .uids
+        .iter()
+        .filter_map(|raw| read_uid(raw, skipped))
+        .collect();
+    if uids.is_empty() {
+        return None;
+    }
+    let fields = EidFields {
+        inserter: read_eid_field(stored.inserter.as_deref(), skipped),
+        matcher: read_eid_field(stored.matcher.as_deref(), skipped),
+        mm: read_optional(stored.mm.as_deref(), skipped),
+        ext: read_optional(stored.ext.as_deref(), skipped),
+    };
+    Some(KvEid::new(fields, uids))
+}
+
+/// Reads one stored UID, or `None` when it cannot be read.
+fn read_uid(raw: &RawValue, skipped: &mut ReadSkips) -> Option<KvUid> {
+    let Ok(stored) = serde_json::from_str::<StoredUid>(raw.get()) else {
+        skipped.uids += 1;
+        return None;
+    };
+    Some(KvUid {
+        id: stored.id,
+        atype: stored.atype,
+        ext: read_optional(stored.ext.as_deref(), skipped),
+        owner: stored.owner,
+        expiry: stored.expiry,
+        // An invalid refresh state drops only that state and keeps the UID
+        // (§6.3).
+        refresh: read_refresh(stored.refresh.as_deref(), skipped),
+        derived: None,
+    })
+}
+
+/// Reads an optional stored value, counting an invalid one and reading it as
+/// absent.
+fn read_optional<T: de::DeserializeOwned>(
+    raw: Option<&RawValue>,
+    skipped: &mut ReadSkips,
+) -> Option<T> {
+    let value = serde_json::from_str(raw?.get()).ok();
+    if value.is_none() {
+        skipped.fields += 1;
+    }
+    value
+}
+
+/// Reads stored refresh state, reading one whose state provider validation
+/// would not store as absent.
+fn read_refresh(raw: Option<&RawValue>, skipped: &mut ReadSkips) -> Option<KvRefresh> {
+    let refresh: KvRefresh = read_optional(raw, skipped)?;
+    if !KvRefresh::is_usable_state(&refresh.state) {
+        skipped.fields += 1;
+        return None;
+    }
+    Some(refresh)
+}
+
+/// Reads a stored `inserter` or `matcher`, reading one over
+/// [`MAX_EID_FIELD_BYTES`] as absent.
+fn read_eid_field(raw: Option<&RawValue>, skipped: &mut ReadSkips) -> Option<Box<str>> {
+    let value: Box<str> = read_optional(raw, skipped)?;
+    if value.len() > MAX_EID_FIELD_BYTES {
+        skipped.fields += 1;
+        return None;
+    }
+    Some(value)
 }
 
 impl KvPartnerId {
@@ -193,6 +434,16 @@ impl KvPartnerId {
         Self {
             uid: uid.into(),
             eids: Vec::new(),
+            unreadable: false,
+            skipped: ReadSkips::default(),
+        }
+    }
+
+    /// A record whose stored form could not be read.
+    fn unreadable() -> Self {
+        Self {
+            unreadable: true,
+            ..Self::single(String::new())
         }
     }
 
@@ -202,8 +453,8 @@ impl KvPartnerId {
     #[must_use]
     pub fn from_eids(eids: Vec<KvEid>, now: UnixSeconds) -> Option<Self> {
         let mut record = Self {
-            uid: String::new(),
             eids,
+            ..Self::single(String::new())
         };
         record.prune_expired(now);
         (!record.eids.is_empty()).then_some(record)
@@ -213,6 +464,11 @@ impl KvPartnerId {
     #[must_use]
     pub fn eids(&self) -> &[KvEid] {
         &self.eids
+    }
+
+    /// Whether the stored record could not be read, so it holds no usable UID.
+    pub(crate) fn is_unreadable(&self) -> bool {
+        self.unreadable
     }
 
     /// Whether this record was written by an identity provider.
@@ -233,6 +489,101 @@ impl KvPartnerId {
             .any(|uid| uid.owner() == Some(owner) && uid.refresh_due(now))
     }
 
+    /// Whether this owner has a live UID.
+    pub(crate) fn has_live_uid_for(&self, owner: &ProviderId, now: UnixSeconds) -> bool {
+        self.eids
+            .iter()
+            .flat_map(KvEid::uids)
+            .any(|uid| uid.owner() == Some(owner) && uid.is_live(now))
+    }
+
+    /// Applies `registry`'s provider policy to the UIDs stored for `source`
+    /// in a row created at `created`.
+    ///
+    /// Drops a UID whose recorded owner no longer claims `source`, then
+    /// resyncs `uid`. An owned UID stored with no expiry, which only a build
+    /// from before every provider UID had one wrote, expires at `created`
+    /// plus the source's lifetime, or [`MAX_EXPIRY_SECS`] without one: the
+    /// bound validation gives a new UID with no stated expiry. Legacy pulled
+    /// UIDs use the pulling partner's lifetime even after `SharedID` refiling.
+    /// `created` never moves, and a bound already derived is kept, so
+    /// applying the policy again never extends it. The bound is derived, not
+    /// stored: it costs the row no stored bytes until a write has room for
+    /// every bound its row derives ([`KvEntry::store_derived_expiries`]).
+    /// Ownerless UIDs are kept as they are.
+    pub(crate) fn apply_provider_policy(
+        &mut self,
+        source: &str,
+        registry: &PartnerRegistry,
+        created: UnixSeconds,
+    ) {
+        self.retain_uids(|uid| registry.uid_owner_configured(source, uid));
+        for uid in self.eids.iter_mut().flat_map(|eid| eid.uids.iter_mut()) {
+            let unbounded = uid.expiry.is_never() && uid.derived.is_none();
+            if let Some(owner) = uid.owner().filter(|_| unbounded) {
+                let lifetime_source = owner
+                    .as_str()
+                    .strip_prefix(PULL_SYNC_PROVIDER_ID_PREFIX)
+                    .unwrap_or(source);
+                let lifetime = registry
+                    .find_by_source_domain(lifetime_source)
+                    .and_then(PartnerConfig::uid_lifetime)
+                    .map_or(MAX_EXPIRY_SECS, |lifetime| lifetime.as_secs());
+                uid.derived = Some(created.saturating_add_secs(lifetime));
+            }
+        }
+    }
+
+    /// Whether any UID holds a lifetime bound the row has not stored yet.
+    fn has_derived_expiries(&self) -> bool {
+        self.eids
+            .iter()
+            .flat_map(KvEid::uids)
+            .any(|uid| uid.derived.is_some())
+    }
+
+    /// Stores every derived lifetime bound as its UID's `exp`.
+    pub(crate) fn store_derived_expiries(&mut self) {
+        for uid in self.eids.iter_mut().flat_map(|eid| eid.uids.iter_mut()) {
+            uid.store_derived_expiry();
+        }
+    }
+
+    /// Keeps the full-fidelity UIDs `keep` accepts, drops entries left
+    /// empty and resyncs `uid`.
+    ///
+    /// Returns whether anything changed. Single-UID records never change.
+    fn retain_uids(&mut self, mut keep: impl FnMut(&KvUid) -> bool) -> bool {
+        if self.eids.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for eid in &mut self.eids {
+            let held = eid.uids.len();
+            eid.uids.retain(&mut keep);
+            changed |= eid.uids.len() != held;
+        }
+        self.resync() || changed
+    }
+
+    /// Drops entries left without UIDs and points `uid` at the first UID
+    /// that remains, or empties it.
+    ///
+    /// Returns whether `uid` changed.
+    fn resync(&mut self) -> bool {
+        self.eids.retain(|eid| !eid.uids.is_empty());
+        let first = self
+            .eids
+            .first()
+            .and_then(|eid| eid.uids.first())
+            .map_or("", |uid| uid.id().as_str());
+        if self.uid == first {
+            return false;
+        }
+        self.uid = first.to_owned();
+        true
+    }
+
     /// Whether the record holds a UID that may be served at `now`.
     #[must_use]
     pub fn has_live_uid(&self, now: UnixSeconds) -> bool {
@@ -245,47 +596,41 @@ impl KvPartnerId {
             .any(|uid| uid.is_live(now))
     }
 
+    /// Whether the primary UID matches the submitted value and is still live.
+    ///
+    /// Without a clock, a provider record holding the value counts as a
+    /// match. Replacing it would leave an ownerless single UID with no
+    /// expiry, which escapes the owner and lifetime policy.
+    pub(crate) fn matches_live_uid(&self, value: &str, now: Option<UnixSeconds>) -> bool {
+        self.uid == value
+            && (self.eids.is_empty()
+                || now.is_none_or(|now| {
+                    self.eids
+                        .iter()
+                        .flat_map(KvEid::uids)
+                        .any(|uid| uid.id().as_str() == value && uid.is_live(now))
+                }))
+    }
+
     /// Drops expired UIDs and empty entries, then resyncs `uid`.
     ///
     /// Returns whether anything changed. Single-UID records never change.
     pub fn prune_expired(&mut self, now: UnixSeconds) -> bool {
-        if self.eids.is_empty() && !self.uid.is_empty() {
-            return false;
-        }
-        let mut changed = false;
-        for eid in &mut self.eids {
-            let held = eid.uids.len();
-            eid.uids.retain(|uid| uid.is_live(now));
-            changed |= eid.uids.len() != held;
-        }
-        self.eids.retain(|eid| !eid.uids.is_empty());
-        let first = self
-            .eids
-            .first()
-            .and_then(|eid| eid.uids.first())
-            .map_or("", |uid| uid.id().as_str());
-        if self.uid != first {
-            self.uid = first.to_owned();
-            changed = true;
-        }
-        changed
+        self.retain_uids(|uid| uid.is_live(now))
     }
 
     /// Drops entries left without UIDs and resyncs `uid`.
     ///
-    /// Returns whether the record still holds a UID within
+    /// Returns whether the record was read and still holds a UID within
     /// [`MAX_STORED_UID_LENGTH`].
     fn retain_readable(&mut self) -> bool {
+        if self.unreadable {
+            return false;
+        }
         if self.eids.is_empty() {
             return self.uid.len() <= MAX_STORED_UID_LENGTH;
         }
-        self.eids.retain(|eid| !eid.uids.is_empty());
-        self.uid = self
-            .eids
-            .first()
-            .and_then(|eid| eid.uids.first())
-            .map(|uid| uid.id().as_str().to_owned())
-            .unwrap_or_default();
+        self.resync();
         !self.eids.is_empty()
     }
 
@@ -295,92 +640,20 @@ impl KvPartnerId {
         if let Some(eid) = self.eids.last_mut() {
             eid.uids.pop();
         }
-        self.eids.retain(|eid| !eid.uids.is_empty());
-        self.uid = self
-            .eids
-            .first()
-            .and_then(|eid| eid.uids.first())
-            .map(|uid| uid.id().as_str().to_owned())
-            .unwrap_or_default();
+        self.resync();
     }
 }
 
 /// One stored EID entry with its EID-level fields.
 ///
 /// Stored flat (`{"inserter": .., "uids": [..]}`). Serialization flattens
-/// [`EidFields`]; deserialization goes through a flat private representation
-/// because serde's `flatten` cannot deserialize the `RawValue` behind `ext`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(from = "KvEidRepr")]
+/// [`EidFields`]; it is read only as part of a [`KvPartnerId`], through
+/// [`StoredEid`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct KvEid {
     #[serde(flatten)]
     fields: EidFields,
     uids: Vec<KvUid>,
-}
-
-/// Flat stored shape of [`KvEid`], used only to deserialize it.
-#[derive(Deserialize)]
-struct KvEidRepr {
-    #[serde(default)]
-    inserter: Option<Box<str>>,
-    #[serde(default)]
-    matcher: Option<Box<str>>,
-    #[serde(default)]
-    mm: Option<MatchMethod>,
-    #[serde(default)]
-    ext: Option<RawJson>,
-    #[serde(deserialize_with = "deserialize_readable_uids")]
-    uids: Vec<KvUid>,
-}
-
-/// The `id` of a stored UID, read without validating the rest of it.
-#[derive(Deserialize)]
-struct StoredId<'a> {
-    #[serde(borrow)]
-    id: Cow<'a, str>,
-}
-
-/// Deserializes stored UIDs, skipping any whose `id` exceeds
-/// [`MAX_STORED_UID_LENGTH`].
-///
-/// A row written under a higher limit then still loads; an entry left
-/// without UIDs is removed by [`KvEntry::drop_unreadable_ids`]. Any other
-/// invalid UID still fails the row.
-fn deserialize_readable_uids<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<KvUid>, D::Error> {
-    let raw = Vec::<Box<RawValue>>::deserialize(deserializer)?;
-    let mut uids = Vec::with_capacity(raw.len());
-    for value in &raw {
-        let oversized = serde_json::from_str::<StoredId<'_>>(value.get())
-            .is_ok_and(|stored| stored.id.len() > MAX_STORED_UID_LENGTH);
-        if oversized {
-            continue;
-        }
-        uids.push(serde_json::from_str(value.get()).map_err(de::Error::custom)?);
-    }
-    Ok(uids)
-}
-
-impl From<KvEidRepr> for KvEid {
-    fn from(repr: KvEidRepr) -> Self {
-        let KvEidRepr {
-            inserter,
-            matcher,
-            mm,
-            ext,
-            uids,
-        } = repr;
-        Self {
-            fields: EidFields {
-                inserter,
-                matcher,
-                mm,
-                ext,
-            },
-            uids,
-        }
-    }
 }
 
 impl KvEid {
@@ -403,8 +676,11 @@ impl KvEid {
     }
 }
 
-/// One stored UID with its owner and expiry.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One stored UID with its owner and expiry; read through [`StoredUid`].
+///
+/// Equality compares the effective expiry, so a lifetime bound counts the
+/// same whether the provider policy derived it or the row stored it.
+#[derive(Debug, Clone, Serialize)]
 pub struct KvUid {
     id: UidValue,
     atype: AgentType,
@@ -422,7 +698,28 @@ pub struct KvUid {
     /// Private refresh state; never served, mirrored or forwarded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     refresh: Option<KvRefresh>,
+    /// The lifetime bound the provider policy derives for an owned UID stored
+    /// with no `exp`. It is never serialized, so it costs the row no stored
+    /// bytes: the identity graph stores it as `exp` only on a write whose row
+    /// has room for every bound it derives, and a read derives it again until
+    /// then.
+    #[serde(skip)]
+    derived: Option<UnixSeconds>,
 }
+
+impl PartialEq for KvUid {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.atype == other.atype
+            && self.ext == other.ext
+            && self.owner == other.owner
+            && self.expiry() == other.expiry()
+            && self.refresh == other.refresh
+    }
+}
+
+/// Largest private refresh state a provider may keep with one UID.
+pub(crate) const MAX_REFRESH_STATE_BYTES: usize = 2048;
 
 /// Refresh state a provider keeps with one of its UIDs.
 ///
@@ -434,6 +731,14 @@ pub struct KvRefresh {
     pub state: String,
     /// When the owning provider should be asked to refresh the UID.
     pub from: UnixSeconds,
+}
+
+impl KvRefresh {
+    /// Whether a row may hold `state`: 1 to [`MAX_REFRESH_STATE_BYTES`] bytes.
+    /// Provider validation and stored-row reads share this rule.
+    pub(crate) fn is_usable_state(state: &str) -> bool {
+        !state.is_empty() && state.len() <= MAX_REFRESH_STATE_BYTES
+    }
 }
 
 impl core::fmt::Debug for KvRefresh {
@@ -461,6 +766,7 @@ impl KvUid {
             owner,
             expiry,
             refresh: None,
+            derived: None,
         }
     }
 
@@ -514,16 +820,24 @@ impl KvUid {
         self.owner.as_ref()
     }
 
-    /// When the UID stops being served.
+    /// When the UID stops being served: its stored `exp`, or the lifetime
+    /// bound the provider policy derived for it.
     #[must_use]
     pub fn expiry(&self) -> Expiry {
-        self.expiry
+        self.derived.map_or(self.expiry, Expiry::At)
     }
 
     /// Whether the UID may be served at `now`.
     #[must_use]
     pub fn is_live(&self, now: UnixSeconds) -> bool {
-        self.expiry.is_live(now)
+        self.expiry().is_live(now)
+    }
+
+    /// Stores a derived lifetime bound as the UID's `exp`.
+    fn store_derived_expiry(&mut self) {
+        if let Some(bound) = self.derived.take() {
+            self.expiry = Expiry::At(bound);
+        }
     }
 }
 
@@ -686,15 +1000,58 @@ pub(crate) fn validated_stored_domain(domain: &str) -> Option<String> {
 }
 
 impl KvEntry {
-    /// Removes partner records holding no UID this build can serve.
+    /// Applies `registry`'s provider policy to every stored record
+    /// ([`KvPartnerId::apply_provider_policy`]) and drops records left empty.
     ///
-    /// Lets this build load rows written by one with a higher
-    /// [`MAX_STORED_UID_LENGTH`] instead of rejecting the whole row. Returns the
-    /// number of records removed.
-    pub fn drop_unreadable_ids(&mut self) -> usize {
-        let before = self.ids.len();
-        self.ids.retain(|_, record| record.retain_readable());
-        before - self.ids.len()
+    /// The identity graph runs it on every read and write, and the write
+    /// planner and admin view on the rows they handle, so no copy of the
+    /// policy can disagree with another. Running it again changes nothing.
+    pub(crate) fn apply_provider_policy(&mut self, registry: &PartnerRegistry) {
+        let created = UnixSeconds::new(self.created);
+        for (source, record) in &mut self.ids {
+            record.apply_provider_policy(source, registry, created);
+        }
+        self.ids.retain(|_, record| !record.uid.is_empty());
+    }
+
+    /// Whether any UID holds a lifetime bound the row has not stored yet.
+    pub(crate) fn has_derived_expiries(&self) -> bool {
+        self.ids.values().any(KvPartnerId::has_derived_expiries)
+    }
+
+    /// Stores every lifetime bound the provider policy derived as its UID's
+    /// `exp`.
+    ///
+    /// A derived bound is left out of the serialized row, so size checks
+    /// never count it and no stored ID is trimmed to make room for it. The
+    /// identity graph calls this only for a write whose whole row still fits
+    /// with the bounds; otherwise the next read derives the same bounds again.
+    pub(crate) fn store_derived_expiries(&mut self) {
+        for record in self.ids.values_mut() {
+            record.store_derived_expiries();
+        }
+    }
+
+    /// Removes partner records the read could not use and returns what the
+    /// read left out of the row.
+    ///
+    /// Removes records that could not be read and records holding no UID this
+    /// build can serve, so a row written by a build with other limits loads
+    /// instead of failing whole. Call it once after deserializing a row.
+    pub fn drop_unreadable_ids(&mut self) -> ReadSkips {
+        let mut skipped = ReadSkips::default();
+        self.ids.retain(|key, record| {
+            let held = core::mem::take(&mut record.skipped);
+            skipped.eids += held.eids;
+            skipped.uids += held.uids;
+            skipped.fields += held.fields;
+            let kept = record.retain_readable();
+            if !kept {
+                skipped.removed.push(key.clone());
+            }
+            kept
+        });
+        skipped
     }
 
     /// Creates a new live entry from the current request context.
@@ -735,7 +1092,30 @@ impl KvEntry {
             opt_outs: BTreeMap::new(),
             opt_out_uids: BTreeMap::new(),
             revocations: BTreeMap::new(),
+            retry_after: BTreeMap::new(),
         }
+    }
+
+    /// Whether a stored retry deadline still suppresses `provider`.
+    pub(crate) fn retry_pending(&self, provider: &ProviderId, now: UnixSeconds) -> bool {
+        self.retry_after
+            .get(provider)
+            .is_some_and(|until| *until > now.get())
+    }
+
+    /// Forgets retry deadlines at or before `now`.
+    pub(crate) fn prune_retry_after(&mut self, now: UnixSeconds) {
+        self.retry_after.retain(|_, until| *until > now.get());
+    }
+
+    /// Suppresses `provider` until `until`, replacing any earlier deadline.
+    pub(crate) fn set_retry_after(&mut self, provider: &ProviderId, until: UnixSeconds) {
+        self.retry_after.insert(provider.clone(), until.get());
+    }
+
+    /// Forgets `provider`'s retry deadline.
+    pub(crate) fn clear_retry_after(&mut self, provider: &ProviderId) {
+        self.retry_after.remove(provider);
     }
 
     /// Whether `provider` opted out and must not be called again by `now`.
@@ -884,6 +1264,7 @@ impl KvEntry {
             opt_outs: BTreeMap::new(),
             opt_out_uids: BTreeMap::new(),
             revocations: BTreeMap::new(),
+            retry_after: BTreeMap::new(),
         }
     }
 
@@ -921,6 +1302,7 @@ impl KvEntry {
             opt_outs: BTreeMap::new(),
             opt_out_uids: BTreeMap::new(),
             revocations: BTreeMap::new(),
+            retry_after: BTreeMap::new(),
         }
     }
 
@@ -942,6 +1324,11 @@ impl KvEntry {
         }
 
         for (partner_id, partner_uid) in &self.ids {
+            if partner_uid.unreadable {
+                return Err(format!(
+                    "partner ID '{partner_id}' could not be read; call drop_unreadable_ids first"
+                ));
+            }
             if partner_uid.uid.len() > MAX_STORED_UID_LENGTH {
                 return Err(format!(
                     "partner ID '{partner_id}' exceeds MAX_STORED_UID_LENGTH ({})",
@@ -1068,6 +1455,30 @@ mod tests {
             region: Some("CA".to_owned()),
             asn: Some(7922),
         }
+    }
+
+    #[test]
+    fn retry_after_defaults_when_reading_an_older_row() {
+        // Arrange: a row from before retry-after existed.
+        let mut json = serde_json::to_value(KvEntry::minimal("ids.example.com", "p-1", 1000))
+            .expect("should serialize");
+        json.as_object_mut()
+            .expect("should hold an object")
+            .remove("retry_after");
+        // Act
+        let entry: KvEntry = serde_json::from_value(json).expect("should read older rows");
+        // Assert
+        assert!(
+            serde_json::to_value(&entry)
+                .expect("should serialize")
+                .get("retry_after")
+                .is_none(),
+            "should omit empty retry state"
+        );
+        assert_eq!(
+            entry.ids["ids.example.com"].uid, "p-1",
+            "should preserve older IDs"
+        );
     }
 
     #[test]
@@ -1577,14 +1988,15 @@ mod tests {
         };
         let empty_eid = {
             let mut entry = KvEntry::minimal("ids.example.com", "v", 1);
-            let record: KvPartnerId =
-                serde_json::from_value(serde_json::json!({ "uid": "v", "eids": [{ "uids": [] }] }))
-                    .expect("should parse");
+            let record = KvPartnerId {
+                eids: vec![KvEid::new(EidFields::default(), Vec::new())],
+                ..KvPartnerId::single("v")
+            };
             entry.ids.insert("ids.example.com".to_owned(), record);
 
             entry
         };
-        let mut cases = vec![
+        let cases = [
             (
                 "oversized UID",
                 oversized_uid,
@@ -1607,18 +2019,6 @@ mod tests {
             ),
             ("empty provider EID", empty_eid, None),
         ];
-        let long = "a".repeat(crate::ec::eid_types::MAX_EID_FIELD_BYTES + 1);
-        cases.extend(["inserter", "matcher"].map(|field| {
-            let mut eid = serde_json::json!({ "uids": [{ "id": "v", "atype": 1 }] });
-            eid[field] = serde_json::Value::String(long.clone());
-            let record: KvPartnerId =
-                serde_json::from_value(serde_json::json!({ "uid": "v", "eids": [eid] }))
-                    .expect("should parse record");
-            let mut entry = KvEntry::minimal("ids.example.com", "v", 1);
-            entry.ids.insert("ids.example.com".to_owned(), record);
-
-            (field, entry, None)
-        }));
         for (case, entry, reason) in cases {
             let Err(error) = entry.validate() else {
                 panic!("{case}: should reject invalid row");
@@ -1991,9 +2391,16 @@ mod tests {
             KvPartnerId::single("x".repeat(MAX_STORED_UID_LENGTH + 1)),
         );
 
-        let dropped = entry.drop_unreadable_ids();
+        let skipped = entry.drop_unreadable_ids();
 
-        assert_eq!(dropped, 1, "should drop the oversized record");
+        assert_eq!(
+            skipped,
+            ReadSkips {
+                removed: vec!["long.example.com".to_owned()],
+                ..ReadSkips::default()
+            },
+            "should count the dropped oversized record"
+        );
         assert_eq!(
             entry.ids.keys().collect::<Vec<_>>(),
             vec!["ids.example.com"],
@@ -2024,9 +2431,17 @@ mod tests {
         let mut entry: KvEntry =
             serde_json::from_str(&json).expect("should parse a row with oversized UIDs");
 
-        let dropped = entry.drop_unreadable_ids();
+        let skipped = entry.drop_unreadable_ids();
 
-        assert_eq!(dropped, 1, "should drop the record left without UIDs");
+        assert_eq!(
+            skipped,
+            ReadSkips {
+                removed: vec!["gone.example.com".to_owned()],
+                uids: 2,
+                ..ReadSkips::default()
+            },
+            "should count both skipped UIDs and the record left without UIDs"
+        );
         let partial = entry
             .ids
             .get("partial.example.com")
@@ -2036,21 +2451,390 @@ mod tests {
         assert!(entry.validate().is_ok(), "should validate after dropping");
     }
 
+    /// A row holding `record` under `bad.example.com` beside a valid
+    /// provider record under `good.example.com`.
+    fn row_beside_valid_record(record: &serde_json::Value) -> String {
+        serde_json::json!({
+            "v": SCHEMA_VERSION,
+            "created": 1,
+            "consent": { "ok": true, "updated": 1 },
+            "geo": { "country": "US" },
+            "ids": {
+                "bad.example.com": record,
+                "good.example.com": { "uid": "g", "eids": [{ "mm": 3, "uids": [
+                    { "id": "g", "atype": 1, "owner": "example-provider" }
+                ] }] }
+            }
+        })
+        .to_string()
+    }
+
+    /// Reads `text` as a stored row, as the KV read path does.
+    fn read_row(text: &str) -> (KvEntry, ReadSkips) {
+        let mut entry: KvEntry = serde_json::from_str(text).expect("should parse the row");
+        let skipped = entry.drop_unreadable_ids();
+        entry.validate().expect("should validate the row read");
+        (entry, skipped)
+    }
+
+    fn assert_valid_record_kept(entry: &KvEntry) {
+        let good = entry
+            .ids
+            .get("good.example.com")
+            .expect("should keep the valid record");
+        assert_eq!(good.uid, "g", "should keep the valid record's UID");
+        assert_eq!(
+            good.eids()[0].fields().mm,
+            Some(MatchMethod::Authenticated),
+            "should keep the valid record's fields"
+        );
+    }
+
     #[test]
-    fn provider_record_rejects_invalid_stored_ext() {
+    fn invalid_stored_field_is_read_as_absent() {
+        let long = "a".repeat(crate::ec::eid_types::MAX_EID_FIELD_BYTES + 1);
         let big = "x".repeat(crate::ec::eid_types::MAX_EXT_BYTES);
+        let uid = serde_json::json!({ "id": "v", "atype": 1 });
         let cases = [
-            serde_json::json!({ "uid": "v", "eids": [{ "ext": [1], "uids": [{ "id": "v", "atype": 1 }] }] }),
-            serde_json::json!({ "uid": "v", "eids": [{ "ext": { "k": big }, "uids": [{ "id": "v", "atype": 1 }] }] }),
-            serde_json::json!({ "uid": "v", "eids": [{ "uids": [{ "id": "v", "atype": 1, "ext": { "k": big } }] }] }),
-            serde_json::json!({ "uid": "v", "eids": [{ "uids": [{ "id": "v", "atype": 1, "ext": "text" }] }] }),
+            ("unknown mm", serde_json::json!({ "mm": 6, "uids": [uid] })),
+            (
+                "non-integer mm",
+                serde_json::json!({ "mm": "3", "uids": [uid] }),
+            ),
+            (
+                "oversized EID ext",
+                serde_json::json!({ "ext": { "k": big }, "uids": [uid] }),
+            ),
+            (
+                "non-object EID ext",
+                serde_json::json!({ "ext": [1], "uids": [uid] }),
+            ),
+            (
+                "oversized inserter",
+                serde_json::json!({ "inserter": long, "uids": [uid] }),
+            ),
+            (
+                "oversized matcher",
+                serde_json::json!({ "matcher": long, "uids": [uid] }),
+            ),
+            (
+                "non-string inserter",
+                serde_json::json!({ "inserter": 7, "uids": [uid] }),
+            ),
+            (
+                "oversized UID ext",
+                serde_json::json!({ "uids": [{ "id": "v", "atype": 1, "ext": { "k": big } }] }),
+            ),
+            (
+                "non-object UID ext",
+                serde_json::json!({ "uids": [{ "id": "v", "atype": 1, "ext": "text" }] }),
+            ),
         ];
 
-        for case in cases {
-            let text = serde_json::to_string(&case).expect("should encode case");
+        for (name, eid) in cases {
+            let (entry, skipped) = read_row(&row_beside_valid_record(
+                &serde_json::json!({ "uid": "v", "eids": [eid] }),
+            ));
+
+            assert_eq!(
+                skipped,
+                ReadSkips {
+                    fields: 1,
+                    ..ReadSkips::default()
+                },
+                "should count one skipped field for {name}"
+            );
+            let bad = entry
+                .ids
+                .get("bad.example.com")
+                .unwrap_or_else(|| panic!("should keep the record with {name}"));
+            assert_eq!(bad.uid, "v", "should keep the UID beside {name}");
+            let eid = &bad.eids()[0];
+            assert_eq!(
+                eid.fields(),
+                &EidFields::default(),
+                "should read {name} as absent"
+            );
+            assert_eq!(eid.uids()[0].ext(), None, "should read {name} as absent");
+            assert_valid_record_kept(&entry);
+        }
+    }
+
+    #[test]
+    fn invalid_stored_uid_is_skipped_alone() {
+        let kept = serde_json::json!({ "id": "kept", "atype": 1 });
+        let cases = [
+            ("empty id", serde_json::json!({ "id": " ", "atype": 1 })),
+            ("non-string id", serde_json::json!({ "id": 5, "atype": 1 })),
+            ("missing atype", serde_json::json!({ "id": "x" })),
+            (
+                "negative atype",
+                serde_json::json!({ "id": "x", "atype": -1 }),
+            ),
+            (
+                "non-string owner",
+                serde_json::json!({ "id": "x", "atype": 1, "owner": 2 }),
+            ),
+            (
+                "non-numeric exp",
+                serde_json::json!({ "id": "x", "atype": 1, "exp": "soon" }),
+            ),
+        ];
+
+        for (name, uid) in cases {
+            let (entry, skipped) = read_row(&row_beside_valid_record(&serde_json::json!({
+                "uid": "x",
+                "eids": [{ "uids": [uid, kept] }]
+            })));
+
+            assert_eq!(
+                skipped,
+                ReadSkips {
+                    uids: 1,
+                    ..ReadSkips::default()
+                },
+                "should count one skipped UID for {name}"
+            );
+            let bad = entry
+                .ids
+                .get("bad.example.com")
+                .unwrap_or_else(|| panic!("should keep the record beside {name}"));
+            assert_eq!(bad.uid, "kept", "should resync uid past {name}");
+            assert_eq!(bad.eids()[0].uids().len(), 1, "should skip only {name}");
+            assert_valid_record_kept(&entry);
+        }
+    }
+
+    #[test]
+    fn unreadable_stored_record_is_skipped_alone() {
+        let cases = [
+            ("non-string uid", serde_json::json!({ "uid": 5 }), 0),
+            ("missing uid", serde_json::json!({ "eids": [] }), 0),
+            ("non-object record", serde_json::json!("text"), 0),
+            (
+                "non-array eids",
+                serde_json::json!({ "uid": "x", "eids": {} }),
+                0,
+            ),
+            (
+                "EID without uids",
+                serde_json::json!({ "uid": "x", "eids": [{ "mm": 3 }] }),
+                1,
+            ),
+            (
+                "non-object EID",
+                serde_json::json!({ "uid": "x", "eids": [5] }),
+                1,
+            ),
+        ];
+
+        for (name, record, eids) in cases {
+            let (entry, skipped) = read_row(&row_beside_valid_record(&record));
+
+            assert_eq!(
+                skipped,
+                ReadSkips {
+                    removed: vec!["bad.example.com".to_owned()],
+                    eids,
+                    ..ReadSkips::default()
+                },
+                "should count the record skipped for {name}"
+            );
             assert!(
-                serde_json::from_str::<KvPartnerId>(&text).is_err(),
-                "should reject invalid stored ext: {text}"
+                !entry.ids.contains_key("bad.example.com"),
+                "should drop the record with {name}"
+            );
+            assert_valid_record_kept(&entry);
+        }
+    }
+
+    #[test]
+    fn invalid_refresh_state_drops_only_the_refresh() {
+        let cases = [
+            ("missing from", serde_json::json!({ "state": "s" })),
+            ("non-object refresh", serde_json::json!("s")),
+        ];
+
+        for (name, refresh) in cases {
+            let (entry, skipped) = read_row(&row_beside_valid_record(&serde_json::json!({
+                "uid": "x",
+                "eids": [{ "uids": [{ "id": "x", "atype": 1, "refresh": refresh }] }]
+            })));
+
+            assert_eq!(
+                skipped,
+                ReadSkips {
+                    fields: 1,
+                    ..ReadSkips::default()
+                },
+                "should count one skipped field for {name}"
+            );
+            let bad = entry
+                .ids
+                .get("bad.example.com")
+                .unwrap_or_else(|| panic!("should keep the record with {name}"));
+            let uid = &bad.eids()[0].uids()[0];
+            assert_eq!(uid.id().as_str(), "x", "should keep the UID with {name}");
+            assert!(
+                uid.refresh().is_none(),
+                "should drop the refresh with {name}"
+            );
+            assert_valid_record_kept(&entry);
+        }
+    }
+
+    #[test]
+    fn refresh_state_outside_the_write_limit_is_read_as_absent() {
+        let owner = ProviderId::new("example-provider");
+        let now = UnixSeconds::new(1000);
+
+        let read = [0, 1, 2048, 2049].map(|len| {
+            let (entry, skipped) = read_row(&row_beside_valid_record(&serde_json::json!({
+                "uid": "x",
+                "eids": [{ "uids": [{
+                    "id": "x", "atype": 1, "owner": "example-provider",
+                    "refresh": { "state": "s".repeat(len), "from": 1 }
+                }] }]
+            })));
+            assert_valid_record_kept(&entry);
+            let record = &entry.ids["bad.example.com"];
+            assert!(
+                record.has_live_uid(now),
+                "should keep the UID with {len}-byte refresh state"
+            );
+            (len, skipped.fields, record.refresh_due_for(&owner, now))
+        });
+
+        assert_eq!(
+            read,
+            [
+                (0, 1, false),
+                (1, 0, true),
+                (2048, 0, true),
+                (2049, 1, false)
+            ],
+            "should count and drop only empty or oversized refresh state"
+        );
+    }
+
+    #[test]
+    fn invalid_legacy_uid_mirror_keeps_provider_eids() {
+        let eids = serde_json::json!([{ "uids": [{ "id": "kept", "atype": 1 }] }]);
+        let cases = [
+            ("missing uid", serde_json::json!({ "eids": eids })),
+            (
+                "non-string uid",
+                serde_json::json!({ "uid": 5, "eids": eids }),
+            ),
+        ];
+
+        for (name, record) in cases {
+            let (entry, skipped) = read_row(&row_beside_valid_record(&record));
+
+            assert!(skipped.is_empty(), "should skip nothing for {name}");
+            let bad = entry
+                .ids
+                .get("bad.example.com")
+                .unwrap_or_else(|| panic!("should keep the provider record with {name}"));
+            assert_eq!(bad.uid, "kept", "should rebuild uid from eids with {name}");
+            assert!(entry.validate().is_ok(), "should write back with {name}");
+            assert_valid_record_kept(&entry);
+        }
+    }
+
+    #[test]
+    fn provider_record_rebuilds_uid_before_cleanup() {
+        let record: KvPartnerId = serde_json::from_value(serde_json::json!({
+            "eids": [{ "uids": [{ "id": "kept", "atype": 1 }] }]
+        }))
+        .expect("should read the record");
+
+        assert_eq!(record.uid, "kept", "should derive uid while reading");
+    }
+
+    #[test]
+    fn eid_with_empty_uids_is_counted() {
+        let (entry, skipped) = read_row(&row_beside_valid_record(&serde_json::json!({
+            "uid": "x",
+            "eids": [{ "uids": [] }, { "uids": [{ "id": "x", "atype": 1 }] }]
+        })));
+
+        assert_eq!(
+            skipped,
+            ReadSkips {
+                eids: 1,
+                ..ReadSkips::default()
+            },
+            "should count the EID that arrived with no UIDs"
+        );
+        let bad = entry
+            .ids
+            .get("bad.example.com")
+            .expect("should keep the record beside the empty EID");
+        assert_eq!(bad.eids().len(), 1, "should drop only the empty EID");
+        assert_valid_record_kept(&entry);
+    }
+
+    #[test]
+    fn unreadable_record_fails_validation_until_dropped() {
+        let text = row_beside_valid_record(&serde_json::json!({ "uid": 5 }));
+        let entry: KvEntry = serde_json::from_str(&text).expect("should parse the row");
+
+        assert!(
+            entry.validate().is_err(),
+            "should not write back a placeholder for an unreadable record"
+        );
+    }
+
+    #[test]
+    fn row_read_leniently_is_written_without_skipped_values() {
+        let text = row_beside_valid_record(&serde_json::json!({
+            "uid": "v",
+            "eids": [{ "mm": 6, "uids": [
+                { "id": "v", "atype": 1 },
+                { "id": "x", "atype": -1 }
+            ] }]
+        }));
+        let (mut entry, _) = read_row(&text);
+
+        let written = serde_json::to_value(&entry).expect("should serialize the row");
+
+        assert_eq!(
+            written["ids"]["bad.example.com"],
+            serde_json::json!({ "uid": "v", "eids": [{ "uids": [{ "id": "v", "atype": 1 }] }] }),
+            "should write the record without the skipped field and UID"
+        );
+        assert!(
+            entry.drop_unreadable_ids().is_empty(),
+            "should report nothing on a second pass"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_oversized_inserter_and_matcher() {
+        let long: Box<str> = "a"
+            .repeat(crate::ec::eid_types::MAX_EID_FIELD_BYTES + 1)
+            .into();
+        let cases = [
+            EidFields {
+                inserter: Some(long.clone()),
+                ..EidFields::default()
+            },
+            EidFields {
+                matcher: Some(long),
+                ..EidFields::default()
+            },
+        ];
+        for fields in cases {
+            let eid = KvEid::new(fields, vec![provider_uid("v", Expiry::Never)]);
+            let record =
+                KvPartnerId::from_eids(vec![eid], UnixSeconds::new(1)).expect("should build");
+            let mut entry = KvEntry::minimal("ids.example.com", "v", 1);
+            entry.ids.insert("ids.example.com".to_owned(), record);
+
+            assert!(
+                entry.validate().is_err(),
+                "should refuse to write an oversized inserter or matcher"
             );
         }
     }
@@ -2081,5 +2865,32 @@ mod tests {
             !uid.refresh_due(UnixSeconds::new(5000)),
             "should stop refreshing once the UID expires"
         );
+    }
+
+    #[test]
+    fn matching_provider_record_is_kept_without_a_clock() {
+        // Arrange
+        let record: KvPartnerId = serde_json::from_value(json!({
+            "uid": "matching-uid",
+            "eids": [{"uids": [{
+                "id": "matching-uid", "atype": 1, "owner": "example-provider", "exp": 2000
+            }]}]
+        }))
+        .expect("should decode provider record");
+
+        // Act
+        let without_clock = record.matches_live_uid("matching-uid", None);
+        let while_live = record.matches_live_uid("matching-uid", Some(UnixSeconds::new(1999)));
+        let once_expired = record.matches_live_uid("matching-uid", Some(UnixSeconds::new(2000)));
+        let other_value = record.matches_live_uid("other-uid", None);
+
+        // Assert
+        assert!(
+            without_clock,
+            "should keep the owned record when expiry cannot be checked"
+        );
+        assert!(while_live, "should match a live UID");
+        assert!(!once_expired, "should replace an expired matching UID");
+        assert!(!other_value, "should not match a different value");
     }
 }
