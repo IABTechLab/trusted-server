@@ -63,6 +63,7 @@ pub mod html_processor;
 pub mod http_util;
 pub mod integrations;
 pub mod ja4_debug;
+pub mod native_snapshot;
 pub mod openrtb;
 pub mod outbound;
 pub mod platform;

@@ -5,8 +5,9 @@ use edgezero_core::EdgeError;
 use edgezero_core::app::{App, StoreMetadata};
 use edgezero_core::key_value_store::KvHandle;
 use trusted_server_core::ec::record_backend::{EcRecordLayout, RecordEcKvStore};
+use trusted_server_core::native_snapshot::NATIVE_EC_RECORD_STORE_ID;
 
-pub(crate) const STORE_ID: &str = "trusted_server_kv";
+pub(crate) const STORE_ID: &str = NATIVE_EC_RECORD_STORE_ID;
 
 const UNPREPARED_STORE: &str = "configured EC record store is not prepared; \
     declare it at native boot before provider preparation";
