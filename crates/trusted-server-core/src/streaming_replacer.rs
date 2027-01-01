@@ -3,15 +3,11 @@
 //! This module provides functionality for replacing patterns in content
 //! in streaming fashion, handling content that may be split across multiple chunks.
 
-// Note: std::io::{Read, Write} were previously used by stream_process function
-// which has been removed in favor of StreamingPipeline
+use core::ops::Range;
 
-use crate::host_rewrite::{
-    HOST_LEFT_CONTEXT_LENGTH, is_host_char, replace_at_host_end, rewrite_bare_host_after,
-};
+use memchr::memmem;
 
-/// Longest `host:port`: a 253-byte DNS name, a colon and a five-digit port
-const MAX_AUTHORITY_LENGTH: usize = 259;
+use crate::host_rewrite::{HOST_LEFT_CONTEXT_LENGTH, host_ends_at, is_whole_host};
 
 /// A replacement pattern configuration
 #[derive(Debug, Clone)]
@@ -22,20 +18,100 @@ pub struct Replacement {
     pub replace_with: String,
 }
 
+/// Which matches of a pattern a rule replaces
+#[derive(Debug, Clone, Copy)]
+enum MatchScope {
+    /// Every match
+    Any,
+    /// Matches where the host ends with the pattern, such as `https://origin.example.com`
+    HostEnd,
+    /// Matches that are a full hostname token
+    WholeHost,
+}
+
+impl MatchScope {
+    /// Whether to replace the match at `found`, or `None` when bytes still to come decide.
+    fn accepts(self, bytes: &[u8], found: Range<usize>, is_last: bool) -> Option<bool> {
+        match self {
+            Self::Any => Some(true),
+            Self::HostEnd => host_ends_at(bytes, found.end, is_last),
+            Self::WholeHost => is_whole_host(bytes, found, is_last),
+        }
+    }
+}
+
+/// The input of one rule that its next call still needs
+#[derive(Debug, Default)]
+struct Pending {
+    // Released bytes kept as left context, followed by the unreleased bytes
+    bytes: Vec<u8>,
+    // Number of released bytes at the start of `bytes`
+    released: usize,
+}
+
+impl Pending {
+    /// Append `input`, then release every byte that later input cannot change, with the matches
+    /// of `rule` replaced.
+    fn replace(
+        &mut self,
+        mut input: Vec<u8>,
+        rule: &Replacement,
+        scope: MatchScope,
+        is_last: bool,
+    ) -> Vec<u8> {
+        self.bytes.append(&mut input);
+        // `append` empties `input`, so its allocation can hold the output.
+        let mut output = input;
+        let bytes = self.bytes.as_slice();
+        let pattern = rule.find.as_bytes();
+        let finder = memmem::Finder::new(pattern);
+
+        let mut copied = self.released;
+        let mut search = copied;
+        let mut undecided = None;
+        while let Some(offset) = finder.find(&bytes[search..]) {
+            let start = search + offset;
+            let end = start + pattern.len();
+            match scope.accepts(bytes, start..end, is_last) {
+                Some(true) => {
+                    output.extend_from_slice(&bytes[copied..start]);
+                    output.extend_from_slice(rule.replace_with.as_bytes());
+                    copied = end;
+                    search = end;
+                }
+                Some(false) => search = start + 1,
+                None => {
+                    undecided = Some(start);
+                    break;
+                }
+            }
+        }
+
+        let release_end = if is_last {
+            bytes.len()
+        } else {
+            // A match can still start in the last `pattern.len() - 1` bytes, except in the part
+            // that a replaced match consumed.
+            undecided.unwrap_or_else(|| copied.max(bytes.len().saturating_sub(pattern.len() - 1)))
+        };
+        output.extend_from_slice(&bytes[copied..release_end]);
+
+        let context_start = release_end.saturating_sub(HOST_LEFT_CONTEXT_LENGTH);
+        self.bytes.drain(..context_start);
+        self.released = release_end - context_start;
+        output
+    }
+}
+
 /// A generic streaming replacer that processes content in chunks
 pub struct StreamingReplacer {
     /// List of replacements to apply
     pub replacements: Vec<Replacement>,
-    // Buffer to handle partial matches at chunk boundaries
-    overlap_buffer: Vec<u8>,
-    // Maximum pattern length to determine overlap size
-    max_pattern_length: usize,
-    // Host to rewrite after the replacements. When set, every pass matches only
+    // Host to rewrite after the replacements. When set, every rule matches only
     // whole hosts.
     bare_host: Option<Replacement>,
-    // Last bytes already released, so a bare host at the start of the next pass
-    // is checked against the text before it.
-    left_context: Vec<u8>,
+    // Each rule consumes the previous rule's output, including matches split across calls.
+    pending: Vec<Pending>,
 }
 
 impl StreamingReplacer {
@@ -46,187 +122,50 @@ impl StreamingReplacer {
     /// * `replacements` - List of string replacements to perform
     #[must_use]
     pub fn new(replacements: Vec<Replacement>) -> Self {
-        // Calculate the maximum pattern length we need to buffer
-        let max_pattern_length = replacements.iter().map(|r| r.find.len()).max().unwrap_or(0);
-
         Self {
             replacements,
-            overlap_buffer: Vec::with_capacity(max_pattern_length),
-            max_pattern_length,
             bare_host: None,
-            left_context: Vec::new(),
+            pending: Vec::new(),
         }
     }
 
-    /// Process a chunk of data and return the processed output
+    /// Apply literal replacements in order without decoding the surrounding bytes.
+    ///
+    /// Each rule releases its input as soon as later bytes cannot change the result. Between
+    /// chunks it holds at most its pattern length minus one bytes, or a whole match that waits
+    /// for the byte after the host or its `:port`, plus a few released bytes as left context.
+    /// The final call flushes every rule, even when the input is empty.
     pub fn process_chunk(&mut self, chunk: &[u8], is_last_chunk: bool) -> Vec<u8> {
-        // Combine overlap buffer with new chunk
-        let mut combined = self.overlap_buffer.clone();
-        combined.extend_from_slice(chunk);
-
-        if combined.is_empty() {
-            return Vec::new();
-        }
-
-        // Determine how much content to process
-        let process_end_bytes = if is_last_chunk {
-            combined.len()
+        let scope = if self.bare_host.is_some() {
+            MatchScope::HostEnd
         } else {
-            // To avoid splitting patterns, we need to be careful about where we cut.
-            // We want to keep at least (max_pattern_length - 1) bytes for overlap.
-            if combined.len() <= self.max_pattern_length {
-                // Not enough data to process safely
-                0
-            } else {
-                // Start with a safe boundary
-                let mut boundary = combined.len().saturating_sub(self.max_pattern_length - 1);
-
-                // Check if we might be splitting a pattern at this boundary
-                // by looking for pattern starts near the boundary
-                let check_start = boundary.saturating_sub(self.max_pattern_length);
-                let check_end = (boundary + self.max_pattern_length).min(combined.len());
-
-                if let Ok(check_str) = std::str::from_utf8(&combined[check_start..check_end]) {
-                    // Look for any pattern that would be split by our boundary
-                    for replacement in &self.replacements {
-                        if let Some(pos) = check_str.find(&replacement.find) {
-                            let pattern_start = check_start + pos;
-                            let pattern_end = pattern_start + replacement.find.len();
-
-                            // If the pattern crosses our boundary, adjust the boundary
-                            if pattern_start < boundary && pattern_end > boundary {
-                                boundary = pattern_start;
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if self.bare_host.is_some() {
-                    self.host_safe_boundary(&combined, boundary)
-                } else {
-                    boundary
-                }
-            }
+            MatchScope::Any
         };
+        let replacements = self.replacements.iter().map(|rule| (rule, scope));
+        let bare_host = self
+            .bare_host
+            .iter()
+            .map(|rule| (rule, MatchScope::WholeHost));
+        self.pending
+            .resize_with(replacements.len() + bare_host.len(), Pending::default);
 
-        if process_end_bytes == 0 {
-            // Not enough data to process yet
-            self.overlap_buffer = combined;
-            return Vec::new();
-        }
-
-        // Find a valid UTF-8 boundary at or before process_end_bytes
-        let mut adjusted_end_bytes = process_end_bytes;
-        while adjusted_end_bytes > 0 {
-            // Check if this is a valid UTF-8 boundary
-            if let Ok(s) = std::str::from_utf8(&combined[..adjusted_end_bytes]) {
-                // Valid UTF-8 up to this point, process it
-                let mut processed = s.to_owned();
-
-                // Apply all replacements
-                for replacement in &self.replacements {
-                    processed = if self.bare_host.is_some() {
-                        replace_at_host_end(
-                            &processed,
-                            &replacement.find,
-                            &replacement.replace_with,
-                        )
-                    } else {
-                        processed.replace(&replacement.find, &replacement.replace_with)
-                    };
-                }
-                if let Some(bare_host) = &self.bare_host {
-                    let rewritten = rewrite_bare_host_after(
-                        &self.left_context,
-                        &processed,
-                        &bare_host.find,
-                        &bare_host.replace_with,
-                    );
-
-                    let tail = processed.len().saturating_sub(HOST_LEFT_CONTEXT_LENGTH);
-                    self.left_context
-                        .extend_from_slice(&processed.as_bytes()[tail..]);
-                    let excess = self
-                        .left_context
-                        .len()
-                        .saturating_sub(HOST_LEFT_CONTEXT_LENGTH);
-                    self.left_context.drain(..excess);
-
-                    processed = rewritten.unwrap_or(processed);
-                }
-
-                // Save the overlap for the next chunk
-                if is_last_chunk {
-                    self.reset();
-                } else {
-                    self.overlap_buffer = combined[adjusted_end_bytes..].to_vec();
-                }
-
-                return processed.into_bytes();
+        let mut output = chunk.to_vec();
+        for ((rule, scope), pending) in replacements.chain(bare_host).zip(&mut self.pending) {
+            if !rule.find.is_empty() {
+                output = pending.replace(output, rule, scope, is_last_chunk);
             }
-            adjusted_end_bytes -= 1;
         }
-
-        // This should never happen, but handle it gracefully
-        self.overlap_buffer = combined;
-        Vec::new()
+        if is_last_chunk {
+            self.reset();
+        }
+        output
     }
 
-    /// Moves `boundary` back until it splits neither a host nor a URL pattern, so
-    /// the host boundary checks see the bytes on both sides of every match.
-    fn host_safe_boundary(&self, bytes: &[u8], mut boundary: usize) -> usize {
-        loop {
-            let mut start = host_start(bytes, boundary);
-            for replacement in self.replacements.iter().chain(&self.bare_host) {
-                let find = replacement.find.as_bytes();
-                let first = start.saturating_sub(find.len().saturating_sub(1));
-                if let Some(split) = (first..start).find(|&index| bytes[index..].starts_with(find))
-                {
-                    start = split;
-                }
-            }
-
-            if start == boundary {
-                return boundary;
-            }
-            boundary = start;
-        }
-    }
-
-    /// Reset the internal buffers (useful when reusing the replacer)
+    /// Discard partial matches before processing a new stream.
     pub fn reset(&mut self) {
-        self.overlap_buffer.clear();
-        self.left_context.clear();
+        self.pending.clear();
     }
 }
-
-/// Returns where the `host:port` text that `boundary` splits starts, or
-/// `boundary` when it splits none.
-///
-/// Text longer than [`MAX_AUTHORITY_LENGTH`] is no host, so it is split where it
-/// is instead of being buffered.
-fn host_start(bytes: &[u8], boundary: usize) -> usize {
-    if !bytes.get(boundary).copied().is_some_and(is_host_char) {
-        return boundary;
-    }
-
-    let length = bytes[..boundary]
-        .iter()
-        .rev()
-        .take(MAX_AUTHORITY_LENGTH + 1)
-        .take_while(|&&byte| is_host_char(byte))
-        .count();
-    if length > MAX_AUTHORITY_LENGTH {
-        boundary
-    } else {
-        boundary - length
-    }
-}
-
-// Note: The stream_process function has been removed in favor of using
-// `StreamingPipeline` from the `streaming_processor` module, which provides
-// a more comprehensive solution with compression support.
 
 /// Helper function to create a `StreamingReplacer` for URL replacements
 #[must_use]
@@ -395,6 +334,148 @@ mod tests {
                 output, expected,
                 "{case}: should preserve every byte outside replaced matches"
             );
+        }
+    }
+
+    #[test]
+    fn preserves_non_utf8_bytes_across_url_rewrites() {
+        let input = b"@import 'http://origin.example/a';/* \xA9 */a{background:url(//origin.example/b)}\xA9";
+        let expected =
+            b"@import 'https://cdn.example/a';/* \xA9 */a{background:url(//cdn.example/b)}\xA9";
+        let make_replacer = || {
+            create_url_replacer(
+                "origin.example",
+                "https://origin.example",
+                "cdn.example",
+                "https",
+            )
+        };
+
+        for split in 0..=input.len() {
+            let mut replacer = make_replacer();
+            let mut output = replacer.process_chunk(&input[..split], false);
+            output.extend(replacer.process_chunk(&input[split..], true));
+            assert_eq!(output, expected, "should preserve bytes at split {split}");
+        }
+
+        let config = PipelineConfig {
+            input_compression: Compression::None,
+            output_compression: Compression::None,
+            chunk_size: 1,
+        };
+        let mut output = Vec::new();
+        StreamingPipeline::new(config, make_replacer())
+            .process(Cursor::new(input), &mut output)
+            .expect("should stream CSS one byte at a time");
+        assert_eq!(output, expected, "should flush the final non-UTF-8 byte");
+    }
+
+    #[test]
+    fn url_replacer_checks_host_boundaries_next_to_non_utf8_bytes() {
+        let cases: [(_, &[u8], &[u8]); 10] = [
+            (
+                "bare host",
+                b"\xA9example.com\xA9",
+                b"\xA9www.example.com\xA9",
+            ),
+            (
+                "origin URL",
+                b"\xA9https://example.com\xA9",
+                b"\xA9https://www.example.com\xA9",
+            ),
+            (
+                "protocol-relative origin URL",
+                b"\xA9//example.com\xA9",
+                b"\xA9//www.example.com\xA9",
+            ),
+            (
+                "bare host with port",
+                b"\xA9example.com:8443\xA9",
+                b"\xA9www.example.com:8443\xA9",
+            ),
+            (
+                "bare host after an encoded slash",
+                b"\xA9\\u002Fexample.com\xA9",
+                b"\xA9\\u002Fwww.example.com\xA9",
+            ),
+            (
+                "request host",
+                b"\xA9https://www.example.com\xA9",
+                b"\xA9https://www.example.com\xA9",
+            ),
+            (
+                "sibling host",
+                b"\xA9cdn.example.com\xA9",
+                b"\xA9cdn.example.com\xA9",
+            ),
+            (
+                "longer host URL",
+                b"\xA9https://example.com.test\xA9",
+                b"\xA9https://example.com.test\xA9",
+            ),
+            (
+                "text after the port digits",
+                b"\xA9example.com:8443x\xA9",
+                b"\xA9example.com:8443x\xA9",
+            ),
+            (
+                "colon without a port",
+                b"\xA9example.com:\xA9",
+                b"\xA9example.com:\xA9",
+            ),
+        ];
+
+        // Longer than the bytes that all rules hold together, so that each rule decides every
+        // match before the final call.
+        let tail = [b' '; 64];
+
+        for (case, input, expected) in cases {
+            let input = [input, &tail].concat();
+            let expected = [expected, &tail].concat();
+            for chunk_size in 1..=input.len() {
+                let mut replacer = create_url_replacer(
+                    "example.com",
+                    "https://example.com",
+                    "www.example.com",
+                    "https",
+                );
+                let mut output: Vec<u8> = input
+                    .chunks(chunk_size)
+                    .flat_map(|chunk| replacer.process_chunk(chunk, false))
+                    .collect();
+                output.extend(replacer.process_chunk(b"", true));
+                assert_eq!(
+                    output, expected,
+                    "{case}: should rewrite only whole origin hosts in {chunk_size}-byte chunks"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn url_replacer_holds_few_bytes_while_a_match_is_undecided() {
+        for (case, unit, repeats) in [
+            ("adjacent origin URLs", "https://example.com", 200),
+            ("digits after the host", "1", 4_000),
+        ] {
+            let input = format!("example.com:{}", unit.repeat(repeats));
+            let mut replacer = create_url_replacer(
+                "example.com",
+                "https://example.com",
+                "www.example.com",
+                "https",
+            );
+
+            for byte in input.bytes() {
+                replacer.process_chunk(&[byte], false);
+                assert!(
+                    replacer
+                        .pending
+                        .iter()
+                        .all(|pending| pending.bytes.len() < 100),
+                    "{case}: should not buffer the input"
+                );
+            }
         }
     }
 
@@ -742,6 +823,29 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn streams_ordered_replacements_with_bounded_overlap() {
+        let mut replacer = build_replacer(&[("aa", "b"), ("bb", "c")]);
+        let mut output = replacer.process_chunk(b"\xA9", false);
+        for _ in 0..1024 {
+            output.extend(replacer.process_chunk(b"a", false));
+            assert!(
+                replacer
+                    .pending
+                    .iter()
+                    .all(|pending| pending.bytes.len() - pending.released < 2),
+                "each rule should retain at most one unreleased byte"
+            );
+        }
+        output.extend(replacer.process_chunk(b"", true));
+        let mut expected = vec![0xA9];
+        expected.extend([b'c'; 256]);
+        assert_eq!(
+            output, expected,
+            "adjacent matches should feed the next rule"
+        );
     }
 
     #[test]
