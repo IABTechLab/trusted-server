@@ -7397,6 +7397,36 @@ mod tests {
     }
 
     #[test]
+    fn service_worker_refusal_keeps_turned_off_and_bundle_answers() {
+        let mut settings = test_settings();
+        settings.auction.rewrite_creatives = false;
+        // This prefix also covers the Trusted Server bundles.
+        settings.proxy.asset_routes.push(ProxyAssetRoute::new(
+            "/static/",
+            "https://assets.example.com",
+        ));
+        let router = router_with_settings_and_request_filters(settings, vec![]);
+
+        for (path, expected) in [
+            ("/first-party/proxy", StatusCode::NOT_FOUND),
+            ("/static/tsjs=tsjs-unified.js", StatusCode::OK),
+        ] {
+            let mut request = empty_request(Method::GET, path);
+            request
+                .headers_mut()
+                .insert("service-worker", HeaderValue::from_static("script"));
+
+            let response = route(&router, request);
+
+            assert_eq!(
+                response.status(),
+                expected,
+                "should not refuse the worker script request for {path}"
+            );
+        }
+    }
+
+    #[test]
     fn dispatch_short_circuits_when_request_filter_responds() {
         // Regression guard: a request filter that responds (a DataDome
         // challenge/block) must short-circuit routing before the publisher
