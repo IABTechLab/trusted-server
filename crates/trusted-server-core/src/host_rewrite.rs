@@ -329,4 +329,21 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn reads_a_bounded_number_of_port_digits() {
+        let below_cap = format!("{ORIGIN_HOST}:{}x", "1".repeat(MAX_PORT_DIGITS - 1));
+        let at_cap = format!("{ORIGIN_HOST}:{}x", "1".repeat(MAX_PORT_DIGITS));
+
+        assert_eq!(
+            rewrite_bare_host_at_boundaries(&below_cap, ORIGIN_HOST, REQUEST_HOST),
+            None,
+            "should reject a shorter run because of the letter after it"
+        );
+        assert_eq!(
+            rewrite_bare_host_at_boundaries(&at_cap, ORIGIN_HOST, REQUEST_HOST),
+            Some(at_cap.replace(ORIGIN_HOST, REQUEST_HOST)),
+            "should count a run at the cap as a port without reading past it"
+        );
+    }
 }

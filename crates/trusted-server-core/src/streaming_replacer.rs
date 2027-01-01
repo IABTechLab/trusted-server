@@ -38,6 +38,14 @@ impl MatchScope {
             Self::WholeHost => is_whole_host(bytes, found, is_last),
         }
     }
+
+    /// Number of bytes before a match that [`MatchScope::accepts`] reads.
+    fn left_context_length(self) -> usize {
+        match self {
+            Self::Any | Self::HostEnd => 0,
+            Self::WholeHost => HOST_LEFT_CONTEXT_LENGTH,
+        }
+    }
 }
 
 /// The input of one rule that its next call still needs
@@ -96,7 +104,7 @@ impl Pending {
         };
         output.extend_from_slice(&bytes[copied..release_end]);
 
-        let context_start = release_end.saturating_sub(HOST_LEFT_CONTEXT_LENGTH);
+        let context_start = release_end.saturating_sub(scope.left_context_length());
         self.bytes.drain(..context_start);
         self.released = release_end - context_start;
         output
@@ -133,8 +141,8 @@ impl StreamingReplacer {
     ///
     /// Each rule releases its input as soon as later bytes cannot change the result. Between
     /// chunks it holds at most its pattern length minus one bytes, or a whole match that waits
-    /// for the byte after the host or its `:port`, plus a few released bytes as left context.
-    /// The final call flushes every rule, even when the input is empty.
+    /// for the byte after the host or its `:port`. The bare-host rule also keeps a few released
+    /// bytes as left context. The final call flushes every rule, even when the input is empty.
     pub fn process_chunk(&mut self, chunk: &[u8], is_last_chunk: bool) -> Vec<u8> {
         let scope = if self.bare_host.is_some() {
             MatchScope::HostEnd
@@ -835,8 +843,8 @@ mod tests {
                 replacer
                     .pending
                     .iter()
-                    .all(|pending| pending.bytes.len() - pending.released < 2),
-                "each rule should retain at most one unreleased byte"
+                    .all(|pending| pending.bytes.len() < 2),
+                "each rule should retain at most one byte"
             );
         }
         output.extend(replacer.process_chunk(b"", true));
