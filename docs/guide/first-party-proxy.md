@@ -59,6 +59,8 @@ Proxies third-party assets with automatic HTML/CSS rewriting.
 
 For publisher-owned asset paths that should route directly to a configured origin without `tstoken`, use [Asset Routes](/guide/asset-routes). Asset routes support path-prefix matching, private S3 origins, and Fastly Image Optimizer profile tables.
 
+The proxy does not serve service worker scripts. See [Service Workers](#service-workers).
+
 **Request**:
 
 ```
@@ -917,6 +919,25 @@ The proxy normally keeps the origin's cache policy, so a copy that a browser or
 shared cache stored before you upgraded to a release with these headers does not
 have them until it expires. Purge any shared cache in front of Trusted Server
 after upgrading.
+
+### Service Workers
+
+`/first-party/proxy` and [Asset Routes](/guide/asset-routes) do not serve
+service worker scripts. When the proxy is enabled and any required
+authentication succeeds, a service worker script request gets a private,
+non-cacheable `403` before any proxy fetch. The `Service-Worker: script` header,
+which browsers send only for the script being registered, triggers the refusal.
+Ordinary scripts still load, including those a publisher service worker imports.
+
+Responses on these routes never carry `Service-Worker-Allowed`, even when an
+operator sets it in `[response_headers]`, and their `Vary` covers
+`Service-Worker`.
+
+On rollout, purge older cached proxy and asset responses. Forward the
+`Service-Worker` request header and honor `Vary` so caches keep ordinary scripts
+separate from worker requests. The server cannot identify a worker fetch if an
+intermediary removes that header. These protections do not unregister existing
+workers.
 
 ### Content Security
 
