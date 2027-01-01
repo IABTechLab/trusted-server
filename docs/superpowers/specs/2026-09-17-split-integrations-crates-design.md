@@ -363,7 +363,11 @@ contracts:
   `[[ec.identity_providers]]`.
 - `2026-12-04-prebid-bundle-rehost-design.md`: the packaging command, the
   hash-pinned URL, and the protocol guard remain. Its file locations under
-  `trusted-server-js` and core are superseded.
+  `trusted-server-js` and core are superseded. It also says that a server and a
+  Prebid script from different releases are not supported together. The proposed
+  rule in "Prebid scripts that an older `ts` packaged" would supersede that
+  statement. Its other rule stays: an incompatible change to the server
+  configuration or to the shared browser interfaces raises the protocol.
 
 Before extraction begins, all prerequisite fixes in the disposition table must
 be present and verified on the implementation branch. Record the source
@@ -1443,9 +1447,11 @@ unrelated integration leaves both neutral output and GPT's bootstrap unchanged.
 PR #1744 removed the npm build of Prebid, `build-prebid-external.mjs`, so the
 split moves no Prebid build script. The Prebid User ID registry,
 `user_id_modules.json`, is now read only by Prebid's browser code and its tests.
-It moves with them, and the CLI no longer needs it. Two files move with the
-installer: the prelude template `prebid_rehost.js`, and the publisher fixture
-builder `test/fixtures/publisher-prebid.mjs`, which reads that template by path.
+It moves with them, and the CLI no longer needs it. The prelude template
+`prebid_rehost.js` moves with the installer. The publisher fixture builder,
+`test/fixtures/publisher-prebid.mjs`, stays in the canonical package. It builds a
+test copy of a publisher's Prebid.js and runs under plain Node, so it needs that
+package's `node_modules`. Only its path to the template changes.
 The rehost protocol version stays one constant. Both the packaging value and
 Prebid's page configuration read it, so the two cannot disagree. Core holds
 neither the constant nor the template.
@@ -2926,11 +2932,11 @@ misread configuration.
 The new configuration ships in one release, with the runtime that reads it, the
 new `ts`, the migration command, and the destination check.
 
-| Release         | `ts` accepts       | `ts` writes | Runtime reads   | What operators do                                                |
-| --------------- | ------------------ | ----------- | --------------- | ---------------------------------------------------------------- |
-| 2.x, today      | The current source | Schema 1    | Schema 1        | Nothing.                                                         |
-| 3.0.0 (major)   | The new source     | Schema 2    | Schemas 1 and 2 | Deploy the binary, run `ts config migrate`, then push.           |
-| A later release | The new source     | Schema 2    | Schema 2        | Nothing, if they have pushed since they moved to the new source. |
+| Release         | `ts` accepts       | `ts` writes | Runtime reads   | What operators do                                                                                                                                  |
+| --------------- | ------------------ | ----------- | --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2.x, today      | The current source | Schema 1    | Schema 1        | Nothing.                                                                                                                                           |
+| 3.0.0 (major)   | The new source     | Schema 2    | Schemas 1 and 2 | Deploy the binary, run `ts config migrate`, then push.                                                                                             |
+| A later release | The new source     | Schema 2    | Schema 2        | Nothing, if they have pushed since they moved to the new source and, under the proposed Prebid rule, packaged a new Prebid script with a 3.x `ts`. |
 
 The upgrade is still two separate steps for an operator. The 3.0.0 binary starts
 on the stored schema-1 entry, and nothing forces the push that follows. The
@@ -3147,7 +3153,8 @@ whether the first schema-2 push has happened:
 
 - **To 2.x, before that push:** roll back the binary only. The stored entry is
   still schema 1. This holds for browser Prebid too, as long as the configuration
-  still names the script that the 2.x `ts` packaged.
+  names a packaged script that the older release can run. A script that needs the
+  browser facade doesn't run on a release without it.
 - **To 2.x, after that push:** restore the configuration first, while the 3.0.0
   binary is still running. The operator pushes the archived old source with the
   `ts` of the release they are going back to. EdgeZero sees a valid stored
@@ -3156,9 +3163,12 @@ whether the first schema-2 push has happened:
   binary. Rolling back only the binary fails, on every adapter where the two are
   separate.
 - **To 3.0.0 or anything newer:** roll back the binary only. It reads schema 2, so
-  the configuration stays. The exception is a configuration that sets a field the
-  older version doesn't know. A reader rejects unknown fields, so the operator
-  first pushes a configuration without that field and waits for it to propagate.
+  the configuration stays. There are two exceptions. A reader rejects unknown
+  fields, so if the configuration sets a field the older version doesn't know, the
+  operator first pushes one without it and waits for it to propagate. And if the
+  packaged Prebid script needs a newer facade version than the older release has,
+  the operator configures the previous script first. Otherwise the publisher's own
+  Prebid runs.
 - **On Cloudflare:** rolling back the Worker version restores the code and the
   configuration together.
 - **On AWS:** an ECS rollback does not restore AppConfig. Before going back to
@@ -3182,13 +3192,14 @@ restored.
 #### Removing the schema-1 reader
 
 A later release drops the schema-1 reader. Its conditions are that at least one
-minor release has shipped after 3.0.0, and that its changelog told
-operators to push once with the new `ts` before upgrading. An operator who skips
-that step gets a startup error that names the fix. Because this release refuses
-input that the previous one accepted, it is also a major release. It also removes
-the `apsPrebidRenderers` alias described with the browser facade. Under the proposed
+minor release has shipped after 3.0.0, and that its changelog told operators to push
+once with the new `ts` before upgrading. An operator who skips that step gets a
+startup error that names the fix. Because this release refuses input that the
+previous one accepted, it is also a major release. It also removes the
+`apsPrebidRenderers` alias described with the browser facade. Under the proposed
 rule for older packaged Prebid scripts, it raises the rehost protocol and removes
-their page state too.
+their page state too. The 3.x changelog then also tells operators to package a new
+Prebid script before that upgrade.
 
 ## Required Neutral Lifecycle Boundaries
 
@@ -3481,40 +3492,42 @@ cannot read a facade that has not yet been installed. It stamps its neutral
 first-impression service with the expected facade version and ABI hash before
 installing listeners. Core checks that marker before adoption; on mismatch it does
 not create a competing service or reinterpret pre-core claims. It marks the service
-unavailable and makes new-core, immediate-GPT, and packaged-Prebid admissions fail
-closed with a diagnostic. Bootstrap callbacks or listeners already installed by the
-mismatched artifact may continue; this is not a document-wide fail-closed guarantee.
-The GPT bootstrap still runs before the unified bundle and creates or adopts
-`window.tsjs`. The neutral browser crate owns a bootstrap-safe first-impression
-service fragment generated from the same service source and facade ABI as core. The
-integration build places that fragment before GPT's listener code in the existing
-synchronous bootstrap tag; this is the one declared cross-root build import, not a
-runtime import or a second script tag. GPT bootstrap installs the service once, and
-its pre-core lifecycle listeners call that service rather than closing over a
-separate claim implementation. Core adopts the exact compatible service instance and
-`window.tsjs` identity, preserves pre-bundle claims and listener markers, validates
-the runtime-facade version, and initializes only missing registries. An unmarked
-pre-upgrade bootstrap may already have queued callbacks or listeners closing over
-its own claim algorithm. Core therefore preserves the `window.tsjs` object for
-unrelated APIs, marks the neutral first-impression service unavailable, and makes
-new-core, immediate-GPT, and packaged-Prebid admissions fail closed instead of
-attempting to migrate those live closures or install a second claim engine.
-Already-installed legacy callbacks may still run; this mixed-artifact document is
-diagnosed and is not claimed to have safe first-impression ownership. GPT may
-intentionally replace legacy `adInit`/`scheduleInitialAdInit` functions as the
-facade is installed; object and first-impression state identity are preserved, not
-function identity. Immediate GPT and the packaged Prebid installer likewise adopt
-the facade and keep listener installation idempotent. A Prebid installation marker
-includes the facade version and ABI hash; an earlier unversioned or mismatched shim
-marker is diagnosed and cannot count as a current installation. Its prior side
-effects cannot be undone, so the new shim fails closed without double-installing
-patches or setting a current marker. Integration bundles consume the facade through
-an external runtime shim and type-only browser-core declarations; their bundler must
-not inline the stateful registry implementation. Artifact tests load bootstrap,
-core, immediate GPT, synchronous GPT diagnostics, the neutral finalizer, and a
-packaged Prebid script in production order and prove that first-impression claims,
-Permutive context, logging configuration, renderer registrations, and APS frame
-supersession use the same shared state.
+unavailable and makes new-core, immediate-GPT, and facade-based Prebid admissions
+fail closed with a diagnostic. Bootstrap callbacks or listeners already installed by
+the mismatched artifact may continue; this is not a document-wide fail-closed
+guarantee. The GPT bootstrap still runs before the unified bundle and creates or
+adopts `window.tsjs`. The neutral browser crate owns a bootstrap-safe
+first-impression service fragment generated from the same service source and facade
+ABI as core. The integration build places that fragment before GPT's listener code
+in the existing synchronous bootstrap tag; this is the one declared cross-root build
+import, not a runtime import or a second script tag. GPT bootstrap installs the
+service once, and its pre-core lifecycle listeners call that service rather than
+closing over a separate claim implementation. Core adopts the exact compatible
+service instance and `window.tsjs` identity, preserves pre-bundle claims and
+listener markers, validates the runtime-facade version, and initializes only missing
+registries. An unmarked pre-upgrade bootstrap may already have queued callbacks or
+listeners closing over its own claim algorithm. Core therefore preserves the
+`window.tsjs` object for unrelated APIs, marks the neutral first-impression service
+unavailable, and makes new-core, immediate-GPT, and facade-based Prebid admissions
+fail closed instead of attempting to migrate those live closures or install a second
+claim engine. A Prebid script from before the facade has its own claim functions and
+keeps using them. Already-installed legacy callbacks may still run; this
+mixed-artifact document is diagnosed and is not claimed to have safe
+first-impression ownership. GPT may intentionally replace legacy
+`adInit`/`scheduleInitialAdInit` functions as the facade is installed; object and
+first-impression state identity are preserved, not function identity. Immediate GPT
+and the packaged Prebid installer likewise adopt the facade and keep listener
+installation idempotent. A new Prebid installation marker, next to today's boolean
+`__tsjsPrebidShimInstalled`, includes the facade version and ABI hash; an earlier
+unversioned or mismatched shim marker is diagnosed and cannot count as a current
+installation. Its prior side effects cannot be undone, so the new shim fails closed
+without double-installing patches or setting a current marker. Integration bundles
+consume the facade through an external runtime shim and type-only browser-core
+declarations; their bundler must not inline the stateful registry implementation.
+Artifact tests load bootstrap, core, immediate GPT, synchronous GPT diagnostics, the
+neutral finalizer, and a packaged Prebid script in production order and prove that
+first-impression claims, Permutive context, logging configuration, renderer
+registrations, and APS frame supersession use the same shared state.
 
 Creative no longer raises the shared log level unless its `tsdebug` flag is set,
 since #1196. The default remains `warn`, and an explicit publisher `warn`
@@ -3977,9 +3990,10 @@ whose parts work together:
 | GPT's browser code moves, second change | The shared claim service, stamped with the facade version and the ABI hash | Strict: an unmarked or mismatched bootstrap is not adopted | The finalizer         |
 
 Today the bootstrap and core's own claim module already share one plain object,
-`window.tsjs.firstImpression`, and each has its own functions for it. Until the
-last step, core's service keeps its claims in that object with the same shape, so
-the two still agree. The strict rule must not come earlier: it would reject the
+`window.tsjs.firstImpression`, and each has its own functions for it. Core's service
+keeps its claims in that object with the same shape, so the two still agree. Under
+the proposed rule in the next section, it does so after the last step too. The
+strict rule must not come earlier: it would reject the
 bootstrap that core itself still puts on the page. The rule, the marker, and the
 shared service therefore land in one commit. An unmarked bootstrap that appears
 after that step comes from an older cached page, and it is handled as described
@@ -4010,46 +4024,56 @@ pages run the new core with a script that an older `ts` packaged. That script ha
 its own copies of the first-impression, APS, and trace code, and it shares plain
 page state with core and GPT.
 
-The proposed rule is that such a script keeps working in 3.0.0 and every later 3.x
-release:
+The proposed rule is that such a script keeps working from the first release with
+the browser facade until the later major release that drops the schema-1 reader.
+The facade may ship in a 2.x release, so that can start before 3.0.0:
 
 - **The rehost protocol stays at 1.** It is the only version number that can stop an
   older script from installing.
 - **Core and the integrations keep the page state that the script uses**, with
   today's names and shapes, for as long as the server accepts protocol 1:
-  - On `window.tsjs`: `version`, `firstImpression`, `navGeneration`, `adSlots`,
-    `divToSlotId`, `gptSlotHandoffs`, `gptDiagnosticsRecorder`,
+  - On `window.tsjs`: `version`, `log`, `firstImpression`, `navGeneration`,
+    `adSlots`, `divToSlotId`, `gptSlotHandoffs`, `gptDiagnosticsRecorder`,
     `adInitRefreshInProgress`, `prebidRefreshDispatchInProgress`,
-    `apsPrebidRenderers`, `traceEvidence`, and `traceGpt`.
+    `apsPrebidRenderers`, and `traceEvidence`.
   - The shared keys `Symbol.for('trusted-server.contextProviders')` and
     `Symbol.for('trusted-server.logLevel')`.
   - On `window`: `__tsjs_prebid`, `__tsjs_trace_active`, and
     `__tsjsPrebidShimInstalled`.
+  - The document event `ts-sourcepoint-consent-confirmed`, which the Sourcepoint
+    integration sends and the script's SharedID refresh waits for.
 
-  This list is a compatibility surface, like the alias above. Names on it that
-  aren't facade members stay out of the interface definition and the ABI records.
-  The gate for undeclared members names them one by one.
+  The list comes from everything that the installer imports at `b8cf2e5a4`, and it
+  is checked again at the baseline. It is a compatibility surface, like the alias
+  above. Names on it that aren't facade members stay out of the interface definition
+  and the ABI records. The gate for undeclared members names them one by one.
 
 - **The first-impression claims stay in `window.tsjs.firstImpression`**, with the
   same shape, also after GPT's last step. Code that uses the facade gets only
   handles. An older script changes the same object with its own functions, as it
   does today.
-- **Core keeps every facade version that a protocol-1 script can require.** A later
-  3.x release may add version 2, but it doesn't remove version 1.
+- **Core keeps every facade version that a packaged script can require.** A later
+  release may add version 2, but it doesn't remove version 1 while packaged scripts
+  that need it are supported.
 - **A newly packaged script needs the facade.** On a server without it, the script's
   guard stops the installer, and the publisher's own Prebid stays in control. So the
-  operator packages a new script only once they won't go back, with the first
-  schema-2 push or later. Restoring the old configuration also restores the old URL
-  and hashes, so the old script stays hosted until then.
+  operator configures a new script only once they won't go back to a release without
+  the facade. For an upgrade from 2.0.0 that is the first schema-2 push or later. If
+  the publisher's Prebid.js changes before then, the operator packages it with the
+  older `ts`. Restoring the old configuration also restores the old URL and hashes,
+  so the old script stays hosted until then.
 
 This keeps two properties of the rollout: the binary goes first with no change to
 the configuration, and before the first schema-2 push a rollback needs only the
 binary.
 
 The later major release that drops the schema-1 reader raises the protocol to 2 and
-removes this page state. Scripts for protocol 1 then turn themselves off, and the
-publisher's own Prebid runs until the operator pushes the URL and hashes of a newly
-packaged script. The changelog of that release says so.
+removes this page state. To avoid a gap on that upgrade, a `ts` with the facade
+packages scripts whose prelude accepts protocols 1 and 2. Those scripts don't need
+the old page state, so they keep working. An operator who packaged a new script
+before that upgrade does nothing more. A script from before the facade accepts only
+protocol 1 and turns itself off, and the publisher's own Prebid runs until a new one
+is configured. The changelogs of 3.0.0 and of that release say so.
 
 Scripts for this rule come from 2.0.0 or newer. Earlier Prebid bundles have no
 rehost protocol, and the upgrade to 2.0.0 already requires a new script.
@@ -4191,9 +4215,9 @@ provider-ID order to qualified configuration order. It preserves:
   after-response fallback, pull sync, and the vendor requests themselves. Fastly
   and Axum run them; Cloudflare and Spin still refuse a configuration that enables
   one. Milestone 1 also keeps the `[[ec.identity_providers]]` table.
-- The Prebid rehost contract: what `ts prebid client` accepts and writes, the three
-  required bundle settings, an installer that is never served, the merged identity
-  setup, and the fallback to the publisher's own Prebid.
+- The Prebid rehost contract: what `ts prebid client` accepts and writes, a bundle
+  URL that always comes with its two hashes, an installer that is never served, the
+  merged identity setup, and the fallback to the publisher's own Prebid.
 - Permutive's per-bidder first-party data, with its allowlist and consent gates.
 - Cache privacy, streaming/buffer decisions, origin-representation policy,
   cookie-key and bypass policy, and every
@@ -5021,8 +5045,9 @@ to preserve `cfg(test)` imports.
   rejects handwritten production integration browser algorithms in Rust string
   literals without introducing a general template framework.
 - The three Prebid artifact suites, `prebid-artifact-integration`,
-  `prebid-consent-enforcement`, and `prebid-user-id-registry`, run unchanged after
-  the installer, the registry, and the prelude template move. They package a
+  `prebid-consent-enforcement`, and `prebid-user-id-registry`, keep their cases and
+  assertions after the installer, the registry, and the prelude template move. Only
+  the paths they read change. They package a
   publisher fixture and cover managed-name alias and collision checks,
   `identityLinkIdSystem` requirements, consent behavior, and a protocol mismatch
   that leaves the publisher's Prebid in control. A request for
@@ -5073,7 +5098,9 @@ to preserve `cfg(test)` imports.
   bid, and sends Permutive context and trace evidence, all as at the baseline. The
   same test runs again after GPT's last step. In the other direction, a newly
   packaged script on the baseline's core installs nothing, and the publisher's own
-  Prebid serves the page.
+  Prebid serves the page. With a page configuration that names protocol 2, the new
+  script installs and the frozen one doesn't. A source check compares the page state
+  that the frozen installer uses with the spec's list.
   Preloaded and Testlight-forwarded callbacks drain FIFO
   only after diagnostics setup on successful evaluation and observe Permutive
   context. A throwing immediate IIFE triggers the microtask failure fallback; a
@@ -5441,9 +5468,9 @@ The change is complete when:
     fail on a deliberate violation after the move.
 20. Managed Prebid User IDs keep their current alias, collision, and consent
     behavior, and the Prebid rehost contract stays as it is: the packaging command,
-    its manifest and hashes, the three required bundle settings, and the fallback to
-    the publisher's own Prebid. Permutive's per-bidder data reaches the same bidders
-    under the same consent, and core names neither vendor for it.
+    its manifest and hashes, a bundle URL that always comes with its two hashes, and
+    the fallback to the publisher's own Prebid. Permutive's per-bidder data reaches
+    the same bidders under the same consent, and core names neither vendor for it.
 21. Neutral OpenRTB-EID/EC ingestion, including opaque LiveRamp envelopes,
     partner ingestion, and admin diagnostics, remains in core. The identity
     provider contract, coordinator, budgets, and record rules also stay in core
