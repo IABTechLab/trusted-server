@@ -31,14 +31,18 @@ describe('creative/click.ts', () => {
 
     await importCreativeModule();
 
-    anchor.setAttribute('href', MUTATED_CLICK);
+    anchor.setAttribute('href', `${MUTATED_CLICK}&adurl=https://example.com/offer?utm=1`);
 
     await Promise.resolve();
     await vi.runAllTimersAsync();
 
     const finalHref = anchor.getAttribute('href') ?? '';
     expect(finalHref.startsWith(REBUILD_PREFIX)).toBe(true);
-    expect(finalHref).toContain('add=%7B%22bar%22%3A%222%22%7D');
+    const add = new URL(finalHref).searchParams.get('add');
+    expect(JSON.parse(add ?? 'null')).toEqual({
+      bar: '2',
+      adurl: 'https://example.com/offer?utm=1',
+    });
     expect(finalHref).toContain('del=%5B%22foo%22%5D');
   });
 
@@ -106,6 +110,26 @@ describe('creative/click.ts', () => {
     // Legacy relative responses still work, but persistence keeps the resolved
     // authority for later navigation and rebuilds.
     expect(anchor.getAttribute('data-tsclick')).toBe(absolute(PROXY_RESPONSE));
+  });
+
+  it('keeps literal plus and equals signs and decodes signed click values once', async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ href: PROXY_RESPONSE }),
+    });
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const anchor = document.createElement('a');
+    anchor.setAttribute('data-tsclick', FIRST_PARTY_CLICK);
+    anchor.setAttribute('href', `${FIRST_PARTY_CLICK}&token=a+b==&encoded=%2B%20%3D%253D`);
+    document.body.appendChild(anchor);
+
+    await importCreativeModule();
+    await vi.runAllTimersAsync();
+
+    const payload = JSON.parse(fetchMock.mock.calls[0][1].body as string);
+    expect(payload.add).toEqual({ token: 'a+b==', encoded: '+ =%3D' });
   });
 
   it('sends the persisted absolute tsclick on a second rebuild after a legacy response', async () => {

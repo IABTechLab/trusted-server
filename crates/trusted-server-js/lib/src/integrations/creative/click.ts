@@ -32,16 +32,15 @@ function enableDebugFromEnv(): void {
   }
 }
 
-// Minimal querystring parser that tolerates malformed input.
+// Unlike URLSearchParams, keep literal '+' signs in creative click parameters.
 function parseQuery(qs: string): Record<string, string> {
   const out: Record<string, string> = {};
-  qs.replace(/^\?/, '')
-    .split('&')
-    .filter(Boolean)
-    .forEach((kv) => {
-      const [k, v = ''] = kv.split('=');
-      if (k) out[decodeURIComponent(k)] = decodeURIComponent(v);
-    });
+  for (const pair of qs.replace(/^\?/, '').split('&')) {
+    const separator = pair.indexOf('=');
+    const key = separator === -1 ? pair : pair.slice(0, separator);
+    const value = separator === -1 ? '' : pair.slice(separator + 1);
+    if (key) out[decodeURIComponent(key)] = decodeURIComponent(value);
+  }
   return out;
 }
 
