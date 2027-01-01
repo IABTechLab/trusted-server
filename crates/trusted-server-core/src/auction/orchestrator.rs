@@ -1534,6 +1534,7 @@ mod tests {
             bidders: BTreeMap::new(),
             mediator: None,
             request_signing: signing.then(|| crate::settings::RequestSigning {
+                keyring: false,
                 enabled: true,
                 config_store_id: "fictional-config-store".to_string(),
                 secret_store_id: "fictional-secret-store".to_string(),
@@ -3855,7 +3856,7 @@ mod tests {
             if let Some((clock, delay)) = &self.admission_delay {
                 clock.advance(*delay);
             }
-            (key == "current-kid")
+            matches!(key, "current-kid" | "active-kids")
                 .then(|| self.current_kid.clone())
                 .ok_or_else(|| Report::new(PlatformError::ConfigStore))
         }
@@ -6662,7 +6663,7 @@ mod tests {
         let config_store = Arc::new(CountingConfigStore {
             reads: AtomicUsize::new(0),
             current_kid: "test-kid".to_string(),
-            admission_delay: Some((clock.clone(), Duration::from_millis(50))),
+            admission_delay: Some((clock.clone(), Duration::from_millis(25))),
         });
         let secret_store = Arc::new(CountingSecretStore {
             reads: AtomicUsize::new(0),
@@ -6716,7 +6717,11 @@ mod tests {
             result.total_time_ms, 50,
             "total time should include signer admission"
         );
-        assert_eq!(config_store.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            config_store.reads.load(Ordering::Relaxed),
+            2,
+            "should read current and active IDs once each"
+        );
         assert_eq!(secret_store.reads.load(Ordering::Relaxed), 1);
     }
 
@@ -6774,7 +6779,11 @@ mod tests {
             .expect("should execute signed multi-provider auction");
 
         assert_eq!(result.provider_responses.len(), 2);
-        assert_eq!(config_store.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            config_store.reads.load(Ordering::Relaxed),
+            2,
+            "should read current and active IDs once each"
+        );
         assert_eq!(secret_store.reads.load(Ordering::Relaxed), 1);
         assert_eq!(recorded_uris(&http).len(), 2);
         for body in recorded_bodies(&http) {

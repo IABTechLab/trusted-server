@@ -30,6 +30,8 @@ use crate::platform::{RuntimeServices, StoreName};
 pub mod discovery;
 pub mod endpoints;
 pub mod jwks;
+mod keyring;
+pub use keyring::{KEYRING_SECRET, MAX_KEYRING_BYTES, SigningKeyring, SigningSnapshot};
 pub mod rotation;
 pub mod signing;
 

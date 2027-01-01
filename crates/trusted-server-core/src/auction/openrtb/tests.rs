@@ -164,6 +164,7 @@ fn build(profile: &str, profile_config: Value, signer: Option<&RequestSigner>) -
 fn deterministic_signer() -> RequestSigner {
     let mut config_data = HashMap::new();
     config_data.insert("current-kid".to_string(), "fictional-kid".to_string());
+    config_data.insert("active-kids".to_string(), "fictional-kid".to_string());
     let mut secret_data = HashMap::new();
     secret_data.insert(
         "fictional-kid".to_string(),

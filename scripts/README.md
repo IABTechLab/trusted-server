@@ -94,8 +94,31 @@ signature verification. Spin additionally
 requires a 100 ms suspended host read to complete through its synchronous
 config bridge, and independently verifies a real outbound auction signature.
 Missing metadata and private-key controls preserve their distinct failures.
-Cloudflare keeps its unsupported request-signing behavior. All credentials and
-keys are synthetic, and only local runtime state is created.
+Without a keyring, Cloudflare still rejects signing. All credentials and keys
+are synthetic, and only local runtime state is created.
+
+To test signing key rotation, build the examples above and supply the operator
+CLI with `--ts`. Each run initializes a private keyring, rotates the key and
+soft-retires the original key. The runner restarts the local runtime for each
+generation, checks public discovery, verifies outbound auction signatures
+against discovery and replays earlier signatures through the verification
+endpoint. A malformed secret must fail readiness.
+
+```bash
+cargo build --locked -p trusted-server-cli -p trusted-server-adapter-axum
+node scripts/test-runtime-stores.mjs axum --runtime "$PWD/target/debug/trusted-server-axum" --ts "$PWD/target/debug/ts"
+node scripts/test-runtime-stores.mjs spin --runtime "$(command -v spin)" --ts "$PWD/target/debug/ts"
+node scripts/test-runtime-stores.mjs cloudflare --runtime "$(command -v wrangler)" --ts "$PWD/target/debug/ts"
+```
+
+Fastly uses its existing management API. The adapter tests script management
+writes. To verify actual outbound signatures and retained-key rejection on
+the production binary, load corresponding local store snapshots in Viceroy.
+
+```bash
+cargo build --locked -p trusted-server-adapter-fastly --target wasm32-wasip1
+node scripts/test-runtime-stores.mjs fastly --runtime "$(command -v viceroy)" --artifact "$PWD/target/wasm32-wasip1/debug/trusted-server-adapter-fastly.wasm"
+```
 
 The runner stops its owned process group and removes its temporary workspace.
 The launcher-double test checks cleanup of a descendant that ignores SIGTERM

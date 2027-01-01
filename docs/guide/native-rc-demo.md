@@ -107,9 +107,9 @@ including framing-header entries that response handling skips. Operator config
 validation and publication still reject those entries. The native loader uses
 TS's runtime validation policy, not operator publication validation.
 
-Request-time store management writes, persistent signing-key management and
-automatic key rotation are unavailable. Unsupported configured consumers, such
-as enabled request signing, fail at startup. Native EC persistence uses the
+Request-time store management writes and automatic key rotation are
+unavailable. Enabled request signing requires an
+[operator-managed keyring](./key-rotation#operator-managed-keyring) at startup. Native EC persistence uses the
 shared core record store. Reader Geo defaults Off; the optional protected
 CloudFront selection below supplies country/subdivision facts without granting
 consent. An AWS region is not a visitor's geography.

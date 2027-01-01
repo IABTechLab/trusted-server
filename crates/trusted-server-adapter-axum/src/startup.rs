@@ -21,6 +21,7 @@ use trusted_server_core::integrations::datadome::{DataDomeConfig, ProtectionMatc
 use trusted_server_core::platform::{
     PlatformConfigStore, PlatformError, PlatformSecretStore, StoreId, StoreName,
 };
+use trusted_server_core::request_signing::{KEYRING_SECRET, MAX_KEYRING_BYTES, SigningSnapshot};
 use trusted_server_core::settings::Settings;
 
 use crate::app::{build_state_with_settings, router_builder, startup_error_router};
@@ -31,6 +32,7 @@ use crate::app::{build_state_with_settings, router_builder, startup_error_router
 /// Missing keys and all management writes fail rather than consulting legacy
 /// environment variables or opening another provider.
 pub(crate) struct NativeStoreSnapshot {
+    pub(crate) signing: Option<Arc<SigningSnapshot>>,
     pub(crate) config_store: Arc<dyn PlatformConfigStore>,
     pub(crate) secret_store: Arc<dyn PlatformSecretStore>,
 }
@@ -39,6 +41,7 @@ impl NativeStoreSnapshot {
     /// An explicit-settings router has no provider-backed store values.
     pub(crate) fn empty() -> Self {
         Self {
+            signing: None,
             config_store: Arc::new(ConfigSnapshot {
                 key: String::new(),
                 envelope: String::new(),
@@ -143,10 +146,10 @@ fn validate_snapshot_consumers(settings: &Settings) -> Result<(), EdgeError> {
     if settings
         .request_signing
         .as_ref()
-        .is_some_and(|signing| signing.enabled)
+        .is_some_and(|signing| signing.enabled && !signing.keyring)
     {
         return Err(configuration_error(
-            "native snapshots do not support request_signing.enabled; disable signing or add declared jwks_store/signing_keys snapshots with KID and key-pair validation before readiness",
+            "native signing requires request_signing.keyring and a validated request_signing_keys secret; disable signing or configure the keyring",
         ));
     }
     if let Some(datadome) = settings
@@ -297,6 +300,41 @@ async fn prepare_native(
         )
         .map_err(settings_error)?;
     validate_snapshot_consumers(&settings)?;
+    let signing = if settings
+        .request_signing
+        .as_ref()
+        .is_some_and(|signing| signing.keyring)
+    {
+        if remaining == 0 {
+            return Err(configuration_error(
+                "native signing secret exceeds the total byte budget",
+            ));
+        }
+        let read = secrets
+            .get_bytes_bounded(
+                KEYRING_SECRET,
+                &clock,
+                deadline,
+                limits.max_backend_bytes.min(remaining),
+                limits
+                    .max_secret_bytes
+                    .min(remaining)
+                    .min(MAX_KEYRING_BYTES as u64),
+            )
+            .await
+            .map_err(|_| configuration_error("failed bounded read of request_signing_keys"))?;
+        if read.backend_bytes > remaining {
+            return Err(configuration_error(
+                "native signing secret exceeds the total byte budget",
+            ));
+        }
+        let bytes = read
+            .value
+            .ok_or_else(|| configuration_error("missing request_signing_keys secret"))?;
+        Some(SigningSnapshot::parse(&bytes).map_err(settings_error)?)
+    } else {
+        None
+    };
     let mut state = build_state_with_settings(settings).map_err(settings_error)?;
     // EC records stay live. Only the validated provider handle is shared, never
     // mutable identity rows in the immutable config/secret snapshot.
@@ -326,6 +364,7 @@ async fn prepare_native(
         ));
     }
     let snapshot = Arc::new(NativeStoreSnapshot {
+        signing,
         config_store: Arc::new(ConfigSnapshot {
             key: binding.default_key.clone(),
             envelope: envelope.to_string(),
@@ -349,6 +388,7 @@ mod tests {
                 ..Default::default()
             },
             request_signing: Some(trusted_server_core::settings::RequestSigning {
+                keyring: false,
                 enabled: true,
                 config_store_id: "fixture-config".to_owned(),
                 secret_store_id: "fixture-secrets".to_owned(),
@@ -362,8 +402,8 @@ mod tests {
             "should tell operators to disable signing: {error}"
         );
         assert!(
-            error.to_string().contains("KID"),
-            "should name the missing KID validation: {error}"
+            error.to_string().contains("request_signing.keyring"),
+            "should name the required keyring selector: {error}"
         );
     }
 

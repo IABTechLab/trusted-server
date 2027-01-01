@@ -83,14 +83,12 @@ local smoke's isolated namespace is removed when it exits.
 - **Generic runtime KV is unavailable.** The Worker opens no KV namespace, so
   `RuntimeServices::kv_store()` answers `KvError::Unavailable` and every route
   is still served.
-- **Request-time config is unsupported.** Request signing therefore cannot
-  read its metadata: `/.well-known/trusted-server.json` answers the shared
-  `500`, `/verify-signature` answers `200` with `verified: false`, and a Worker
-  started with `request_signing.enabled = true` cannot sign outbound auction
-  requests. DataDome IP CIDR bypass lists from a config store are unavailable
-  too.
-- **EC lookup and key rotation are unsupported.** They need the EC record
-  store and the key-management stores, which this adapter does not provide.
+- **Request-time config is unsupported.** DataDome IP CIDR bypass lists
+  from a config store are unavailable. For signing, discovery and verification,
+  use an [operator-managed keyring](./key-rotation#operator-managed-keyring) in the
+  `request_signing_keys` Worker secret. Without it selected, discovery
+  returns `500`, verification reports `verified: false` and signing fails.
+- **EC lookup and key rotation through admin routes are unsupported.**
   The read-only `/_ts/admin/eids` diagnostic remains available.
 - **EC storage is unsupported.** The starter `[ec.storage]` block names no
   provider, which is the Fastly shorthand: the Worker logs a warning and runs

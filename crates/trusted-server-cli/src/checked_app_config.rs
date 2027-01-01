@@ -7,7 +7,9 @@
 //! provider-specific setting error then fails the command before deploy.
 //!
 //! `push` and `diff` name a target adapter, and [`adapter_support`] decides
-//! what they check beyond that. Only the Fastly adapter presents client
+//! what they check beyond that. Fastly manages its signing keys through its own
+//! API, so for it [`FastlyAppConfig`] also rejects `request_signing.keyring`.
+//! Only the Fastly adapter presents client
 //! certificates, so for every other adapter [`NoMtlsAppConfig`] also rejects
 //! auction providers that set `mtls`. Cloudflare and Spin run no identity
 //! providers either, so for them [`ProviderlessAppConfig`] also rejects every
@@ -15,9 +17,10 @@
 //! it accepts both.
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use edgezero_core::app_config::{AppConfigMeta, SecretField};
-use edgezero_core::config_diagnostics::ApprovedDiagnostic;
+use edgezero_core::config_diagnostics::{ApprovedDiagnostic, ValidationPathSegment};
 use error_stack::{AttachmentKind, FrameKind, Report};
 use serde::{Deserialize, Serialize};
 use trusted_server_core::auction::compile_auction_plan;
@@ -33,6 +36,17 @@ const PROVIDER_VALIDATION_FIELD: &str = "identity_providers";
 
 /// Field that unsupported auction-provider `mtls` errors are reported under.
 const AUCTION_MTLS_VALIDATION_FIELD: &str = "auction_providers";
+
+/// Field that an unsupported `request_signing.keyring` is reported under.
+const SIGNING_VALIDATION_FIELD: &str = "request_signing";
+
+/// Printed when a Fastly config selects the keyring. `EdgeZero` shows operators
+/// only explanations registered like this one.
+const FASTLY_KEYRING: ApprovedDiagnostic = ApprovedDiagnostic {
+    path: &[ValidationPathSegment::Field(SIGNING_VALIDATION_FIELD)],
+    code: "fastly_keyring",
+    explanation: "Remove request_signing.keyring. Fastly manages signing keys through ts keys --service.",
+};
 
 /// [`TrustedServerAppConfig`] whose validation also builds every enabled
 /// identity provider.
@@ -80,7 +94,7 @@ impl AppConfigMeta for CheckedAppConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdapterSupport {
     /// Runs identity providers and presents auction client certificates:
-    /// [`CheckedAppConfig`].
+    /// [`FastlyAppConfig`].
     ProvidersAndMtls,
     /// Runs identity providers but presents no client certificates:
     /// [`NoMtlsAppConfig`].
@@ -103,6 +117,50 @@ pub(crate) fn adapter_support(adapter: &str) -> AdapterSupport {
         name if name.eq_ignore_ascii_case("fastly") => AdapterSupport::ProvidersAndMtls,
         name if name.eq_ignore_ascii_case("axum") => AdapterSupport::ProvidersOnly,
         _ => AdapterSupport::Neither,
+    }
+}
+
+/// [`CheckedAppConfig`] for Fastly: validation also rejects
+/// `request_signing.keyring`, so `ts config push` and `diff` fail before
+/// deploying a config the adapter would refuse.
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct FastlyAppConfig(CheckedAppConfig);
+
+impl Validate for FastlyAppConfig {
+    fn validate(&self) -> Result<(), ValidationErrors> {
+        let mut errors = self.0.validate().err().unwrap_or_default();
+        if self
+            .0
+            .settings()
+            .request_signing
+            .as_ref()
+            .is_some_and(|signing| signing.keyring)
+        {
+            let mut error = ValidationError::new(FASTLY_KEYRING.code);
+            error.message = Some(Cow::Borrowed(FASTLY_KEYRING.explanation));
+            errors.add(SIGNING_VALIDATION_FIELD, error);
+        }
+        if errors.errors().is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+}
+
+impl AppConfigMeta for FastlyAppConfig {
+    fn validation_diagnostics() -> &'static [ApprovedDiagnostic] {
+        static DIAGNOSTICS: LazyLock<Vec<ApprovedDiagnostic>> = LazyLock::new(|| {
+            let mut diagnostics = CheckedAppConfig::validation_diagnostics().to_vec();
+            diagnostics.push(FASTLY_KEYRING);
+            diagnostics
+        });
+        &DIAGNOSTICS
+    }
+
+    fn secret_fields() -> Vec<SecretField> {
+        CheckedAppConfig::secret_fields()
     }
 }
 
@@ -282,7 +340,7 @@ mod tests {
     /// check for `adapter` in `run.rs`.
     fn target_errors(adapter: &str, config: &str, case: &str) -> Option<ValidationErrors> {
         match adapter_support(adapter) {
-            AdapterSupport::ProvidersAndMtls => validate_as::<CheckedAppConfig>(config, case),
+            AdapterSupport::ProvidersAndMtls => validate_as::<FastlyAppConfig>(config, case),
             AdapterSupport::ProvidersOnly => validate_as::<NoMtlsAppConfig>(config, case),
             AdapterSupport::Neither => validate_as::<ProviderlessAppConfig>(config, case),
         }
@@ -362,6 +420,28 @@ mod tests {
                 assert_eq!(
                     provider_message, None,
                     "{adapter}: should leave the provider to the adapter"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_fastly_target_rejects_the_signing_keyring() {
+        for keyring in [true, false] {
+            let config = format!(
+                "{EXAMPLE_CONFIG}\n\
+                 [request_signing]\n\
+                 enabled = true\n\
+                 keyring = {keyring}\n\
+                 config_store_id = \"jwks_store\"\n\
+                 secret_store_id = \"signing_keys\"\n"
+            );
+            for adapter in ["fastly", "Fastly", "axum", "cloudflare", "spin"] {
+                let errors = target_errors(adapter, &config, adapter);
+                assert_eq!(
+                    field_message(errors.as_ref(), SIGNING_VALIDATION_FIELD).is_some(),
+                    keyring && adapter.eq_ignore_ascii_case("fastly"),
+                    "{adapter}: should reject keyring = {keyring} only where startup would"
                 );
             }
         }

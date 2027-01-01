@@ -9,17 +9,16 @@ Trusted Server provides Ed25519-based request signing capabilities to ensure aut
 - **Ed25519 signatures** - Modern, fast, and secure elliptic curve cryptography
 - **JWKS (JSON Web Key Set)** - Standard format for public key distribution
 - **Fastly storage** - Private keys in Secret Store, public keys in Config Store
-- **Automatic key rotation** - Date-based key identifiers and rotation support
+- **Key rotation** - Date-based key identifiers and overlapping active keys
 
 ## Architecture
 
 ### Key Storage
 
-Other adapters keep the same keys elsewhere. Spin reads the public metadata
-from its `default` key-value label and the private keys from encoded component
-variables. Axum rejects enabled request signing before listening because its
-prepared startup snapshots contain no signing stores. Cloudflare does not
-support request signing. See the [store inventory](./edgezero#store-inventory).
+Axum, Cloudflare and Spin can load an [operator-managed keyring](./key-rotation#operator-managed-keyring)
+from one secret at startup. Spin also supports legacy public metadata
+in its `default` key-value label and private keys in component variables.
+See the [store inventory](./edgezero#store-inventory).
 
 On Fastly, keys are stored in two separate stores:
 
@@ -62,14 +61,15 @@ On Fastly, keys are stored in two separate stores:
 
 ### Basic Usage
 
+Use the current request’s `services: &RuntimeServices` for signing and verification.
+
 ```rust
 use trusted_server_core::request_signing::RequestSigner;
 
-// Initialize signer (loads current key from config)
-let signer = RequestSigner::from_config()?;
+let signer = RequestSigner::from_services(services)?;
 
 // Sign a payload
-let payload = "request data to sign";
+let payload = b"request data to sign";
 let signature = signer.sign(payload)?;
 
 // Signature is base64url-encoded
@@ -110,7 +110,7 @@ let kid = request.get_header("X-Signature-Kid")?;
 
 // Verify the signature
 let payload = request.get_body_bytes();
-let is_valid = verify_signature(payload, signature, kid)?;
+let is_valid = verify_signature(&payload, signature, kid, services)?;
 
 if !is_valid {
     return Err("Invalid signature");
@@ -218,12 +218,14 @@ const publicKey = jwks.keys.find((k) => k.kid === signatureKid)
 
 ## Configuration
 
-Configure request signing in `trusted-server.toml`:
+For Axum, Cloudflare and Spin, follow the [operator-managed keyring](./key-rotation#operator-managed-keyring)
+instructions. On Fastly, set the management store IDs in `trusted-server.toml`.
 
 ```toml
 [request_signing]
-config_store_id = "jwks_store"
-secret_store_id = "signing_keys"
+enabled = true
+config_store_id = "<config-store-id>"
+secret_store_id = "<secret-store-id>"
 ```
 
 ### Fastly Config Store Setup
@@ -316,19 +318,15 @@ verified: false
 
 ### Unit Tests
 
-Test signing and verification:
+Use a fixture with an active key and pass its services to both calls.
 
 ```rust
-#[test]
-fn test_sign_and_verify() {
-    let payload = b"test message";
-    let signer = RequestSigner::from_config().unwrap();
-    let signature = signer.sign(payload).unwrap();
-
-    // Verify the signature
-    let verified = verify_signature(payload, &signature, &signer.kid).unwrap();
-    assert!(verified);
-}
+let payload = b"test message";
+let signer = RequestSigner::from_services(services).expect("should load the current key");
+let signature = signer.sign(payload).expect("should sign the payload");
+let verified = verify_signature(payload, &signature, &signer.kid, services)
+    .expect("should verify the signature");
+assert!(verified, "should accept the current key");
 ```
 
 ### Integration Testing

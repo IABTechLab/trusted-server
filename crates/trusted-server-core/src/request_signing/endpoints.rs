@@ -218,7 +218,13 @@ fn signing_store_ids(
 /// Validates the structural constraints every kid must satisfy regardless of
 /// operation: non-empty, length-bounded, and limited to a safe charset so a kid
 /// cannot smuggle a CSV separator or other control characters into storage.
-fn validate_kid_format(kid: &str) -> Result<(), Report<TrustedServerError>> {
+pub(super) fn validate_kid_format(kid: &str) -> Result<(), Report<TrustedServerError>> {
+    if matches!(kid, "active-kids" | "current-kid" | "." | "..") {
+        return Err(Report::new(TrustedServerError::BadRequest {
+            message: "kid is reserved".to_owned(),
+        }));
+    }
+
     if kid.is_empty() || kid.len() > MAX_KID_LENGTH {
         return Err(Report::new(TrustedServerError::BadRequest {
             message: format!("kid must be 1..={MAX_KID_LENGTH} characters"),
@@ -258,7 +264,7 @@ fn validate_kid_format(kid: &str) -> Result<(), Report<TrustedServerError>> {
 ///
 /// Deactivation/deletion deliberately uses the looser [`validate_kid_format`] so
 /// legacy KIDs created under earlier validation rules remain removable.
-fn validate_kid(kid: &str) -> Result<(), Report<TrustedServerError>> {
+pub(super) fn validate_kid(kid: &str) -> Result<(), Report<TrustedServerError>> {
     validate_kid_format(kid)?;
 
     if !kid.starts_with(|c: char| c.is_ascii_lowercase()) {
@@ -317,17 +323,7 @@ pub async fn handle_rotate_key(
     };
 
     let manager = KeyRotationManager::new(config_store_id, secret_store_id);
-    let validation_result = if let Some(kid) = rotate_req.kid.as_deref() {
-        validate_kid(kid)
-    } else {
-        Ok(())
-    };
-    let result = match validation_result {
-        Ok(()) => manager.rotate_key(services, rotate_req.kid).await,
-        Err(error) => Err(error),
-    };
-
-    match result {
+    match manager.rotate_key(services, rotate_req.kid).await {
         Ok(result) => {
             let jwk_value = serde_json::to_value(&result.jwk).map_err(|e| {
                 Report::new(TrustedServerError::Configuration {
@@ -439,23 +435,11 @@ pub async fn handle_deactivate_key(
 
     let manager = KeyRotationManager::new(config_store_id, secret_store_id);
 
-    // Use the looser format validation here so legacy KIDs created under earlier
-    // validation rules (e.g. digit- or uppercase-leading) can still be
-    // deactivated or deleted. The stricter validate_kid only gates new key
-    // creation/rotation.
-    let result = match validate_kid_format(&deactivate_req.kid) {
-        Ok(()) if deactivate_req.delete => manager.delete_key(services, &deactivate_req.kid).await,
-        Ok(()) => manager.deactivate_key(services, &deactivate_req.kid).await,
-        Err(error) => Err(error),
-    };
-
-    match result {
-        Ok(()) => {
-            let remaining_keys = manager.list_active_keys(services).unwrap_or_else(|e| {
-                log::warn!("failed to list active keys after deactivation: {}", e);
-                vec![]
-            });
-
+    match manager
+        .retire_key(services, &deactivate_req.kid, deactivate_req.delete)
+        .await
+    {
+        Ok(remaining_keys) => {
             let response = DeactivateKeyResponse {
                 success: true,
                 message: if deactivate_req.delete {
@@ -562,6 +546,61 @@ mod tests {
                 .to_vec(),
         )
         .expect("should decode response body")
+    }
+
+    // Management writes succeed before the edge read snapshot refreshes.
+    struct DelayedConfigStore;
+
+    #[async_trait::async_trait(?Send)]
+    impl PlatformConfigStore for DelayedConfigStore {
+        fn get(&self, _: &StoreName, key: &str) -> Result<String, Report<PlatformError>> {
+            match key {
+                "active-kids" => Ok("old,current".to_owned()),
+                "current-kid" => Ok("current".to_owned()),
+                _ => Err(Report::new(PlatformError::ConfigEntryMissing)),
+            }
+        }
+
+        async fn put(
+            &self,
+            _: &StoreId,
+            key: &str,
+            value: &str,
+        ) -> Result<(), Report<PlatformError>> {
+            assert_eq!(
+                (key, value),
+                ("active-kids", "current"),
+                "should publish only the current key"
+            );
+            Ok(())
+        }
+
+        async fn delete(&self, _: &StoreId, _: &str) -> Result<(), Report<PlatformError>> {
+            Err(Report::new(PlatformError::ConfigStore))
+        }
+    }
+
+    #[tokio::test]
+    async fn deactivation_reports_the_published_list_before_edge_reads_refresh() {
+        let settings = crate::test_support::tests::create_test_settings();
+        let services = build_services_with_config(DelayedConfigStore);
+        let body = serde_json::json!({"kid":"old"}).to_string();
+        let request = build_request(Method::POST, "/_ts/admin/keys/deactivate", Some(&body));
+        let response = handle_deactivate_key(&settings, &services, request)
+            .await
+            .expect("should answer");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "should accept retirement"
+        );
+        let reply: DeactivateKeyResponse =
+            serde_json::from_str(&response_body_string(response)).expect("should decode response");
+        assert_eq!(
+            reply.remaining_active_kids,
+            ["current"],
+            "should report the accepted update"
+        );
     }
 
     /// Config store stub that returns a minimal JWKS with one Ed25519 key.

@@ -1785,6 +1785,9 @@ impl Handler {
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestSigning {
+    /// Load one operator-managed signing snapshot from the default secret provider.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keyring: bool,
     #[serde(default = "default_request_signing_enabled")]
     pub enabled: bool,
     pub config_store_id: String,

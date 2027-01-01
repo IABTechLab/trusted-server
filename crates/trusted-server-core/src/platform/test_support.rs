@@ -205,6 +205,7 @@ pub(crate) fn build_request_signing_services() -> RuntimeServices {
         format!(r#"{{"kty":"OKP","crv":"Ed25519","x":"{x_b64}","kid":"test-kid","alg":"EdDSA"}}"#);
 
     let mut config_data = HashMap::new();
+    config_data.insert("active-kids".to_owned(), "test-kid".to_owned());
     config_data.insert("current-kid".to_owned(), "test-kid".to_owned());
     config_data.insert("test-kid".to_owned(), jwk_json);
 

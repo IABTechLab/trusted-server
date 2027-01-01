@@ -271,6 +271,7 @@ impl AsRef<str> for StoreId {
 /// Cloneable container of platform services for a single request.
 #[derive(Clone)]
 pub struct RuntimeServices {
+    pub(crate) signing_snapshot: Option<Arc<crate::request_signing::SigningSnapshot>>,
     /// Access to key-value config stores.
     pub(crate) config_store: Arc<dyn PlatformConfigStore>,
     /// Access to encrypted secret stores.
@@ -309,6 +310,21 @@ pub struct RuntimeServices {
 }
 
 impl RuntimeServices {
+    /// Attach the immutable signing state selected at application startup.
+    ///
+    /// # Examples
+    /// ```ignore
+    /// let services = services.with_signing_snapshot(snapshot.as_ref());
+    /// ```
+    #[must_use]
+    pub fn with_signing_snapshot(
+        mut self,
+        snapshot: Option<&Arc<crate::request_signing::SigningSnapshot>>,
+    ) -> Self {
+        self.signing_snapshot = snapshot.cloned();
+        self
+    }
+
     /// Create a builder for [`RuntimeServices`].
     ///
     /// Adapter crates should use this builder rather than constructing
@@ -578,6 +594,7 @@ impl RuntimeServicesBuilder {
     #[must_use]
     pub fn build(self) -> RuntimeServices {
         RuntimeServices {
+            signing_snapshot: None,
             timer: self.timer,
             config_store: self
                 .config_store

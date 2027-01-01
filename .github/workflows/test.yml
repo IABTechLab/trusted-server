@@ -70,6 +70,11 @@ jobs:
       - name: Run tests
         run: cargo test-fastly
 
+      - name: Verify Fastly signing across local rotation snapshots
+        run: |
+          cargo build --locked -p trusted-server-adapter-fastly --target wasm32-wasip1
+          node scripts/test-runtime-stores.mjs fastly --runtime "$(command -v viceroy)" --artifact "$PWD/target/wasm32-wasip1/debug/trusted-server-adapter-fastly.wasm"
+
       - name: Verify identity conformance selection and Fastly lifecycle
         run: |
           node --test scripts/test-identity-conformance.test.mjs

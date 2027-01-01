@@ -119,7 +119,8 @@ pub fn build_runtime_services(
             tls_cipher: None,
             ..ClientInfo::default()
         })
-        .build())
+        .build()
+        .with_signing_snapshot(snapshot.signing.as_ref()))
 }
 
 /// The client address managed ingress checked, or the direct peer without managed ingress.

@@ -23,6 +23,7 @@ import { parseArgs, promisify } from 'node:util'
 const { values, positionals } = parseArgs({
   allowPositionals: true,
   options: {
+    ts: { type: 'string' },
     runtime: { type: 'string' },
     'wasm-bindgen': { type: 'string', default: 'wasm-bindgen' },
     'target-dir': { type: 'string' },
@@ -31,9 +32,17 @@ const { values, positionals } = parseArgs({
   },
 })
 const [adapter] = positionals
-assert(positionals.length === 1 && ['cloudflare', 'spin'].includes(adapter))
+assert(
+  positionals.length === 1 &&
+    ['axum', 'cloudflare', 'spin', 'fastly'].includes(adapter)
+)
 assert(values.runtime, 'Supply --runtime with the local runtime executable')
-assert(!values['only-bridge'] || adapter === 'spin')
+assert(!values['only-bridge'] || (adapter === 'spin' && !values.ts))
+assert(adapter !== 'axum' || values.ts, 'Axum requires --ts for key rotation')
+assert(
+  adapter !== 'fastly' || (values.artifact && !values.ts),
+  'Fastly requires --artifact and simulated management state'
+)
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const artifact = path.resolve(
   values.artifact ??
@@ -111,7 +120,15 @@ async function stopRuntime() {
   if (!child) return
   signalRuntime('SIGTERM')
   await Promise.race([childStopped, delay(3000, undefined, { ref: false })])
-  signalRuntime('SIGKILL')
+  // macOS may briefly deny group signals while Wrangler descendants exit.
+  // Retry after reaping the launcher, and still report persistent failures.
+  try {
+    signalRuntime('SIGKILL')
+  } catch (error) {
+    if (process.platform !== 'darwin' || error.code !== 'EPERM') throw error
+    await delay(100)
+    signalRuntime('SIGKILL')
+  }
   await childStopped
   child = undefined
 }
@@ -154,8 +171,16 @@ function envelope(originPort, port) {
     },
     request_signing: {
       enabled: true,
-      config_store_id: 'fixture-signing-config',
-      secret_store_id: 'fixture-signing-secrets',
+      ...(values.ts
+        ? {
+            keyring: true,
+            config_store_id: 'jwks_store',
+            secret_store_id: 'signing_keys',
+          }
+        : {
+            config_store_id: 'fixture-signing-config',
+            secret_store_id: 'fixture-signing-secrets',
+          }),
     },
     auction: {
       enabled: true,
@@ -260,18 +285,269 @@ async function request(port, route, options = {}, expectedStatus = 200) {
   assert.equal(
     response.status,
     expectedStatus,
-    `${route} returned ${response.status}: ${body}`
+    `${route} returned ${response.status}${values.ts ? '' : ': ' + body}`
   )
   return body
 }
 
-async function runVariant(originPort, failure = 'none') {
-  const work = path.join(workspace, failure)
+async function auction(port, canSign, kid, verificationKey) {
+  const beforeBid = bidderRequests.length
+  await request(
+    port,
+    '/auction',
+    {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        cookie: consentCookie(),
+      },
+      body: JSON.stringify({
+        adUnits: [
+          {
+            code: 'fixture-slot',
+            mediaTypes: { banner: { sizes: [[300, 250]] } },
+            bids: [
+              {
+                bidder: 'fixture-bidder',
+                params: { placementId: 'fixture-placement' },
+              },
+            ],
+          },
+        ],
+      }),
+    },
+    canSign ? 200 : 502
+  )
+  assert.equal(
+    bidderFailure,
+    undefined,
+    'Actual provider request must parse as OpenRTB'
+  )
+  assert.equal(
+    bidderRequests.length - beforeBid,
+    canSign ? 1 : 0,
+    'Signing admission must control actual provider dispatch'
+  )
+  if (canSign) {
+    const bid = bidderRequests.at(-1)
+    const signature = bid.ext?.trusted_server
+    assert.equal(signature?.kid, kid)
+    const canonical = JSON.stringify({
+      version: signature.version,
+      kid: signature.kid,
+      host: signature.request_host,
+      scheme: signature.request_scheme,
+      id: bid.id,
+      ts: signature.ts,
+    })
+    assert(
+      verify(
+        null,
+        Buffer.from(canonical),
+        verificationKey,
+        Buffer.from(signature.signature, 'base64url')
+      ),
+      'Actual outbound auction signature must verify independently'
+    )
+    return { payload: canonical, kid, signature: signature.signature }
+  }
+}
+
+async function checkSignature(port, signed, expected) {
+  const result = JSON.parse(
+    await request(port, '/verify-signature', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(signed),
+    })
+  )
+  assert.equal(result.verified, expected, `Verification for ${signed.kid}`)
+}
+
+async function checkRotation(port, stage, rotation) {
+  if (stage === 'malformed') {
+    await request(port, '/ready', {}, 503)
+    return
+  }
+  assert.equal(await request(port, '/ready'), 'ready')
+  const discovery = await request(port, '/.well-known/trusted-server.json')
+  for (const { seed } of JSON.parse(rotation.secret).keys) {
+    assert(
+      !discovery.includes(seed),
+      'Discovery must never include a private seed'
+    )
+  }
+  const { keys } = JSON.parse(discovery).jwks
+  const expected =
+    stage === 'initial'
+      ? ['key-a']
+      : stage === 'overlap'
+        ? ['key-a', 'key-b']
+        : ['key-b']
+  assert.deepEqual(keys.map((key) => key.kid).sort(), expected)
+  for (const key of keys) {
+    assert.deepEqual(Object.keys(key).sort(), ['alg', 'crv', 'kid', 'kty', 'x'])
+    assert.equal(key.alg, 'EdDSA')
+    assert.equal(key.crv, 'Ed25519')
+    assert.equal(key.kty, 'OKP')
+    const original = rotation.publicKeys.get(key.kid)
+    if (original)
+      assert.deepEqual(
+        key,
+        original,
+        'Reload must preserve an existing public key'
+      )
+    else rotation.publicKeys.set(key.kid, key)
+  }
+  const kid = expected.at(-1)
+  const key = keys.find((key) => key.kid === kid)
+  const signed = await auction(port, true, kid, { key, format: 'jwk' })
+  await checkSignature(port, signed, true)
+  await checkSignature(
+    port,
+    { ...signed, payload: signed.payload + '-tampered' },
+    false
+  )
+  for (const previous of rotation.signatures) {
+    await checkSignature(port, previous, expected.includes(previous.kid))
+  }
+  rotation.signatures.push(signed)
+}
+
+// Viceroy reads static local stores. Model the three post-management snapshots
+// and exercise the production binary. Fastly management writes have a separate
+// scripted test in the adapter.
+async function runFastlySnapshots(originPort) {
+  const pairs = ['key-a', 'key-b'].map((kid) => {
+    const pair = generateKeyPairSync('ed25519')
+    const seed = Buffer.from(
+      pair.privateKey.export({ format: 'jwk' }).d,
+      'base64url'
+    ).toString('base64')
+    return {
+      kid,
+      seed,
+      publicKey: {
+        ...pair.publicKey.export({ format: 'jwk' }),
+        kid,
+        alg: 'EdDSA',
+      },
+    }
+  })
+  const rotation = {
+    signatures: [],
+    publicKeys: new Map(),
+    secret: JSON.stringify({ keys: pairs }),
+  }
+  for (const stage of ['initial', 'overlap', 'retired']) {
+    const stored = stage === 'initial' ? pairs.slice(0, 1) : pairs
+    const active = stage === 'retired' ? pairs.slice(1) : stored
+    rotation.manifest = [
+      'manifest_version = 3',
+      'name = "signing-fixture"',
+      'language = "rust"',
+      '[local_server.kv_stores]',
+      'trusted_server_kv = []',
+      ...Object.entries(secrets).map(
+        ([key, value]) =>
+          `[[local_server.secret_stores.trusted_server_secrets]]\nkey = "${key}"\ndata = "${value}"`
+      ),
+      ...stored.map(
+        ({ kid, seed }) =>
+          `[[local_server.secret_stores.signing_keys]]\nkey = "${kid}"\ndata = "${seed}"`
+      ),
+      '[local_server.config_stores.jwks_store]',
+      'format = "inline-toml"',
+      '[local_server.config_stores.jwks_store.contents]',
+      `current-kid = "${active.at(-1).kid}"`,
+      `active-kids = "${active.map((key) => key.kid).join(',')}"`,
+      ...stored.map(
+        ({ kid, publicKey }) => `${kid} = '${JSON.stringify(publicKey)}'`
+      ),
+      '[local_server.config_stores.trusted_server_config]',
+      'format = "inline-toml"',
+      '[local_server.config_stores.trusted_server_config.contents]',
+      '',
+    ].join('\n')
+    await runVariant(originPort, stage, rotation)
+  }
+  console.log(
+    'fastly: signing, overlap and retirement with local stores passed'
+  )
+}
+
+async function runRotation(originPort) {
+  const file = path.join(workspace, 'keys.json')
+  const rotation = { signatures: [], publicKeys: new Map() }
+  for (const [stage, operation, kid] of [
+    ['initial', 'rotate', 'key-a'],
+    ['overlap', 'rotate', 'key-b'],
+    ['retired', 'deactivate', 'key-a'],
+  ]) {
+    const args = ['keys', operation, '--keyring', file, '--kid', kid]
+    if (stage === 'initial') args.push('--init')
+    await execute(values.ts, args, {
+      timeout: 10000,
+      env: { PATH: process.env.PATH, HOME: process.env.HOME },
+    })
+    rotation.secret = await readFile(file, 'utf8')
+    await runVariant(originPort, stage, rotation)
+  }
+  assert(
+    JSON.parse(rotation.secret).keys.some(
+      (key) => key.kid === 'key-a' && !key.active
+    ),
+    'Soft retirement must retain A'
+  )
+  rotation.secret = '{'
+  await runVariant(originPort, 'malformed', rotation)
+  console.log(
+    `${adapter}: CLI key rotation, overlap, retirement and invalid secret passed`
+  )
+}
+
+async function runVariant(originPort, variant = 'none', rotation) {
+  const work = path.join(workspace, variant)
   await mkdir(work, { recursive: true })
   const port = await availablePort()
   const blob = envelope(originPort, port)
+  const bindings = {}
   let args
-  if (adapter === 'cloudflare') {
+  if (adapter === 'fastly') {
+    const config = path.join(work, 'fastly.toml')
+    await writeFile(
+      config,
+      rotation.manifest + `trusted_server_config = '${blob}'\n`,
+      { mode: 0o600 }
+    )
+    args = ['--addr', `127.0.0.1:${port}`, '-C', config, artifact]
+  } else if (adapter === 'axum') {
+    await writeFile(
+      path.join(work, 'local-config-trusted_server_config.json'),
+      JSON.stringify({ trusted_server_config: blob })
+    )
+    Object.assign(bindings, {
+      EDGEZERO__ADAPTER__HOST: '127.0.0.1',
+      EDGEZERO__ADAPTER__PORT: String(port),
+      EDGEZERO__ADAPTER__CONFIG_DIR: work,
+      EDGEZERO__ADAPTER__DATA_DIR: work,
+      EDGEZERO__ADAPTER__SHUTDOWN_GRACE_SECONDS: '1',
+    })
+    for (const [key, value] of Object.entries({
+      ...secrets,
+      request_signing_keys: rotation.secret,
+    })) {
+      bindings[`EDGEZERO__SECRETS__${key.toUpperCase()}`] = value
+    }
+    args = []
+  } else if (adapter === 'cloudflare') {
+    if (rotation) {
+      await writeFile(
+        path.join(work, '.dev.vars'),
+        `request_signing_keys='${rotation.secret.trim()}'\n`,
+        { mode: 0o600 }
+      )
+    }
     await execute(
       values['wasm-bindgen'],
       [artifact, '--target', 'web', '--out-dir', work, '--out-name', 'fixture'],
@@ -316,8 +592,16 @@ async function runVariant(originPort, failure = 'none') {
         value,
       ])
     )
+    if (rotation) {
+      const name = variableName(
+        'trusted_server_secrets',
+        'request_signing_keys'
+      )
+      variables[name] = ''
+      bindings[`SPIN_VARIABLE_${name.toUpperCase()}`] = rotation.secret
+    }
     variables[variableName('fixture-secrets', 'secret')] = 'fixture-secret'
-    if (failure !== 'missing-private-key')
+    if (variant !== 'missing-private-key')
       variables[variableName('signing_keys', 'fixture-kid')] = privateBytes
     const config = path.join(work, 'spin.toml')
     await writeFile(
@@ -355,7 +639,24 @@ async function runVariant(originPort, failure = 'none') {
       '--key-value',
       'current-kid=fixture-kid',
     ]
-    if (failure !== 'missing-metadata')
+    // Keep a readable, active legacy JWK for retired A to catch stale KV fallback.
+    if (variant === 'retired') {
+      args.push(
+        '--key-value',
+        'active-kids=key-a',
+        '--key-value',
+        `key-a=${JSON.stringify(rotation.publicKeys.get('key-a'))}`
+      )
+    } else if (variant === 'retained') {
+      args.push(
+        '--key-value',
+        'active-kids=other',
+        '--key-value',
+        `other=${JSON.stringify({ ...publicJwk, kid: 'other' })}`,
+        '--key-value',
+        `fixture-kid=${JSON.stringify(publicJwk)}`
+      )
+    } else if (variant !== 'missing-metadata')
       args.push(
         '--key-value',
         'active-kids=fixture-kid',
@@ -366,6 +667,7 @@ async function runVariant(originPort, failure = 'none') {
   const log = await open(path.join(work, 'runtime.log'), 'w')
   try {
     const env = {
+      ...bindings,
       PATH: process.env.PATH,
       HOME: process.env.HOME,
       TMPDIR: process.env.TMPDIR,
@@ -384,8 +686,12 @@ async function runVariant(originPort, failure = 'none') {
       child.once('error', resolve)
     })
     await waitForListener(port)
+    if (rotation) {
+      await checkRotation(port, variant, rotation)
+      return
+    }
     const probe = (operation) => request(port, `/__runtime-kv/${operation}`)
-    if (adapter === 'spin' && failure === 'none') {
+    if (adapter === 'spin' && variant === 'none') {
       const started = performance.now()
       assert.equal(await probe('direct-config'), 'fixture-kid')
       assert(
@@ -420,7 +726,7 @@ async function runVariant(originPort, failure = 'none') {
       'Ordinary production publisher route must reach the real origin'
     )
     const hasPublicMetadata =
-      adapter === 'spin' && failure !== 'missing-metadata'
+      adapter === 'spin' && variant !== 'missing-metadata'
     const discovery = await request(
       port,
       '/.well-known/trusted-server.json',
@@ -428,129 +734,73 @@ async function runVariant(originPort, failure = 'none') {
       hasPublicMetadata ? 200 : 500
     )
     if (hasPublicMetadata)
-      assert.deepEqual(JSON.parse(discovery).jwks.keys, [publicJwk])
+      assert.deepEqual(JSON.parse(discovery).jwks.keys, [
+        variant === 'retained' ? { ...publicJwk, kid: 'other' } : publicJwk,
+      ])
     const payload = 'fictional verification payload'
-    const verified = JSON.parse(
-      await request(port, '/verify-signature', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          payload,
-          signature: sign(null, Buffer.from(payload), privateKey).toString(
-            'base64url'
-          ),
-          kid: 'fixture-kid',
-        }),
-      })
-    )
-    assert.equal(
-      verified.verified,
-      hasPublicMetadata,
-      'Actual verification endpoint must retain its config-store contract'
-    )
-    const tampered = JSON.parse(
-      await request(port, '/verify-signature', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          payload: `${payload}-tampered`,
-          signature: sign(null, Buffer.from(payload), privateKey).toString(
-            'base64url'
-          ),
-          kid: 'fixture-kid',
-        }),
-      })
-    )
-    assert.equal(tampered.verified, false, 'A changed payload must not verify')
-    const beforeBid = bidderRequests.length
-    const canSign = adapter === 'spin' && failure !== 'missing-private-key'
-    await request(
-      port,
-      '/auction',
-      {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          cookie: consentCookie(),
-        },
-        body: JSON.stringify({
-          adUnits: [
-            {
-              code: 'fixture-slot',
-              mediaTypes: { banner: { sizes: [[300, 250]] } },
-              bids: [
-                {
-                  bidder: 'fixture-bidder',
-                  params: { placementId: 'fixture-placement' },
-                },
-              ],
-            },
-          ],
-        }),
-      },
-      canSign ? 200 : 502
-    )
-    assert.equal(
-      bidderFailure,
-      undefined,
-      'Actual provider request must parse as OpenRTB'
-    )
-    assert.equal(
-      bidderRequests.length - beforeBid,
-      canSign ? 1 : 0,
-      'Signing admission must control actual provider dispatch'
-    )
-    if (canSign) {
-      const bid = bidderRequests.at(-1)
-      const signature = bid.ext?.trusted_server
-      assert.equal(signature?.kid, 'fixture-kid')
-      const canonical = JSON.stringify({
-        version: signature.version,
-        kid: signature.kid,
-        host: signature.request_host,
-        scheme: signature.request_scheme,
-        id: bid.id,
-        ts: signature.ts,
-      })
-      assert(
-        verify(
-          null,
-          Buffer.from(canonical),
-          publicKey,
-          Buffer.from(signature.signature, 'base64url')
-        ),
-        'Actual outbound auction signature must verify independently'
-      )
+    const signed = {
+      payload,
+      signature: sign(null, Buffer.from(payload), privateKey).toString(
+        'base64url'
+      ),
+      kid: 'fixture-kid',
     }
+    const active = hasPublicMetadata && variant !== 'retained'
+    await checkSignature(port, signed, active)
+    await checkSignature(
+      port,
+      { ...signed, payload: payload + '-tampered' },
+      false
+    )
+    await auction(
+      port,
+      active && variant !== 'missing-private-key',
+      'fixture-kid',
+      publicKey
+    )
     console.log(
       `${adapter}: unavailable generic KV with publisher preservation passed`
     )
     console.log(
-      `${adapter}: discovery, verification and signing admission (${failure}) passed`
+      `${adapter}: discovery, verification and signing admission (${variant}) passed`
     )
   } catch (error) {
-    console.error(
-      (await readFile(path.join(work, 'runtime.log'), 'utf8')).slice(-6000)
-    )
+    if (rotation)
+      console.error(`${adapter} failed during key rotation (${variant})`)
+    else
+      console.error(
+        (await readFile(path.join(work, 'runtime.log'), 'utf8')).slice(-6000)
+      )
     throw error
   } finally {
-    await stopRuntime()
-    await log.close()
+    try {
+      await stopRuntime()
+    } finally {
+      await log.close()
+    }
   }
 }
 
 try {
   const originPort = await listen(origin)
-  await runVariant(originPort)
-  if (adapter === 'spin' && !values['only-bridge']) {
-    await runVariant(originPort, 'missing-metadata')
-    await runVariant(originPort, 'missing-private-key')
+  if (adapter === 'fastly') await runFastlySnapshots(originPort)
+  else if (values.ts) await runRotation(originPort)
+  else {
+    await runVariant(originPort)
+    if (adapter === 'spin' && !values['only-bridge']) {
+      await runVariant(originPort, 'retained')
+      await runVariant(originPort, 'missing-metadata')
+      await runVariant(originPort, 'missing-private-key')
+    }
   }
 } finally {
-  await stopRuntime()
-  origin.closeAllConnections()
-  if (origin.listening) await new Promise((resolve) => origin.close(resolve))
-  await rm(workspace, { recursive: true, force: true })
-  process.off('SIGINT', interrupt)
-  process.off('SIGTERM', interrupt)
+  try {
+    await stopRuntime()
+  } finally {
+    origin.closeAllConnections()
+    if (origin.listening) await new Promise((resolve) => origin.close(resolve))
+    await rm(workspace, { recursive: true, force: true })
+    process.off('SIGINT', interrupt)
+    process.off('SIGTERM', interrupt)
+  }
 }

@@ -1,15 +1,154 @@
 # Key Rotation
 
-Learn how to rotate signing keys to maintain security and manage the lifecycle of cryptographic keys in Trusted Server.
+Use `ts keys rotate --service` on [Fastly](#prerequisites). On Axum,
+Cloudflare and Spin, [publish a keyring](#operator-managed-keyring) with
+`ts keys rotate --keyring`. Their admin write routes return `501`.
 
-## Overview
+Rotation switches signing to a new Ed25519 key while the previous key
+remains active for verification. Deactivation removes a key from discovery
+and verification, even if its stored material remains. Rotate before retiring
+the current key. These commands leave the Edge Cookie passphrase unchanged.
 
-Key rotation is the process of generating new signing keys and transitioning from old keys to new ones. Trusted Server provides automated key rotation with:
+## Operator-managed keyring
 
-- **Zero-downtime rotation** - Old and new keys work simultaneously
-- **Automatic key generation** - Date-based key identifiers
-- **Grace period support** - Multiple active keys during transition
-- **Safe deactivation** - Prevents removing the last active key
+Upgrade every instance to a compatible reader before selecting this mode.
+Rename any ordinary secret reference to `request_signing_keys` first. That
+name is reserved case-insensitively even when signing is disabled.
+
+Prepare this app configuration for the cutover. Publish the secret before
+activating the configuration. A missing or invalid selected secret prevents
+readiness. Spin never falls back to its old keys in this mode.
+
+```toml
+[request_signing]
+enabled = true
+keyring = true
+config_store_id = "jwks_store"
+secret_store_id = "signing_keys"
+```
+
+Keep one private file per deployment outside the checkout. Serialize the
+whole deployment including retries. The CLI locks an adjacent file during
+the update and publisher call only. Keep both files private (mode 600),
+without symlinks or hard links. Protect backups like the live secret.
+
+```bash
+# Only for a new deployment
+umask 077
+install -d -m 700 "$HOME/.example-signing"
+ring="$HOME/.example-signing/keys.json"
+ts keys rotate --keyring "$ring" --init --kid key-a
+```
+
+### Publish and reload
+
+Without `--publish-with`, the command stages the file locally. Save one of
+the following scripts as `$HOME/.example-signing/publish`, make it executable
+with `chmod 700`, and set `publisher="$HOME/.example-signing/publish"`.
+The CLI runs this program directly with the entire JSON secret on stdin
+and suppresses its output. Keep tracing and secret logging off.
+
+**Cloudflare** — run from the directory containing the deployment's
+configured `wrangler.toml`. Check the target account and Worker first.
+
+```sh
+#!/bin/sh
+exec wrangler secret put request_signing_keys
+```
+
+**Axum or Spin** — for a local service using environment variables, select
+the appropriate line below. This writes a private, single-line environment
+file for the service launcher. For another Axum secret provider, import the
+same bytes as `request_signing_keys` in its default secret store.
+
+```sh
+#!/bin/sh
+set -eu
+umask 077
+name=EDGEZERO__SECRETS__REQUEST_SIGNING_KEYS
+# For Spin replace the line above with
+# name=SPIN_VARIABLE_V_TRUSTED_X5FSERVER_X5FSECRETS_V_REQUEST_X5FSIGNING_X5FKEYS
+target="$HOME/.example-signing/service.env"
+tmp=$(mktemp "$target.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+{
+  printf '%s=' "$name"
+  cat
+  printf '\n'
+} > "$tmp"
+mv "$tmp" "$target"
+```
+
+Publish the staged file with `"$publisher" < "$ring"`. If the CLI reports
+that it saved the file but publication failed, fix the publisher and repeat
+that exact stdin command. Repeating rotation would generate another key.
+If the local file is lost, recover the latest verified secret before further
+changes. Restoring an older version can reactivate retired keys.
+
+For **every** change, pause signing traffic before publication. Activate
+the prepared configuration on first use. Confirm the new Worker version
+has rolled out, or restart each local service with the updated environment.
+For the example file, use Bash to preserve the JSON quotes in the service
+launcher before starting the process.
+
+```bash
+IFS= read -r binding < "$HOME/.example-signing/service.env" || exit 1
+export "$binding"
+```
+
+### Rotate and retire
+
+1. Check readiness and [discovery](./api-reference#get-well-known-trusted-server-json)
+   on each instance. Expect only active public JWKs. Retain a test payload
+   and signature from `key-a`. Resume traffic once verifier caches refresh.
+2. Pause signing, rotate and publish, then reload as above.
+
+   ```bash
+   ts keys rotate --keyring "$ring" --kid key-b --publish-with "$publisher"
+   ```
+
+3. Check that discovery includes both IDs and a test outbound request uses
+   `key-b`. [Verify](./api-reference#post-verify-signature) both signatures
+   and check that a changed payload fails. Wait for downstream caches to
+   refresh before resuming traffic. During a rolling update, older readers
+   cannot verify the new key.
+4. Once all signers use `key-b` and outstanding signatures from `key-a` have
+   expired, pause signing and retire `key-a`.
+
+   ```bash
+   ts keys deactivate --keyring "$ring" --kid key-a --publish-with "$publisher"
+   ```
+
+5. Reload and refresh caches. Check that discovery shows only `key-b`, its
+   signature verifies and the old signature fails. Resume traffic. After
+   the retention period, repeat the deactivation command with `--delete`
+   and confirm permanent removal (`--yes` for automation). Follow the same
+   publication and reload procedure. Manage backup retention separately.
+
+Permanent deletion also removes the ID from the keyring. If you rotate again
+on the same day, the automatic date-based ID can be reused. Choose a fresh
+`--kid` so a verifier cannot mistake a cached public key for the new one.
+
+### Migrate an existing Spin deployment
+
+Keep `keyring = false` to continue using KV and per-key variables. To switch,
+freeze writes and record discovery and a valid test signature. Instead of
+`--init`, build a private, compact JSON file from the existing active keys.
+Set `version` to the number `1`, `current` to the existing `current-kid`, and
+`keys` to an array containing one object per active ID. Each object has
+`kid`, `active` (boolean true), and `seed` (the original 32-byte Ed25519 seed
+in standard padded base64). Use unique seeds and IDs. IDs must start with
+a lowercase ASCII letter and contain 1–128 ASCII letters, digits or `-_.:`.
+`active-kids` and `current-kid` are reserved. The whole document must fit
+in 4096 bytes, including retired entries. Leave one byte free per active
+non-current key because changing `true` to `false` increases the size.
+The CLI reserves this space when rotating. Axum also
+applies the startup provider’s per-secret and aggregate read limits.
+
+If a seed is unavailable or an ID is incompatible, stay on legacy storage
+until you can safely retire that key. Test the prepared secret in isolation,
+compare all public keys with the original discovery document and verify
+the saved signature before cutover. Publish and reload as above.
 
 ## Why Rotate Keys?
 
@@ -32,7 +171,10 @@ The Edge Cookie `ec.passphrase` is long-lived HMAC-SHA256 keying material used t
 
 ## Prerequisites
 
-Before you can rotate keys, you need to set up the required Fastly stores and API credentials.
+The rest of this guide covers Fastly. Leave `keyring` disabled and configure
+the stores and API credentials below. Serialize management operations, wait
+for store propagation between changes and pause signing until all readers
+and verifier caches have the new public keys.
 
 ### Required Stores
 
@@ -180,7 +322,7 @@ Update `trusted-server.toml` with your store IDs:
 [request_signing]
 enabled = true
 config_store_id = "<config-store-id>"  # Your jwks_store ID
-secret_store_id = "<secret-store-id"  # Your signing_keys ID
+secret_store_id = "<secret-store-id>"  # Your signing_keys ID
 ```
 
 ::: tip Getting Store IDs
@@ -216,9 +358,9 @@ You should see a JWKS response with your public keys.
 │     ↓                                │
 │  3. Store public JWK (Config Store)  │
 │     ↓                                │
-│  4. Update current-kid pointer       │
+│  4. Update active-kids list          │
 │     ↓                                │
-│  5. Update active-kids list          │
+│  5. Update current-kid pointer       │
 │     ↓                                │
 │  6. Both keys now active             │
 │                                      │
@@ -404,9 +546,10 @@ ts keys deactivate --service https://edge.example.com --kid ts-2024-01-15 --dele
 sending. A run whose stdin or stderr is not a terminal (CI, cron, or stderr
 redirected to a log) must pass `--yes` alongside `--delete`, or the command
 refuses. The command prints the deactivated kid,
-whether it was deleted and the remaining active kids. The server's refusals —
-an invalid kid, deactivating the current kid, deactivating the last active key
-— exit non-zero with the server's `error` message.
+whether it was deleted and the active IDs accepted by the management API.
+Confirm edge propagation separately through discovery. The server's refusals —
+an invalid kid, deactivating the current kid, unreadable or inconsistent signing
+metadata — exit non-zero with the server's `error` message.
 
 ### Deactivation Endpoint with curl
 
@@ -478,8 +621,10 @@ manager.delete_key(services, "ts-2024-01-15").await?;
 
 The system prevents:
 
-- **Deleting the last active key** - At least one key must remain active
-- **Invalid key IDs** - Returns error for non-existent keys
+- **Retiring the current key** - Rotate first, so one key always remains active
+- **Invalid key IDs** - Rejects malformed and reserved IDs
+- **Writes on uncertain state** - Refuses when `current-kid` or `active-kids` is
+  unreadable, or when they disagree. See [interrupted writes](#interrupted-fastly-writes)
 
 ## Key Naming Conventions
 
@@ -518,30 +663,10 @@ Use descriptive names for specific purposes:
 
 ### Strategy 1: Scheduled Rotation
 
-Regular rotation on a fixed schedule:
-
-```bash
-# Cron job: Rotate every 90 days
-0 0 1 */3 * /usr/local/bin/rotate-keys.sh
-```
-
-**rotate-keys.sh**:
-
-```bash
-#!/bin/bash
-# TRUSTED_SERVER_ADMIN_PASSWORD comes from the job's environment, not the command line
-set -euo pipefail
-
-# Rotate signing keys
-ts keys rotate --service https://edge.example.com
-
-# Wait 30 days grace period
-sleep $((30 * 24 * 60 * 60))
-
-# Delete the old key; --yes because cron has no terminal to confirm on
-OLD_KEY=$(date -d '90 days ago' +ts-%Y-%m-%d)
-ts keys deactivate --service https://edge.example.com --kid "$OLD_KEY" --delete --yes
-```
+Schedule rotation independently from retirement. Record the previous
+current ID before rotating. After propagation, check both keys in discovery
+and confirm that all signers use the new ID. Retire the recorded ID only
+after outstanding signatures expire.
 
 ### Strategy 2: On-Demand Rotation
 
@@ -563,12 +688,14 @@ Immediate switchover with rollback capability:
 
 ## Monitoring Key Usage
 
+The examples use the current request’s `services: &RuntimeServices`.
+
 ### Track Current Key
 
 ```rust
 use trusted_server_core::request_signing::get_current_key_id;
 
-let current_kid = get_current_key_id()?;
+let current_kid = get_current_key_id(services)?;
 println!("Current signing key: {}", current_kid);
 ```
 
@@ -577,7 +704,7 @@ println!("Current signing key: {}", current_kid);
 Log which keys are used for signing:
 
 ```rust
-let signer = RequestSigner::from_config()?;
+let signer = RequestSigner::from_services(services)?;
 log::info!("Signing request with key: {}", signer.kid);
 ```
 
@@ -585,7 +712,7 @@ Log which keys are used for verification:
 
 ```rust
 log::info!("Verifying signature with key: {}", kid);
-let verified = verify_signature(payload, signature, kid)?;
+let verified = verify_signature(payload, signature, kid, services)?;
 ```
 
 ### Metrics to Track
@@ -647,12 +774,35 @@ Test rotation in staging first:
 
 ## Troubleshooting
 
+### Interrupted Fastly writes
+
+Stop all writers and wait for propagation before inspecting both stores.
+Only a confirmed absence of both metadata entries permits initialization.
+A read failure, partial metadata or a current ID outside the active list
+requires investigation before any further change.
+
+The error for an uncertain `active-kids` or `current-kid` write includes
+the attempted key ID, even for automatic rotation. Use it to locate the
+pair in both stores. Its presence in the error does not confirm activation.
+
+- If writing `active-kids` failed, the write may have taken effect. Keep
+  the new pair until you confirm the outcome. If listed, verify discovery
+  and the matching private entry before completing activation. Otherwise
+  remove only entries confirmed to be unreferenced.
+- If the first `current-kid` write failed, confirm the pointer is absent,
+  the active list contains exactly the intended single ID, and both the
+  public JWK and private entry belong to that operation. Under exclusive
+  control, restore only `current-kid` to that ID via Fastly management.
+  Wait for propagation and verify a signed request against discovery.
+  If any evidence is ambiguous, stop for manual reconciliation. Do not
+  regenerate the key.
+
 ### Rotation Failed
 
 **Error**: the rotate endpoint answers 500 with `"message": "Key rotation failed"`
 and `"error": "Configuration error: failed to store private key '<kid>'"`.
 
-The first store write failed, so nothing was rotated. The usual causes are a
+Check the outcome of the first store write before retrying. The usual causes are a
 missing Fastly API token and a Fastly API call that the API refused.
 
 **Solutions**:
@@ -665,7 +815,7 @@ missing Fastly API token and a Fastly API call that the API refused.
 
 ### Cannot Deactivate Key
 
-**Error**: `Cannot deactivate the last active key`
+**Error**: `cannot deactivate '<kid>' because it is the current signing key; rotate first`
 
 **Solutions**:
 

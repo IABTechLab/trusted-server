@@ -1938,13 +1938,19 @@ Configuration for Ed25519 request signing and JWKS management.
 
 ### `[request_signing]`
 
-| Field             | Type    | Required            | Description                             |
-| ----------------- | ------- | ------------------- | --------------------------------------- |
-| `enabled`         | Boolean | No (default: false) | Enable request signing features         |
-| `config_store_id` | String  | If enabled          | Fastly Config Store ID for JWKS         |
-| `secret_store_id` | String  | If enabled          | Fastly Secret Store ID for private keys |
+| Field             | Type    | Required            | Description                                              |
+| ----------------- | ------- | ------------------- | -------------------------------------------------------- |
+| `enabled`         | Boolean | No (default: false) | Enable request signing features                          |
+| `keyring`         | Boolean | No (default: false) | Load one signing secret on Axum, Cloudflare or Spin      |
+| `config_store_id` | String  | If enabled          | Fastly Config Store ID or `jwks_store` in keyring mode   |
+| `secret_store_id` | String  | If enabled          | Fastly Secret Store ID or `signing_keys` in keyring mode |
 
-**Example**:
+Selecting an [operator-managed keyring](./key-rotation#operator-managed-keyring) requires
+`enabled = true` and is invalid on Fastly, where `ts config push` and
+`ts config diff` reject it. The secret name
+`request_signing_keys` is reserved regardless of case or signing mode.
+
+**Fastly example**:
 
 ```toml
 [request_signing]

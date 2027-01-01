@@ -17,8 +17,10 @@ pub trait PlatformConfigStore: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`PlatformError::ConfigStore`] when the key does not exist or
-    /// the store cannot be opened.
+    /// Returns [`PlatformError::ConfigEntryMissing`] when an adapter confirms
+    /// that the key is absent, as Fastly does. Returns
+    /// [`PlatformError::ConfigStore`] when the store cannot be read, or when
+    /// the adapter does not distinguish an absent key from a failed read.
     fn get(&self, store_name: &StoreName, key: &str) -> Result<String, Report<PlatformError>>;
 
     /// Store a string value in the management store identified by `store_id`.

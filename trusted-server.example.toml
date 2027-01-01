@@ -452,17 +452,25 @@ store = "trusted_server_kv"
 # [response_headers]
 # X-Robots-Tag = "noindex"
 
-# Sign outbound OpenRTB/API requests. These are platform management-API store
-# IDs used for key-rotation WRITES; the runtime reads keys from fixed store names
-# (`jwks_store` / `signing_keys`), not these. To keep signing OFF, leave this
-# whole block commented out. If you uncomment it - even with `enabled = false` -
-# both store IDs are required and must be REAL values: the key rotate/deactivate
-# admin routes read them regardless of `enabled`, so deploy validation rejects
-# the placeholders below (replace them before pushing).
+# Sign outbound OpenRTB/API requests. Leave both examples commented to keep
+# signing off. Select only one block.
+#
+# Fastly requires real management store IDs even when enabled is false,
+# because the admin routes can still rotate and deactivate keys. Fastly
+# rejects keyring mode. Runtime reads use jwks_store and signing_keys.
 # [request_signing]
 # enabled = false
 # config_store_id = "<management-config-store-id>"
 # secret_store_id = "<management-secret-store-id>"
+
+# Axum, Cloudflare and Spin require the request_signing_keys secret and
+# these logical store names for operator-managed rotation. See the key
+# rotation guide before enabling this block.
+# [request_signing]
+# enabled = true
+# keyring = true
+# config_store_id = "jwks_store"
+# secret_store_id = "signing_keys"
 
 # First-party HTML/CSS rewriting controls.
 # [rewrite]

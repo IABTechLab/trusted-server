@@ -4,6 +4,8 @@
 //! lifecycle, and storing keys via platform store primitives through
 //! [`RuntimeServices`].
 
+use std::collections::HashSet;
+
 use base64::{Engine as _, engine::general_purpose};
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
@@ -11,9 +13,10 @@ use error_stack::{Report, ResultExt as _};
 use jose_jwk::Jwk;
 use uuid::Uuid;
 
-use super::{Keypair, read_active_kids};
+use super::endpoints::{validate_kid, validate_kid_format};
+use super::{Keypair, parse_active_kids, read_active_kids};
 use crate::error::TrustedServerError;
-use crate::platform::{RuntimeServices, StoreId};
+use crate::platform::{PlatformError, RuntimeServices, StoreId};
 use crate::request_signing::JWKS_STORE_NAME;
 
 /// Result of a key rotation operation.
@@ -65,22 +68,28 @@ impl KeyRotationManager {
         services: &RuntimeServices,
         kid: Option<String>,
     ) -> Result<KeyRotationResult, Report<TrustedServerError>> {
-        let previous_kid = services
-            .config_store()
-            .get(&JWKS_STORE_NAME, "current-kid")
-            .ok();
-        let active_kids = read_active_kids(services).unwrap_or_default();
-        let new_kid = match kid {
-            Some(kid) => {
-                if self.key_exists(services, &kid, &active_kids) {
-                    return Err(Report::new(TrustedServerError::Configuration {
-                        message: format!("kid '{kid}' already exists; choose a unique kid"),
-                    }));
-                }
-                kid
+        if let Some(kid) = &kid {
+            validate_kid(kid)?;
+        }
+        let RotationState {
+            current: previous_kid,
+            mut active_kids,
+        } = read_rotation_state(services)?;
+        let generated = kid.is_none();
+        let mut new_kid = kid.unwrap_or_else(generate_date_based_kid);
+        if key_exists(services, &new_kid, &active_kids)? {
+            if !generated {
+                return Err(Report::new(TrustedServerError::Configuration {
+                    message: format!("kid '{new_kid}' already exists; choose a unique kid"),
+                }));
             }
-            None => self.generate_unique_date_based_kid(services, &active_kids),
-        };
+            new_kid = format!("{new_kid}-{}", Uuid::new_v4().simple());
+            if key_exists(services, &new_kid, &active_kids)? {
+                return Err(Report::new(TrustedServerError::Configuration {
+                    message: "generated kid already exists".to_owned(),
+                }));
+            }
+        }
 
         let keypair = Keypair::generate();
         let jwk = keypair.get_jwk(new_kid.clone());
@@ -104,39 +113,23 @@ impl KeyRotationManager {
             return Err(err);
         }
 
-        let mut active_kids = active_kids;
-        if !active_kids.iter().any(|kid| kid == &new_kid) {
-            active_kids.push(new_kid.clone());
-        }
+        // Step 3: a lost response can mean active-kids already references the new pair.
+        // Keep both entries for reconciliation and stop before changing current.
+        let uncertain_write = |field: &str| TrustedServerError::Configuration {
+            message: format!(
+                "could not confirm {field} for attempted kid '{new_kid}'. Check both stores and reconcile before retrying"
+            ),
+        };
+        active_kids.push(new_kid.clone());
+        self.update_active_kids(services, &active_kids)
+            .await
+            .change_context_lazy(|| uncertain_write("active-kids"))?;
 
-        // Step 3: publish the new kid in active-kids BEFORE flipping current-kid.
-        // Roll back both artifacts on failure so the new kid never appears in JWKS
-        // without a reachable private key.
-        if let Err(err) = self.update_active_kids(services, &active_kids).await {
-            if let Err(rollback_err) = services
-                .config_store()
-                .delete(&self.config_store_id, &new_kid)
-                .await
-            {
-                log::warn!(
-                    "rotate_key: rollback of JWK '{new_kid}' failed after active-kids write error: {rollback_err:?}"
-                );
-            }
-            if let Err(rollback_err) = services
-                .secret_store()
-                .delete(&self.secret_store_id, &new_kid)
-                .await
-            {
-                log::warn!(
-                    "rotate_key: rollback of private key '{new_kid}' failed after active-kids write error: {rollback_err:?}"
-                );
-            }
-            return Err(err);
-        }
-
-        // Step 4: flip current-kid last. A failure here leaves the old kid still
-        // active and the new kid visible in JWKS but unused, which is recoverable.
-        self.update_current_kid(services, &new_kid).await?;
+        // Step 4: flip current-kid last. A lost response requires reconciliation
+        // before retrying, especially when this was the first activation.
+        self.update_current_kid(services, &new_kid)
+            .await
+            .change_context_lazy(|| uncertain_write("current-kid"))?;
 
         Ok(KeyRotationResult {
             new_kid,
@@ -144,24 +137,6 @@ impl KeyRotationManager {
             active_kids,
             jwk,
         })
-    }
-
-    fn key_exists(&self, services: &RuntimeServices, kid: &str, active_kids: &[String]) -> bool {
-        active_kids.iter().any(|active_kid| active_kid == kid)
-            || services.config_store().get(&JWKS_STORE_NAME, kid).is_ok()
-    }
-
-    fn generate_unique_date_based_kid(
-        &self,
-        services: &RuntimeServices,
-        active_kids: &[String],
-    ) -> String {
-        let base_kid = generate_date_based_kid();
-        if !self.key_exists(services, &base_kid, active_kids) {
-            return base_kid;
-        }
-
-        format!("{base_kid}-{}", Uuid::new_v4().simple())
     }
 
     async fn store_private_key(
@@ -251,43 +226,50 @@ impl KeyRotationManager {
     ///
     /// # Errors
     ///
-    /// Returns an error if this would deactivate the last active key, or if the update fails.
+    /// Returns an error if `kid` is the current key, if the signing metadata is
+    /// unreadable or inconsistent, or if the update fails.
     pub async fn deactivate_key(
         &self,
         services: &RuntimeServices,
         kid: &str,
     ) -> Result<(), Report<TrustedServerError>> {
-        self.ensure_not_current_key(services, kid, "deactivate")?;
-
-        let mut active_kids = self.list_active_keys(services)?;
-        active_kids.retain(|k| k != kid);
-
-        if active_kids.is_empty() {
-            return Err(Report::new(TrustedServerError::Configuration {
-                message: "cannot deactivate the last active key".into(),
-            }));
-        }
-
-        self.update_active_kids(services, &active_kids).await
+        self.retire_key(services, kid, false).await.map(|_| ())
     }
 
-    /// Deletes a key by deactivating it and removing it from storage.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if deactivation fails or if the key cannot be deleted from storage.
-    pub async fn delete_key(
+    /// Return the accepted active list even before edge reads reflect the write.
+    pub(super) async fn retire_key(
         &self,
         services: &RuntimeServices,
         kid: &str,
-    ) -> Result<(), Report<TrustedServerError>> {
-        self.ensure_not_current_key(services, kid, "delete")?;
-        self.deactivate_key(services, kid).await?;
+        delete: bool,
+    ) -> Result<Vec<String>, Report<TrustedServerError>> {
+        // Legacy identifiers may predate the lowercase-leading creation rule.
+        validate_kid_format(kid)?;
+        let RotationState {
+            current,
+            mut active_kids,
+        } = read_rotation_state(services)?;
+        let Some(current) = current else {
+            return Err(Report::new(TrustedServerError::Configuration {
+                message: "signing keys are not initialized".to_owned(),
+            }));
+        };
+        if current == kid {
+            let operation = if delete { "delete" } else { "deactivate" };
+            return Err(Report::new(TrustedServerError::Configuration {
+                message: format!(
+                    "cannot {operation} '{kid}' because it is the current signing key; rotate first"
+                ),
+            }));
+        }
+        active_kids.retain(|key| key != kid);
+        self.update_active_kids(services, &active_kids).await?;
+        if !delete {
+            return Ok(active_kids);
+        }
 
-        // Delete the private key first. A failure here leaves the JWK in the
-        // config store but no private key — the key is verifiable but cannot
-        // sign, which is safer than orphaned key material with no JWK. Both
-        // deletes treat 404 as success so retries converge after partial failures.
+        // Membership is removed first. If either delete fails, retained entries
+        // cannot authorize verification. Both deletes accept 404 on retry.
         services
             .secret_store()
             .delete(&self.secret_store_id, kid)
@@ -304,29 +286,81 @@ impl KeyRotationManager {
                 message: "failed to delete JWK from config store".into(),
             })?;
 
-        Ok(())
+        Ok(active_kids)
     }
 
-    fn ensure_not_current_key(
+    /// Delete a key after removing it from the active list.
+    ///
+    /// # Errors
+    /// Returns an error if retirement or either store deletion fails.
+    pub async fn delete_key(
         &self,
         services: &RuntimeServices,
         kid: &str,
-        operation: &str,
     ) -> Result<(), Report<TrustedServerError>> {
-        if services
-            .config_store()
-            .get(&JWKS_STORE_NAME, "current-kid")
-            .is_ok_and(|current| current == kid)
-        {
-            return Err(Report::new(TrustedServerError::Configuration {
-                message: format!(
-                    "cannot {operation} '{kid}' because it is the current signing key; rotate first"
-                ),
-            }));
-        }
-
-        Ok(())
+        self.retire_key(services, kid, true).await.map(|_| ())
     }
+}
+
+fn lookup(
+    services: &RuntimeServices,
+    key: &str,
+) -> Result<Option<String>, Report<TrustedServerError>> {
+    match services.config_store().get(&JWKS_STORE_NAME, key) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if matches!(error.current_context(), PlatformError::ConfigEntryMissing) => {
+            Ok(None)
+        }
+        Err(error) => Err(error.change_context(TrustedServerError::Configuration {
+            message: format!("failed to read signing config entry '{key}'"),
+        })),
+    }
+}
+
+fn key_exists(
+    services: &RuntimeServices,
+    kid: &str,
+    active: &[String],
+) -> Result<bool, Report<TrustedServerError>> {
+    Ok(active.iter().any(|key| key == kid) || lookup(services, kid)?.is_some())
+}
+
+#[derive(Default)]
+struct RotationState {
+    current: Option<String>,
+    active_kids: Vec<String>,
+}
+
+fn read_rotation_state(
+    services: &RuntimeServices,
+) -> Result<RotationState, Report<TrustedServerError>> {
+    match (
+        lookup(services, "current-kid")?,
+        lookup(services, "active-kids")?,
+    ) {
+        (None, None) => return Ok(RotationState::default()),
+        (Some(current), Some(raw)) => {
+            let active_kids = parse_active_kids(&raw);
+            let mut seen = HashSet::new();
+            if active_kids.contains(&current)
+                && active_kids.len() == raw.split(',').count()
+                && active_kids
+                    .iter()
+                    .all(|kid| validate_kid_format(kid).is_ok() && seen.insert(kid))
+            {
+                return Ok(RotationState {
+                    current: Some(current),
+                    active_kids,
+                });
+            }
+        }
+        _ => {}
+    }
+    Err(Report::new(TrustedServerError::Configuration {
+        message:
+            "inconsistent signing metadata; reconcile current-kid and active-kids before writing"
+                .to_owned(),
+    }))
 }
 
 /// Generates a date-based key ID in the format `ts-YYYY-MM-DD`.
@@ -341,7 +375,11 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use crate::request_signing::handle_rotate_key;
+    use crate::test_support::tests::create_test_settings;
+    use edgezero_core::body::Body;
     use error_stack::Report;
+    use http::{Request, StatusCode};
 
     use crate::platform::test_support::build_services_with_config_and_secret;
     use crate::platform::{
@@ -419,7 +457,7 @@ mod tests {
                 .expect("should lock data")
                 .get(key)
                 .cloned()
-                .ok_or_else(|| Report::new(PlatformError::ConfigStore))
+                .ok_or_else(|| Report::new(PlatformError::ConfigEntryMissing))
         }
 
         async fn put(
@@ -619,49 +657,101 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rotate_key_keeps_only_the_previously_active_kids_and_the_new_kid() {
-        for (label, current, active, expected) in [
-            (
-                "active previous kid",
-                "kid-b",
-                "kid-a, kid-b",
-                &["kid-a", "kid-b", "kid-c"][..],
-            ),
-            (
-                "deactivated previous kid",
-                "kid-a",
-                "kid-b",
-                &["kid-b", "kid-c"][..],
-            ),
+    async fn rotation_preserves_previous_active_order() {
+        let config = SpyConfigStore::new(HashMap::from([
+            ("current-kid".to_owned(), "kid-b".to_owned()),
+            ("active-kids".to_owned(), "kid-a, kid-b".to_owned()),
+        ]));
+        let services = build_services_with_config_and_secret(config, SpySecretStore::new());
+        let manager = KeyRotationManager::new("cfg-id", "sec-id");
+        let rotation = manager
+            .rotate_key(&services, Some("kid-c".to_owned()))
+            .await
+            .expect("should rotate key");
+        assert_eq!(
+            rotation.previous_kid.as_deref(),
+            Some("kid-b"),
+            "should report previous current key"
+        );
+        assert_eq!(
+            rotation.active_kids,
+            ["kid-a", "kid-b", "kid-c"],
+            "should append the new key"
+        );
+        assert_eq!(
+            manager
+                .list_active_keys(&services)
+                .expect("should read active keys"),
+            rotation.active_kids,
+            "should publish the active set"
+        );
+    }
+
+    #[tokio::test]
+    async fn inconsistent_metadata_blocks_rotation_and_retirement() {
+        for (current, active) in [
+            (None, Some("key-a")),
+            (Some("key-a"), None),
+            (Some("key-a"), Some("key-b")),
+            (Some("key-a"), Some("key-a,key-a")),
+            (Some("key-a"), Some("key-a,active-kids")),
         ] {
-            let config_store = SpyConfigStore::new(HashMap::from([
-                ("current-kid".to_owned(), current.to_owned()),
-                ("active-kids".to_owned(), active.to_owned()),
-            ]));
-            let services =
-                build_services_with_config_and_secret(config_store, SpySecretStore::new());
+            let mut data = HashMap::new();
+            if let Some(current) = current {
+                data.insert("current-kid".to_owned(), current.to_owned());
+            }
+            if let Some(active) = active {
+                data.insert("active-kids".to_owned(), active.to_owned());
+            }
+            let config = SpyConfigStore::new(data);
+            let secret = SpySecretStore::new();
+            let services = build_services_with_config_and_secret(config.clone(), secret.clone());
             let manager = KeyRotationManager::new("cfg-id", "sec-id");
-            let rotation = manager
-                .rotate_key(&services, Some("kid-c".to_owned()))
+            let _ = manager
+                .rotate_key(&services, Some("key-c".to_owned()))
                 .await
-                .expect("should rotate key");
-            assert_eq!(
-                rotation.previous_kid.as_deref(),
-                Some(current),
-                "{label}: should report the previous current key"
+                .expect_err("should reject inconsistent metadata");
+            let _ = manager
+                .delete_key(&services, "key-c")
+                .await
+                .expect_err("should refuse deletion");
+            assert!(
+                config.puts().is_empty() && secret.creates().is_empty(),
+                "should not publish keys"
             );
-            assert_eq!(
-                rotation.active_kids, expected,
-                "{label}: should append the key without reactivation"
-            );
-            assert_eq!(
-                manager
-                    .list_active_keys(&services)
-                    .expect("should read active keys"),
-                expected,
-                "{label}: should store the updated active keys in order"
+            assert!(
+                config.deletes().is_empty() && secret.deletes().is_empty(),
+                "should not remove keys"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn reserved_kids_are_never_key_entries() {
+        let config = SpyConfigStore::new(HashMap::from([
+            ("current-kid".to_owned(), "key-a".to_owned()),
+            ("active-kids".to_owned(), "key-a".to_owned()),
+        ]));
+        let services = build_services_with_config_and_secret(config.clone(), SpySecretStore::new());
+        let manager = KeyRotationManager::new("cfg-id", "sec-id");
+        for kid in ["current-kid", "active-kids"] {
+            assert!(
+                !crate::request_signing::kid_is_creatable(kid),
+                "should reserve {kid}"
+            );
+            let _ = manager
+                .delete_key(&services, kid)
+                .await
+                .expect_err("should protect metadata from deletion");
+            let _ = manager
+                .deactivate_key(&services, kid)
+                .await
+                .expect_err("should protect metadata from deactivation");
+        }
+        assert!(
+            config.puts().is_empty() && config.deletes().is_empty(),
+            "should preserve metadata"
+        );
     }
 
     #[tokio::test]
@@ -733,6 +823,7 @@ mod tests {
     async fn deactivate_key_fails_when_only_one_key_remains() {
         let mut data = HashMap::new();
         data.insert("active-kids".to_owned(), "only-key".to_owned());
+        data.insert("current-kid".to_owned(), "only-key".to_owned());
         let config_store = SpyConfigStore::new(data);
         let secret_store = SpySecretStore::new();
         let services = build_services_with_config_and_secret(config_store, secret_store);
@@ -747,15 +838,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rotation_rolls_back_only_the_writes_that_succeeded() {
+    async fn uncertain_activation_reports_the_generated_kid_without_claiming_success() {
+        let settings = create_test_settings();
+        for (writes, field) in [(1, "active-kids"), (2, "current-kid")] {
+            let config = SpyConfigStore::with_put_failure_after(writes);
+            let services =
+                build_services_with_config_and_secret(config.clone(), SpySecretStore::new());
+            let request = Request::post("/_ts/admin/keys/rotate")
+                .body(Body::empty())
+                .expect("should build automatic rotation request");
+
+            let response = handle_rotate_key(&settings, &services, request)
+                .await
+                .expect("should return a rotation response");
+
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "should report uncertain activation"
+            );
+            let bytes = response
+                .into_body()
+                .into_bytes()
+                .expect("should have response bytes");
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("should return JSON");
+            assert_eq!(body["success"], false, "should not claim success");
+            assert_eq!(body["new_kid"], "", "should not claim a new current key");
+            let attempted = &config.puts()[0].1;
+            let error = body["error"].as_str().expect("should explain recovery");
+            assert!(
+                error.contains(&format!("{field} for attempted kid '{attempted}'"))
+                    && error.contains("reconcile before retrying"),
+                "should identify the stored pair and advise reconciliation"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rotation_rolls_back_the_secret_only_before_active_list_publication() {
         let rollback_secret = [("sec-id".to_owned(), "rollback-kid".to_owned())];
-        let rollback_jwk = [("cfg-id".to_owned(), "rollback-kid".to_owned())];
         let rows = [
             (
                 "private key create",
                 SpyConfigStore::new(HashMap::new()),
                 SpySecretStore::with_create_failure_after(0),
-                &[][..],
                 &[][..],
             ),
             (
@@ -763,17 +890,15 @@ mod tests {
                 SpyConfigStore::with_put_failure_after(0),
                 SpySecretStore::new(),
                 &rollback_secret[..],
-                &[][..],
             ),
             (
                 "active list write",
                 SpyConfigStore::with_put_failure_after(1),
                 SpySecretStore::new(),
-                &rollback_secret[..],
-                &rollback_jwk[..],
+                &[][..],
             ),
         ];
-        for (label, config, secret, expected_secret_deletes, expected_jwk_deletes) in rows {
+        for (label, config, secret, expected_secret_deletes) in rows {
             let services = build_services_with_config_and_secret(config.clone(), secret.clone());
             let manager = KeyRotationManager::new("cfg-id", "sec-id");
             let result = manager
@@ -785,10 +910,9 @@ mod tests {
                 expected_secret_deletes,
                 "{label}: should roll back only stored private material"
             );
-            assert_eq!(
-                config.deletes(),
-                expected_jwk_deletes,
-                "{label}: should roll back only a stored JWK"
+            assert!(
+                config.deletes().is_empty(),
+                "{label}: should preserve published JWKs"
             );
         }
     }
@@ -827,6 +951,7 @@ mod tests {
     #[tokio::test]
     async fn delete_key_removes_secret_before_jwk() {
         let mut data = HashMap::new();
+        data.insert("current-kid".to_owned(), "kid-b".to_owned());
         data.insert("active-kids".to_owned(), "kid-a, kid-b".to_owned());
         data.insert(
             "kid-a".to_owned(),

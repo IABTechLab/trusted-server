@@ -233,6 +233,15 @@ pub(crate) fn load_settings_from_config_store(
 pub(crate) fn build_state_from_settings(
     mut settings: Settings,
 ) -> Result<Arc<AppState>, Report<TrustedServerError>> {
+    if settings
+        .request_signing
+        .as_ref()
+        .is_some_and(|signing| signing.keyring)
+    {
+        return Err(Report::new(TrustedServerError::Configuration {
+            message: "Fastly does not support request_signing.keyring".to_owned(),
+        }));
+    }
     settings.proxy.prepare_runtime()?;
     settings.validate_fastly_events()?;
     let event_registry = event_registry(&settings.events).map_err(|error| {
@@ -1908,6 +1917,26 @@ mod tests {
             "#,
         )
         .expect("should parse test settings")
+    }
+
+    #[test]
+    fn fastly_rejects_keyring_selection() {
+        let mut settings = test_settings();
+        let signing = settings
+            .request_signing
+            .as_mut()
+            .expect("should configure signing");
+        signing.enabled = true;
+        signing.keyring = true;
+        signing.config_store_id = "jwks_store".to_owned();
+        signing.secret_store_id = "signing_keys".to_owned();
+        let error = build_state_from_settings(settings)
+            .err()
+            .expect("should reject keyring selection on Fastly");
+        assert!(
+            error.to_string().contains("keyring"),
+            "should identify unsupported keyring"
+        );
     }
 
     #[test]

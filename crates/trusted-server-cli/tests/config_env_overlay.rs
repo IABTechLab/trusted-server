@@ -144,8 +144,10 @@ fn pushed_config_with_envs(
     config
 }
 
-#[test]
-fn fastly_push_rejects_an_overlay_that_aliases_selected_endpoints_before_writing() {
+const EMPTY_FASTLY_STORE: &str = "[local_server.config_stores.trusted_server_config.contents]\n";
+
+/// A project that targets Fastly, and its local adapter manifest.
+fn fastly_project() -> (MigratedProject, std::path::PathBuf) {
     let project = migrated_project();
     let manifest = MANIFEST.replace("axum", "fastly");
     fs::write(&project.manifest_path, manifest).expect("should select Fastly");
@@ -155,8 +157,62 @@ fn fastly_push_rejects_an_overlay_that_aliases_selected_endpoints_before_writing
         .join("crates/trusted-server-adapter-fastly");
     fs::create_dir_all(&adapter_dir).expect("should create fixture adapter");
     let adapter_manifest = adapter_dir.join("fastly.toml");
-    let initial = "[local_server.config_stores.trusted_server_config.contents]\n";
-    fs::write(&adapter_manifest, initial).expect("should write local manifest");
+    fs::write(&adapter_manifest, EMPTY_FASTLY_STORE).expect("should write local manifest");
+    (project, adapter_manifest)
+}
+
+#[test]
+fn fastly_push_and_diff_reject_the_signing_keyring_before_writing() {
+    let (project, adapter_manifest) = fastly_project();
+    let config = fs::read_to_string(&project.config_path).expect("should read test config");
+    let run = |operation: &str, keyring: bool| {
+        let mut document = config
+            .parse::<DocumentMut>()
+            .expect("should parse test config");
+        let signing = &mut document["request_signing"];
+        signing["enabled"] = value(true);
+        signing["keyring"] = value(keyring);
+        signing["config_store_id"] = value("jwks_store");
+        signing["secret_store_id"] = value("signing_keys");
+        fs::write(&project.config_path, document.to_string()).expect("should configure signing");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ts"));
+        command.args(["config", operation, "--adapter", "fastly", "--local"]);
+        if operation == "push" {
+            command.args(["--yes", "--no-diff"]);
+        }
+        command
+            .current_dir(project.directory.path())
+            .output()
+            .expect("should run ts")
+    };
+    for operation in ["push", "diff"] {
+        let rejected = run(operation, true);
+        assert!(
+            !rejected.status.success(),
+            "{operation}: should reject the keyring"
+        );
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains("Remove request_signing.keyring"),
+            "{operation}: should explain the refusal, got: {}",
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&adapter_manifest).expect("should read manifest"),
+        EMPTY_FASTLY_STORE,
+        "should not write a refused config"
+    );
+    let accepted = run("push", false);
+    assert!(
+        accepted.status.success(),
+        "should accept managed signing: {}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+}
+
+#[test]
+fn fastly_push_rejects_an_overlay_that_aliases_selected_endpoints_before_writing() {
+    let (project, adapter_manifest) = fastly_project();
     let mut config = fs::read_to_string(&project.config_path).expect("should read test config");
     config.push_str(
         r#"
@@ -195,7 +251,7 @@ destinations = ["warehouse", "archive"]
     );
     assert_eq!(
         fs::read_to_string(&adapter_manifest).expect("should read manifest"),
-        initial
+        EMPTY_FASTLY_STORE
     );
     let valid = push("new_archive");
     assert!(
