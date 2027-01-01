@@ -100,18 +100,8 @@ pub fn protect_proxy_script(response: &mut Response) {
     enforce_proxy_script_policy(response);
 }
 
-/// Restore the proxy policy after operator or request-filter response mutations.
-///
-/// # Examples
-///
-/// ```
-/// use edgezero_core::{body::Body, http::Response};
-/// use trusted_server_core::response_privacy::{protect_proxy_script, enforce_proxy_script_policy};
-/// let mut response = Response::new(Body::empty());
-/// protect_proxy_script(&mut response);
-/// enforce_proxy_script_policy(&mut response);
-/// ```
-pub fn enforce_proxy_script_policy(response: &mut Response) {
+/// Reasserts the service worker policy on a response marked with [`ProxyScriptResponse`].
+fn enforce_proxy_script_policy(response: &mut Response) {
     if response.extensions().get::<ProxyScriptResponse>().is_none() {
         return;
     }
