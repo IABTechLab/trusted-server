@@ -55,7 +55,7 @@ authority, scheme, and client-address headers in the innermost middleware.
 | normal  | `/_ts/clear-tester`                    | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | —                     | —                     | —                     |
 | normal  | `/_ts/consent`                         | `POST`                                                     | literal        | `always`                                     | real                  | real                  | unsupported (`503`)   | unsupported (`503`)   |
 | normal  | `/_ts/consent`                         | `DELETE`, `GET`, `HEAD`, `OPTIONS`, `PATCH`, `PUT`         | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
-| normal  | `/_ts/debug/ja4`                       | `GET`                                                      | conditional    | `settings.debug.ja4_endpoint_enabled`        | real                  | —                     | —                     | —                     |
+| normal  | `/_ts/debug/ja4`                       | `GET`                                                      | literal        | `settings.debug.ja4_endpoint_enabled`        | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/page-bids`                       | `GET`                                                      | literal        | `always`                                     | real                  | real                  | real                  | real                  |
 | normal  | `/_ts/page-bids`                       | `OPTIONS`                                                  | literal        | `always`                                     | guarded               | guarded               | guarded               | guarded               |
 | normal  | `/_ts/set-tester`                      | `GET`                                                      | literal        | `settings.tester_cookie.enabled`             | real                  | —                     | —                     | —                     |
@@ -239,6 +239,17 @@ calls no provider, emits no telemetry event and saves no body EIDs. An enabled
 `/auction` saves only body EIDs; no adapter records the browser's EID cookies
 from it. See [Route availability](#route-availability).
 
+The optional `eids` and `forwardOnlyEids` fields each hold OpenRTB-style EIDs,
+`[{ "source": "...", "uids": [{ "id": "...", "atype": 1 }] }]`. Both pass the
+same identity-consent, opt-out and provider-policy filters and reach bidders as
+`user.eids`, after the EIDs stored in the EC record. `eids` carries the
+browser's persistent IDs and can fill missing partner UIDs in an existing live
+EC record. `forwardOnlyEids` carries IDs found only in the auction's
+first-party data, such as those a Prebid RTD provider adds. They reach bidders
+on this auction only and are never stored. A forward-only uid already in
+`eids` or the stored EIDs is sent once. One for a source an enabled identity
+provider owns is dropped when the EC record already holds that source's value.
+
 **Request Body:**
 
 ```json
@@ -252,11 +263,53 @@ from it. See [Route availability](#route-availability).
           "bidder": "example-server-bidder",
           "params": { "placement": "example-placement" }
         }
-      ]
+      ],
+      "bidfloor": 0.5,
+      "bidfloorcur": "USD"
+    }
+  ],
+  "config": { "permutive_segments": ["111", "222"] },
+  "eids": [
+    {
+      "source": "ids.example.com",
+      "uids": [{ "id": "example-uid", "atype": 1 }]
+    }
+  ],
+  "forwardOnlyEids": [
+    {
+      "source": "rtd.example.com",
+      "uids": [{ "id": "example-rtd-uid", "atype": 3 }]
     }
   ]
 }
 ```
+
+`bidfloor` and `bidfloorcur` are optional. A `bidfloor` that is a JSON number,
+`>= 0` and in USD becomes the slot floor: providers receive it as
+`imp.bidfloor` with `bidfloorcur: "USD"`. The server doesn't drop winning bids
+below it, so check the returned bids if you need the floor enforced. Prebid.js
+does that when the publisher's build includes the `priceFloors` module. An
+absent or `null` `bidfloorcur` means USD, and a `null` `bidfloor` means no
+floor. Any other floor is ignored with a debug log, and the unit is
+auctioned without one: a negative `bidfloor`, one that isn't a JSON number
+(such as the string `"1.0"`, a boolean or an object), a currency other than
+`"USD"`, or a `bidfloorcur` that isn't a string. A bad floor never rejects the
+request. JSON can't carry NaN or infinity, and a number too large for a 64-bit
+float, such as `1e400`, fails JSON parsing anywhere in the body. `/auction`
+doesn't apply the `floor_price` of a configured slot with the same ID. See
+[Floor Prices](/guide/auction-orchestration#floor-prices).
+
+`config` is optional auction context. Both `tsjs.requestAds()` and the Prebid
+`trustedServer` adapter send it, built from the context that browser
+integrations such as Permutive register. The Prebid adapter leaves it out when
+no integration returns data. The server keeps only the keys listed in
+[`[auction].allowed_context_keys`](/guide/configuration#auction-configuration),
+which defaults to none, and silently drops the rest and any value of an
+unsupported type. A value may be a string list, a string or a number; only
+`permutive_bidder_ortb2` holds an object. Only the `adserver_mock` mediator
+reads the context, except `permutive_bidder_ortb2`, which Prebid Server
+providers send to the bidders they route as `ext.prebid.bidderconfig`. See
+[Permutive data reaching bidders](/guide/integrations/prebid#permutive-data-reaching-bidders).
 
 **Example:**
 
@@ -394,6 +447,10 @@ the CMP stub value, which behaves like an absent `__gpp_sid`. The browser
 client must match this cap.
 Malformed snapshots return `400`, oversized bodies `413`, and missing or
 cross-site `Origin` returns `403` before record or provider work.
+A `POST` with a `Cookie` field that is not valid UTF-8 also returns `400`,
+after the `Origin` check. Cookie values in UTF-8, such as `city=Zürich`, are
+accepted. `GET` does not validate a snapshot and still drops malformed
+`Cookie` fields during diagnostics preparation.
 
 The shared request/response fixture is
 `crates/trusted-server-js/lib/test/fixtures/ec-route-contract.json`; Axum and
@@ -593,9 +650,19 @@ Unified proxy for resources referenced by creatives (images, scripts, CSS, etc.)
 | Parameter | Type    | Required | Description                                                                 |
 | --------- | ------- | -------- | --------------------------------------------------------------------------- |
 | `tsurl`   | string  | Yes      | Target URL without query parameters (base URL)                              |
-| `tstoken` | string  | Yes      | Base64url SHA-256 token derived from the encrypted reconstructed target URL |
+| `tstoken` | string  | Yes      | Base64url SHA-256 token derived from the encrypted `proxy` label and target |
 | `tsexp`   | integer | No       | Unix expiry carried by newly minted URLs and covered by `tstoken`           |
 | `*`       | any     | No       | Original target URL query parameters (preserved as-is)                      |
+
+`tsurl` must be the first parameter and `tstoken` the last; every parameter
+between them is signed in order. `tsurl` must be exactly the base the signer
+emits (an absolute `http`/`https` URL in canonical form, with no query or
+fragment), and the request URL must not carry a fragment. When several signed
+parameters are named `tsexp`, the last one is the expiry.
+
+The signature is bound to the endpoint: `tstoken` covers the label `proxy`
+followed by the reconstructed target. A `/first-party/click` URL whose path is
+rewritten to `/first-party/proxy` returns `403`.
 
 **Response:**
 
@@ -604,20 +671,26 @@ Unified proxy for resources referenced by creatives (images, scripts, CSS, etc.)
   - HTML responses: Rewritten with creative processor
   - Image responses: Proxied with content-type inference
   - Other: Passed through
+- **Isolation:** Every proxied response carries a `Content-Security-Policy`
+  with the `sandbox` directive and `X-Content-Type-Options: nosniff`, so a
+  proxied document runs in an opaque origin. See
+  [Response Isolation](/guide/first-party-proxy#response-isolation)
 
 **Behavior:**
 
-- Validates `tstoken` against reconstructed URL
+- Validates `tstoken` against the proxy label and the reconstructed URL
 - Follows redirects (301/302/303/307/308, max 4 hops)
-- Injects EC ID as `ts-ec` query parameter
+- Injects `ts-ec` only when the request has a canonical `ts-ec` cookie,
+  current-request consent permits disclosure, and the destination matches a
+  `[[proxy.identity_endpoints]]` grant; every other fetch has `ts-ec` removed
 - Logs 1×1 pixel impressions
 - Enforces `proxy.allowed_domains` on the initial fetch and every redirect;
   an empty list is open mode
 
 **Contract:** Auth: signed query token, not HTTP credentials. Success preserves
 the upstream status and selected headers; HTML and CSS can be rewritten and
-image content type can be inferred. Missing `tsurl`/`tstoken`, malformed or
-expired `tsexp`, and upstream proxy failures currently use the shared `502`
+image content type can be inferred. Missing or misplaced `tsurl`/`tstoken`,
+a non-canonical `tsurl`, malformed or expired `tsexp`, and upstream proxy failures currently use the shared `502`
 proxy-error mapping; a mismatched token or blocked host returns `403`.
 Redirects are followed for 301/302/303/307/308, with at most four hops. Cache
 and CORS are derived from the sanitized upstream response and response
@@ -656,23 +729,36 @@ Click tracking redirect endpoint.
 | Parameter | Type    | Required | Description                                                                 |
 | --------- | ------- | -------- | --------------------------------------------------------------------------- |
 | `tsurl`   | string  | Yes      | Target redirect URL without query parameters                                |
-| `tstoken` | string  | Yes      | Base64url SHA-256 token derived from the encrypted reconstructed target URL |
+| `tstoken` | string  | Yes      | Base64url SHA-256 token derived from the encrypted `click` label and target |
 | `tsexp`   | integer | No       | Optional Unix expiry covered by `tstoken`                                   |
 | `*`       | any     | No       | Original target URL query parameters                                        |
+
+The layout rules are the same as for `/first-party/proxy`. The signature is
+bound to the click endpoint (label `click`), so a `/first-party/proxy` or
+`/first-party/sign` URL whose path is rewritten to `/first-party/click`
+returns `403`.
 
 **Response:**
 
 - **Status:** `302 Found`
-- **Location:** Reconstructed target URL, with an available EC ID injected only
-  when current-request consent permits disclosure
+- **Location:** Reconstructed target URL, with the request's EC ID injected
+  only when the target matches a `[[proxy.identity_endpoints]]` grant and
+  current-request consent permits disclosure
 
 **Behavior:**
 
-- Validates `tstoken` against reconstructed URL
-- Injects `ts-ec` only when current-request consent permits both EC use and EID
-  disclosure; denial preserves the validated target and its existing query
-- Logs parameter presence and a redacted EC ID, omitting target URLs, referer
-  and user agent
+- Validates `tstoken` against the click label and the reconstructed URL
+- Injects `ts-ec` only when the request has a canonical `ts-ec` cookie,
+  current-request consent permits both EC use and EID disclosure, and the
+  target matches an identity endpoint grant (HTTPS, no userinfo, no
+  percent-escaped path). The injected value replaces any existing `ts-ec`.
+  Otherwise the validated target and its existing query are preserved. The
+  `x-ts-ec` request header is never forwarded.
+- Logs `redirect params_present=… rule=… disclosure=<reason> ec_id=…`.
+  `rule` reports the matched grant ID or `(none)` even when nothing is disclosed.
+  `disclosure` is `Eligible`, `ConsentWithheld` or `NoCanonicalCookie`, and
+  `ec_id` is a redacted EC ID only when `ts-ec` was appended; it omits target
+  URLs, referer and user agent
 - Does not proxy content (redirect only)
 
 **Contract:** Auth: signed query token. A valid request returns `302` with
@@ -690,8 +776,9 @@ wrapping is off when `[auction].rewrite_clicks = false`, or when
 **Example:**
 
 ```bash
-curl -I "https://edge.example.com/first-party/click?tsurl=https://advertiser.com/landing&campaign=123&tstoken=xyz..."
-# → 302 Location: https://advertiser.com/landing?campaign=123&ts-ec=abc123
+curl -I "https://edge.example.com/first-party/click?tsurl=https://advertiser.example.com/landing&campaign=123&tstoken=xyz..."
+# → 302 Location: https://advertiser.example.com/landing?campaign=123&ts-ec=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.abc123
+#   (ts-ec only when a grant matches the landing page and consent allows it)
 ```
 
 ---
@@ -735,7 +822,7 @@ curl -X POST https://edge.example.com/first-party/sign \
 
 ```json
 {
-  "href": "https://ads.publisher.example/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fpixel.gif&tstoken=abc123...&tsexp=1234567890",
+  "href": "https://ads.publisher.example/first-party/proxy?tsurl=https%3A%2F%2Fcdn.example.com%2Fpixel.gif&tsexp=1234567890&tstoken=abc123...",
   "base": "https://cdn.example.com/pixel.gif"
 }
 ```
@@ -764,16 +851,17 @@ warning. `base` is the normalized target without its query or fragment.
 
 ### POST /first-party/proxy-rebuild
 
-URL mutation recovery endpoint. Re-signs a click URL after creative JavaScript modifies its query parameters. The original `tstoken` is validated first, and `tsurl`, `tstoken`, and `tsexp` can never be added or removed.
+URL mutation recovery endpoint. Re-signs a click URL after creative JavaScript modifies its query parameters. The original `tstoken` is validated first, and `tsurl`, `tstoken`, and `tsexp` can never be added or removed. `tsclick` must carry a click signature: a proxy or `/first-party/sign` URL whose path is rewritten to `/first-party/click` returns `403`. The rebuilt URL is signed for the click endpoint.
 
 **Contract:** Auth: the original signed click URL. JSON and form POST bodies
 are limited to 64 KiB. A JSON POST returns `200` with the response below; GET
 and form-encoded POST return `302` to the rebuilt click URL. All success forms
 are `no-store, private`. A bad original token returns `403`; malformed input,
 an expired token, a non-click `tsclick`, a reserved-field mutation, or an
-attempt to overwrite an existing query parameter uses the shared error
-mapping; oversized bodies return `413`. There is no dedicated CORS grant or
-rate limiter. Rebuild validates the old signature before minting its
+attempt to add a key still present after deletions uses the shared error
+mapping; oversized bodies return `413`. To replace an ordinary parameter,
+list it in `del` and supply its new value in `add`. There is no dedicated CORS
+grant or rate limiter. Rebuild validates the old signature before minting its
 replacement and never permits `tsurl`, `tstoken`, or `tsexp` mutation.
 Validation and re-signing depend on `publisher.proxy_secret`.
 
@@ -787,7 +875,7 @@ checked. The switch is the same as for
 
 ```json
 {
-  "tsclick": "/first-party/click?tsurl=https%3A%2F%2Fadvertiser.example&campaign=123&tstoken=original...",
+  "tsclick": "/first-party/click?tsurl=https%3A%2F%2Fadvertiser.example%2F&campaign=123&old_param=1&tstoken=original...",
   "add": {
     "utm_source": "banner"
   },
@@ -803,8 +891,8 @@ root-relative signed URLs. The rebuilt `href` is absolute on
 
 ```json
 {
-  "href": "https://ads.publisher.example/first-party/click?tsurl=https%3A%2F%2Fadvertiser.example&campaign=123&utm_source=banner&tstoken=new...",
-  "base": "https://advertiser.example",
+  "href": "https://ads.publisher.example/first-party/click?tsurl=https%3A%2F%2Fadvertiser.example%2F&campaign=123&utm_source=banner&tstoken=new...",
+  "base": "https://advertiser.example/",
   "added": { "utm_source": "banner" },
   "removed": ["old_param"]
 }
@@ -1096,12 +1184,12 @@ Fastly and Axum implement this lookup through the shared record service when ide
 **Response fields:**
 
 - `ec_id`, `store`, and `generation` identify the raw KV lookup.
-- `entry` preserves the stored JSON shape, including unknown and legacy fields. Derived `created_iso` and `consent.updated_iso` fields are added only when absent.
+- `entry` preserves the stored JSON shape, including unknown and legacy fields, except where provider IDs could not be checked: an `ids` member that cannot be read as a partner ID is left out and reported in `auction.skipped` as `unreadable`, an `ids` that is not an object is removed, and a body that is not a JSON object is shown as `null`. An accepted `ids` member's `uid` and `eids` show as this build decodes them, so fields it does not know inside an EID or a UID are not shown; the member's other fields are kept. Derived `created_iso` and `consent.updated_iso` fields are added only when absent.
 - `metadata` preserves the stored metadata JSON shape.
 - Provider refresh state is private: every `refresh.state` in `entry` is shown as `"[redacted]"`, while `refresh.from` stays visible.
-- `tombstone` reports whether consent has been withdrawn. It is absent when the entry body cannot be parsed as JSON or deserialized as the typed EC schema.
+- `tombstone` reports whether consent has been withdrawn. It is absent when the entry body cannot be deserialized as the typed EC schema, even if it parses as JSON.
 - `auction.eids` previews the partner EIDs the stored record can contribute; `auction.skipped` explains filtered IDs.
-- `entry_error`, `metadata_error`, and `raw_body` keep malformed or schema-incompatible records inspectable.
+- `entry_error` and `metadata_error` describe malformed or schema-incompatible records. A body that is not valid JSON is withheld, because its provider IDs cannot be checked. Provider IDs in `entry` and `auction` follow the same owner and lifetime policy as the live read, and refresh state is redacted. A provider UID an older build stored without an expiry shows the `exp` that policy derives, even before the row stores it.
 
 The auction preview validates the stored record and partner configuration, but cannot reproduce live per-request consent checks. It must not be treated as proof that a specific auction request will receive those EIDs.
 
@@ -1288,13 +1376,34 @@ expect `503`. Keep a separate publisher request in deployment verification.
 
 ### GET /\_ts/debug/ja4
 
-**Contract:** Fastly-only; gated by `[debug].ja4_endpoint_enabled`. Auth: none
-unless wrapped by a handler. The request has no body. Enabled requests return
-`200 text/plain` with JA4, HTTP/2 fingerprint, cipher, TLS version, user-agent,
-and client-hint values. Disabled requests return `404`. The response is
-`no-store, private` and varies on the user-agent/client-hint fields. It defines
-no CORS policy or rate limiter. Example: `curl -i
-https://edge.example.com/_ts/debug/ja4`.
+**Contract:** All four adapters reserve this GET. Matching Basic auth rules
+run before the flag check, including on Fastly, which previously bypassed
+authentication and app startup. With `[debug].ja4_endpoint_enabled = false`
+(the default), the route returns a local `404` with `This endpoint is turned off`
+after authentication. Enable it only for debugging: it reveals the caller's
+full JA4 when available.
+
+The request needs no body. A successful response is `200 text/plain` with
+`Cache-Control: no-store, private` and
+`Vary: User-Agent, Sec-CH-UA-Mobile, Sec-CH-UA-Platform`. `[response_headers]`
+entries cannot change its `Content-Type`, `Cache-Control` or `Vary`; other
+entries still apply. The route has no dedicated CORS policy or rate limiter.
+Example: `curl -i https://edge.example.com/_ts/debug/ja4`.
+
+| Adapter    | `ja4`                | `h2_fp` | `cipher` and `tls_version` |
+| ---------- | -------------------- | ------- | -------------------------- |
+| Fastly     | Client TLS           | Runtime | Client TLS                 |
+| Axum       | Trusted proxy header | —       | —                          |
+| Cloudflare | —                    | —       | —                          |
+| Spin       | —                    | —       | —                          |
+
+The route prints `unavailable` for fields marked — and for missing or rejected
+captures. Axum requires both `EDGEZERO__ADAPTER__JA4_HEADER` and
+`EDGEZERO__ADAPTER__JA4_TRUSTED_PROXY_CIDRS`. Trusted Server does not opt
+into EdgeZero's protected CloudFront JA4 source or Cloudflare direct ingress,
+so Bot Management alone does not populate this route. The handler never
+substitutes unverified TLS headers. All adapters also report `user-agent`
+(default `none`) and the `ch-mobile` and `ch-platform` hints (default `not sent`).
 
 ### GET or HEAD `<proxy.asset_routes[].prefix>{path}`
 
@@ -1306,6 +1415,8 @@ configured query policy to the selected origin, preserves range and conditional
 request semantics, and returns the origin status/body after stripping unsafe
 response headers. Cache behavior follows the route's normalized cache policy;
 credentialed or otherwise private responses are forced `private, no-store`.
+A path that is [not canonical](./asset-routes.md#canonical-paths) gets a local
+`404` with `Cache-Control: no-store, private` and no origin request.
 No dedicated CORS grant or rate limiter is installed. Example: if the prefix is
 `/assets/`, request `curl -I https://edge.example.com/assets/logo.svg`.
 

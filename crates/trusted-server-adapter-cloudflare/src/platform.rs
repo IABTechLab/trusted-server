@@ -181,7 +181,8 @@ pub fn build_runtime_services(
 /// `cf-ipcountry` is available on all plans. `cf-ipcity`, `cf-ipcontinent`,
 /// `cf-iplatitude`, and `cf-iplongitude` require an Enterprise plan. Absent or
 /// unparseable values are absent. Coordinates are available only when both
-/// values parse. Country code `XX` is treated as absent.
+/// values parse. Only ISO-assigned countries are retained; Cloudflare's `XX`
+/// (unknown) and `T1` (Tor) yield no geo result.
 struct CloudflareGeo {
     country: String,
     city: Option<String>,
@@ -206,14 +207,20 @@ impl PlatformGeo for CloudflareGeo {
     }
 }
 
-fn build_geo(ctx: &edgezero_core::context::RequestContext) -> CloudflareGeo {
-    let headers = ctx.headers();
-    let country = headers
+/// Returns `cf-ipcountry` when it names an ISO-assigned country.
+///
+/// The geo lookup, `X-Geo-Info-Available` and trace metadata all use this
+/// check, so they agree that `XX`, `T1` and other unassigned values are absent.
+pub(crate) fn cloudflare_country(headers: &edgezero_core::http::HeaderMap) -> Option<&str> {
+    headers
         .get("cf-ipcountry")
         .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty() && *s != "XX")
-        .unwrap_or("")
-        .to_string();
+        .filter(|country| edgezero_core::geo::CountryCode::new(country).is_ok())
+}
+
+fn build_geo(ctx: &edgezero_core::context::RequestContext) -> CloudflareGeo {
+    let headers = ctx.headers();
+    let country = cloudflare_country(headers).unwrap_or("").to_string();
     let city = headers
         .get("cf-ipcity")
         .and_then(|v| v.to_str().ok())
@@ -478,6 +485,9 @@ mod tests {
         for (case, ctx) in [
             ("absent", make_ctx_without_header()),
             ("unknown", make_ctx_with_header("cf-ipcountry", "XX")),
+            ("Tor", make_ctx_with_header("cf-ipcountry", "T1")),
+            ("user-assigned", make_ctx_with_header("cf-ipcountry", "XK")),
+            ("empty", make_ctx_with_header("cf-ipcountry", "")),
         ] {
             let geo = build_geo(&ctx);
 
@@ -544,12 +554,13 @@ mod tests {
                 true,
                 false,
             ),
-            (Some("XK"), Jurisdiction::NonRegulated, true, true),
-            (Some("T1"), Jurisdiction::NonRegulated, true, true),
             (Some("JP"), Jurisdiction::NonRegulated, true, true),
             (Some("DE"), Jurisdiction::Gdpr, false, false),
             (Some("GB"), Jurisdiction::Gdpr, false, false),
+            (Some("T1"), Jurisdiction::Unknown, false, false),
+            (Some("XK"), Jurisdiction::Unknown, false, false),
             (Some("XX"), Jurisdiction::Unknown, false, false),
+            (Some(""), Jurisdiction::Unknown, false, false),
             (None, Jurisdiction::Unknown, false, false),
         ];
         let actual: Vec<_> = expected

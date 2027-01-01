@@ -308,13 +308,13 @@ mod tests {
     }
 
     #[test]
-    fn tsjs_deferred_script_src_hashes_prebid_shim_and_empties_unknown_module() {
-        let prebid_src = tsjs_deferred_script_src("prebid");
+    fn tsjs_deferred_script_src_hashes_known_module_and_empties_unknown_module() {
+        let creative_src = tsjs_deferred_script_src("creative");
         assert!(
-            prebid_src.starts_with("/static/tsjs=tsjs-prebid.min.js?v="),
-            "prebid shim should be served from the deferred tsjs route"
+            creative_src.starts_with("/static/tsjs=tsjs-creative.min.js?v="),
+            "should point a known module at its per-module tsjs route"
         );
-        assert_sha256_hex_hash("prebid shim", hash_query_value(&prebid_src));
+        assert_sha256_hex_hash("creative module", hash_query_value(&creative_src));
         assert_eq!(
             tsjs_deferred_script_src("unknown-module"),
             "/static/tsjs=tsjs-unknown-module.min.js?v=",
@@ -324,10 +324,10 @@ mod tests {
 
     #[test]
     fn tsjs_deferred_script_tag_marks_script_defer() {
-        let src = tsjs_deferred_script_src("prebid");
+        let src = tsjs_deferred_script_src("creative");
 
         assert_eq!(
-            tsjs_deferred_script_tag("prebid"),
+            tsjs_deferred_script_tag("creative"),
             format!("<script src=\"{src}\" defer></script>"),
             "should generate a deferred script tag"
         );
@@ -345,10 +345,10 @@ mod tests {
     #[test]
     fn tsjs_deferred_script_tags_preserves_input_order() {
         assert_eq!(
-            tsjs_deferred_script_tags(&["prebid", "creative"]),
+            tsjs_deferred_script_tags(&["sourcepoint", "creative"]),
             format!(
                 "{}{}",
-                tsjs_deferred_script_tag("prebid"),
+                tsjs_deferred_script_tag("sourcepoint"),
                 tsjs_deferred_script_tag("creative")
             ),
             "should preserve caller-provided deferred module order"
