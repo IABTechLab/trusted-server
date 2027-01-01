@@ -45,7 +45,7 @@ runs:
     # this Node directly too (e.g. `npm install -g wrangler`), so keep the step
     # unconditional.
     - name: Use Node.js for the TSJS build
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v5
       with:
         node-version: ${{ steps.node-version.outputs.node-version }}
 
@@ -79,7 +79,7 @@ runs:
     - name: Restore Viceroy binary
       if: ${{ inputs.install-viceroy == 'true' }}
       id: cache-viceroy
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v5
       with:
         path: ~/.cargo/bin/viceroy
         key: viceroy-${{ runner.os }}-v${{ steps.viceroy-version.outputs.viceroy-version }}

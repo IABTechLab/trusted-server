@@ -22,14 +22,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Read pinned Node.js version
         id: node-version
         shell: bash
         run: echo "version=$(awk '$1 == "nodejs" { print $2 }' .tool-versions)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node-version.outputs.version }}
 
@@ -49,7 +49,7 @@ jobs:
           appendFileSync(process.env.GITHUB_OUTPUT, `ref=${ref}\n`);
           JS
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: IABTechLab/edgezero
           ref: ${{ steps.sdk.outputs.ref }}
@@ -106,7 +106,7 @@ jobs:
 
       - name: Upload proof diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: stock-celld-record-proof
           path: |

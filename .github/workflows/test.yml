@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Retrieve Viceroy version
         id: viceroy-version
@@ -44,7 +44,7 @@ jobs:
       # PR-scoped copy that evicts main's caches.
       - name: Restore Viceroy binary
         id: cache-viceroy
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: ~/.cargo/bin/viceroy
           key: viceroy-${{ runner.os }}-v${{ steps.viceroy-version.outputs.viceroy-version }}
@@ -55,7 +55,7 @@ jobs:
 
       - name: Save Viceroy binary
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-viceroy.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: ~/.cargo/bin/viceroy
           key: viceroy-${{ runner.os }}-v${{ steps.viceroy-version.outputs.viceroy-version }}
@@ -63,7 +63,7 @@ jobs:
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
       - name: Use Node.js for the TSJS build and the served-seam contract
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
 
@@ -115,7 +115,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Read pinned build tool versions
         id: versions
@@ -131,7 +131,7 @@ jobs:
           cache-key: rust-release-wasip1
           save-cache: "false"
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.versions.outputs.node }}
 
@@ -139,7 +139,7 @@ jobs:
       # PR-scoped copy that evicts main's caches.
       - name: Restore Viceroy binary
         id: cache-viceroy
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: ~/.cargo/bin/viceroy
           key: viceroy-${{ runner.os }}-v${{ steps.versions.outputs.viceroy }}
@@ -150,7 +150,7 @@ jobs:
 
       - name: Save Viceroy binary
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cache-viceroy.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: ~/.cargo/bin/viceroy
           key: viceroy-${{ runner.os }}-v${{ steps.versions.outputs.viceroy }}
@@ -164,7 +164,7 @@ jobs:
 
       - name: Upload EOF runtime diagnostics on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: fastly-html-eof-diagnostics
           path: ${{ runner.temp }}/trusted-server-finalize-fastly-*/
@@ -175,7 +175,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -196,7 +196,7 @@ jobs:
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
       - name: Use Node.js for the TSJS build and the CLI fixtures
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node-version.outputs.version }}
 
@@ -250,7 +250,7 @@ jobs:
 
       - name: Upload finalization runtime diagnostics on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: axum-html-finalization-diagnostics
           path: ${{ runner.temp }}/trusted-server-finalize-axum-*/
@@ -306,7 +306,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust toolchain (native + wasm32-unknown-unknown)
         uses: ./.github/actions/setup-rust
@@ -321,7 +321,7 @@ jobs:
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
       - name: Use Node.js for the TSJS build
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version-file: .tool-versions
 
@@ -347,7 +347,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust toolchain (native + wasm32-wasip1)
         uses: ./.github/actions/setup-rust
@@ -360,7 +360,7 @@ jobs:
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
       - name: Use Node.js for the TSJS build
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version-file: .tool-versions
 
@@ -397,7 +397,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -410,7 +410,7 @@ jobs:
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
       - name: Use Node.js for the TSJS build
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version-file: .tool-versions
 
@@ -440,7 +440,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust toolchain
         uses: ./.github/actions/setup-rust
@@ -458,7 +458,7 @@ jobs:
       # trusted-server-core's dependency on trusted-server-js runs the TSJS
       # build with the `npm` on PATH, so pin Node before any cargo step.
       - name: Use Node.js for the TSJS build and the CLI fixtures
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node-version.outputs.version }}
 
@@ -560,7 +560,7 @@ jobs:
     steps:
       # A PR checkout is GitHub's merge commit; depth 2 also fetches its
       # parents, so `HEAD^1` is the exact base commit the PR merges into.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 2
 
@@ -575,7 +575,7 @@ jobs:
       # build script runs the TSJS build with the `npm` on PATH, so pin Node
       # first (see #1204).
       - name: Use Node.js for the TSJS build
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version-file: .tool-versions
 
@@ -594,7 +594,7 @@ jobs:
       run:
         working-directory: crates/trusted-server-js/lib
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Retrieve Node.js version
         id: node-version
@@ -603,7 +603,7 @@ jobs:
         shell: bash
 
       - name: Use Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.node-version.outputs.node-version }}
 
@@ -619,7 +619,7 @@ jobs:
       # Only main saves: PR-scoped npm caches evict main's shared caches.
       - name: Save npm cache
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.npm-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: ~/.npm
           key: npm-${{ runner.os }}-${{ hashFiles('crates/trusted-server-js/lib/package-lock.json') }}

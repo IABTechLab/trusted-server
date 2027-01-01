@@ -26,7 +26,7 @@ jobs:
       matrix:
         adapter: [fastly, axum, cloudflare, spin]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Read tool versions
         id: versions
         shell: bash
@@ -38,7 +38,7 @@ jobs:
             echo "bindgen=$(sed -n '/^name = "wasm-bindgen"$/ { n; s/version = "\(.*\)"/\1/p; }' Cargo.lock)"
             echo "worker=$(sed -n '/^name = "worker"$/ { n; s/version = "\(.*\)"/\1/p; }' Cargo.lock)"
           } >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: ${{ steps.versions.outputs.nodejs }}
       - name: Restore npm cache
@@ -76,7 +76,7 @@ jobs:
       - name: Restore Viceroy binary
         id: cache-viceroy
         if: matrix.adapter == 'fastly'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: ~/.cargo/bin/viceroy
           key: viceroy-${{ runner.os }}-v${{ steps.versions.outputs.viceroy }}
@@ -85,7 +85,7 @@ jobs:
         run: cargo install viceroy --version "${{ steps.versions.outputs.viceroy }}" --locked --force
       - name: Save Viceroy binary
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.adapter == 'fastly' && steps.cache-viceroy.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: ~/.cargo/bin/viceroy
           key: viceroy-${{ runner.os }}-v${{ steps.versions.outputs.viceroy }}
@@ -102,7 +102,7 @@ jobs:
       - name: Restore worker-build binary
         id: cache-worker-build
         if: matrix.adapter == 'cloudflare'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: ~/.cargo/bin/worker-build
           key: worker-build-${{ runner.os }}-v${{ steps.versions.outputs.worker }}
@@ -111,7 +111,7 @@ jobs:
         run: cargo install --locked --version "=${{ steps.versions.outputs.worker }}" worker-build
       - name: Save worker-build binary
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.adapter == 'cloudflare' && steps.cache-worker-build.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: ~/.cargo/bin/worker-build
           key: worker-build-${{ runner.os }}-v${{ steps.versions.outputs.worker }}
@@ -165,7 +165,7 @@ jobs:
           scripts/smoke-${{ matrix.adapter }}.sh
       - name: Retain synthetic diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: health-startup-${{ matrix.adapter }}
           path: ${{ runner.temp }}/health-startup-${{ matrix.adapter }}/
