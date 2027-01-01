@@ -156,7 +156,8 @@ store = "trusted_server_kv"
 # uid_lifetime_days = 365
 # The partner's IAB Global Vendor List ID. Wherever TCF applies, a reader who
 # refuses this vendor withholds the partner: no pull sync, no EC from identify,
-# no batch-sync writes and none of its UIDs in user.eids or the mirror.
+# no batch-sync writes, no new browser IDs stored and none of its UIDs in
+# user.eids or the mirror.
 # `ts config validate` warns about a partner that sets none.
 # tcf_vendor_id = 1234
 # Only for inbound identify or batch-sync API access:
@@ -199,8 +200,9 @@ store = "trusted_server_kv"
 # Each source needs an [[ec.partners]] entry with a matching source_domain and
 # must be claimed by only one enabled provider.
 # sources = ["ids.example.com"]
-# Optional: require TCF vendor consent for lookups and for sending any ID of
-# these sources to bidders, including browser IDs, even while disabled. Known
+# Optional: require TCF vendor consent for lookups, for storing new browser IDs
+# of these sources and for sending any of their IDs to bidders, including
+# browser IDs, even while disabled. Known
 # kinds default it to their vendor's IAB Global Vendor List ID; without one,
 # GDPR traffic is gated only by the purpose consents.
 # tcf_vendor_id = 9999

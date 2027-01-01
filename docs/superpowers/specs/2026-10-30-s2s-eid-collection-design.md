@@ -1489,17 +1489,37 @@ The planner prunes expired UIDs first, so a source holding only expired UIDs
 can be filled by the same write. New rule: a provider-owned source is skipped
 entirely.
 
-Browser ingest also stores nothing for a source that consent withholds: the
-`tcf_vendor_id` of a provider for the source (enabled or disabled) has no
-vendor consent, the source is a known kind's default source (gated whether or
-not that kind is configured) and that vendor has no consent, or a provider
-excludes the source under GDPR. The same rule
-applies to explicit EIDs in an `/auction` request body, so a new ID under one
-consent is stored, or refused, the same way on a page view and on `/auction`.
-IDs a row already holds are not removed by this rule: egress gating withholds
-them until they expire. Opt-outs are enforced separately on each path.
-The `ts-eids` cookie value itself is not touched: only the write to the row is
-withheld.
+Browser ingest also stores nothing for a source that consent withholds. Where
+TCF applies, every vendor that gates the source needs vendor consent:
+
+- the partner's own `tcf_vendor_id`;
+- the `tcf_vendor_id` of each provider that claims the source, enabled or
+  disabled;
+- the vendor of a known kind whose default sources include it, whether or not
+  that kind is configured.
+
+A source that a provider excludes under GDPR is never stored for a visitor in a
+GDPR jurisdiction.
+
+An ID must pass this rule for the source it arrived under and for the partner
+it is filed under. The two can differ only for a SharedID:
+
+- An ID sent as `sharedid.org` follows the gates of both `sharedid.org` and
+  `pubcid.org`, the source it is sent to bidders under.
+- An ID sent as `pubcid.org` follows the gates of `pubcid.org`. When only
+  `sharedid.org` is registered, the ID is filed there and follows that
+  partner's gates.
+- A SharedID the server creates follows the gates of the partner it is filed
+  under.
+
+A withheld ID never displaces a permitted one for the same partner.
+
+The same rule applies to explicit EIDs in an `/auction` request body, so a new
+ID under one consent is stored, or refused, the same way on a page view and on
+`/auction`. IDs a row already holds are not removed by this rule: egress gating
+withholds them for as long as consent does. Opt-outs are enforced separately on
+each path. The `ts-eids` cookie value itself is not touched: only the write to
+the row is withheld.
 
 ### 8.5 Batch sync
 
