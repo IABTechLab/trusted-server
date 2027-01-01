@@ -1,7 +1,7 @@
 # Verify release binaries
 
-Each release publishes four binaries, four SPDX 2.3 SBOMs, eight Sigstore
-bundles, the Fastly deployment package, rebuild check and `SHA256SUMS`: **19 immutable release
+When binary publication is enabled, a release includes four binaries, four
+SPDX 2.3 SBOMs, eight Sigstore bundles, the Fastly deployment package, rebuild check and `SHA256SUMS`: **19 immutable release
 assets**. Each binary has SLSA build provenance and an SBOM attestation. Verify
 the downloaded bytes before execution or deployment. Fastly's ordinary A/B
 equality gate is described below; controlled reproducibility qualification,
@@ -52,6 +52,18 @@ and tool closure remain later controlled-stage work. An SBOM or provenance resul
 vulnerability scan.
 
 ## Download and verify
+
+List the assets attached to your chosen tag with GitHub CLI.
+
+```bash
+TAG=v1.0.0
+gh release view "$TAG" --repo IABTechLab/trusted-server --json assets --jq '.assets[].name'
+```
+
+For v1.0.0 the list is empty. The [tag workflow](https://github.com/IABTechLab/trusted-server/actions/runs/47966086977)
+built the binaries and skipped signing and publication. To install that version,
+[build the CLI from its tagged source](/guide/cli#install-from-source).
+Use the procedure below for tags that publish the binaries and verification assets.
 
 Use an independently trusted GitHub CLI 2.102.0 or later with `gh attestation verify`,
 `gh release verify`, and `gh release verify-asset`, authenticated with
