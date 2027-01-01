@@ -55,6 +55,7 @@ retain=$(run_block "Retain only this run's real bundles and signed-input digests
 sign=$(job_section "$workflow" sign)
 release=$(job_section "$caller" release)
 packages=$(job_section "$caller" packages)
+image_build=$(job_section "$caller" axum-image-build)
 image=$(job_section "$caller" axum-image)
 if grep -Eq '(checkout@|setup-node@|cargo |npm |contents: write)' <<< "$sign"; then
   fail 'The signing job must use fixed code and signing permissions only'
@@ -67,17 +68,34 @@ grep -Fxq '    needs: build' <<< "$release"
 for job in "$sign" "$release"; do
   grep -Fq "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.RELEASE_PUBLICATION_ENABLED == 'true'" <<< "$job"
 done
-for job in "$packages" "$image"; do
+for job in "$packages" "$image_build"; do
   grep -Fxq '    needs: release' <<< "$job"
+done
+grep -Fxq '    needs: axum-image-build' <<< "$image"
+for job in "$packages" "$image_build" "$image"; do
   grep -Fq "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && vars.PACKAGE_PUBLICATION_ENABLED == 'true'" <<< "$job"
 done
-for job in "$release" "$packages" "$image"; do
+for job in "$release" "$packages" "$image_build"; do
   [[ $(grep -c 'uses: actions/checkout@' <<< "$job") == 1 ]]
   grep -Fxq '          persist-credentials: false' <<< "$job"
 done
+# The signing image job runs no source; it reads only the two digests.
+if grep -Fq 'uses: actions/checkout@' <<< "$image"; then
+  fail 'The image attestation job must not check out source'
+fi
+# Each platform builds on a native runner, never under emulation.
+# shellcheck disable=SC2016 # A literal GitHub expression, not a shell one.
+grep -Fq 'runs-on: ${{ matrix.runner }}' <<< "$image_build"
+grep -Fxq '          - platform: linux/amd64' <<< "$image_build"
+grep -Fxq '            runner: ubuntu-24.04' <<< "$image_build"
+grep -Fxq '          - platform: linux/arm64' <<< "$image_build"
+grep -Fxq '            runner: ubuntu-24.04-arm' <<< "$image_build"
+if grep -Eq 'qemu|binfmt' <<< "$image_build"; then
+  fail 'The image must not be built under emulation'
+fi
 # The package jobs can push packages and the image job can sign attestations,
 # so every action they run must be pinned to a full commit, not a movable tag.
-for job in "$packages" "$image"; do
+for job in "$packages" "$image_build" "$image"; do
   uses=$(grep -E '^ +(- )?uses: ' <<< "$job")
   [[ -n "$uses" ]] || fail 'Package jobs must use actions'
   if grep -Evq '^ +(- )?uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40} # v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$uses"; then
@@ -91,6 +109,7 @@ for job in "$release" "$packages"; do
 done
 [[ $(job_permissions <<< "$release") == 'contents: write' ]]
 [[ $(job_permissions <<< "$packages") == $'contents: read\npackages: write' ]]
+[[ $(job_permissions <<< "$image_build") == $'contents: read\npackages: write' ]]
 [[ $(job_permissions <<< "$image") == $'attestations: write\ncontents: read\nid-token: write\npackages: write' ]]
 [[ $(checkout_paths <<< "$release") == $'scripts/release/publish.sh\nscripts/release/release-tag.sh\nscripts/release/release-notes.md' ]]
 [[ $(checkout_paths <<< "$packages") == $'scripts/release/packages.sh\nscripts/release/release-tag.sh' ]]
@@ -98,9 +117,35 @@ grep -Fxq '          bash publisher/scripts/release/publish.sh' <<< "$release"
 grep -Fxq '          bash publisher/scripts/release/packages.sh' <<< "$packages"
 grep -Eq 'ORAS_SHA256: [a-f0-9]{64}$' <<< "$packages"
 [[ $(grep -c '| sha256sum --check$' <<< "$packages") == 2 ]]
-grep -Fq -- '--file Dockerfile' <<< "$image"
-grep -Fq -- "--build-arg \"TRUSTED_SERVER__GIT_VERSION=\$SOURCE_COMMIT\"" <<< "$image"
+grep -Fq -- '--file Dockerfile' <<< "$image_build"
+grep -Fq -- "--build-arg \"TRUSTED_SERVER__GIT_VERSION=\$SOURCE_COMMIT\"" <<< "$image_build"
 [[ $(grep -c 'uses: actions/attest@' <<< "$sign") == 2 ]]
+# Artifact names join the jobs, and nothing else checks them before a tag run.
+# Derive what build and signing upload, then require signing to cover every
+# built asset and the release job to download exactly those uploads.
+build_job=$(job_section "$workflow" build)
+# shellcheck disable=SC2016 # Literal GitHub expressions, not shell ones.
+grep -Fxq '          name: release-${{ matrix.asset }}' <<< "$build_job"
+# shellcheck disable=SC2016
+grep -Fxq '          name: signed-${{ matrix.asset }}' <<< "$sign"
+built_assets=$(
+  {
+    sed -n 's/^          name: release-\(trusted-server-fastly\.wasm\)$/\1/p' <<< "$(job_section "$workflow" fastly-canonical)"
+    sed -n 's/^            asset: //p' <<< "$build_job"
+  } | sort
+)
+signed_assets=$(awk '
+  /^        asset:$/ { list = 1; next }
+  list && /^          \[$/ { next }
+  list && /^          \]$/ { exit }
+  list { gsub(/[ ,]/, ""); print }
+' <<< "$sign" | sort)
+[[ $(grep -c . <<< "$built_assets") == 4 ]] || fail "Expected four built release assets: $built_assets"
+[[ "$built_assets" == "$signed_assets" ]] || fail "Signing must cover exactly the built assets: $signed_assets"
+expected_downloads=$(sed -e 's/^/release-/p' -e 's/^release-/signed-/' <<< "$built_assets" | sort)
+release_downloads=$(sed -n 's/^          name: //p' <<< "$release" | sort)
+[[ "$release_downloads" == "$expected_downloads" ]] ||
+  fail "The release job must download exactly the build and signing uploads: $release_downloads"
 grep -Fq 'actions: read' "$workflow"
 
 # Pull requests never run release-build.yml, so run its build-root step here for
@@ -247,7 +292,7 @@ check_case() (
     binary) edit_digest 'canonical_sha256' ;;
     spdx) edit_digest 'canonical.spdx_sha256' ;;
     version) edit_receipt '.version = 2' ;;
-    asset) edit_receipt '.asset = "ts-x86_64-unknown-linux-gnu"' ;;
+    asset) edit_receipt '.asset = "trusted-server-cli-x86_64-unknown-linux-gnu"' ;;
     target) edit_receipt '.target = "wasm32-unknown-unknown"' ;;
     variant) edit_receipt '.variant = "example"' ;;
     reproduction-binary) edit_digest 'reproduction_sha256' ;;
@@ -331,11 +376,11 @@ for mode in success earlier-attempt missing extra-comparison missing-package cha
   bad-attempt oversized-binary oversized-companion oversized-spdx; do
   check_case "$fastly" "$mode"
 done
-for asset in ts-aarch64-apple-darwin ts-x86_64-apple-darwin ts-x86_64-unknown-linux-gnu; do
+for asset in trusted-server-cli-aarch64-apple-darwin trusted-server-cli-x86_64-apple-darwin trusted-server-cli-x86_64-unknown-linux-gnu; do
   check_case "$asset" success
   check_case "$asset" extra
 done
-asset=ts-x86_64-unknown-linux-gnu
+asset=trusted-server-cli-x86_64-unknown-linux-gnu
 for mode in symlink-binary symlink-spdx directory-binary missing-spdx empty changed empty-bundle empty-provenance; do
   check_case "$asset" "$mode"
 done
@@ -375,48 +420,140 @@ if check_tag_gate "$branch_guard" '' '' > "$root/tag.log"; then
 fi
 grep -Fq 'to a branch before tagging it' "$root/tag.log"
 
-# Run the real image step against a mock registry that prints buildx's text.
-push_image=$(run_block 'Build, push and record the image digest' "$caller")
-[[ -n "$push_image" ]] || fail 'Missing image build step'
+# The version gate reads only [workspace.package] and compares MAJOR.MINOR.PATCH.
+version_guard=$(run_block 'Refuse tags that differ from the Cargo.toml version')
+[[ -n "$version_guard" ]] || fail 'Missing release version gate'
+check_version() {
+  local directory="$root/version-$1"
+  mkdir "$directory"
+  printf '%s' "$3" > "$directory/Cargo.toml"
+  (cd "$directory" && env -i PATH="$PATH" RELEASE_TAG="$2" bash -c "$version_guard") > "$root/version.log" 2>&1
+}
+workspace=$'[package]\nversion = "9.9.9"\n\n[workspace.package]\nedition = "2024"\nversion = "1.3.0"\n\n[workspace.dependencies]\nexample = { version = "4.5.6" }\n'
+for tag in v1.3.0 v1.3.0-rc.1 v1.3.0-rehearsal.4; do
+  check_version "match-$tag" "$tag" "$workspace" || fail "Refused $tag for version 1.3.0: $(cat "$root/version.log")"
+done
+for tag in v1.3.1 v1.4.0 v9.9.9 v0.0.0-rehearsal.1 v1.3.0.1 v1.30.0; do
+  if check_version "mismatch-$tag" "$tag" "$workspace"; then fail "Accepted $tag for version 1.3.0"; fi
+  grep -Fq 'does not match the Cargo.toml version 1.3.0' "$root/version.log"
+done
+invalid=0
+for manifest in $'[workspace.package]\nedition = "2024"\n' $'[workspace.package]\nversion = "1.3.0-rc.1"\n' $'[workspace.package]\nversion = "01.3.0"\n'; do
+  invalid=$((invalid + 1))
+  if check_version "invalid-$invalid" v1.3.0 "$manifest"; then fail "Accepted an invalid workspace version: $manifest"; fi
+  grep -Fq 'no plain [workspace.package] version' "$root/version.log"
+done
+repository_version=$(sed -n '/^\[workspace.package\]$/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+check_version repository "v$repository_version" "$(cat Cargo.toml)" ||
+  fail "The repository's own version fails its gate: $(cat "$root/version.log")"
+
+# Run the real image steps against a mock registry that prints buildx's text.
+build_image=$(run_block 'Build and push the platform image by digest' "$caller")
+combine_image=$(run_block 'Combine the platform images under the release tag' "$caller")
+[[ -n "$build_image" && -n "$combine_image" ]] || fail 'Missing image steps'
+amd64_digest=sha256:$(printf '%064d' 1)
+arm64_digest=sha256:$(printf '%064d' 2)
+index_digest=sha256:$(printf '%064d' 3)
+cat > "$root/bin/uname" <<'MOCK'
+#!/usr/bin/env bash
+[[ "$1" == -m ]] || exit 97
+printf '%s\n' "$MACHINE"
+MOCK
 cat > "$root/bin/docker" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
-image=ghcr.io/example/trusted-server-axum:v1.2.3
-digest=sha256:$(printf '%064d' 1)
+image=ghcr.io/example/trusted-server-axum-image
+tag=v1.2.3
+amd64=sha256:$(printf '%064d' 1)
+arm64=sha256:$(printf '%064d' 2)
+index=sha256:$(printf '%064d' 3)
 case "$*" in
   'login ghcr.io --username example-actor --password-stdin') cat > /dev/null ;;
-  "buildx imagetools inspect $image")
-    case "$MODE" in
-      existing) echo "Name: $image" ;;
-      denied) echo 'ERROR: failed to authorize: 403 Forbidden' >&2; exit 1 ;;
-      *) echo "ERROR: $image: not found" >&2; exit 1 ;;
-    esac ;;
-  "buildx build "*" --tag $image "*' --push .')
-    touch "$RUNNER_TEMP/pushed"
+  'buildx create --name release-image --driver docker-container --driver-opt image=moby/buildkit:v'*'@sha256:'*' --use')
+    touch "$RUNNER_TEMP/builder" ;;
+  "buildx build "*" --platform ${PLATFORM:-} "*" --output type=image,name=$image,push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true --metadata-file $RUNNER_TEMP/image.json .")
+    [[ -e "$RUNNER_TEMP/builder" ]] || { echo 'Built without the container builder' >&2; exit 97; }
+    digest=$amd64
+    [[ "$PLATFORM" != linux/arm64 ]] || digest=$arm64
+    [[ "$MODE" != bad-digest ]] || digest=sha256:short
     printf '{"containerimage.digest":"%s"}\n' "$digest" > "$RUNNER_TEMP/image.json" ;;
-  "buildx imagetools inspect $image --format {{json .Manifest.Digest}}")
-    [[ "$MODE" != moved ]] || digest=sha256:$(printf '%064d' 2)
-    printf '"%s"\n' "$digest" ;;
+  "buildx imagetools inspect $image:$tag")
+    case "$MODE" in
+      existing) echo "Name: $image:$tag" ;;
+      denied) echo 'ERROR: failed to authorize: 403 Forbidden' >&2; exit 1 ;;
+      *) echo "ERROR: $image:$tag: not found" >&2; exit 1 ;;
+    esac ;;
+  "buildx imagetools create "*" --tag $image:$tag $image@$amd64 $image@$arm64")
+    touch "$RUNNER_TEMP/created" ;;
+  "buildx imagetools inspect $image:$tag --format {{json .Manifest.Digest}}")
+    printf '"%s"\n' "$index" ;;
+  "buildx imagetools inspect $image@$index --raw")
+    first=$amd64 second=$arm64 second_platform=arm64
+    media=application/vnd.oci.image.index.v1+json
+    source=https://github.com/Example/project revision=$SOURCE_COMMIT
+    case "$MODE" in
+      swapped) first=$arm64 second=$amd64 ;;
+      one-platform) second_platform=amd64 ;;
+      docker-list) media=application/vnd.docker.distribution.manifest.list.v2+json ;;
+      no-source) source= ;;
+      other-revision) revision=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ;;
+    esac
+    jq -n --arg first "$first" --arg second "$second" --arg arch "$second_platform" \
+      --arg media "$media" --arg source "$source" --arg revision "$revision" '
+      {mediaType: $media,
+        annotations: ({"org.opencontainers.image.revision": $revision}
+          + if $source == "" then {} else {"org.opencontainers.image.source": $source} end),
+        manifests: [{digest: $first, platform: {os: "linux", architecture: "amd64"}},
+        {digest: $second, platform: {os: "linux", architecture: $arch}}]}' ;;
   *) echo "Unexpected docker call: $*" >&2; exit 97 ;;
 esac
 MOCK
-chmod +x "$root/bin/docker"
-check_image() {
-  mkdir "$root/image-$1"
-  : > "$root/image-$1/output"
-  env -i PATH="$root/bin:$PATH" MODE="$1" RUNNER_TEMP="$root/image-$1" GITHUB_OUTPUT="$root/image-$1/output" \
+chmod +x "$root/bin/uname" "$root/bin/docker"
+check_build() {
+  mkdir "$root/build-$1"
+  env -i PATH="$root/bin:$PATH" MODE="$1" PLATFORM="$2" MACHINE="$3" RUNNER_TEMP="$root/build-$1" \
     GH_TOKEN=fixture GITHUB_ACTOR=example-actor GITHUB_REPOSITORY=Example/project GITHUB_REPOSITORY_OWNER=Example \
-    RELEASE_TAG=v1.2.3 SOURCE_COMMIT="$source_commit" bash -c "$push_image" > "$root/image.log" 2>&1
+    RELEASE_TAG=v1.2.3 SOURCE_COMMIT="$source_commit" bash -c "$build_image" > "$root/image.log" 2>&1
+}
+check_build amd64 linux/amd64 x86_64 || fail "Refused an amd64 build: $(cat "$root/image.log")"
+[[ $(cat "$root/build-amd64/digest/linux-amd64") == "$amd64_digest" ]]
+check_build arm64 linux/arm64 aarch64 || fail "Refused an arm64 build: $(cat "$root/image.log")"
+[[ $(cat "$root/build-arm64/digest/linux-arm64") == "$arm64_digest" ]]
+for case in 'emulated linux/arm64 x86_64' 'unknown linux/riscv64 riscv64' 'bad-digest linux/amd64 x86_64'; do
+  read -r mode platform machine <<< "$case"
+  if check_build "$mode" "$platform" "$machine"; then fail "Recorded a bad platform image: $mode"; fi
+  if grep -Fq 'Unexpected docker call' "$root/image.log"; then fail "Refused $mode only through the mock: $(cat "$root/image.log")"; fi
+  [[ ! -e "$root/build-$mode/digest" || -z "$(ls -A "$root/build-$mode/digest")" ]] ||
+    fail "Exposed a platform digest: $mode"
+done
+check_image() {
+  local case_root="$root/image-$1"
+  mkdir -p "$case_root/digests"
+  printf '%s\n' "$amd64_digest" > "$case_root/digests/linux-amd64"
+  printf '%s\n' "$arm64_digest" > "$case_root/digests/linux-arm64"
+  case "$1" in
+    missing-digest) rm "$case_root/digests/linux-arm64" ;;
+    extra-digest) printf '%s\n' "$amd64_digest" > "$case_root/digests/linux-riscv64" ;;
+    same-digest) printf '%s\n' "$amd64_digest" > "$case_root/digests/linux-arm64" ;;
+    malformed-digest) printf 'sha256:short\n' > "$case_root/digests/linux-amd64" ;;
+  esac
+  : > "$case_root/output"
+  env -i PATH="$root/bin:$PATH" MODE="$1" RUNNER_TEMP="$case_root" GITHUB_OUTPUT="$case_root/output" \
+    GH_TOKEN=fixture GITHUB_ACTOR=example-actor GITHUB_REPOSITORY=Example/project GITHUB_REPOSITORY_OWNER=Example \
+    RELEASE_TAG=v1.2.3 SOURCE_COMMIT="$source_commit" bash -c "$combine_image" > "$root/image.log" 2>&1
 }
 check_image absent || fail "Refused a first image publish: $(cat "$root/image.log")"
-printf 'name=ghcr.io/example/trusted-server-axum\ndigest=sha256:%064d\n' 1 > "$root/image-output"
+printf 'name=ghcr.io/example/trusted-server-axum-image\ndigest=%s\n' "$index_digest" > "$root/image-output"
 cmp "$root/image-output" "$root/image-absent/output"
-for mode in existing denied moved; do
-  if check_image "$mode"; then fail "Published an image with a bad registry state: $mode"; fi
+for mode in existing denied missing-digest extra-digest same-digest malformed-digest swapped one-platform \
+  docker-list no-source other-revision; do
+  if check_image "$mode"; then fail "Published an image with a bad state: $mode"; fi
+  if grep -Fq 'Unexpected docker call' "$root/image.log"; then fail "Refused $mode only through the mock: $(cat "$root/image.log")"; fi
   [[ ! -s "$root/image-$mode/output" ]] || fail "Exposed an image digest for attestation: $mode"
 done
-[[ ! -e "$root/image-existing/pushed" && ! -e "$root/image-denied/pushed" && -e "$root/image-moved/pushed" ]] ||
-  fail 'The image step must check the tag before it pushes'
+for mode in existing denied missing-digest extra-digest same-digest malformed-digest; do
+  [[ ! -e "$root/image-$mode/created" ]] || fail "Tagged the image before checking: $mode"
+done
 
 # Keep the operator verification snippet a usable Bash program.
 awk '

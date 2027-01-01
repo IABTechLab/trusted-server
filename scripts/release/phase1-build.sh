@@ -6,7 +6,7 @@ build_target=${2:?target required}
 release_asset=${3:?asset required}
 case "$build_package/$build_target/$release_asset" in
   trusted-server-adapter-fastly/wasm32-wasip1/trusted-server-fastly.wasm) executable=trusted-server-adapter-fastly.wasm ;;
-  trusted-server-cli/x86_64-unknown-linux-gnu/ts-x86_64-unknown-linux-gnu|trusted-server-cli/aarch64-apple-darwin/ts-aarch64-apple-darwin|trusted-server-cli/x86_64-apple-darwin/ts-x86_64-apple-darwin) executable=ts ;;
+  trusted-server-cli/x86_64-unknown-linux-gnu/trusted-server-cli-x86_64-unknown-linux-gnu|trusted-server-cli/aarch64-apple-darwin/trusted-server-cli-aarch64-apple-darwin|trusted-server-cli/x86_64-apple-darwin/trusted-server-cli-x86_64-apple-darwin) executable=ts ;;
   *) echo 'Unsupported release build selection' >&2; exit 1 ;;
 esac
 : "${RUNNER_TEMP:?}"

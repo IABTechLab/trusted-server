@@ -24,7 +24,7 @@ build() {
   local status=0
   (
     cd "$fixture"
-    env -i PATH="$bin:/usr/bin:/bin"       RUNNER_TEMP="$fixture" SOURCE_COMMIT="$source_commit"       FIXTURE_MODE="$mode" ORDINARY_RELEASE_PRODUCER="$bin/producer" "$@"       /bin/bash "$build_script" trusted-server-cli aarch64-apple-darwin ts-aarch64-apple-darwin
+    env -i PATH="$bin:/usr/bin:/bin"       RUNNER_TEMP="$fixture" SOURCE_COMMIT="$source_commit"       FIXTURE_MODE="$mode" ORDINARY_RELEASE_PRODUCER="$bin/producer" "$@"       /bin/bash "$build_script" trusted-server-cli aarch64-apple-darwin trusted-server-cli-aarch64-apple-darwin
   ) > "$fixture/stdout" 2> "$fixture/stderr" || status=$?
   if [[ "$status" != "$expected" ]]; then
     cat "$fixture/stdout" "$fixture/stderr" >&2
@@ -72,9 +72,9 @@ esac
 SH
   stub shasum <<'SH'
 case "$*" in
-  '-a 256 release-assets/ts-aarch64-apple-darwin')
+  '-a 256 release-assets/trusted-server-cli-aarch64-apple-darwin')
     echo binary-hash >> "$RUNNER_TEMP/checked"
-    echo 'hash release-assets/ts-aarch64-apple-darwin' ;;
+    echo 'hash release-assets/trusted-server-cli-aarch64-apple-darwin' ;;
   '-a 256 --check') cat >/dev/null ;;
   '-a 256 --check '*) echo binary-rehash >> "$RUNNER_TEMP/checked" ;;
   *) exit 96 ;;

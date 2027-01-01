@@ -69,7 +69,7 @@ commands are shown explicitly.
 
 `cargo install-cli` builds `ts` from source. The resulting local binary is not
 covered by the release attestation. Operators who need an attested CLI should
-download the matching `ts-<target>` release asset, verify it with the documented
+download the matching `trusted-server-cli-<target>` release asset, verify it with the documented
 `gh attestation verify` and `gh release verify-asset` commands in the
 [release verification guide](/guide/release-verification), and install that
 verified file.

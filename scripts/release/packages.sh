@@ -21,8 +21,12 @@ source_commit=${SOURCE_COMMIT:-}
 is_release_tag "$tag" || fail "Not a release tag: $tag"
 [[ $source_commit =~ ^[0-9a-f]{40}$ ]] || fail 'Invalid source commit'
 
+# Only the CLI binaries become packages. The Fastly wasm and its deployable
+# package stay release files, and the Axum image is published separately.
+assets=(trusted-server-cli-aarch64-apple-darwin trusted-server-cli-x86_64-apple-darwin trusted-server-cli-x86_64-unknown-linux-gnu)
 fastly=trusted-server-fastly.wasm
-assets=("$fastly" ts-aarch64-apple-darwin ts-x86_64-apple-darwin ts-x86_64-unknown-linux-gnu)
+release_only=("$fastly" "$fastly.spdx.json" trusted-server-fastly.tar.gz
+  "$fastly.provenance.sigstore.json" "$fastly.sbom.sigstore.json" "$fastly.rebuild-check.json")
 owner=$(printf '%s' "${repo%%/*}" | tr '[:upper:]' '[:lower:]')
 bundle_type=application/vnd.dev.sigstore.bundle.v0.3+json
 umask 077
@@ -42,23 +46,14 @@ receipt=$directory/SHA256SUMS
 [[ -f $receipt && ! -L $receipt && -s $receipt ]] || fail 'Invalid SHA256SUMS'
 gh release verify-asset "$tag" "$receipt" --repo "$repo"
 
-# The planned layers define both the exact release handoff and the ORAS push.
+# The planned layers and the release-only files together define the exact
+# release handoff; only the planned layers are pushed.
 select_artifact() {
   local asset=$1
-  if [[ $asset == "$fastly" ]]; then
-    reference=ghcr.io/$owner/trusted-server-fastly:$tag
-    artifact_type=application/vnd.trusted-server.fastly.wasm.v1
-    files=("$asset:application/wasm" 'trusted-server-fastly.tar.gz:application/gzip')
-  else
-    reference=ghcr.io/$owner/trusted-server-cli:$tag-${asset#ts-}
-    artifact_type=application/vnd.trusted-server.cli.v1
-    files=("$asset:application/octet-stream")
-  fi
-  files+=("$asset.spdx.json:application/spdx+json"
+  reference=ghcr.io/$owner/trusted-server-cli:$tag-${asset#trusted-server-cli-}
+  artifact_type=application/vnd.trusted-server.cli.v1
+  files=("$asset:application/octet-stream" "$asset.spdx.json:application/spdx+json"
     "$asset.provenance.sigstore.json:$bundle_type" "$asset.sbom.sigstore.json:$bundle_type")
-  if [[ $asset == "$fastly" ]]; then
-    files+=("$asset.rebuild-check.json:application/json")
-  fi
 }
 
 : > "$work/planned"
@@ -69,6 +64,10 @@ for asset in "${assets[@]}"; do
     [[ -f $directory/$name && ! -L $directory/$name ]] || fail "Missing or non-regular release file: $name"
     printf '%s\n' "$name" >> "$work/planned"
   done
+done
+for name in "${release_only[@]}"; do
+  [[ -f $directory/$name && ! -L $directory/$name ]] || fail "Missing or non-regular release file: $name"
+  printf '%s\n' "$name" >> "$work/planned"
 done
 
 : > "$work/listed"
