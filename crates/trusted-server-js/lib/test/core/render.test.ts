@@ -100,4 +100,35 @@ describe('render', () => {
       });
     }
   });
+
+  it('finds a slot whose ID contains characters that are special in CSS', async () => {
+    const { findSlot } = await import('../../src/core/render');
+    for (const id of ['slot\\"x', 'slot\nx', 'slot\0x', 'a[0].b:c/d']) {
+      const div = document.createElement('div');
+      div.id = id;
+      document.body.appendChild(div);
+
+      expect(findSlot(id), JSON.stringify(id)).toBe(div);
+      expect(findSlot(`#${id}`), JSON.stringify(`#${id}`)).toBe(div);
+    }
+  });
+
+  it('does not return an element whose ID differs from the slot ID', async () => {
+    const { findSlot } = await import('../../src/core/render');
+    const cases = [
+      { name: 'empty slot ID', slotId: '', elementId: '' },
+      {
+        name: 'replacement character in place of NUL',
+        slotId: 'slot\0x',
+        elementId: 'slot\ufffdx',
+      },
+    ];
+    for (const { name, slotId, elementId } of cases) {
+      const div = document.createElement('div');
+      div.setAttribute('id', elementId);
+      document.body.appendChild(div);
+
+      expect(findSlot(slotId), name).toBeNull();
+    }
+  });
 });
