@@ -53,34 +53,45 @@ flowchart TD
 
 ## Data and privacy
 
-Rows share a fresh telemetry UUID in `auction_id`, independent of the EC
-identifier and internal auction request ID. `event_ts` is the terminal UTC
-observation time at millisecond precision. Other shared fields include the
-auction source, publisher domain, normalized page path, country and nullable
-region, coarse device flags, and numeric GDPR and consent-presence flags. The
-page path excludes the query string and fragment and replaces recognized
-dynamic segments. The telemetry schema does not include EC identifiers,
-internal auction request IDs, client IP addresses, identity cookies, or raw
-consent strings.
+Every row includes the **complete User-Agent** from the auction request in
+`user_agent`, or JSON `null` when unavailable. When Trusted Server skips a
+publisher auction because consent was denied, the summary still carries the
+available User-Agent and sets `terminal_reason` to `consent_denied`. This applies
+to both Fastly log endpoints and direct Tinybird delivery. Review what you can
+export before enabling either destination.
 
-A publisher auction skipped for `consent_denied` still produces a summary
-with the available User-Agent. This also applies to platform-only delivery.
-Review whether you can export these records before enabling a destination.
+All rows have the same fields. Fields that do not apply to a row are `null`.
+Some applicable fields can also be `null`, such as `terminal_reason` for a
+completed auction or `ad_id` when the bid has none.
 
-`user_agent` is the **complete** User-Agent string from the auction request
-when available, not a browser-family label. It is copied to each row and is
-JSON `null` when unavailable. `is_mobile` (`0` desktop, `1` mobile) and
-`is_known_browser` (`0` bot, `1` browser) are separate coarse flags; `2`
-means unknown for either. `origin_cache_shareable` is a nullable `0`/`1`
-eligibility flag, not a cache-hit indicator. `null` means the source did not
-make that decision.
+- **Auction and time.** `event_kind` identifies the row as `summary`,
+  `provider_call`, or `bid`. Rows for one auction share a fresh `auction_id`
+  UUID, independent of the EC identifier and internal auction request ID.
+  `auction_source` distinguishes initial navigation, single-page navigation,
+  and the auction API. `event_ts` records the terminal observation time in UTC
+  to the millisecond.
+- **Page and location.** `publisher_domain`, `page_path`, `country`, and
+  nullable `region`. When the country is unknown, `country` is `ZZ`. The normalized
+  path excludes the query string and fragment and replaces recognized dynamic
+  segments.
+- **Device.** Alongside `user_agent`, the coarse flags `is_mobile` (`0` desktop,
+  `1` mobile) and `is_known_browser` (`0` bot, `1` browser) use `2` for unknown.
+- **Consent and caching.** `gdpr_applies` and `consent_present` are `0`/`1`
+  flags. A consent signal can be present even when consent is denied.
+  `origin_cache_shareable` records cache eligibility (`0`/`1`). It does not
+  indicate a cache hit. A `null` value means the source made no such decision.
+- **Summary.** `terminal_status`, `terminal_reason`, `slot_count`,
+  `total_time_ms`, and `winning_bid_count`.
+- **Provider call.** `provider`, `provider_role`, `status`,
+  `provider_response_time_ms`, and `provider_bid_count`.
+- **Bid.** `provider`, `seat`, `slot_id`, creative dimensions (`slot_w` and
+  `slot_h`), `media_type`, `price_cpm`, `currency`, `is_win`, `ad_domain`,
+  and `ad_id`.
 
-Summary rows add terminal status, reason and aggregate counts and timing;
-provider-call rows add provider role, status, timing and bid count; bid rows
-carry slot and creative dimensions, provider and seat, price, currency, win
-state, and selected creative identifiers. Fields that do not apply are
-nullable. The publisher controls retention and access at every destination,
-including access to the complete User-Agent.
+The schema has no fields for EC identifiers, internal auction request IDs,
+client IP addresses, identity cookies, or raw consent strings. Publishers
+control retention and access at each destination, including access to the
+complete User-Agent.
 
 ## Configuration
 
