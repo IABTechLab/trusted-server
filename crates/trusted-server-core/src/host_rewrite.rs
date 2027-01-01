@@ -6,7 +6,8 @@ pub(crate) const HOST_LEFT_CONTEXT_LENGTH: usize = 6;
 
 /// Most digits read after `host:` to find where the port ends.
 ///
-/// A longer run counts as a port without looking further, so a streamed check never buffers it.
+/// A run that reaches this length counts as a port without looking further, so a streamed check
+/// never buffers the rest of it.
 const MAX_PORT_DIGITS: usize = 64;
 
 /// Whether `byte` continues a host name, so a host that ends right before it is only the start
