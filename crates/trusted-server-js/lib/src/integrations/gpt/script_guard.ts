@@ -1,3 +1,5 @@
+import { html as parse5Html, parseFragment } from 'parse5';
+
 import { log } from '../../core/log';
 import {
   DEFAULT_DOM_INSERTION_HANDLER_PRIORITY,
@@ -57,12 +59,12 @@ const PROXY_PREFIX = '/integrations/gpt';
 /**
  * Parse a URL string into a URL object, supporting protocol-relative URLs.
  */
-function parseUrl(url: string): URL | undefined {
+function parseUrl(url: string, base?: string): URL | undefined {
   if (!url) return undefined;
 
   try {
     if (typeof window !== 'undefined') {
-      return new URL(url, window.location.href);
+      return new URL(url, base ?? window.location.href);
     }
     return new URL(url);
   } catch {
@@ -79,14 +81,6 @@ function parseUrl(url: string): URL | undefined {
 }
 
 /**
- * Check if a URL belongs to the GPT domain we proxy.
- */
-function isGptDomainUrl(url: string): boolean {
-  const parsed = parseUrl(url);
-  return !!parsed && parsed.hostname.toLowerCase() === GPT_DOMAIN;
-}
-
-/**
  * Rewrite a GPT URL to the first-party proxy, preserving the path.
  *
  * ```
@@ -94,12 +88,7 @@ function isGptDomainUrl(url: string): boolean {
  * → https://publisher.com/integrations/gpt/pagead/managed/…
  * ```
  */
-function rewriteUrl(originalUrl: string): string {
-  const parsed = parseUrl(originalUrl);
-  if (!parsed || typeof window === 'undefined') {
-    return originalUrl;
-  }
-
+function rewriteUrl(parsed: URL): string {
   const protocol = window.location.protocol === 'https:' ? 'https' : 'http';
   const host = window.location.host;
   return `${protocol}://${host}${PROXY_PREFIX}${parsed.pathname}${parsed.search}${parsed.hash}`;
@@ -152,11 +141,12 @@ function applySrc(element: HTMLScriptElement, url: string): void {
  * If the URL is a GPT domain URL, rewrite it. Returns the (possibly
  * rewritten) URL and whether a rewrite was performed.
  */
-function maybeRewrite(url: string): { url: string; didRewrite: boolean } {
-  if (!isGptDomainUrl(url)) {
+function maybeRewrite(url: string, base?: string): { url: string; didRewrite: boolean } {
+  const parsed = parseUrl(url, base);
+  if (!parsed || parsed.hostname.toLowerCase() !== GPT_DOMAIN || typeof window === 'undefined') {
     return { url, didRewrite: false };
   }
-  return { url: rewriteUrl(url), didRewrite: true };
+  return { url: rewriteUrl(parsed), didRewrite: true };
 }
 
 /**
@@ -200,68 +190,112 @@ function rewriteLinkHref(
 // ---------------------------------------------------------------------------
 
 /**
- * Rewrite GPT domain URLs inside raw HTML strings passed to
- * `document.write` / `document.writeln`.
- *
- * Uses `DOMParser` for robust HTML parsing instead of regex so that
- * edge-cases (unquoted attributes, unusual spacing, mixed quote styles,
- * HTML-entity-encoded query parameters) are handled by the browser's
- * native parser. GPT script `src` attributes are mutated in the parsed
- * DOM and the result is serialized back to HTML.
- *
- * If the GPT domain is present in the HTML but `DOMParser` is
- * unavailable or throws, the function **fails closed** (returns an
- * empty string) rather than passing the unproxied URL through.
- *
- * Non-GPT HTML is always passed through unchanged regardless of
- * `DOMParser` availability.
+ * Inspect complete script tags within one write argument. Parsing a fragment
+ * in JS avoids a second Trusted Types sink. Keep the publisher's original
+ * bytes outside the matched values, since only the live parser knows the
+ * surrounding context (for example, an open table row).
  */
-function rewriteHtmlString(html: string): string {
-  // Fast-path: if the HTML does not reference the GPT domain at all,
-  // pass it through unchanged.  This avoids unnecessary DOMParser
-  // overhead and, critically, prevents non-GPT document.write calls
-  // from being silently dropped when DOMParser is unavailable.
-  if (!html.includes(GPT_DOMAIN)) return html;
+function writeTargets(html: string) {
+  const { childNodes } = parseFragment(html, { sourceCodeLocationInfo: true });
+  const pending = [...childNodes];
+  const targets: (
+    | { tag: 'base' | 'script'; start: number; value: string }
+    | { tag: 'inline'; start: number }
+    | { tag: 'policy'; start: number }
+  )[] = [];
+  while (pending.length) {
+    const node = pending.pop();
+    if (!node || !('tagName' in node)) continue;
+    for (const child of node.childNodes) pending.push(child);
+    const tag = node.tagName;
+    const start = node.sourceCodeLocation?.startOffset;
+    if (start === undefined) continue;
+    if (tag === 'meta' && node.namespaceURI === parse5Html.NS.HTML) {
+      const directive = node.attrs.find((attr) => attr.name === 'http-equiv');
+      const content = node.attrs.find((attr) => attr.name === 'content');
+      if (
+        directive?.value.toLowerCase() === 'content-security-policy' &&
+        /(?:^|[;,])\s*base-uri(?:\s|[;,]|$)/i.test(content?.value ?? '')
+      ) {
+        targets.push({ tag: 'policy', start });
+      }
+      continue;
+    }
+    if (tag !== 'script' && tag !== 'base') continue;
+    if (tag === 'base' && node.namespaceURI !== parse5Html.NS.HTML) continue;
 
-  if (typeof DOMParser === 'undefined') {
-    log.warn(
-      `${LOG_PREFIX}: DOMParser unavailable, blocking document.write HTML that references GPT domain`
-    );
-    return '';
+    const name = tag === 'base' ? 'href' : 'src';
+    const attr = node.attrs.find((attr) => attr.name === name);
+    const location = node.sourceCodeLocation?.attrs?.[name];
+    if (attr && location) {
+      targets.push({ tag, start: location.startOffset, value: attr.value });
+    } else if (tag === 'script' && !attr && node.childNodes.length) {
+      // Data blocks are inert and modules run after parsing. Only classic
+      // inline scripts can change the base before the parser continues.
+      const type = node.attrs.find((attr) => attr.name === 'type')?.value.trim();
+      if (
+        !type ||
+        /^(?:text|application)\/(?:x-)?(?:java|ecma|live|j)script(?:1\.[0-5])?$/i.test(type)
+      ) {
+        targets.push({ tag: 'inline', start });
+      }
+    }
   }
+  // The HTML parser can move elements out of source order around tables.
+  return targets.sort((a, b) => a.start - b.start);
+}
 
-  try {
-    const doc = new DOMParser().parseFromString(html, 'text/html');
-    const scripts = doc.querySelectorAll('script[src]');
-    let didRewriteAny = false;
+/** Resolve a written base under the document's URL and CSP without changing the live DOM. */
+function writtenBase(doc: Document, href: string): string {
+  const copy = doc.cloneNode(false) as Document;
+  const base = copy.createElement('base');
+  base.href = href;
+  copy.appendChild(base);
+  return copy.baseURI;
+}
 
-    for (const script of scripts) {
-      const rawSrc = script.getAttribute('src') ?? '';
-      const { url: rewrittenUrl, didRewrite } = maybeRewrite(rawSrc);
+function rewriteWriteArgs(doc: Document, args: string[]): string[] {
+  // A write after parsing implicitly opens a new document, dropping the old base.
+  const loading = doc.readyState === 'loading';
+  let base = loading ? doc.baseURI : doc.URL;
+  let canSetBase = true;
+  return args.map((html) => {
+    if (typeof html !== 'string' || !/<(?:script|base|meta)[\t\n\f\r />]/i.test(html)) return html;
+
+    let result = '';
+    let offset = 0;
+    for (const target of writeTargets(html)) {
+      if (target.tag === 'inline' || target.tag === 'policy') {
+        // Inline code can change the live base. A written CSP can block later
+        // bases, but the detached copy only knows the document's current policy.
+        if (target.tag === 'inline') base = doc.URL;
+        canSetBase = false;
+        continue;
+      }
+      if (target.tag === 'base') {
+        // Only the first base with an href applies, including across arguments.
+        if (canSetBase && !(loading && doc.querySelector('base[href]'))) {
+          base = writtenBase(doc, target.value);
+        }
+        canSetBase = false;
+        continue;
+      }
+      const { url, didRewrite } = maybeRewrite(target.value, base);
       if (!didRewrite) continue;
 
-      log.info(`${LOG_PREFIX}: rewriting document.write script src`, {
-        original: rawSrc,
-        rewritten: rewrittenUrl,
-      });
-      // Mutate the parsed DOM so that HTML-entity-encoded attribute
-      // values (e.g. `&amp;`) are handled correctly.  Serializing the
-      // DOM back to HTML avoids the mismatch between decoded
-      // `getAttribute()` values and the raw HTML string.
-      script.setAttribute('src', rewrittenUrl);
-      didRewriteAny = true;
+      // parse5 can end the range at the attribute name if the next attribute
+      // immediately follows a quote. Read the value at the known src offset.
+      const assignment = /src[\t\n\f\r ]*=[\t\n\f\r ]*("[^"]*"|'[^']*'|[^\t\n\f\r >]+)/iy;
+      assignment.lastIndex = target.start;
+      const match = assignment.exec(html);
+      if (!match) continue;
+      const end = assignment.lastIndex;
+      const value = url.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+      result += html.slice(offset, end - match[1].length) + `"${value}"`;
+      offset = end;
     }
-
-    // DOMParser wraps input in <html><head>…</head><body>…</body></html>.
-    // Bare <script> tags land in <head>, so we serialize from both.
-    return didRewriteAny ? (doc.head?.innerHTML ?? '') + (doc.body?.innerHTML ?? '') : html;
-  } catch (err) {
-    log.warn(
-      `${LOG_PREFIX}: failed to parse document.write HTML containing GPT domain, blocking`,
-      err
-    );
-    return '';
-  }
+    return offset ? result + html.slice(offset) : html;
+  });
 }
 
 function installDocumentWritePatch(): void {
@@ -271,16 +305,12 @@ function installDocumentWritePatch(): void {
   nativeDocWriteln = document.writeln;
 
   document.write = function patchedWrite(this: Document, ...args: string[]): void {
-    const rewrittenArgs = args.map((arg) =>
-      typeof arg === 'string' ? rewriteHtmlString(arg) : arg
-    );
+    const rewrittenArgs = rewriteWriteArgs(this, args);
     nativeDocWrite!.apply(this, rewrittenArgs);
   };
 
   document.writeln = function patchedWriteln(this: Document, ...args: string[]): void {
-    const rewrittenArgs = args.map((arg) =>
-      typeof arg === 'string' ? rewriteHtmlString(arg) : arg
-    );
+    const rewrittenArgs = rewriteWriteArgs(this, args);
     nativeDocWriteln!.apply(this, rewrittenArgs);
   };
 

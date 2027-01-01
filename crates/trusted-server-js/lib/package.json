@@ -16,6 +16,7 @@
     "format:write": "prettier --write \"**/*.{ts,tsx,js,mjs,json,css,md}\""
   },
   "dependencies": {
+    "parse5": "7.3.0",
     "prebid.js": "^10.26.0"
   },
   "devDependencies": {
