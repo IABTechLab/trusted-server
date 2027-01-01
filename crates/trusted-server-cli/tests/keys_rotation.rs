@@ -6,6 +6,7 @@
 mod support_origin;
 
 use support_origin::{FixtureResponse, FixtureServer};
+use trusted_server_cli::RunOutcome;
 use trusted_server_cli::commands::keys::{
     Confirm, DeactivateArgs, KeysCommand, RotateArgs, ServiceArgs, run,
 };
@@ -85,7 +86,14 @@ fn deactivate(server: &FixtureServer, delete: bool, yes: bool) -> KeysCommand {
 
 fn run_with(command: KeysCommand, confirm: &mut ScriptedConfirm) -> (Result<(), String>, String) {
     let mut out = Vec::new();
-    let outcome = with_password(Some("admin-pass"), || run(command, confirm, &mut out));
+    let outcome = with_password(Some("admin-pass"), || {
+        run(command, confirm, &mut out).map(|outcome| {
+            assert!(
+                matches!(outcome, RunOutcome::Success),
+                "should report success for rotate and deactivate"
+            );
+        })
+    });
     (
         outcome,
         String::from_utf8(out).expect("should write UTF-8 output"),

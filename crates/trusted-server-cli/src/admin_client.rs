@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use reqwest::StatusCode;
 
-use crate::error::{CliResult, cli_error};
+use crate::error::CliResult;
 
 /// Environment variable carrying the admin password.
 ///
@@ -26,7 +26,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Shorter than [`REQUEST_TIMEOUT`] so a stalled TCP or TLS handshake fails as a connect
 /// error rather than as an overall timeout that reqwest does not mark as one.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A validated admin service base URL and the credentials to send to it.
 pub(crate) struct AdminClient {
@@ -64,7 +64,7 @@ impl AdminClient {
     /// loopback hosts), embeds credentials, a path, query or fragment, or when
     /// [`ADMIN_PASSWORD_ENVIRONMENT_VARIABLE`] is unset.
     pub(crate) fn new(service: &str, username: &str) -> CliResult<Self> {
-        let base = service_base_url(service)?;
+        let base = crate::url_guard::service_base_url(service)?;
         let password = std::env::var(ADMIN_PASSWORD_ENVIRONMENT_VARIABLE).map_err(|_| {
             format!(
                 "set {ADMIN_PASSWORD_ENVIRONMENT_VARIABLE} to the service's admin password \
@@ -190,23 +190,6 @@ impl AdminResponse {
     }
 }
 
-/// Parse and check an admin service base URL.
-fn service_base_url(service: &str) -> CliResult<reqwest::Url> {
-    let url =
-        reqwest::Url::parse(service).map_err(|_| "--service must be an absolute HTTPS URL")?;
-    crate::url_guard::require_credential_safe_transport(&url, "--service")?;
-    if url.host().is_none()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !url.path().trim_matches('/').is_empty()
-    {
-        return cli_error(
-            "--service must be a base HTTPS URL without credentials, a path, query, or fragment",
-        );
-    }
-    Ok(url)
-}
-
 /// Describe an error by its causes rather than its generic top-level text.
 ///
 /// reqwest reports every transport failure as `error sending request`; the useful detail
@@ -234,7 +217,7 @@ mod tests {
     use super::*;
 
     fn endpoint(service: &str, path: &str) -> CliResult<String> {
-        let base = service_base_url(service)?;
+        let base = crate::url_guard::service_base_url(service)?;
         let client = AdminClient {
             base,
             username: "admin".to_owned(),
@@ -254,44 +237,6 @@ mod tests {
                 endpoint(service, "/_ts/admin/cache/purge").expect("should accept a base URL"),
                 "https://edge.example.com/_ts/admin/cache/purge",
                 "{service} must resolve to one well-formed endpoint"
-            );
-        }
-    }
-
-    #[test]
-    fn service_base_url_allows_only_loopback_plaintext_and_bare_origins() {
-        for service in [
-            "http://127.0.0.1:8080",
-            "http://[::1]:8080",
-            "http://localhost:8080",
-        ] {
-            assert!(
-                service_base_url(service).is_ok(),
-                "should permit loopback development: {service}"
-            );
-        }
-        // RFC 5737 and RFC 3849 documentation addresses: non-loopback hosts that are
-        // never routable.
-        for service in [
-            "http://192.0.2.1",     // allow-domain: 192.0.2.1
-            "http://[2001:db8::1]", // allow-domain: 2001:db8::1
-            "http://localhost.example.com",
-        ] {
-            assert!(
-                service_base_url(service).is_err(),
-                "should refuse remote plaintext transport: {service}"
-            );
-        }
-        for service in [
-            "not a URL",
-            "https://example.com/path",
-            "https://example.com?query=1",
-            "https://example.com#fragment",
-            "https://user:example-password@example.com",
-        ] {
-            assert!(
-                service_base_url(service).is_err(),
-                "should require an unambiguous service base URL: {service}"
             );
         }
     }
