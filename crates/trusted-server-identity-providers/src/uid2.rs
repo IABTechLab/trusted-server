@@ -328,6 +328,7 @@ impl IdentityProvider for Uid2Provider {
         Ok(ProviderRequest {
             method: http::Method::POST,
             url: endpoint.clone(),
+            host_authority: None,
             headers,
             body: Bytes::from(state.token),
             context: Some(state.key),

@@ -3872,6 +3872,7 @@ mod tests {
             Ok(ProviderRequest {
                 method: Method::GET,
                 url: LOOKUP_URL.parse().expect("should parse the lookup URL"),
+                host_authority: None,
                 headers: edgezero_core::http::HeaderMap::new(),
                 body: Bytes::new(),
                 context: None,

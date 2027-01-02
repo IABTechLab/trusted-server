@@ -43,6 +43,7 @@ use crate::ec::registry::{PULL_SYNC_KIND, PartnerRegistry};
 use crate::ec::sharedid::PREBID_USER_ID_OPTOUT_COOKIE;
 use crate::ec::write_plan::{member_len, prune_for_write, serialized_len, set_aside_retry_after};
 
+use crate::publisher::host_override_differs;
 use crate::settings::{
     HashedEmailHash, HashedEmailHeader, HashedEmailMethod, HashedEmailSource,
     IdentityProviderConfig,
@@ -245,6 +246,8 @@ pub struct ProviderCoordinator<P = Box<dyn IdentityProvider>> {
 /// The validated `[ec.hashed_email]` endpoint.
 struct StatusEndpoint {
     url: url::Url,
+    /// `Host` to send instead of the authority of `url`.
+    host_authority: Option<String>,
     timeout: Duration,
     method: http::Method,
     body: bytes::Bytes,
@@ -446,8 +449,15 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
                 (Box::from(name.as_str()), value)
             })
             .collect();
+        // A host header equal to the endpoint's own authority changes nothing,
+        // so it is dropped, as it is for page requests.
+        let host_authority = source
+            .host_header
+            .clone()
+            .filter(|host| host_override_differs(host, &url));
         self.hashed_email = Some(StatusEndpoint {
             url,
+            host_authority,
             timeout,
             method,
             body,
@@ -763,6 +773,7 @@ impl<P: IdentityProvider> ProviderCoordinator<P> {
         let request = ProviderRequest {
             method: endpoint.method.clone(),
             url,
+            host_authority: endpoint.host_authority.clone(),
             headers,
             body: endpoint.body.clone(),
             context: None,
@@ -1855,6 +1866,7 @@ mod tests {
                     lookup.due_sources.len()
                 ))
                 .expect("should parse"),
+                host_authority: None,
                 headers: http::HeaderMap::new(),
                 body: bytes::Bytes::new(),
                 context: Some(ECHO_CONTEXT.to_owned()),
@@ -1936,6 +1948,8 @@ mod tests {
         sent: RefCell<Vec<String>>,
         /// The `Cookie` header and cutoff of each status call.
         status_calls: RefCell<Vec<(Option<String>, Duration)>>,
+        /// The `Host` override of each status call.
+        status_hosts: RefCell<Vec<Option<String>>>,
         /// The method, headers and body of each status call.
         status_requests: RefCell<Vec<(http::Method, http::HeaderMap, bytes::Bytes)>>,
         /// The cutoff of each lookup batch.
@@ -1956,6 +1970,7 @@ mod tests {
                 status,
                 sent: RefCell::default(),
                 status_calls: RefCell::default(),
+                status_hosts: RefCell::default(),
                 status_requests: RefCell::default(),
                 lookup_budgets: RefCell::default(),
                 status_delay: Duration::ZERO,
@@ -1993,6 +2008,9 @@ mod tests {
                             .and_then(|cookie| cookie.to_str().ok())
                             .map(str::to_owned);
                         self.status_calls.borrow_mut().push((cookie, budget));
+                        self.status_hosts
+                            .borrow_mut()
+                            .push(value.host_authority.clone());
                         self.status_requests.borrow_mut().push((
                             value.method.clone(),
                             value.headers.clone(),
@@ -3701,6 +3719,8 @@ mod tests {
             headers: BTreeMap::new(),
             query: BTreeMap::new(),
             hash: None,
+            host_header: None,
+            allowed_hosts: Vec::new(),
         }
     }
 
@@ -3796,6 +3816,54 @@ mod tests {
             )],
             "should forward the whole Cookie header with the status timeout"
         );
+    }
+
+    #[tokio::test]
+    async fn a_status_call_sends_the_configured_host_header() {
+        for (case, host_header, expected_host) in [
+            ("no host header", None, None),
+            (
+                "equivalent host header",
+                Some("status.example.com:443".to_owned()),
+                None,
+            ),
+            (
+                "other host",
+                Some("www.publisher.example".to_owned()),
+                Some("www.publisher.example".to_owned()),
+            ),
+        ] {
+            // Arrange
+            let source = HashedEmailSource {
+                host_header,
+                ..status_source()
+            };
+            let coordinator = coordinator_with(RegisteredProvider::new(
+                provider_config(""),
+                hashed_email_provider(SourceInput::HashedEmail, ".hem"),
+            ))
+            .with_hashed_email_source(Some(&source))
+            .expect("should accept the status source");
+            let transport = CannedTransport::with_status(ok_reply, status_reply);
+
+            // Act
+            run_with_cookies(
+                &coordinator,
+                &transport,
+                &live_row(),
+                &granting(),
+                &Limiter(false),
+                "session=s-1",
+            )
+            .await;
+
+            // Assert
+            assert_eq!(
+                *transport.status_hosts.borrow(),
+                vec![expected_host],
+                "should send the configured Host ({case})"
+            );
+        }
     }
 
     fn post_hashed_email_coordinator() -> ProviderCoordinator<HashedEmailProvider> {

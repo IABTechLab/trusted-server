@@ -731,6 +731,8 @@ pub struct ProviderRequest {
     pub method: http::Method,
     /// Request URL; must be `https` with an allowlisted host.
     pub url: Url,
+    /// `Host` to send instead of the authority of `url`.
+    pub host_authority: Option<String>,
     /// Request headers.
     pub headers: http::HeaderMap,
     /// Request body.
@@ -1378,6 +1380,7 @@ mod tests {
             method: http::Method::GET,
             url: Url::parse("https://ids.example.com/v1?token=example-secret")
                 .expect("should parse"),
+            host_authority: None,
             headers,
             body: bytes::Bytes::new(),
             context: None,

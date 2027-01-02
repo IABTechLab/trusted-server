@@ -2,7 +2,8 @@
 
 **Date:** 2026-10-30
 **Status:** PR A (#1487) implements PR1 to PR4, PR B (#1489) PR5 and PR6;
-reviewed (see the review log). #1488 adds hashed-email intake (§8.7, #1567).
+reviewed (see the review log). #1488 adds hashed-email intake (§8.7, #1567);
+#1950 adds its `allowed_hosts` and `host_header`.
 **Source of intent:** the S2S EID collection requirements document, kept
 outside this repository (sections referenced as "R§n")
 
@@ -1515,7 +1516,8 @@ top-level `hem`. The publisher operates TS and already knows whether the
 visitor is signed in, so TS asks the publisher rather than the page.
 
 **Configuration.** `[ec.hashed_email]` names one publisher status endpoint
-(`endpoint`, `https` only) and a `timeout_ms` (1–1000, default 100), and
+(`endpoint`, `https` only; see **Where the call goes**) and a `timeout_ms`
+(1–1000, default 100), and
 optionally how to call it: `method` (`GET`, the default, or `POST`), `body`
 (only with `POST`) and `headers`, a table of extra request headers whose
 values are fixed strings or `{ cookie = "name" }`, and `query`, a table of
@@ -1533,6 +1535,48 @@ such provider opts in under `[ec.identity_providers.settings.hashed_email]`
 with `enabled` and `path`. The settings of every other kind reject that table.
 A provider that enables the capability without `[ec.hashed_email]` fails
 startup and deploy validation.
+
+**Where the call goes.** The call carries the visitor's whole `Cookie` header,
+which a browser sends only to `publisher.domain` and its subdomains. Deploy
+validation therefore accepts an `endpoint` only on `publisher.domain`, one of
+its subdomains or a host listed in `allowed_hosts` (default empty), and never
+with a username or password in the URL. An `allowed_hosts` entry is an exact
+host, compared without regard to case with the host of the parsed `endpoint`
+URL. An IPv6 address therefore needs its brackets and an internationalized name
+its `xn--` form, and an entry with a scheme, port or wildcard never matches.
+Such an entry is not itself an error: the endpoint is then rejected, with a
+message that points to `allowed_hosts`. At startup the same rule only logs a
+warning, so a live config that predates it keeps loading. A call to a host
+outside the rule is then still made. The HTTP client refuses a URL with a
+username or password, so that call is never sent and no provider gets a hashed
+email.
+
+Listing a host is the operator's decision to send it those cookies. They
+include the ones TS sets, among them `ts-ec`, `ts-eids` and the mirror cookie
+(§10), which hold the visitor's IDs. Page requests to the publisher origin
+leave out the mirror cookie and, unless `forward_eids_cookie_to_origin` is set,
+`ts-eids`; the status call does not. An origin with a small `Cookie` limit can
+therefore refuse the status call while it still serves pages.
+
+`host_header` (default unset) replaces only the `Host` header of the call, for
+an origin that serves the publisher's site under its public name. TS still
+connects to `endpoint`'s host and uses it for SNI and the certificate check, as
+`publisher.origin_host_header_override` does for page requests. The two
+settings share a format: a DNS name, IPv4 address or bracketed IPv6 address
+with an optional port from 1 to 65535. Any other value fails startup and
+deploy validation. A value equal to `endpoint`'s own authority is dropped.
+TS does not check `host_header` against the host rule, because it does not
+change which server receives the cookies. On a server that hosts several sites
+it does select the site that reads them, so it should name one of the
+publisher's own.
+
+Neither key changes when the call is made or for which visitors. Only Fastly
+and Axum make it, and both send `host_header`: Cloudflare and Spin refuse to
+start with an identity provider enabled. Both keys are left out of the config
+blob while unset, so such a blob still loads in an older build. An older build
+rejects a blob that sets either, so the build is deployed before the config.
+To roll back, remove both keys, move `endpoint` back to `publisher.domain` or a
+subdomain, push the config, then roll back the build.
 
 **Path.** `path` is a subset of jq path syntax: it starts with `.` and is a
 sequence of `.key`, `."quoted key"` and `[index]` segments, for example
@@ -1914,6 +1958,9 @@ endpoint = "https://www.example.com/api/user/status"
 timeout_ms = 100
 # Optional: the endpoint returns the plain email; TS hashes it.
 # hash = "sha256"
+# Optional: call a host outside publisher.domain, and the Host to send it.
+# allowed_hosts = ["origin.example.net"]
+# host_header = "www.example.com"
 # Optional: query parameters, fixed or taken from a visitor cookie.
 # [ec.hashed_email.query]
 # session = { cookie = "session" }
@@ -1929,10 +1976,13 @@ Validation also rejects an empty or duplicate provider `id`, an empty
 (page) and 1–5000 ms (after-response). For §8.7 it rejects a non-HTTPS
 `[ec.hashed_email].endpoint`, a `timeout_ms` outside 1–1000 ms or not
 below the identity budget of a phase with a capability-enabled provider, an
-invalid request shape (body, header or query parameter; see §8.7), a
-`hashed_email` table on a kind without the capability, an enabled capability
-with no `path` or an invalid one, and an enabled capability without
-`[ec.hashed_email]`.
+invalid request shape (body, header, query parameter or `host_header`; see
+§8.7), a `hashed_email` table on a kind without the capability, an enabled
+capability with no `path` or an invalid one, and an enabled capability without
+`[ec.hashed_email]`. Deploy validation alone also rejects an
+`[ec.hashed_email].endpoint` with a username or password, or with a host that
+is neither in the publisher's cookie scope nor in `allowed_hosts`; startup
+logs a warning for it (§8.7).
 
 PR3 registers no provider kind, so deploy validation (`ts config validate`,
 `push` and `diff`) rejects every enabled provider; a push therefore cannot
@@ -2157,6 +2207,13 @@ request the units are separate, ordered commits so they stay reviewable.
 31. **One status call.** LiveRamp and ID5 both enable the capability and
     both have due sources. → Exactly one status call; each provider gets the
     value at its own path.
+32. **Status endpoint outside the cookie scope.** `endpoint` is on a host
+    outside `publisher.domain`. → Deploy validation rejects it unless
+    `allowed_hosts` lists that host; a live config that does not list it logs
+    one warning and keeps loading.
+33. **Status call `Host`.** `host_header` names the public site's host. → The
+    status call goes to `endpoint`'s host with that `Host`. A `host_header`
+    with a malformed port fails startup and deploy validation.
 
 ## Review log
 
@@ -2356,3 +2413,39 @@ agreement.
   endpoint's own parameters is case-sensitive, matching how servers usually
   treat parameter names; `hash` applies to every capability-enabled provider,
   since there is one status endpoint whose reply shape the publisher chooses.
+
+### Round 13 (2027-01-02, PR #1950, Claude Code (Opus) review agent)
+
+Angle: the §8.7 amendment (`allowed_hosts` and `host_header`) checked claim
+by claim against the source.
+
+- No blocking findings. The host rule, the `Host` override, the connection and
+  certificate host, and the rollback order match the code.
+- Fixed: the spec said that a live config outside the host rule still makes the
+  call. That is wrong for a URL with a username or password, which the HTTP
+  client refuses.
+- Fixed: the spec and the guide did not say that the call also carries the
+  cookies TS sets, some of which page requests to the origin leave out.
+- Fixed: a test now checks that both keys are left out of the config blob while
+  unset, which the rollback steps depend on.
+
+### Round 14 (2027-01-02, PR #1950, Claude Code (Opus) review agent)
+
+Angle: adversarial. Ways to send the cookies to a host the operator did not
+list, malformed entries and ports, redirects, adapter differences, and guide
+and example config agreement.
+
+- No blocking findings. Redirects are not followed, a subdomain of a listed
+  host is not accepted, and no log or error carries the URL.
+- Fixed: `ts config` printed the same generic line for every rejected
+  `[ec.hashed_email]` setting, so it never named `allowed_hosts`. The host rule
+  and the request settings, `host_header` among them, now have their own
+  messages, which repeat no configured value. A non-HTTPS `endpoint` and an
+  out-of-range `timeout_ms` still print the generic line.
+- Fixed: tests now cover a subdomain of a listed host, mixed case, IPv6 and
+  internationalized entries, entries with a scheme, port or wildcard, and the
+  startup warning for a listed host. The guide no longer says that only
+  `publisher.domain` is accepted.
+- Non-blocking, no change: an `allowed_hosts` entry that can never match is not
+  reported on its own, because the endpoint is then rejected. `host_header` is
+  not checked against the host rule (see **Where the call goes**).

@@ -326,6 +326,7 @@ impl IdentityProvider for LiveIntentProvider {
         Ok(ProviderRequest {
             method: Method::GET,
             url,
+            host_authority: None,
             headers,
             body: Bytes::new(),
             // The publisher domain names the Trade Desk ID's provider.

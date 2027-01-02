@@ -400,6 +400,7 @@ impl IdentityProvider for LiveRampProvider {
         Ok(ProviderRequest {
             method: Method::GET,
             url,
+            host_authority: None,
             headers,
             body: Bytes::new(),
             context,

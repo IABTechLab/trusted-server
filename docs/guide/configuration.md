@@ -1555,9 +1555,36 @@ timeout_ms = 100
 ```
 
 The endpoint receives the cookies a browser sends to `publisher.domain`, so it
-must be on `publisher.domain` or one of its subdomains, with no username or
-password in the URL. `ts config validate` and `ts config push` reject any other
-endpoint, and a live config that still has one logs a warning at startup.
+must be on `publisher.domain`, one of its subdomains or a host you list in
+`allowed_hosts`, with no username or password in the URL. `ts config validate`
+and `ts config push` reject any other endpoint, and a live config that still has
+one logs a warning at startup.
+
+To call another host, such as your origin or a separate profile service, list
+it in `allowed_hosts`; it then receives the visitor's whole `Cookie` header,
+including Trusted Server's own ID cookies such as `ts-ec` and `ts-eids`.
+Each entry is an exact host, without a scheme, port or wildcard. Write an IPv6
+address in brackets and an internationalized name in its `xn--` form. An entry
+in another form does not match, so the endpoint is rejected.
+
+Set `host_header` when that host only answers to another `Host`, such as an
+origin that serves your public site's host. This also lets the call skip bot
+protection in front of the public site, as page requests to the origin do:
+
+```toml
+[ec.hashed_email]
+endpoint = "https://origin.example.net/api/user/status"
+host_header = "www.example.com"
+allowed_hosts = ["origin.example.net"]
+```
+
+`host_header` takes the same format as
+[`publisher.origin_host_header_override`](#origin-host-header-override) and
+changes only the `Host` header. Trusted Server still connects to the host in
+`endpoint`, uses it for SNI and checks the certificate against it, so an origin
+whose certificate covers only the public site's host fails every call. If the
+endpoint's server hosts several sites, `host_header` also selects the one that
+receives the cookies, so name one of your own.
 
 An endpoint that authenticates with a header rather than the `Cookie` header
 can take that header from a cookie. When the named cookie is missing, the
