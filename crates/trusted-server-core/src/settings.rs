@@ -1149,14 +1149,15 @@ pub struct HashedEmailSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<HashedEmailHash>,
     /// `Host` header for the status call, such as the public site's host
-    /// when `endpoint` is the publisher's origin. `None` (default) sends the
-    /// endpoint's own host.
+    /// when `endpoint` is the publisher's origin. The connection and its
+    /// certificate check still use the endpoint's host. `None` (default)
+    /// sends the endpoint's own host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_header: Option<String>,
     /// Hosts outside `publisher.domain` that may receive the status call,
     /// and with it the visitor's whole `Cookie` header, such as the
     /// publisher's origin or a separate profile service. Each is an exact,
-    /// case-insensitive host.
+    /// case-insensitive host, without a scheme, port or wildcard.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_hosts: Vec<String>,
     /// Cutoff for the status call, in milliseconds. The call shares the
@@ -1232,14 +1233,10 @@ impl HashedEmailSource {
         if self.body.is_some() && self.method != HashedEmailMethod::Post {
             return Some("body is only sent with method = \"POST\"".to_owned());
         }
-        if let Some(host) = &self.host_header {
-            let plain = !host.contains('@')
-                && host
-                    .parse::<http::uri::Authority>()
-                    .is_ok_and(|authority| !authority.host().is_empty());
-            if !plain {
-                return Some("host_header must be a host with an optional port".to_owned());
-            }
+        if let Some(host) = &self.host_header
+            && let Err(reason) = validate_host_header_override_value(host)
+        {
+            return Some(format!("host_header {reason}"));
         }
         for (name, value) in &self.headers {
             let lower = name.to_ascii_lowercase();
@@ -5893,21 +5890,55 @@ mod tests {
         );
         assert_eq!(source.request_error(), None, "should accept a plain host");
 
-        for (host, invalid) in [
-            ("www.example.com:8443", false),
-            ("user@www.example.com", true),
-            ("https://www.example.com", true),
-            ("www.example.com/path", true),
-            ("", true),
+        for endpoint in [
+            "https://origin.example.net/api/user/profile",
+            "https://www.example.com/api/user/profile",
         ] {
-            let source = HashedEmailSource {
-                host_header: Some(host.to_owned()),
-                ..source.clone()
-            };
-            assert_eq!(
-                source.request_error().is_some(),
-                invalid,
-                "should check host header {host:?}"
+            for (host, invalid) in [
+                ("www.example.com:443", false),
+                ("www.example.com:8443", false),
+                ("www.example.com:", true),
+                ("www.example.com:0", true),
+                ("www.example.com:65536", true),
+                ("www.example.com:abc", true),
+                ("user@www.example.com", true),
+                ("https://www.example.com", true),
+                ("www.example.com/path", true),
+                ("", true),
+            ] {
+                let source = HashedEmailSource {
+                    endpoint: endpoint.to_owned(),
+                    host_header: Some(host.to_owned()),
+                    ..source.clone()
+                };
+                assert_eq!(
+                    source.request_error().is_some(),
+                    invalid,
+                    "should check host header {host:?} for {endpoint}"
+                );
+                assert_eq!(
+                    source.validate().is_err(),
+                    invalid,
+                    "should fail config validation for host header {host:?} and {endpoint}"
+                );
+            }
+        }
+    }
+
+    /// `HashedEmailSource` denies unknown fields, so a binary built before these
+    /// keys existed must still accept a blob that sets neither.
+    #[test]
+    fn unset_hashed_email_host_settings_are_omitted_for_rollback() {
+        let source: HashedEmailSource =
+            toml::from_str("endpoint = \"https://www.example.com/api/user/status\"")
+                .expect("should parse a source with only an endpoint");
+
+        let serialized = serde_json::to_value(&source).expect("should serialize the source");
+
+        for field in ["host_header", "allowed_hosts"] {
+            assert!(
+                serialized.get(field).is_none(),
+                "should omit unset {field} for older binaries: {serialized}"
             );
         }
     }
