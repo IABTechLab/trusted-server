@@ -244,6 +244,10 @@ fn mapped_consent_origin_matches(
 /// read a later grant from cookies by the time network dispatch occurs.
 /// Only GPP consent headers are replaced; identity and other privacy signals remain.
 ///
+/// Without a `mapping`, the browser `Origin` must equal the request origin. A
+/// [`FrontedConsentOrigin`] replaces that check, so a page on the transport
+/// origin itself is then rejected.
+///
 /// # Errors
 ///
 /// Returns a private HTTP error for unsupported methods, invalid origins,
@@ -891,7 +895,7 @@ mod tests {
         *req.method_mut() = Method::OPTIONS;
         let response = prepare_consent_update(Some(&pair), &noop_services(), req)
             .await
-            .expect_err("method must win over origin failure");
+            .expect_err("should reject the method before checking the origin");
         assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
         assert_eq!(response.headers()[header::ALLOW], "POST");
     }
