@@ -1796,9 +1796,9 @@ so only the directly extracted GPC signal can establish these refusals there.
 The default `gdpr.applies_in` list includes Åland (`AX`), French Guiana (`GF`),
 Guadeloupe (`GP`), Martinique (`MQ`), Réunion (`RE`), Mayotte (`YT`) and
 Saint Martin (`MF`). A match selects the GDPR opt-in rules without granting
-consent. It also turns off UID2 for those readers, even when they consent, and
-removes their stored UID2 UIDs (see [Provider kinds](#provider-kinds)). An
-explicit list replaces the defaults.
+consent. It also turns off the `uid2` provider and LiveIntent's `uid2` attribute
+for those readers, even when they consent, and removes their stored UID2 UIDs
+(see [Provider kinds](#provider-kinds)). An explicit list replaces the defaults.
 
 `ts config push` stores the resolved list. To pick up new defaults, republish
 from source with the updated CLI. If you maintain an explicit list, update it
