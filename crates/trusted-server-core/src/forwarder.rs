@@ -4,7 +4,7 @@ use edgezero_core::http::{Extensions, RequestParts};
 use http::{HeaderMap, HeaderName};
 use url::Url;
 
-use crate::settings::{Settings, TrustedForwarderConfig};
+use crate::settings::{Settings, TrustedForwarderConfig, within_publisher_domain};
 
 /// The default credential header emitted by the development proxy.
 pub const FORWARDER_AUTH_HEADER: &str = "x-ts-forwarder-auth";
@@ -141,12 +141,7 @@ fn authenticated_public_origin(
     let origin = parse_public_origin(scheme, authority).ok_or(ForwarderOutcome::InvalidField)?;
     let url = Url::parse(&origin.serialized()).map_err(|_| ForwarderOutcome::InvalidField)?;
     let hostname = url.host_str().ok_or(ForwarderOutcome::InvalidField)?;
-    let publisher = publisher_domain.to_ascii_lowercase();
-    if hostname != publisher
-        && !hostname
-            .strip_suffix(&publisher)
-            .is_some_and(|prefix| prefix.ends_with('.'))
-    {
+    if !within_publisher_domain(hostname, publisher_domain) {
         return Err(ForwarderOutcome::OutsidePublisherDomain);
     }
     Ok(origin)

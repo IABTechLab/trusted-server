@@ -783,7 +783,7 @@ fn router_builder(state: &Arc<AppState>) -> RouterBuilder {
                 // Reserve this path without an identity graph; never forward
                 // consent snapshots or acknowledge an unpersisted revocation.
                 return Ok(
-                    match IdentityApp::prepare_consent_update(&services, req).await {
+                    match state.identity.prepare_consent_update(&services, req).await {
                         Ok(req) => state.identity.consent_update(&req),
                         Err(response) => *response,
                     },

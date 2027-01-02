@@ -485,9 +485,16 @@ store = "trusted_server_kv"
 # auth_header = "x-ts-client-ip-auth"
 # shared_secret = "trusted_client_ip_shared_secret"
 
+# Single-page-origin alternative to trusted_forwarder for POST /_ts/consent
+# only. Requires HTTPS ingress and browser Sec-Fetch-Site: same-origin.
+# Does not authenticate the CDN or change generated URLs. See docs/guide/fastly.md.
+# [fronted_consent_origin]
+# public = "https://www.example.com"
+# transport = "https://ts.example.com"
+
 # Opt-in browser-facing origin forwarding for a trusted fronting service or
-# development proxy. A fronting Fastly service needs it so same-origin consent
-# updates match the page; see docs/guide/fastly.md (CDN-fronted public origin).
+# development proxy. Use this for multiple page origins, URL rewriting or
+# POST /_ts/api/v1/ec; see docs/guide/fastly.md (CDN-fronted public origin).
 # Forwarded host/proto need a matching secret and stay publisher-domain bounded.
 # shared_secret is a key in trusted_server_secrets, not the credential itself.
 # Configure the forwarder to send the actual secret in auth_header.

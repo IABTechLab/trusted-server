@@ -27,7 +27,7 @@ use trusted_server_core::constants::TS_GIT_VERSION;
 use trusted_server_core::http_util::ENDPOINT_TURNED_OFF_BODY;
 use trusted_server_core::platform::HttpClient;
 use trusted_server_core::response_privacy::CREATIVE_DOCUMENT_SANDBOX;
-use trusted_server_core::settings::Settings;
+use trusted_server_core::settings::{FrontedConsentOrigin, Settings};
 use trusted_server_core::test_support::ja4::{
     CHROME_USER_AGENT, CHROMIUM_JA4, PYTHON_JA4, captured_ja4, insert_ja4,
 };
@@ -1504,10 +1504,44 @@ async fn unrouted_trusted_server_path_answers_404_locally() {
 /// Public origin of the test publisher, as the Worker's ingress records it.
 const PUBLISHER_ORIGIN: &str = "https://test-publisher.example.com";
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consent_update_fronted_mapping_checks_fetch_metadata() {
+    const PUBLIC: &str = "https://www.test-publisher.example.com";
+    let mut settings = test_settings();
+    settings.fronted_consent_origin = Some(FrontedConsentOrigin {
+        public: PUBLIC.to_owned(),
+        transport: PUBLISHER_ORIGIN.to_owned(),
+    });
+    let router = TrustedServerApp::routes_with_settings(settings)
+        .expect("should build router with fronted consent mapping");
+    let origin = ScriptedHttpClient::forbidding();
+
+    for (fetch_site, invalid_snapshot, expected) in [
+        ("same-site", false, StatusCode::FORBIDDEN),
+        ("same-origin", true, StatusCode::BAD_REQUEST),
+        ("same-origin", false, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let mut request = consent_update_request(Method::POST, PUBLIC);
+        request
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static(fetch_site));
+        if invalid_snapshot {
+            *request.body_mut() = Body::from("{}");
+        }
+        let response = route_to_origin(router.clone(), request, &origin).await;
+        assert_eq!(
+            response.status(),
+            expected,
+            "{fetch_site}, invalid snapshot: {invalid_snapshot}"
+        );
+        assert!(!response.headers().contains_key(header::SET_COOKIE));
+    }
+    origin.assert_no_requests();
+}
+
 /// A `/_ts/consent` request with `method`, sent by a page on `page_origin`.
 ///
-/// It carries the ingress origin `EdgeZero` records for a Worker request, so
-/// the same-origin check compares `page_origin` with the public HTTPS origin.
+/// It carries the HTTPS ingress origin `EdgeZero` records for the Worker's URL.
 fn consent_update_request(method: Method, page_origin: &str) -> Request {
     let mut request = request_builder()
         .method(method)

@@ -238,6 +238,7 @@ prevent startup and cause the service to return its startup-error response.
 | `[tester_cookie]`          | Optional tester-cookie endpoints                                        |
 | `[tinybird]`               | Direct Tinybird auction telemetry                                       |
 | `[trusted_forwarder]`      | Authenticated browser-facing host and scheme forwarding                 |
+| `[fronted_consent_origin]` | Single public HTTPS origin for consent updates behind a host override   |
 | `[trusted_client_ip]`      | Authenticated front-door client-IP forwarding                           |
 
 ## Example: Production Setup
@@ -713,6 +714,54 @@ Fastly service running Trusted Server. It lets Trusted Server use the reader's
 address instead of the immediate fronting edge node's address. Fastly applies this section throughout request handling. Cloudflare, Spin,
 and Axum apply it to trace setup and traced publisher-document metadata; their
 ordinary request handling keeps using the runtime client address.
+
+### `[fronted_consent_origin]` {#fronted-consent-origin}
+
+Use this optional section when one public page origin already routes
+`POST /_ts/consent` through a CDN that changes the host. For example, with
+`publisher.domain = "www.example.com"`:
+
+```toml
+[fronted_consent_origin]
+public = "https://www.example.com"
+transport = "https://ts.example.com"
+```
+
+- `public` is the page origin, on `publisher.domain` or a subdomain.
+  Only the exact configured origin matches a request.
+- `transport` is the distinct HTTPS origin the runtime receives after the
+  override. It can be a sibling of the public host. To find it, leave this
+  section out and read the
+  [log line for a rejected update](./error-reference.md#same-origin-consent-update-rejected)
+  from the public page: copy its `expected` value. The line must also say
+  `source=ingress`, or this mapping rejects every request.
+- Write both as canonical HTTPS origins with lowercase DNS names, no trailing
+  dot, credentials, path (even `/`), query or fragment. Omit port 443.
+  Include a non-default port without leading zeros. IP literals and wildcards
+  are not accepted.
+
+This **replaces**, rather than extends, the normal check for this one route.
+The runtime must capture the configured HTTPS ingress, and the browser must
+send exactly one `Origin` matching `public` and one `Sec-Fetch-Site: same-origin`.
+Direct posts from the transport page, sibling origins, and clients or proxies
+that omit Fetch Metadata get `403`. A rejected withdrawal does not reach the
+identity store. [Verify the browser path](./fastly.md#verify-the-request-origin)
+before enabling this for readers.
+
+These browser headers do not authenticate the CDN. If you need that assurance,
+multiple page origins, URL rewriting or an origin change for `POST /_ts/api/v1/ec`,
+use [authenticated forwarding](#trusted-forwarder) instead. Configuring both
+sections is an error. Neither `publisher.public_origin` nor `publisher.domain`
+enables the mapping by itself.
+
+Fastly Compute supports HTTPS ingress. The managed Axum listener sees HTTP
+even behind a TLS terminator, and Spin's path-only request with `spin-full-url`
+does not supply ingress. Both cases fail this check. Cloudflare and Spin still
+return `503` for admitted valid snapshots without an identity graph.
+
+Deploy the updated runtime and CLI **before** pushing this section. Remove it
+and push the compatible config **before** a rollback; older readers reject
+unknown settings. Without it the original origin check applies again.
 
 ### `[trusted_forwarder]`
 

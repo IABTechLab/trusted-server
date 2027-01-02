@@ -10,6 +10,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use edgezero_adapter_axum::key_value_store::PersistentKvStore;
 use edgezero_core::body::Body;
 use edgezero_core::http::{HeaderValue, Method, Request, Response, header};
+use edgezero_core::ingress::{
+    CapturedTarget, HeaderFidelity, InboundOrigin, OriginSource, RequestIngress, TargetUnavailable,
+};
 use edgezero_core::key_value_store::KvHandle;
 use edgezero_core::record_store::RecordLayout;
 use edgezero_core::router::RouterService;
@@ -26,7 +29,7 @@ use trusted_server_core::platform::{
     ClientInfo, GeoInfo, PlatformConfigStore, PlatformError, PlatformGeo, PlatformSecretStore,
     RuntimeServices, StoreId, StoreName, UnavailableKvStore,
 };
-use trusted_server_core::settings::Settings;
+use trusted_server_core::settings::{FrontedConsentOrigin, Settings};
 use trusted_server_core::test_support::nextjs_auction::{self, NextJsAuctionOrigin};
 use trusted_server_core::test_support::scripted_client::{
     ScriptedHttpClient, ScriptedReply, TestClock,
@@ -538,6 +541,15 @@ fn consent_update(snapshot: &serde_json::Value, cookie: Option<&str>) -> Request
 
 #[tokio::test(flavor = "current_thread")]
 async fn consent_update_tombstones_the_native_row_from_the_posted_snapshot() {
+    assert_consent_update_tombstones_native_row(false).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn consent_update_fronted_mapping_tombstones_the_native_row() {
+    assert_consent_update_tombstones_native_row(true).await;
+}
+
+async fn assert_consent_update_tombstones_native_row(fronted: bool) {
     // Synthetic GPP fixtures only: a permissive US National string in the
     // cookies and a sale opt-out in the posted snapshot.
     const COOKIE_GRANT: &str = "DBABLA~BVQqAAAAAgA.QA";
@@ -549,28 +561,52 @@ async fn consent_update_tombstones_the_native_row_from_the_posted_snapshot() {
     )
     .await;
     let ec = ec_cookie(&seeded).expect("should issue EC after confirmed persistence");
-    let regulated = router(
+    let mut settings = settings();
+    let mut update = consent_update(
+        &json!({ "gppString": SNAPSHOT_OPT_OUT, "applicableSections": [9] }),
+        Some(&format!("ts-ec={ec}; __gpp={COOKIE_GRANT}; __gpp_sid=7")),
+    );
+    if fronted {
+        const PUBLIC: &str = "https://www.test-publisher.example.com";
+        const TRANSPORT_HOST: &str = "test-publisher.example.com";
+        settings.fronted_consent_origin = Some(FrontedConsentOrigin {
+            public: PUBLIC.to_owned(),
+            transport: format!("https://{TRANSPORT_HOST}"),
+        });
+        update
+            .headers_mut()
+            .insert(header::ORIGIN, HeaderValue::from_static(PUBLIC));
+        update
+            .headers_mut()
+            .insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        update.extensions_mut().insert(RequestIngress::new(
+            CapturedTarget::Unavailable(TargetUnavailable::NotExposed),
+            Some(
+                InboundOrigin::parse("https", TRANSPORT_HOST, OriginSource::TransportBinding)
+                    .expect("should parse fixture HTTPS ingress"),
+            ),
+            HeaderFidelity::default(),
+        ));
+    }
+    let regulated = router_with_settings(
+        settings,
         store.clone(),
         Some(GeoInfo::country_region("US", Some("TN".to_owned()))),
     );
-
-    let response = call(
-        &regulated,
-        consent_update(
-            &json!({ "gppString": SNAPSHOT_OPT_OUT, "applicableSections": [9] }),
-            Some(&format!("ts-ec={ec}; __gpp={COOKIE_GRANT}; __gpp_sid=7")),
-        ),
-    )
-    .await;
+    let response = call(&regulated, update).await;
 
     assert_eq!(
         response.status(),
         204,
         "should acknowledge the persisted withdrawal"
     );
-    assert_eq!(
-        ec_cookie(&response).as_deref(),
-        Some(""),
+    assert!(
+        response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(|cookie| cookie.starts_with("ts-ec=;") && cookie.contains("Max-Age=0")),
         "should expire the EC cookie"
     );
     let row: serde_json::Value = serde_json::from_slice(

@@ -1842,6 +1842,37 @@ gam_network_id = "99999"
     }
 
     #[test]
+    fn fronted_consent_origin_survives_push_but_conflicts_with_forwarder_key_references() {
+        let mut settings = valid_settings();
+        settings.publisher.domain = "www.example.com".to_owned();
+        let mut value = serde_json::to_value(settings).expect("should serialize settings");
+        value["fronted_consent_origin"] = serde_json::json!({
+            "public": "https://www.example.com", "transport": "https://edge.example.com"
+        });
+        let config = TrustedServerAppConfig::new(
+            serde_json::from_value(value.clone()).expect("should deserialize the pair"),
+        )
+        .expect("should allow a sibling transport");
+        let blob = serde_json::to_value(config).expect("should serialize app config");
+        assert_eq!(
+            blob["fronted_consent_origin"],
+            value["fronted_consent_origin"]
+        );
+
+        value["trusted_forwarder"] = serde_json::json!({
+            "auth_header": "x-ts-forwarder-auth", "shared_secret": "forwarder_key"
+        });
+        let error = TrustedServerAppConfig::new(
+            serde_json::from_value(value).expect("should deserialize a short secret reference"),
+        )
+        .expect_err("should reject competing origin policies during push");
+        assert!(
+            format!("{error:?}")
+                .contains("fronted_consent_origin_conflicts_with_trusted_forwarder")
+        );
+    }
+
+    #[test]
     fn trusted_forwarder_deploy_accepts_short_secret_key_reference() {
         let mut value =
             serde_json::to_value(valid_settings()).expect("should serialize test settings");

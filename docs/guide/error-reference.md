@@ -359,7 +359,23 @@ cookie_domain = ".example.com"  # Leading dot for subdomains
 
 ### Same-origin consent update rejected
 
-**Log Message:**
+With [`[fronted_consent_origin]`](./configuration.md#fronted-consent-origin),
+`POST /_ts/consent` rejects a failed check before reading the snapshot. The
+empty `403` does not change cookies or reconcile the identity. Look for this
+`info` line on `trusted_server::same_origin`:
+
+```text
+same-origin check rejects request path=/_ts/consent policy=fronted_consent_origin reason=invalid_fetch_site source=ingress
+```
+
+The reason is the first failed check:
+
+- `missing_ingress`: no runtime ingress origin. A Host or adapter fallback is insufficient.
+- `transport_mismatch`: `transport` is not the scheme, hostname and port the runtime receives. This line does not show the received origin. Without the section, the default line below reports it as `expected`.
+- `public_origin_mismatch`: the browser must send one exact public `Origin`.
+- `invalid_fetch_site`: verify the browser sends one `Sec-Fetch-Site: same-origin` and the CDN preserves it. `same-site` is not sufficient.
+
+**Default check and EC API log message:**
 
 ```text
 same-origin check rejects request path=/_ts/consent reason=authority_mismatch source=ingress expected=https://ts.example.com scheme_match=true authority_match=false forwarder=no_credential

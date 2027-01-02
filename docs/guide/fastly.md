@@ -342,14 +342,34 @@ one of its own domains, not the page the reader is on. Without more
 information, Trusted Server treats that Compute domain as the request origin.
 
 The browser-facing origin matters wherever Trusted Server compares or builds
-URLs. The same-origin check on `POST /_ts/consent` and `POST /_ts/api/v1/ec`
+URLs. By default, the check on `POST /_ts/consent` and `POST /_ts/api/v1/ec`
 rejects a page whose `Origin` differs from the request origin, so consent
 updates from the page fail with an empty `403`. Publisher HTML rewriting,
 navigation auctions and the first-party sign endpoint also use the request
 origin.
 
-Send the page origin with the authenticated
-[`[trusted_forwarder]`](./configuration.md#trusted-forwarder) contract.
+### Consent updates only, without VCL changes
+
+If a single public HTTPS origin already routes `/_ts/consent` to Compute,
+configure [`[fronted_consent_origin]`](./configuration.md#fronted-consent-origin)
+with the page origin as `public` and the Compute origin as `transport`.
+No VCL snippets or shared secret are needed. Compute must receive the browser's
+`Origin` and `Sec-Fetch-Site: same-origin` unchanged. This does not authenticate
+the fronting service or change any other route or generated URL.
+[Verify the request origin](#verify-the-request-origin) on a canary first.
+
+Only the Sourcepoint integration posts to `/_ts/consent`. In Prebid identity
+mode without Sourcepoint, the page
+[reports consent to `POST /_ts/api/v1/ec`](./integrations/prebid.md#consent-reporting-to-the-ec-route)
+instead. This mapping does not cover that route: a fronted page still gets
+`403` there, withdrawals included, until you configure authenticated forwarding.
+
+### Authenticated forwarding for all routes
+
+For multiple page origins, `POST /_ts/api/v1/ec`, authenticated forwarding or
+general URL rewriting, omit the consent-only mapping. Send the page origin with
+the authenticated [`[trusted_forwarder]`](./configuration.md#trusted-forwarder)
+contract.
 Unauthenticated `X-Forwarded-Host` and `X-Forwarded-Proto` never change the
 request origin.
 
@@ -437,10 +457,9 @@ Startup validation rejects a collision.
 
 ### Verify the request origin
 
-The consent endpoint shows which origin Trusted Server resolved, with no
-change to stored state. A body of `{}` gets `403` when the sending page's
-`Origin` differs from the resolved origin. It gets `400` when they match,
-because `{}` is not a valid snapshot. Both answers come before any EC work.
+Use an invalid snapshot to test admission without changing stored state.
+A body of `{}` gets `403` if the origin check fails or `400` if it passes
+and reaches snapshot validation. Both answers come before any EC work.
 From the browser console on a page served through the front door, run:
 
 ```js
@@ -454,7 +473,15 @@ gets `400`. Treat a response without `X-TS-Version` as inconclusive. Another
 service may have answered, the fronting service may remove the header, or the
 build may not know its version.
 
-The handoff also changes the host Trusted Server writes into pages. URLs it
+With the **consent-only mapping**, repeat the relative probe on the Compute
+domain itself: it must get `403`. Check that supported browsers' requests
+retain their Fetch Metadata through the actual front door. A missing or
+changed field blocks the update; see [mapped rejection reasons](./error-reference.md#same-origin-consent-update-rejected).
+On a controlled identity, confirm that a real withdrawal returns `204`,
+expires `ts-ec` and persists the revocation. The `400` probe alone cannot
+prove this. The remaining forwarding checks do not apply to this mode.
+
+**Authenticated forwarding** also changes the host Trusted Server writes into pages. URLs it
 rewrites in HTML now use the page host instead of the Compute domain, so
 those requests come back through the front door. Load an ordinary
 page before and after, and confirm that its Trusted Server paths, such as

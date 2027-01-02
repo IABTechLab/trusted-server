@@ -4172,7 +4172,58 @@ fn validate_trusted_forwarder_shared_secret(
     Ok(())
 }
 
-fn validate_trust_header_collisions(settings: &Settings) -> Result<(), ValidationError> {
+/// Exact browser and ingress origins for consent POSTs behind a host override.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrontedConsentOrigin {
+    /// Canonical HTTPS origin of the page posting the snapshot.
+    pub public: String,
+    /// Canonical HTTPS origin received by the serving runtime.
+    pub transport: String,
+}
+
+/// Whether a normalized URL hostname is the publisher domain or a subdomain.
+pub(crate) fn within_publisher_domain(hostname: &str, publisher_domain: &str) -> bool {
+    let publisher = publisher_domain.to_ascii_lowercase();
+    hostname == publisher
+        || hostname
+            .strip_suffix(&publisher)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn consent_origin(value: &str) -> Option<Url> {
+    let url = Url::parse(value).ok()?;
+    validate_publisher_domain(url.domain()?).ok()?;
+    (url.scheme() == "https"
+        && url.port() != Some(0)
+        && url.origin().ascii_serialization() == value)
+        .then_some(url)
+}
+
+fn validate_origin_and_header_settings(settings: &Settings) -> Result<(), ValidationError> {
+    if let Some(pair) = &settings.fronted_consent_origin {
+        if settings.trusted_forwarder.is_some() {
+            return Err(ValidationError::new(
+                "fronted_consent_origin_conflicts_with_trusted_forwarder",
+            ));
+        }
+        let public = consent_origin(&pair.public)
+            .ok_or_else(|| ValidationError::new("invalid_fronted_consent_origin_public"))?;
+        if !public
+            .domain()
+            .is_some_and(|host| within_publisher_domain(host, &settings.publisher.domain))
+        {
+            return Err(ValidationError::new(
+                "fronted_consent_origin_outside_publisher_domain",
+            ));
+        }
+        if pair.transport == pair.public || consent_origin(&pair.transport).is_none() {
+            return Err(ValidationError::new(
+                "invalid_fronted_consent_origin_transport",
+            ));
+        }
+    }
+
     let (Some(forwarder), Some(client_ip)) =
         (&settings.trusted_forwarder, &settings.trusted_client_ip)
     else {
@@ -4198,7 +4249,7 @@ fn validate_trust_header_collisions(settings: &Settings) -> Result<(), Validatio
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize, Validate)]
 #[serde(deny_unknown_fields)]
-#[validate(schema(function = validate_trust_header_collisions, skip_on_field_errors = false))]
+#[validate(schema(function = validate_origin_and_header_settings, skip_on_field_errors = false))]
 pub struct Settings {
     #[validate(nested)]
     pub publisher: Publisher,
@@ -4222,6 +4273,9 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[validate(nested)]
     pub trusted_forwarder: Option<TrustedForwarderConfig>,
+    /// Replaces the usual origin check only for POST /_ts/consent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fronted_consent_origin: Option<FrontedConsentOrigin>,
     #[serde(default)]
     #[validate(nested)]
     pub ec: Ec,
@@ -6214,6 +6268,64 @@ mod tests {
             !restored.sandbox_metrics_enabled,
             "an absent flag should default to off"
         );
+    }
+
+    #[test]
+    fn fronted_consent_origin_requires_a_canonical_publisher_and_distinct_transport() {
+        let mut settings =
+            Settings::from_toml(&crate_test_settings_str()).expect("should parse test settings");
+        settings.publisher.domain = "Publisher.example".to_owned();
+        let mut value = serde_json::to_value(settings).expect("should serialize settings");
+        let public = "https://www.publisher.example";
+        let transport = "https://edge.example.com:8443";
+        value["fronted_consent_origin"] = json!({"public": public, "transport": transport});
+        let parsed = Settings::from_json_value(value.clone()).expect("should accept a subdomain");
+        let serialized = serde_json::to_value(parsed).expect("should serialize origin pair");
+        assert_eq!(
+            serialized["fronted_consent_origin"],
+            value["fronted_consent_origin"]
+        );
+
+        for invalid in [
+            json!({"public": public}),
+            json!({"transport": transport}),
+            json!({"public": public, "transport": transport, "extra": true}),
+            json!({"public": public, "transport": public}),
+            json!({"public": "https://notpublisher.example", "transport": transport}),
+            json!({"public": public, "transport": "http://edge.example.com"}),
+        ] {
+            value["fronted_consent_origin"] = invalid;
+            let _ = Settings::from_json_value(value.clone())
+                .expect_err("should reject invalid origin pair");
+        }
+    }
+
+    #[test]
+    fn fronted_consent_origin_rejects_noncanonical_or_non_dns_origins() {
+        for invalid in [
+            "http://example.com",
+            "https://127.0.0.1",
+            "https://[::1]",
+            "https://bad_host.example",
+            "https://*.example.com",
+            "https://Example.com",
+            "HTTPS://example.com",
+            "https://example.com.",
+            "https://user@example.com",
+            " https://example.com",
+            "https://example.com/",
+            "https://example.com/a/..",
+            "https://example.com/a",
+            "https://example.com?x",
+            "https://example.com#x",
+            "https://example.com:",
+            "https://example.com:443",
+            "https://example.com:0",
+            "https://example.com:08443",
+            "https://publisher.example:65536", // allow-domain: publisher.example:65536
+        ] {
+            assert!(consent_origin(invalid).is_none(), "should reject {invalid}");
+        }
     }
 
     fn trusted_forwarder_json(auth_header: &str, shared_secret: &str) -> JsonValue {
