@@ -71,6 +71,20 @@ pub(crate) const INVALID_IDENTITY_ENDPOINT: ApprovedDiagnostic = deploy_diagnost
     "invalid_identity_endpoint",
     "Check proxy.identity_endpoints for invalid origins, paths or duplicate entries.",
 );
+const INVALID_HASHED_EMAIL_ENDPOINT: ApprovedDiagnostic = deploy_diagnostic(
+    "invalid_hashed_email_endpoint",
+    "ec.hashed_email.endpoint must be on publisher.domain, one of its subdomains or a host in ec.hashed_email.allowed_hosts, and have no username or password. List the exact host, without a scheme, port or wildcard.",
+);
+// Field validation raises this one, so it sits at the table's own path.
+const INVALID_HASHED_EMAIL_REQUEST: ApprovedDiagnostic = ApprovedDiagnostic {
+    path: &[
+        ValidationPathSegment::Field("ec"),
+        ValidationPathSegment::Field("hashed_email"),
+        ValidationPathSegment::Field("__all__"),
+    ],
+    code: "hashed_email_request",
+    explanation: "Check [ec.hashed_email]: body needs method = \"POST\"; header names and fixed values must be valid, and no header may be Cookie, Host, Content-Length or Transfer-Encoding; query names must not be empty or already in endpoint; cookie names must not be empty; host_header must be a host with an optional port, without a scheme or path.",
+};
 
 const DEPLOY_VALIDATED_INTEGRATION_IDS: &[&str] = &[
     #[cfg(feature = "test-utils")]
@@ -230,6 +244,8 @@ impl edgezero_core::app_config::AppConfigMeta for TrustedServerAppConfig {
             INVALID_INTEGRATION,
             PLACEHOLDER,
             INVALID_IDENTITY_ENDPOINT,
+            INVALID_HASHED_EMAIL_ENDPOINT,
+            INVALID_HASHED_EMAIL_REQUEST,
         ]
     }
 
@@ -381,7 +397,8 @@ pub fn validate_settings_for_deploy(settings: &Settings) -> Result<(), Report<Tr
         .map_err(|error| error.attach_opaque(DISABLED_TLS_CHECK))?;
     reject_origin_readthrough(settings)?;
     reject_origin_url_userinfo(settings)?;
-    reject_hashed_email_endpoint_scope(settings)?;
+    reject_hashed_email_endpoint_scope(settings)
+        .map_err(|error| error.attach_opaque(INVALID_HASHED_EMAIL_ENDPOINT))?;
     reject_forbidden_operator_response_headers(settings)?;
     validate_js_asset_proxy_config(settings)?;
     validate_gpt_diagnostics_config(settings)?;
@@ -496,7 +513,8 @@ fn origin_url_has_userinfo(settings: &Settings) -> bool {
 }
 
 /// Rejects an `[ec.hashed_email]` endpoint that would receive the visitor's
-/// cookies outside the publisher's cookie scope, or that carries userinfo.
+/// cookies outside the publisher's cookie scope without being listed in
+/// `allowed_hosts`, or that carries userinfo.
 ///
 /// The status call sends the visitor's whole `Cookie` header, which the
 /// browser only ever sends to `publisher.domain` and its subdomains. The
@@ -505,7 +523,7 @@ fn origin_url_has_userinfo(settings: &Settings) -> bool {
 /// # Errors
 ///
 /// Returns [`TrustedServerError::Configuration`] when the endpoint's host is
-/// outside that scope or the URL has a username or password.
+/// neither in that scope nor listed, or the URL has a username or password.
 fn reject_hashed_email_endpoint_scope(
     settings: &Settings,
 ) -> Result<(), Report<TrustedServerError>> {
@@ -2510,11 +2528,34 @@ password = "production-admin-password-32-bytes"
             settings
         };
 
-        validate_settings_for_deploy(&with_allowed(
-            "https://Profiles.Vendor.Example/check",
-            &["profiles.vendor.example"],
-        ))
-        .expect("should accept an endpoint on an allowed host");
+        for (endpoint, allowed_host) in [
+            (
+                "https://Profiles.Vendor.Example/check",
+                "profiles.vendor.example",
+            ),
+            (
+                "https://profiles.vendor.example:8443/check",
+                "Profiles.Vendor.Example",
+            ),
+            ("https://[::1]/check", "[::1]"),
+            ("https://bücher.example/check", "xn--bcher-kva.example"),
+        ] {
+            let settings = with_allowed(endpoint, &[allowed_host]);
+            let capture = LogCapture::start();
+
+            validate_settings_for_deploy(&settings)
+                .expect("should accept an endpoint on an allowed host");
+            validate_settings_for_runtime(&settings)
+                .expect("should start with an endpoint on an allowed host");
+
+            assert!(
+                !capture
+                    .take_all()
+                    .iter()
+                    .any(|record| record.message.contains("ec.hashed_email.endpoint")),
+                "should not warn about the allowed host {allowed_host}"
+            );
+        }
 
         for (endpoint, allowed_hosts) in [
             ("https://profiles.vendor.example/check", &[][..]),
@@ -2522,6 +2563,22 @@ password = "production-admin-password-32-bytes"
                 "https://other.vendor.example/check",
                 &["profiles.vendor.example"][..],
             ),
+            (
+                "https://a.profiles.vendor.example/check",
+                &["profiles.vendor.example"][..],
+            ),
+            (
+                "https://profiles.vendor.example/check",
+                &[
+                    "profiles.vendor.example:443",
+                    "https://profiles.vendor.example",
+                    "*.vendor.example",
+                    "*",
+                    "",
+                ][..],
+            ),
+            ("https://[::1]/check", &["::1"][..]),
+            ("https://bücher.example/check", &["bücher.example"][..]),
             (
                 "https://example-user:example-pass@profiles.vendor.example/check",
                 &["profiles.vendor.example"][..],

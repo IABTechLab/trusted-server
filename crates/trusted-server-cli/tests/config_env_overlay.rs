@@ -851,6 +851,69 @@ fn config_validate_and_push_reject_unknown_integration_ids_and_fields() {
 }
 
 #[test]
+fn config_validate_and_push_explain_rejected_hashed_email_settings() {
+    let listed_with_port = Array::from_iter(["status.vendor.example:443"]);
+    let cases = [
+        (None, None, "a host in ec.hashed_email.allowed_hosts"),
+        (
+            Some(listed_with_port),
+            None,
+            "without a scheme, port or wildcard",
+        ),
+        (
+            Some(Array::from_iter(["status.vendor.example"])),
+            Some("www.vendor.example:abc"),
+            "host_header must be a host with an optional port",
+        ),
+    ];
+    for (allowed_hosts, host_header, expected) in cases {
+        for command in ["validate", "push"] {
+            let project = migrated_project();
+            let mut document = fs::read_to_string(&project.config_path)
+                .expect("should read valid config")
+                .parse::<DocumentMut>()
+                .expect("should parse valid config");
+            document["ec"]["hashed_email"] = toml_edit::table();
+            let source = &mut document["ec"]["hashed_email"];
+            source["endpoint"] = value("https://status.vendor.example/check");
+            if let Some(allowed_hosts) = allowed_hosts.clone() {
+                source["allowed_hosts"] = value(allowed_hosts);
+            }
+            if let Some(host_header) = host_header {
+                source["host_header"] = value(host_header);
+            }
+            fs::write(&project.config_path, document.to_string())
+                .expect("should write invalid hashed-email config");
+            let mut process = Command::new(env!("CARGO_BIN_EXE_ts"));
+            process
+                .args(["config", command, "--manifest"])
+                .arg(&project.manifest_path)
+                .arg("--app-config")
+                .arg(&project.config_path)
+                .current_dir(project.directory.path());
+            if command == "push" {
+                process.args(["--adapter", "axum", "--yes", "--no-diff"]);
+            }
+
+            let output = process.output().expect("should run config command");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success(),
+                "should reject the hashed-email settings during {command}: {stderr}"
+            );
+            assert!(
+                stderr.contains(expected),
+                "should explain {expected} during {command}: {stderr}"
+            );
+            assert!(
+                !stderr.contains("vendor.example"),
+                "should not echo configured values during {command}: {stderr}"
+            );
+        }
+    }
+}
+
+#[test]
 fn axum_publishes_enabled_identity_provider() {
     let project = migrated_project();
     let mut config = fs::read_to_string(&project.config_path).expect("should read config");
