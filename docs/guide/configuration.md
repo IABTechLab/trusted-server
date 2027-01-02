@@ -1901,7 +1901,9 @@ Custom headers may be overwritten by application logic. `Content-Type` is
 controlled by the application. A `Content-Security-Policy` or
 `X-Content-Type-Options` entry cannot remove the
 [isolation headers](/guide/first-party-proxy#response-isolation) on
-`/first-party/proxy` responses.
+`/first-party/proxy` responses. A `Service-Worker-Allowed` entry is
+[removed](/guide/first-party-proxy#service-workers) from those responses and
+from asset-route responses.
 :::
 
 ### Origin URLs in proxied response headers
@@ -2553,6 +2555,7 @@ target_path = "/image/upload/$1.$2"
 - Built-in and integration routes take precedence.
 - The longest matching asset-route prefix wins.
 - A path that is [not canonical](/guide/asset-routes#canonical-paths) gets `404` before any origin request.
+- A [service worker script request](/guide/first-party-proxy#service-workers) gets `403` before any origin request.
 - `path_pattern` and `target_path` must be configured together. `target_path` must not hold a `.` or `..` segment.
 - `origin_url` must not include userinfo, a path, a query string, or a fragment.
 - Unsafe origin response headers such as `Set-Cookie` are stripped before the response reaches the browser.
@@ -3412,7 +3415,7 @@ provider or bidder route.
 | `timeout_ms`           | Integer | `2000`             | Deadline for additional auction network waiting, measured from dispatch                                                         |
 | `mediator`             | String  | `None`             | Optional separate `adserver_mock` mediator                                                                                      |
 | `creative_store`       | String  | `"creative_store"` | Deprecated; creatives are delivered inline                                                                                      |
-| `allowed_context_keys` | Array   | `[]`               | Request context keys admitted into the auction                                                                                  |
+| `allowed_context_keys` | Array   | `[]`               | Request context keys admitted into the auction; see [Auction context keys](#auction-context-keys)                               |
 | `mtls_slot`            | String  | `"blue"`           | Client identity slot that `mtls` providers present, `blue` or `green`; see [Provider mTLS](./auction-orchestration.md#rotation) |
 
 Creative markup delivered by `POST /auction` and the publisher SSAT/page-bids
@@ -3511,6 +3514,27 @@ cannot appear as a TOML leaf until you set it; add `rewrite_clicks = true` or
 behavior when it matches what unset resolves to, which is the value of
 `rewrite_creatives`.
 :::
+
+#### Auction context keys
+
+Browser integrations send context to `/auction` in the request's `config`
+object. The server drops every key that `allowed_context_keys` doesn't list.
+The Permutive integration sends two:
+
+| Key                      | Admitted value                                           | Used by                                                                                          |
+| ------------------------ | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `permutive_segments`     | Every cohort the reader belongs to                       | The `adserver_mock` mediator, through `context_query_params`. Never sent to a bidder.            |
+| `permutive_bidder_ortb2` | Each bidder's Permutive `ortb2` fragment, by bidder code | Prebid Server providers, as `ext.prebid.bidderconfig` for the bidders they route. APS gets none. |
+
+```toml
+[auction]
+allowed_context_keys = ["permutive_segments", "permutive_bidder_ortb2"]
+```
+
+The server keeps only the `ortb2` paths Permutive writes and drops the rest,
+and sends `permutive_bidder_ortb2` to bidders only when consent would also let
+the request's EIDs reach them. See
+[Permutive data in auctions](/guide/integrations/permutive#permutive-data-in-auctions).
 
 ### Provider map
 

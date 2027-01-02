@@ -305,8 +305,11 @@ integrations such as Permutive register. The Prebid adapter leaves it out when
 no integration returns data. The server keeps only the keys listed in
 [`[auction].allowed_context_keys`](/guide/configuration#auction-configuration),
 which defaults to none, and silently drops the rest and any value of an
-unsupported type. Bidders don't receive the context; only the `adserver_mock`
-mediator reads it.
+unsupported type. A value may be a string list, a string or a number; only
+`permutive_bidder_ortb2` holds an object. Only the `adserver_mock` mediator
+reads the context, except `permutive_bidder_ortb2`, which Prebid Server
+providers send to the bidders they route as `ext.prebid.bidderconfig`. See
+[Permutive data reaching bidders](/guide/integrations/prebid#permutive-data-reaching-bidders).
 
 **Example:**
 
@@ -710,7 +713,8 @@ curl "https://edge.example.com/first-party/proxy?tsurl=https://ad.doubleclick.ne
 
 **Error Responses:**
 
-- `403 Forbidden` - Token validation or allowed-domain validation failed
+- `403 Forbidden` - Token validation or allowed-domain validation failed, or a
+  [service worker script request](./first-party-proxy.md#service-workers)
 - `404 Not Found` - `[auction].rewrite_creatives` is off
 - `502 Bad Gateway` - Missing signing fields, invalid/expired expiration, or
   upstream proxy failure
@@ -1413,7 +1417,9 @@ request semantics, and returns the origin status/body after stripping unsafe
 response headers. Cache behavior follows the route's normalized cache policy;
 credentialed or otherwise private responses are forced `private, no-store`.
 A path that is [not canonical](./asset-routes.md#canonical-paths) gets a local
-`404` with `Cache-Control: no-store, private` and no origin request.
+`404` with `Cache-Control: no-store, private` and no origin request. A
+[service worker script request](./first-party-proxy.md#service-workers) gets a
+local `403` under the same terms.
 No dedicated CORS grant or rate limiter is installed. Example: if the prefix is
 `/assets/`, request `curl -I https://edge.example.com/assets/logo.svg`.
 

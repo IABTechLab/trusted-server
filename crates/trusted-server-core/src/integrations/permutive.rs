@@ -14,13 +14,15 @@ use http::{Method, StatusCode};
 use serde::Deserialize;
 use validator::Validate;
 
+use crate::auction::context::PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY;
 use crate::constants::INTERNAL_HEADERS;
 use crate::error::TrustedServerError;
 use crate::http_util::read_request_body;
 use crate::integrations::sdk_url::parse_sdk_network_url;
 use crate::integrations::{
     AttributeRewriteAction, INTEGRATION_MAX_BODY_BYTES, IntegrationAttributeContext,
-    IntegrationAttributeRewriter, IntegrationEndpoint, IntegrationProxy, IntegrationRegistration,
+    IntegrationAttributeRewriter, IntegrationEndpoint, IntegrationHeadInjector,
+    IntegrationHtmlContext, IntegrationProxy, IntegrationRegistration,
     UPSTREAM_SDK_MAX_RESPONSE_BYTES,
 };
 use crate::outbound::{
@@ -314,6 +316,23 @@ fn build(
     Ok(Some(PermutiveIntegration::new(config)))
 }
 
+/// Tells the browser integration that the server keeps
+/// [`PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY`], so `/auction` requests may carry it.
+///
+/// Registered only when `auction.allowed_context_keys` lists the key. Without
+/// it the browser doesn't upload audience data the server would drop.
+struct BidderOrtb2HeadInjector;
+
+impl IntegrationHeadInjector for BidderOrtb2HeadInjector {
+    fn integration_id(&self) -> &'static str {
+        PERMUTIVE_INTEGRATION_ID
+    }
+
+    fn head_inserts(&self, _ctx: &IntegrationHtmlContext<'_>) -> Vec<String> {
+        vec![r#"<script>window.__tsjs_permutive={"sendBidderOrtb2":true};</script>"#.to_string()]
+    }
+}
+
 /// Register the Permutive integration.
 ///
 /// # Errors
@@ -327,12 +346,18 @@ pub fn register(
         return Ok(None);
     };
 
-    Ok(Some(
-        IntegrationRegistration::builder(PERMUTIVE_INTEGRATION_ID)
-            .with_proxy(integration.clone())
-            .with_attribute_rewriter(integration)
-            .build(),
-    ))
+    let mut registration = IntegrationRegistration::builder(PERMUTIVE_INTEGRATION_ID)
+        .with_proxy(integration.clone())
+        .with_attribute_rewriter(integration);
+    if settings
+        .auction
+        .allowed_context_keys
+        .contains(PERMUTIVE_BIDDER_ORTB2_CONTEXT_KEY)
+    {
+        registration = registration.with_head_injector(Arc::new(BidderOrtb2HeadInjector));
+    }
+
+    Ok(Some(registration.build()))
 }
 
 #[async_trait(?Send)]
@@ -483,8 +508,10 @@ fn default_rewrite_sdk() -> bool {
 #[cfg(test)]
 mod tests {
     use edgezero_core::outbound::{OutboundCachePolicy, ResponseDecoding, ResponseMode};
+    use serde_json::json;
 
     use super::*;
+    use crate::integrations::IntegrationDocumentState;
     use crate::integrations::sdk_url_test_support::{
         assert_sdk_html_attribute_rewrite, assert_sdk_url_rewrite, sdk_url_cases,
     };
@@ -677,6 +704,56 @@ mod tests {
                 .any(|r| r.path == "/integrations/permutive/sdk" && r.method == Method::GET),
             "Should register SDK endpoint"
         );
+    }
+
+    #[test]
+    fn tells_the_browser_to_send_bidder_data_only_when_the_key_is_allowed() {
+        let document_state = IntegrationDocumentState::default();
+        let ctx = IntegrationHtmlContext {
+            request_host: "example.com",
+            request_scheme: "https",
+            origin_host: "example.com",
+            document_state: &document_state,
+        };
+        let script = r#"<script>window.__tsjs_permutive={"sendBidderOrtb2":true};</script>"#;
+
+        for (allowed_keys, expected) in [
+            (vec![], vec![]),
+            (vec!["permutive_segments"], vec![]),
+            (
+                vec!["permutive_segments", "permutive_bidder_ortb2"],
+                vec![script.to_string()],
+            ),
+        ] {
+            let mut settings = create_test_settings();
+            settings
+                .integrations
+                .insert_config(
+                    PERMUTIVE_INTEGRATION_ID,
+                    &json!({
+                        "enabled": true,
+                        "organization_id": "myorg",
+                        "workspace_id": "workspace-123",
+                    }),
+                )
+                .expect("should insert Permutive config");
+            settings.auction.allowed_context_keys =
+                allowed_keys.iter().map(ToString::to_string).collect();
+
+            let registration = register(&settings)
+                .expect("should register Permutive")
+                .expect("should enable Permutive");
+            let inserts: Vec<String> = registration
+                .head_injectors
+                .iter()
+                .flat_map(|injector| injector.head_inserts(&ctx))
+                .collect();
+
+            assert_eq!(
+                inserts, expected,
+                "should match the injected config for allowed keys {allowed_keys:?}"
+            );
+        }
     }
 
     fn readback_config() -> PermutiveConfig {
