@@ -237,9 +237,11 @@ store = "trusted_server_kv"
 # receives the visitor's cookies. List any other host, such as your origin
 # or a separate profile service, in `allowed_hosts`. `host_header` sets the
 # `Host` the endpoint receives, for an origin that only answers to the
-# public site's host.
+# public site's host; its certificate must still cover the endpoint's host.
 # [ec.hashed_email]
 # endpoint = "https://www.example.com/api/user/status"
+# To call your origin instead, replace `endpoint` with these three lines:
+# endpoint = "https://origin.example.net/api/user/status"
 # host_header = "www.example.com"
 # allowed_hosts = ["origin.example.net"]
 # timeout_ms = 100
