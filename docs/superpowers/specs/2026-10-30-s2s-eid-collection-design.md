@@ -2438,9 +2438,10 @@ and example config agreement.
 - No blocking findings. Redirects are not followed, a subdomain of a listed
   host is not accepted, and no log or error carries the URL.
 - Fixed: `ts config` printed the same generic line for every rejected
-  `[ec.hashed_email]` setting, so it never named `allowed_hosts`. The endpoint
-  rule and the request settings now have their own messages, which repeat no
-  configured value.
+  `[ec.hashed_email]` setting, so it never named `allowed_hosts`. The host rule
+  and the request settings, `host_header` among them, now have their own
+  messages, which repeat no configured value. A non-HTTPS `endpoint` and an
+  out-of-range `timeout_ms` still print the generic line.
 - Fixed: tests now cover a subdomain of a listed host, mixed case, IPv6 and
   internationalized entries, entries with a scheme, port or wildcard, and the
   startup warning for a listed host. The guide no longer says that only
