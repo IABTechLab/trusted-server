@@ -659,6 +659,13 @@ async fn execute_named(
 ) -> Result<Response, EdgeError> {
     let services = build_per_request_services(&state, &ctx)?;
     let mut req = ctx.into_request()?;
+    if matches!(handler, NamedRouteHandler::FirstPartyProxy)
+        && state.settings.auction.rewrite_creatives
+        && let Some(response) =
+            trusted_server_core::response_privacy::refuse_service_worker(req.headers())
+    {
+        return Ok(response);
+    }
     if matches!(handler, NamedRouteHandler::ConsentUpdate) {
         req = match IdentityApp::prepare_consent_update(&services, req).await {
             Ok(req) => req,
@@ -839,15 +846,53 @@ async fn execute_fallback(
     Ok(dispatch_fallback(&state, &services, req).await)
 }
 
-async fn dispatch_fallback(
-    state: &AppState,
-    services: &RuntimeServices,
-    mut req: Request,
-) -> Response {
+/// Resolve the asset selected by fallback dispatch, including for early auth responses.
+pub(crate) fn fallback_asset<'a>(
+    settings: &'a Settings,
+    registry: &IntegrationRegistry,
+    method: &Method,
+    path: &str,
+) -> Option<&'a ProxyAssetRoute> {
+    if !matches!(*method, Method::GET | Method::HEAD) || uses_dynamic_tsjs_fallback(method, path) {
+        return None;
+    }
+    settings
+        .asset_route_for_path(path)
+        .filter(|_| !registry.has_route(method, path))
+}
+
+async fn dispatch_fallback(state: &AppState, services: &RuntimeServices, req: Request) -> Response {
     if let Some(response) = deny_admin_diagnostic_fallback(&req) {
         return response;
     }
 
+    // Resolve the asset fallback before filters can send a request or return
+    // their own response. Keep dynamic scripts and integrations ahead of assets.
+    let asset = fallback_asset(
+        &state.settings,
+        &state.registry,
+        req.method(),
+        req.uri().path(),
+    );
+    if asset.is_some()
+        && let Some(response) =
+            trusted_server_core::response_privacy::refuse_service_worker(req.headers())
+    {
+        return response;
+    }
+    let mut response = run_fallback(state, services, req, asset).await;
+    if asset.is_some() {
+        trusted_server_core::response_privacy::protect_proxy_script(&mut response);
+    }
+    response
+}
+
+async fn run_fallback(
+    state: &AppState,
+    services: &RuntimeServices,
+    mut req: Request,
+    asset: Option<&ProxyAssetRoute>,
+) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
 
@@ -905,10 +950,7 @@ async fn dispatch_fallback(
         // publisher origin. Must be checked after tsjs/integration routes and
         // before the publisher fallback. Asset responses skip EC finalization
         // (no EcFinalizeState attached), matching legacy's `should_finalize_ec = false`.
-        let matched_asset_route = matches!(method, Method::GET | Method::HEAD)
-            .then(|| state.settings.asset_route_for_path(&path))
-            .flatten();
-        if let Some(asset_route) = matched_asset_route {
+        if let Some(asset_route) = asset {
             return dispatch_asset_fallback(state, services, req, asset_route, &effects).await;
         }
 
@@ -1382,7 +1424,10 @@ impl TrustedServerApp {
                 ))),
             ))
             .middleware(FinalizeResponseMiddleware::new(Arc::clone(&state.settings)))
-            .middleware(AuthMiddleware::new(Arc::clone(&state.settings)));
+            .middleware(AuthMiddleware::new(
+                Arc::clone(&state.settings),
+                Arc::clone(&state.registry),
+            ));
 
         let fallback_handler = fallback_route_handler(Arc::clone(state));
 
@@ -1631,7 +1676,7 @@ mod tests {
     use trusted_server_core::redacted::Redacted;
     use trusted_server_core::response_privacy::TerminalPrivateResponse;
     use trusted_server_core::settings::{
-        EcPartner, IdentityProviderConfig, Settings, TrustedForwarderConfig,
+        EcPartner, IdentityProviderConfig, ProxyAssetRoute, Settings, TrustedForwarderConfig,
     };
     use trusted_server_core::test_support::identity_conformance::RecordingStore;
     use trusted_server_core::test_support::ja4::{
@@ -6841,9 +6886,10 @@ mod tests {
             }
         };
         let router = RouterService::builder()
-            .middleware(crate::middleware::AuthMiddleware::new(Arc::clone(
-                &settings,
-            )))
+            .middleware(crate::middleware::AuthMiddleware::new(
+                Arc::clone(&settings),
+                Arc::clone(&registry),
+            ))
             .route("/secure/article", Method::GET, handler)
             .build();
         let authorized_request = || {
@@ -6955,6 +7001,53 @@ mod tests {
             response.body().is_stream(),
             "EdgeZero asset dispatch must stream the origin body, not buffer it"
         );
+    }
+
+    #[tokio::test]
+    async fn dispatch_fallback_refuses_non_canonical_asset_paths_without_outbound_requests() {
+        let mut settings = test_settings();
+        settings.proxy.asset_routes = vec![ProxyAssetRoute::new(
+            "/.images/",
+            "https://assets.example.com",
+        )];
+        let state = build_state_from_settings(settings).expect("should build state");
+
+        for method in [Method::GET, Method::HEAD] {
+            for path in [
+                // The Fastly SDK leaves these spellings in the URL it hands over.
+                "/.images/..%2Fprivate/logo.png",
+                "/.images/..%5Cprivate/logo.png",
+                "/.images/..;/private/logo.png",
+                "/.images/%252e%252e/private/logo.png",
+                // The SDK resolves these before dispatch, so a deployed service
+                // routes the resolved path. Dispatch still refuses them as sent.
+                "/.images/../private/logo.png",
+                "/.images/%2e%2e/private/logo.png",
+                r"/.images/..\private\logo.png",
+                "/x/../.images/logo.png",
+            ] {
+                let clock = TestClock::new();
+                let upstream = ScriptedHttpClient::new(&clock);
+                let services = runtime_services_with_upstream(&upstream, &clock);
+
+                let response = super::dispatch_fallback(
+                    &state,
+                    &services,
+                    empty_request(method.clone(), path),
+                )
+                .await;
+
+                assert_eq!(
+                    response.status(),
+                    StatusCode::NOT_FOUND,
+                    "{method} {path}: should answer 404"
+                );
+                assert!(
+                    upstream.requests().is_empty(),
+                    "{method} {path}: should send no outbound request"
+                );
+            }
+        }
     }
 
     #[test]
@@ -7144,6 +7237,193 @@ mod tests {
             Some(&b"blocked"[..]),
             "should return the filter's own response body"
         );
+    }
+
+    #[test]
+    fn service_worker_challenges_follow_integration_precedence() {
+        let mut settings = test_settings();
+        settings.handlers.push(
+            serde_json::from_value(serde_json::json!({
+                "path": "^/integrations/",
+                "username": "example",
+                "password": "example-password"
+            }))
+            .expect("should configure protected integration paths"),
+        );
+        settings
+            .proxy
+            .asset_routes
+            .push(super::ProxyAssetRoute::new(
+                "/integrations/",
+                "https://assets.example.com",
+            ));
+        settings
+            .response_headers
+            .insert("service-worker-allowed".to_owned(), "/".to_owned());
+        let state = app_state_for_settings(settings);
+        let router = TrustedServerApp::routes_for_state(&state);
+        for (path, asset) in [
+            ("/integrations/prebid/bundle.js", false),
+            ("/integrations/asset.js", true),
+        ] {
+            assert!(
+                state.settings.asset_route_for_path(path).is_some(),
+                "should match the asset prefix for {path}"
+            );
+            assert_eq!(
+                state.registry.has_route(&Method::GET, path),
+                !asset,
+                "should distinguish the registered route for {path}"
+            );
+            let response = route(&router, empty_request(Method::GET, path));
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "should challenge {path}"
+            );
+            assert_eq!(
+                response.headers().contains_key("service-worker-allowed"),
+                !asset,
+                "should strip scope only for assets on {path}"
+            );
+            let varies = response.headers().get_all("vary").iter().any(|value| {
+                value
+                    .to_str()
+                    .expect("should have a text Vary value")
+                    .split(',')
+                    .any(|name| name.trim().eq_ignore_ascii_case("service-worker"))
+            });
+            assert_eq!(varies, asset, "should vary only assets on {path}");
+        }
+    }
+
+    #[test]
+    fn service_worker_scope_is_removed_on_asset_auth_challenges() {
+        let mut settings = test_settings();
+        settings
+            .proxy
+            .asset_routes
+            .push(super::ProxyAssetRoute::new(
+                "/admin/assets/",
+                "https://assets.example.com",
+            ));
+        settings
+            .response_headers
+            .insert("service-worker-allowed".to_owned(), "/".to_owned());
+        let router = router_with_settings_and_request_filters(settings, vec![]);
+        let response = route(
+            &router,
+            empty_request(Method::GET, "/admin/assets/script.js"),
+        );
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "should keep authentication first"
+        );
+        assert!(
+            !response.headers().contains_key("service-worker-allowed"),
+            "should remove scope even on a challenge"
+        );
+    }
+
+    #[test]
+    fn service_worker_refusal_precedes_filters_and_preserves_publisher_workers() {
+        let mut settings = test_settings();
+        settings.auction.rewrite_creatives = true;
+        settings
+            .proxy
+            .asset_routes
+            .push(super::ProxyAssetRoute::new(
+                "/assets/",
+                "https://assets.example.com",
+            ));
+        settings
+            .response_headers
+            .insert("service-worker-allowed".to_owned(), "/".to_owned());
+        let router = router_with_settings_and_request_filters(
+            settings,
+            vec![Arc::new(ChallengeRequestFilter)],
+        );
+        for path in ["/first-party/proxy", "/assets/script.js", "/publisher.js"] {
+            for worker in [true, false] {
+                let mut request = empty_request(Method::GET, path);
+                // A module worker's imports share this destination, so only the
+                // `Service-Worker` header may select the refusal.
+                request
+                    .headers_mut()
+                    .insert("sec-fetch-dest", HeaderValue::from_static("serviceworker"));
+                if worker {
+                    request
+                        .headers_mut()
+                        .insert("service-worker", HeaderValue::from_static("script"));
+                }
+                let mut response = route(&router, request);
+                assert_eq!(
+                    response.status(),
+                    StatusCode::FORBIDDEN,
+                    "should refuse or challenge"
+                );
+                let protected = path != "/publisher.js";
+                assert_eq!(
+                    response
+                        .extensions()
+                        .get::<RequestFilterEffects>()
+                        .is_none(),
+                    worker && protected,
+                    "should bypass the challenge only for protected worker requests on {path}"
+                );
+                assert_eq!(
+                    response.headers().contains_key("service-worker-allowed"),
+                    !protected,
+                    "should enforce scope after operator overrides on {path}"
+                );
+                response
+                    .headers_mut()
+                    .insert("service-worker-allowed", HeaderValue::from_static("/"));
+                response.headers_mut().remove("vary");
+                crate::apply_terminal_response_effects(&mut response);
+                assert_eq!(
+                    response.headers().contains_key("service-worker-allowed"),
+                    !protected,
+                    "should enforce scope after late effects on {path}"
+                );
+                assert_eq!(
+                    response.headers().contains_key("vary"),
+                    protected,
+                    "should restore variation only for protected responses"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn service_worker_refusal_keeps_turned_off_and_bundle_answers() {
+        let mut settings = test_settings();
+        settings.auction.rewrite_creatives = false;
+        // This prefix also covers the Trusted Server bundles.
+        settings.proxy.asset_routes.push(ProxyAssetRoute::new(
+            "/static/",
+            "https://assets.example.com",
+        ));
+        let router = router_with_settings_and_request_filters(settings, vec![]);
+
+        for (path, expected) in [
+            ("/first-party/proxy", StatusCode::NOT_FOUND),
+            ("/static/tsjs=tsjs-unified.js", StatusCode::OK),
+        ] {
+            let mut request = empty_request(Method::GET, path);
+            request
+                .headers_mut()
+                .insert("service-worker", HeaderValue::from_static("script"));
+
+            let response = route(&router, request);
+
+            assert_eq!(
+                response.status(),
+                expected,
+                "should not refuse the worker script request for {path}"
+            );
+        }
     }
 
     #[test]

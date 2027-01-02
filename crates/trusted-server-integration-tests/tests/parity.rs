@@ -820,6 +820,35 @@ async fn turned_off_endpoints_parity() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turned_off_proxy_ignores_service_worker_header_parity() {
+    for (name, adapter) in [
+        ("Axum", Adapter::Axum),
+        ("Cloudflare", Adapter::Cloudflare),
+        ("Spin", Adapter::Spin),
+    ] {
+        let (status, _, body) = send_with(
+            adapter,
+            turned_off_settings(),
+            "GET",
+            "/first-party/proxy",
+            &[("service-worker", "script")],
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            status, 404,
+            "{name}: should answer a worker script request 404 while turned off"
+        );
+        assert_eq!(
+            body.as_ref(),
+            ENDPOINT_TURNED_OFF_BODY.as_bytes(),
+            "{name}: should answer the turned-off body"
+        );
+    }
+}
+
 /// Shared test settings with the given auction, creative-rewriting and click switches.
 fn switch_settings(
     auction_enabled: bool,
