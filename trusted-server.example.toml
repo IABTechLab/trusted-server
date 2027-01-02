@@ -510,7 +510,7 @@ store = "trusted_server_kv"
 # max_consent_age_days = 395      # max age before consent is treated as expired (~13 months)
 #
 # [consent.gdpr]
-# applies_in = ["AT","BE","BG","HR","CY","CZ","DK","EE","FI","FR","DE","GR","HU","IE","IT","LV","LT","LU","MT","NL","PL","PT","RO","SK","SI","ES","SE","IS","LI","NO","GB"]
+# applies_in = ["AT","BE","BG","HR","CY","CZ","DK","EE","FI","FR","DE","GR","HU","IE","IT","LV","LT","LU","MT","NL","PL","PT","RO","SK","SI","ES","SE","IS","LI","NO","GB","AX","GF","GP","MQ","RE","YT","MF"]
 #
 # [consent.us_states]
 # Apply US state rules to every US reader, including those without a region.

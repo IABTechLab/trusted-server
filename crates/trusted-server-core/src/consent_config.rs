@@ -12,14 +12,15 @@ const MAX_CONSENT_AGE_DAYS: u32 = 395;
 /// How many days newer one string must be to win under the `newest` strategy.
 const FRESHNESS_THRESHOLD_DAYS: u32 = 30;
 
-/// EU member states (27) + EEA non-EU (3) + UK GDPR (1).
+/// EU member states, non-EU EEA countries, the UK and separately coded EU territories.
 ///
 /// Switzerland (`CH`) is intentionally excluded: the Swiss FADP mirrors GDPR
 /// but is a separate legal regime. Publishers operating in Switzerland can add
 /// `CH` to `consent.gdpr.applies_in` in their configuration.
 const GDPR_COUNTRIES: &[&str] = &[
     "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT", "LV",
-    "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE", "IS", "LI", "NO", "GB",
+    "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE", "IS", "LI", "NO", "GB", "AX",
+    "GF", "GP", "MQ", "RE", "YT", "MF",
 ];
 
 /// US states with active comprehensive privacy laws (as of 2026).
@@ -160,14 +161,12 @@ impl ConsentForwardingMode {
 
 /// GDPR jurisdiction configuration (`[consent.gdpr]`).
 ///
-/// The `applies_in` list is used for **observability and logging only** — it
-/// does NOT cause consent to be synthesized. When a user's country appears in
-/// this list, the system logs that GDPR applies, enabling publishers to
-/// monitor jurisdiction coverage.
+/// A country or territory code in `applies_in` selects the GDPR opt-in rules.
+/// A match does not grant consent. An explicit list replaces the defaults.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GdprConfig {
-    /// ISO 3166-1 alpha-2 country codes where GDPR applies.
+    /// Country and territory codes that select GDPR opt-in rules.
     #[serde(default = "default_gdpr_countries")]
     pub applies_in: Vec<String>,
 }
@@ -415,8 +414,8 @@ mod tests {
             );
             assert_eq!(
                 countries.len(),
-                31,
-                "{case}: should have 31 countries (27 EU + 3 EEA + 1 UK)"
+                38,
+                "{case}: should cover 27 EU members, 3 other EEA countries, the UK and 7 EU territories"
             );
 
             assert!(

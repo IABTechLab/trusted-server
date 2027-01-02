@@ -97,7 +97,7 @@ mode = "interpreter"           # or "proxy" (forward raw strings without decodin
 max_consent_age_days = 365     # expiration check for dated signals
 
 [consent.gdpr]
-applies_in = ["DE", "FR"]      # countries mapped to the GDPR rules
+applies_in = ["DE", "FR"]      # replaces the default list of codes for GDPR opt-in rules
 
 [consent.us_states]
 # Apply US state rules to every US reader, even without a resolved region.
