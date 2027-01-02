@@ -4,6 +4,8 @@ Asset routes proxy selected first-party paths to an alternate asset origin. They
 
 Asset routes are separate from signed `/first-party/proxy` URLs. They match configured path prefixes directly, do not require `tstoken`, and are intended for publisher-owned asset paths such as images and static files.
 
+Serve publisher service workers outside asset prefixes. They can still import scripts from an asset route. After any required authentication, Fastly refuses service worker script fetches with a private, non-cacheable 403 before contacting the asset origin, including S3 preflight. Asset responses omit `Service-Worker-Allowed`. Follow the [service worker rollout guidance](/guide/first-party-proxy#service-workers) when upgrading.
+
 ## Request flow
 
 For a matching `GET` or `HEAD` request, Trusted Server runs this sequence:

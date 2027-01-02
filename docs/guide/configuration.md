@@ -1869,7 +1869,9 @@ Custom headers may be overwritten by application logic. `Content-Type` is
 controlled by the application. A `Content-Security-Policy` or
 `X-Content-Type-Options` entry cannot remove the
 [isolation headers](/guide/first-party-proxy#response-isolation) on
-`/first-party/proxy` responses.
+`/first-party/proxy` responses. A `Service-Worker-Allowed` entry is
+[removed](/guide/first-party-proxy#service-workers) from those responses and
+from asset-route responses.
 :::
 
 ### Origin URLs in proxied response headers
@@ -2521,6 +2523,7 @@ target_path = "/image/upload/$1.$2"
 - Built-in and integration routes take precedence.
 - The longest matching asset-route prefix wins.
 - A path that is [not canonical](/guide/asset-routes#canonical-paths) gets `404` before any origin request.
+- A [service worker script request](/guide/first-party-proxy#service-workers) gets `403` before any origin request.
 - `path_pattern` and `target_path` must be configured together. `target_path` must not hold a `.` or `..` segment.
 - `origin_url` must not include userinfo, a path, a query string, or a fragment.
 - Unsafe origin response headers such as `Set-Cookie` are stripped before the response reaches the browser.

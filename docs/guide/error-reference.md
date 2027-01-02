@@ -890,6 +890,7 @@ If you encounter an error not listed here:
 | **400** | Bad Request                     | Missing parameters, invalid JSON                                                       | Check request format                                                            |
 | **401** | Unauthorized                    | Missing/invalid auth                                                                   | Check credentials                                                               |
 | **403** | Forbidden                       | Invalid token, disabled feature                                                        | Verify token/config                                                             |
+| **403** | Forbidden                       | [Service worker script](./first-party-proxy.md#service-workers) on a proxied path      | Serve the worker from another path                                              |
 | **404** | Not Found                       | Unknown endpoint, or the endpoint's switch is off (body `This endpoint is turned off`) | Check URL path; see [Route availability](./api-reference.md#route-availability) |
 | **404** | Not Found                       | Asset path that is [not canonical](./asset-routes.md#canonical-paths)                  | Request the resolved path                                                       |
 | **408** | Request Timeout                 | Request body still unread 30 s after the request arrived                               | Check the client's upload                                                       |

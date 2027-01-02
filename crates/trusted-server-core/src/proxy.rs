@@ -40,7 +40,10 @@ use crate::outbound::{
 use crate::platform::RuntimeServices;
 use crate::proxy_policy::{CompiledProxyPolicy, ProxyChainState, ProxyDisclosureContext};
 use crate::proxy_query::{location_path_allows_identity, rewrite_ec_query};
-use crate::response_privacy::{enforce_terminal_private_cache_privacy, isolate_creative_document};
+use crate::response_privacy::{
+    enforce_terminal_private_cache_privacy, isolate_creative_document, protect_proxy_script,
+    refuse_service_worker,
+};
 use crate::s3_sigv4::{self, S3Credentials};
 use crate::settings::{AssetOriginAuth, OriginQueryPolicy, ProxyAssetRoute, Settings};
 use crate::signed_url::{self, FirstPartyEndpoint, SignedTarget};
@@ -744,6 +747,7 @@ fn finalize_proxy_chain_response(
     }
     let mut response = finalize_response(settings, req, url, upstream, streaming)?;
     if creative {
+        protect_proxy_script(&mut response);
         for name in FIRST_PARTY_PASSTHROUGH_STRIP_HEADERS {
             response.headers_mut().remove(name);
         }
@@ -1375,6 +1379,7 @@ async fn send_asset_origin_request(
 }
 
 fn strip_asset_proxy_response_headers(response: &mut Response<EdgeBody>) {
+    protect_proxy_script(response);
     // Asset origins must not be able to mutate publisher-domain browser state
     // or security policy through this proxy path.
     for header_name in FIRST_PARTY_PASSTHROUGH_STRIP_HEADERS {
@@ -1484,6 +1489,9 @@ pub async fn handle_asset_proxy_request(
     req: Request<EdgeBody>,
     route: &ProxyAssetRoute,
 ) -> Result<AssetProxyResponse, Report<TrustedServerError>> {
+    if let Some(response) = refuse_service_worker(req.headers()) {
+        return Ok(AssetProxyResponse::no_store_private(response));
+    }
     let incoming_path = req.uri().path();
     let incoming_query = req.uri().query().unwrap_or("");
     let mut target_url = build_asset_proxy_target_url(route, incoming_path, incoming_query)?;
@@ -1682,6 +1690,10 @@ pub async fn handle_first_party_proxy(
             "/first-party/proxy",
             "auction.rewrite_creatives",
         ));
+    }
+
+    if let Some(response) = refuse_service_worker(req.headers()) {
+        return Ok(response);
     }
 
     // Parse, reconstruct, and validate the signed target URL
@@ -2526,6 +2538,153 @@ mod tests {
         };
         EcContext::read_from_request_with_geo(settings, request, services, Some(&geo))
             .expect("should parse real cookie and consent input")
+    }
+
+    #[tokio::test]
+    async fn service_worker_requests_never_reach_creative_or_asset_origins() {
+        let settings = image_optimizer_settings(test_profile_set());
+        let target = "https://cdn.example.com/banner.js";
+        let signed = creative::build_proxy_url(&settings, target, "https://publisher.example.com");
+        for value in ["script", "other, ScRiPt"] {
+            let (_clock, client, services) = scripted_services();
+            for method in [Method::GET, Method::HEAD] {
+                let mut request = build_http_request(
+                    method,
+                    "https://www.example.com/.images/foo.jpg?profile=medium",
+                );
+                request
+                    .headers_mut()
+                    .append("service-worker", HeaderValue::from_static("other"));
+                request
+                    .headers_mut()
+                    .append("service-worker", HeaderValue::from_static(value));
+                let result = handle_asset_proxy_request(
+                    &settings,
+                    &services,
+                    request,
+                    &test_s3_image_optimizer_route(),
+                )
+                .await;
+                assert!(
+                    client.requests().is_empty(),
+                    "should skip even S3 preflight for {value}"
+                );
+                let asset = result.expect("should refuse asset worker locally");
+                assert_worker_refusal(asset.response());
+            }
+            client.respond_to(
+                Method::GET,
+                target,
+                ScriptedReply::status(StatusCode::OK).body("script"),
+            );
+            let mut request = build_http_request(Method::GET, &signed);
+            request
+                .headers_mut()
+                .append("service-worker", HeaderValue::from_static(value));
+            let response =
+                handle_first_party_proxy(&settings, &services, &EcContext::default(), request)
+                    .await
+                    .expect("should refuse worker locally");
+            assert!(
+                client.requests().is_empty(),
+                "should skip creative fetch for {value}"
+            );
+            assert_worker_refusal(&response);
+        }
+    }
+
+    fn assert_worker_refusal(response: &Response<EdgeBody>) {
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "should reject installation"
+        );
+        assert_eq!(
+            response_header(response, header::CACHE_CONTROL),
+            Some("no-store, private"),
+            "should not cache denial"
+        );
+        assert!(
+            !response.headers().contains_key("service-worker-allowed"),
+            "should omit scope"
+        );
+    }
+
+    #[tokio::test]
+    async fn service_worker_scope_is_removed_from_ordinary_and_imported_scripts() {
+        let settings = create_test_settings();
+        let target = "https://cdn.example.com/banner.js";
+        let signed = creative::build_proxy_url(&settings, target, "https://publisher.example.com");
+        // Browsers fetch a module service worker's static imports with the
+        // `serviceworker` destination but without `Service-Worker: script`.
+        for (asset, destination) in [
+            (true, "script"),
+            (false, "script"),
+            (true, "serviceworker"),
+            (false, "serviceworker"),
+        ] {
+            let (_clock, client, services) = scripted_services();
+            client.respond_to(
+                Method::GET,
+                target,
+                ScriptedReply::status(StatusCode::OK)
+                    .header("content-type", "application/javascript")
+                    .header("service-worker-allowed", "/")
+                    .header("service-worker-allowed", "/more/")
+                    .header("vary", "Accept-Encoding")
+                    .body("self.banner = true;"),
+            );
+            let uri = if asset {
+                "https://publisher.example.com/banner.js"
+            } else {
+                &signed
+            };
+            let mut request = build_http_request(Method::GET, uri);
+            request
+                .headers_mut()
+                .insert("sec-fetch-dest", HeaderValue::from_static(destination));
+            let response = if asset {
+                let route = ProxyAssetRoute::new("/", "https://cdn.example.com");
+                handle_asset_proxy_request(&settings, &services, request, &route)
+                    .await
+                    .expect("should proxy normal asset")
+                    .into_response()
+            } else {
+                handle_first_party_proxy(&settings, &services, &EcContext::default(), request)
+                    .await
+                    .expect("should proxy normal creative")
+            };
+            assert_eq!(
+                client.requests().len(),
+                1,
+                "should fetch a {destination} script once"
+            );
+            assert!(
+                !response.headers().contains_key("service-worker-allowed"),
+                "should remove all scope values"
+            );
+            let vary: Vec<_> = response
+                .headers()
+                .get_all(header::VARY)
+                .iter()
+                .map(HeaderValue::as_bytes)
+                .collect();
+            assert_eq!(
+                vary,
+                [b"Accept-Encoding".as_slice(), b"Service-Worker"],
+                "should preserve origin variation alongside the worker field"
+            );
+            let body = response
+                .into_body()
+                .into_bytes_bounded(1024)
+                .await
+                .expect("should read script");
+            assert_eq!(
+                body.as_ref(),
+                b"self.banner = true;",
+                "should retain script bytes"
+            );
+        }
     }
 
     #[tokio::test]
