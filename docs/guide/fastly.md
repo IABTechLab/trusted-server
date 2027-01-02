@@ -358,11 +358,18 @@ No VCL snippets or shared secret are needed. Compute must receive the browser's
 the fronting service or change any other route or generated URL.
 [Verify the request origin](#verify-the-request-origin) on a canary first.
 
+Only the Sourcepoint integration posts to `/_ts/consent`. In Prebid identity
+mode without Sourcepoint, the page
+[reports consent to `POST /_ts/api/v1/ec`](./integrations/prebid.md#consent-reporting-to-the-ec-route)
+instead. This mapping does not cover that route: a fronted page still gets
+`403` there, withdrawals included, until you configure authenticated forwarding.
+
 ### Authenticated forwarding for all routes
 
-For multiple page origins, authenticated forwarding or general URL rewriting,
-omit the consent-only mapping. Send the page origin with the authenticated
-[`[trusted_forwarder]`](./configuration.md#trusted-forwarder) contract.
+For multiple page origins, `POST /_ts/api/v1/ec`, authenticated forwarding or
+general URL rewriting, omit the consent-only mapping. Send the page origin with
+the authenticated [`[trusted_forwarder]`](./configuration.md#trusted-forwarder)
+contract.
 Unauthenticated `X-Forwarded-Host` and `X-Forwarded-Proto` never change the
 request origin.
 

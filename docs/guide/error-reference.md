@@ -371,7 +371,7 @@ same-origin check rejects request path=/_ts/consent policy=fronted_consent_origi
 The reason is the first failed check:
 
 - `missing_ingress`: no runtime ingress origin. A Host or adapter fallback is insufficient.
-- `transport_mismatch`: check the scheme, hostname and port Compute receives.
+- `transport_mismatch`: `transport` is not the scheme, hostname and port the runtime receives. This line does not show the received origin. Without the section, the default line below reports it as `expected`.
 - `public_origin_mismatch`: the browser must send one exact public `Origin`.
 - `invalid_fetch_site`: verify the browser sends one `Sec-Fetch-Site: same-origin` and the CDN preserves it. `same-site` is not sufficient.
 

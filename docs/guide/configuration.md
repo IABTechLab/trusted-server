@@ -730,7 +730,11 @@ transport = "https://ts.example.com"
 - `public` is the page origin, on `publisher.domain` or a subdomain.
   Only the exact configured origin matches a request.
 - `transport` is the distinct HTTPS origin the runtime receives after the
-  override. It can be a sibling of the public host.
+  override. It can be a sibling of the public host. To find it, leave this
+  section out and read the
+  [log line for a rejected update](./error-reference.md#same-origin-consent-update-rejected)
+  from the public page: copy its `expected` value. The line must also say
+  `source=ingress`, or this mapping rejects every request.
 - Write both as canonical HTTPS origins with lowercase DNS names, no trailing
   dot, credentials, path (even `/`), query or fragment. Omit port 443.
   Include a non-default port without leading zeros. IP literals and wildcards

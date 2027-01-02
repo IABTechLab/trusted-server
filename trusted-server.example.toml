@@ -493,7 +493,8 @@ store = "trusted_server_kv"
 # transport = "https://ts.example.com"
 
 # Opt-in browser-facing origin forwarding for a trusted fronting service or
-# development proxy. Use this for multiple page origins or URL rewriting.
+# development proxy. Use this for multiple page origins, URL rewriting or
+# POST /_ts/api/v1/ec; see docs/guide/fastly.md (CDN-fronted public origin).
 # Forwarded host/proto need a matching secret and stay publisher-domain bounded.
 # shared_secret is a key in trusted_server_secrets, not the credential itself.
 # Configure the forwarder to send the actual secret in auth_header.
